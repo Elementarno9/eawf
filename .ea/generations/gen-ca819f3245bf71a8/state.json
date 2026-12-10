@@ -1091,7 +1091,7 @@
       "urn": "eawf://EAWF/campaign/CAM-0004"
     }
   },
-  "canonical_sequence": 96141,
+  "canonical_sequence": 119671,
   "milestone": {},
   "open_question": {
     "QST-0001": {
@@ -9410,12 +9410,20 @@
       "urn": "eawf://EAWF/pending-action/ACT-0041"
     },
     "ACT-0042": {
-      "assignee_ref": "OPERATOR",
+      "assignee_ref": null,
       "bundle_digest": null,
       "created_at": "2026-10-30T05:58:22.095303Z",
       "default_on_timeout": null,
       "default_policy": null,
-      "dispositions": [],
+      "dispositions": [
+        {
+          "acted_at": "2026-12-10T18:53:05.947487Z",
+          "option_id": "decline",
+          "outcome": "sealed",
+          "principal_id": "OP-0001",
+          "snoozed_until": null
+        }
+      ],
       "id": "ACT-0042",
       "idempotency_key": "binding-plan-bound-approval-20261030",
       "kind": "operator_decision",
@@ -9447,7 +9455,7 @@
       ],
       "override_until": null,
       "question": "Approve repair PlanRevision PRV-0334 revision2? It adds Batch BAT-0375 and Task EAWF-0654: six source/test paths, six criteria, then one reviewed Cloud Pirates Batch24 correction. The correction uses an isolated owned runtime. Scope and verification: .ea/local/plans/2026-10-30-terminal-binding/proposal.local.json and uncertainty-and-coverage-01.json.",
-      "receipt_ref": null,
+      "receipt_ref": "eawf://EAWF/evidence/EVD-0471",
       "recommendation_rationale": "Repair the measured compacted-Task/branch race and use strict native derivation with recoverable audit instead of fabricating an old-to-new source map.",
       "recommended_option_id": "approve",
       "requested_by": {
@@ -9455,10 +9463,13 @@
         "principal_kind": "agent",
         "run_ref": "eawf://EAWF/run/RUN-00001992"
       },
-      "resolution_actor": null,
-      "revision": 1,
-      "selected_option_id": null,
-      "status": "WAITING",
+      "resolution_actor": {
+        "principal_id": "OP-0001",
+        "principal_kind": "human"
+      },
+      "revision": 2,
+      "selected_option_id": "decline",
+      "status": "SEALED",
       "subject_ref": "eawf://EAWF/milestone/MLS-0103",
       "terms": [
         {
@@ -9482,7 +9493,7 @@
           "term": "CAS"
         }
       ],
-      "updated_at": "2026-10-30T05:58:22.095303Z",
+      "updated_at": "2026-12-10T18:53:05.947487Z",
       "urn": "eawf://EAWF/pending-action/ACT-0042"
     },
     "ACT-0043": {
@@ -13841,6 +13852,128 @@
       ],
       "updated_at": "2026-11-18T21:17:44.583473Z",
       "urn": "eawf://EAWF/pending-action/ACT-0080"
+    },
+    "ACT-0081": {
+      "assignee_ref": null,
+      "bundle_digest": null,
+      "created_at": "2026-12-10T18:30:31.775498Z",
+      "default_on_timeout": null,
+      "default_policy": null,
+      "dispositions": [
+        {
+          "acted_at": "2026-12-10T18:51:54.323719Z",
+          "option_id": "ratify_all",
+          "outcome": "sealed",
+          "principal_id": "OP-0001",
+          "snoozed_until": null
+        }
+      ],
+      "id": "ACT-0081",
+      "idempotency_key": "v080-rulings-decisions-20261210-op",
+      "kind": "operator_decision",
+      "options": [
+        {
+          "consequence": "I append sixteen active Decisions, D105 to D120, ratified by you, and the closing Decision under the next free key. D100 and D101 become superseded, the nine stale PlanRevisions are closed through the importer, and ACT-0042 is declined. Roadmap steps S0.1b and S0.1c and the S0.5 closing Decision are then done.",
+          "cost": "A later change of any of them needs a new superseding Decision.",
+          "effect": "approve",
+          "label": "Record all seventeen",
+          "option_id": "ratify_all",
+          "preview": "A  instances and repository ownership       (T2, T25, T28)\nB  operator touchpoints                     (T4, T6, T12, T22, T27, T28)\nC  release flow, unsigned Windows binaries  (T5, T7, T8, T9, T25, T28)\nD  rules and memory                         (T10, T11, T29)\nE  jail and workers, Claude login           (T30, T13, T25, T28)\nF  storage, settings and surfaces           (T3, T18, T21, T23, T24, T25, T29)\nG  standalone studies as hub skill jobs     (V1, V12.10)   supersedes D100\nH  no digests in committed state            (V2, V3, V12.8, V12.9)\nI  landing strategies, subject rule         (V4, V5, V6, V12.6, V12.11, V12.12)\nJ  Windows jail proof and Windows Runs      (V7, V8, V9)\nK  hub crash recovery, exit classes         (V10, V12.2, V12.7)\nL  Codex questions, host files              (V12.1, V12.3, V12.4)\nM  dev.1 from S1, no 0.7.4 release record   (V11, V12.5, X3.1)\nN  S1 and S2 under 0.7.4, frozen S1 sets    (X1, X2, X3)\nO  command line describes itself            (Y1, Y2, Y3)\nP  frozen plan, spikes, S1a and S1b         (Z1, Z2, Z3, Z4)   supersedes D101\n-  close 9 stale PlanRevisions, ACT-0042    (T25 choice 19)"
+        },
+        {
+          "consequence": "A second question lists the seventeen drafts for a multi-pick. I append only the ones you pick, in group order from D105, after renumbering the drafts and their cross-references; the rest stay proposed in spec 11.",
+          "cost": "One more question round, and the rulings you leave out stay out of the ledger until a later question.",
+          "effect": "request_repair",
+          "label": "Record some",
+          "option_id": "ratify_some",
+          "preview": "second question: pick any of A to P and the closing Decision\nkeys: D105 onward in group order, renumbered\nnot picked: still proposed (spec 11)"
+        },
+        {
+          "consequence": "Nothing is appended. The rulings stay in the rulings files, spec 11 and the roadmap only. D100 and D101 stay active, and the nine PlanRevisions and ACT-0042 stay open.",
+          "cost": "An agent that plans stage S1 from the ledger alone sees none of these rulings, and D101 still names three rewrite stages, 0.8.0-dev.1 to dev.3.",
+          "effect": "decline",
+          "label": "Record nothing yet",
+          "option_id": "hold",
+          "preview": "decision ledger: unchanged (newest D104)\nD100, D101: ACTIVE\nrulings: rulings-2026-11-22.md and the RULINGS.md files of 2026-11-26, 2026-11-27 and 2026-12-10"
+        }
+      ],
+      "override_until": null,
+      "question": "Should the Rust plan rulings of 2026-11-22 to 2026-12-10 be recorded as sixteen Decisions, together with the S0.5 Decision that closes the nine stale PlanRevisions? Groups A to F hold the rulings T1 to T30 of 2026-11-22, groups G to M the rulings V1 to V12 of 2026-11-26, group N the rulings X1 to X4 and group O the rulings Y1 to Y3 of 2026-11-27, and group P the rulings Z1 to Z4 of 2026-12-10. Group G supersedes D100 and group P supersedes D101. Each text is in spec 11, section Decisions to record.",
+      "receipt_ref": "eawf://EAWF/evidence/EVD-0470",
+      "recommendation_rationale": "The Decisions restate rulings you already gave and add nothing new; the S1 planner reads its constraints from the ledger, and D101 as recorded names three rewrite stages that ruling Z3 replaced.",
+      "recommended_option_id": "ratify_all",
+      "requested_by": {
+        "principal_id": "OP-0001",
+        "principal_kind": "human"
+      },
+      "resolution_actor": {
+        "principal_id": "OP-0001",
+        "principal_kind": "human"
+      },
+      "revision": 2,
+      "selected_option_id": "ratify_all",
+      "status": "SEALED",
+      "subject_ref": "eawf://EAWF/track/TRK-EAWF-CORE",
+      "terms": [
+        {
+          "expansion": "an entry in the project's decision ledger that later plans must follow",
+          "term": "Decision"
+        },
+        {
+          "expansion": "your rulings of 2026-11-22 and 2026-11-23 on the Rust plan",
+          "term": "T1 to T30"
+        },
+        {
+          "expansion": "your rulings of the design review of 2026-11-26",
+          "term": "V1 to V12"
+        },
+        {
+          "expansion": "your rulings of 2026-11-27 on plan readiness and on agent use of the command line",
+          "term": "X1 to X4, Y1 to Y3"
+        },
+        {
+          "expansion": "your rulings of the planning review of 2026-12-10",
+          "term": "Z1 to Z4"
+        },
+        {
+          "expansion": "the active Decision that keeps one /research skill and says a long study is a Task of kind research",
+          "term": "D100"
+        },
+        {
+          "expansion": "the active Decision that commits state once per pull request and names the rewrite stages 0.8.0-dev.1 to dev.3",
+          "term": "D101"
+        },
+        {
+          "expansion": "the plan of a Milestone; nine old ones are still open although their Milestones are completed",
+          "term": "PlanRevision"
+        },
+        {
+          "expansion": "a pending action waiting since 2026-10-30 for your approval of PlanRevision PRV-0334",
+          "term": "ACT-0042"
+        },
+        {
+          "expansion": "the local design file that lists the proposed Decision texts",
+          "term": "spec 11"
+        },
+        {
+          "expansion": "the roadmap steps that record these rulings as Decisions",
+          "term": "S0.1b and S0.1c"
+        },
+        {
+          "expansion": "the roadmap step that applies the triage of the old backlog",
+          "term": "S0.5"
+        },
+        {
+          "expansion": "the first Rust stage, now two Milestones: S1a, released as 0.1.0-dev.1, and S1b, released as 0.1.0-dev.2",
+          "term": "S1"
+        },
+        {
+          "expansion": "the last Python release of eawf",
+          "term": "0.7.4"
+        }
+      ],
+      "updated_at": "2026-12-10T18:51:54.323719Z",
+      "urn": "eawf://EAWF/pending-action/ACT-0081"
     }
   },
   "plan_revision": {
@@ -345559,33 +345692,6 @@
       "recorded_at": "2026-09-26T21:14:53.351831+00:00",
       "status": "DROPPED"
     },
-    "EAWF-0005": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-09-26T23:33:18.349558Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Give native Tasks claim, ready and complete verbs whose lease and evidence guards are computed, not vacuous",
-      "key": "EAWF-0005",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P0",
-      "revision": 1,
-      "status": "DRAFT",
-      "uid": "2d85e454-2846-5b06-840e-93dfb5bde7af",
-      "updated_at": "2026-09-26T23:33:18.349558Z",
-      "urn": "eawf://EAWF/task/EAWF-0005"
-    },
     "EAWF-0007": {
       "active_run_ref": null,
       "batch_ref": null,
@@ -345612,114 +345718,6 @@
       "uid": "f2da8aca-6a74-5505-9a23-f64ebd4451c9",
       "updated_at": "2026-09-26T23:33:20.000121Z",
       "urn": "eawf://EAWF/task/EAWF-0007"
-    },
-    "EAWF-0008": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-09-26T23:33:20.818926Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Warn when a canary runtime socket path would exceed the AF_UNIX length cap",
-      "key": "EAWF-0008",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "uid": "ae1ae68a-6d59-564d-a8a2-d519ea27fa98",
-      "updated_at": "2026-09-26T23:33:20.818926Z",
-      "urn": "eawf://EAWF/task/EAWF-0008"
-    },
-    "EAWF-0010": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-09-26T23:33:22.482535Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Assign the imported Milestones to Track TRK-EAWF-CORE",
-      "key": "EAWF-0010",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P2",
-      "revision": 1,
-      "status": "DRAFT",
-      "uid": "80802306-426a-55a0-8005-87e46d4df491",
-      "updated_at": "2026-09-26T23:33:22.482535Z",
-      "urn": "eawf://EAWF/task/EAWF-0010"
-    },
-    "EAWF-0011": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-09-26T23:33:23.291921Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Split tools/commit_prefix_lint.py below the module cap and restore headroom in daemon release methods",
-      "key": "EAWF-0011",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "uid": "37ae4a47-7e66-5b53-9de4-4d4c6fe62999",
-      "updated_at": "2026-09-26T23:33:23.291921Z",
-      "urn": "eawf://EAWF/task/EAWF-0011"
-    },
-    "EAWF-0012": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-09-26T23:33:24.117650Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Make the codex lifecycle hook honour EAWF_DAEMONLESS and close the StateBinding auto-spawn seam",
-      "key": "EAWF-0012",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P2",
-      "revision": 1,
-      "status": "DRAFT",
-      "uid": "bfbac5c3-e840-534a-8492-a2d467366fe3",
-      "updated_at": "2026-09-26T23:33:24.117650Z",
-      "urn": "eawf://EAWF/task/EAWF-0012"
     },
     "EAWF-0201": {
       "active_run_ref": null,
@@ -346930,33 +346928,6 @@
       "updated_at": "2026-10-11T18:30:30.904582Z",
       "urn": "eawf://EAWF/task/EAWF-0452"
     },
-    "EAWF-0453": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-11T18:30:31.625340Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Name the daemon process eawfd in OS process listings: Make the running daemon appear as eawfd rather than python3 in Activity Monitor and ps, via a process-title call or a thin native launcher. (from legacy backlog B067)",
-      "key": "EAWF-0453",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "uid": "eddd392c-b1f3-5d74-af49-4f6ccefd6bc9",
-      "updated_at": "2026-10-11T18:30:31.625340Z",
-      "urn": "eawf://EAWF/task/EAWF-0453"
-    },
     "EAWF-0454": {
       "active_run_ref": null,
       "batch_ref": null,
@@ -347011,60 +346982,6 @@
       "updated_at": "2026-10-11T18:30:33.054523Z",
       "urn": "eawf://EAWF/task/EAWF-0455"
     },
-    "EAWF-0456": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-11T18:30:33.821267Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Wire or drop the remaining idle store functions and cap the idle surface: Give compact_terminal_task and append_correction a production caller or delete them, then wire tools/idle_surface_report.py --ceiling into CI at the current count so the idle surface only shrinks. (from legacy backlog B139)",
-      "key": "EAWF-0456",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P2",
-      "revision": 1,
-      "status": "DRAFT",
-      "uid": "c5988d9d-fcad-5db7-b889-bf0ee7f19419",
-      "updated_at": "2026-10-11T18:30:33.821267Z",
-      "urn": "eawf://EAWF/task/EAWF-0456"
-    },
-    "EAWF-0457": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-11T18:30:34.542681Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Extend the CI state-push skip to native generation paths: Treat in-place edits (status M) under .ea/generations/<gen>/ (state.json, ledger/, history/) as bookkeeping in tools/ci_changes.py. Added or removed paths still run the census. (from legacy backlog B174)",
-      "key": "EAWF-0457",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "uid": "afc72de3-7852-50ee-8c52-104317823f3c",
-      "updated_at": "2026-10-11T18:30:34.542681Z",
-      "urn": "eawf://EAWF/task/EAWF-0457"
-    },
     "EAWF-0458": {
       "active_run_ref": null,
       "batch_ref": null,
@@ -347091,33 +347008,6 @@
       "uid": "7190f19d-d654-5042-95ec-fd767ef194a8",
       "updated_at": "2026-10-11T18:30:35.275462Z",
       "urn": "eawf://EAWF/task/EAWF-0458"
-    },
-    "EAWF-0459": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-11T18:30:35.981563Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Doctor check for rule projections committed before the ignore block: Have eawf doctor detect tracked AGENTS.override.md or role-carrier files that the ignore block now covers, and offer the git rm --cached repair. (from legacy backlog B182)",
-      "key": "EAWF-0459",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "uid": "d5473662-82b0-5593-8564-bcb4e074af39",
-      "updated_at": "2026-10-11T18:30:35.981563Z",
-      "urn": "eawf://EAWF/task/EAWF-0459"
     },
     "EAWF-0460": {
       "active_run_ref": null,
@@ -347146,33 +347036,6 @@
       "updated_at": "2026-10-11T18:30:36.714385Z",
       "urn": "eawf://EAWF/task/EAWF-0460"
     },
-    "EAWF-0463": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-11T18:30:38.845220Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Journal the canary window close once its closing condition holds: Write the canary_window_closed journal row when an opted-in tree has accepted one Milestone on epoch-2 authority and passed a byte-identical migration re-run, so `eawf migrate` stops reporting the window open forever. (from legacy backlog B189)",
-      "key": "EAWF-0463",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "uid": "004ce807-8c46-5220-a7f5-eec1b2c8cc2d",
-      "updated_at": "2026-10-11T18:30:38.845220Z",
-      "urn": "eawf://EAWF/task/EAWF-0463"
-    },
     "EAWF-0508": {
       "active_run_ref": null,
       "batch_ref": null,
@@ -347199,146 +347062,6 @@
       "uid": "c39d4f40-5897-55ea-b3ba-d60c11ecb2ab",
       "updated_at": "2026-10-23T04:31:25.459556Z",
       "urn": "eawf://EAWF/task/EAWF-0508"
-    },
-    "EAWF-0510": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-23T18:13:04.062565Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Rename the native stage vocabulary from 'phase' to 'stage' so the src epoch-1 census needs no native-phase reason. After rc3, 29 src files (315 matches) use the bare word 'phase' for native Run, control, tool-call, event and transcript stages, about 145 of them field names, parameters and serialized keys. tests/lint/test_src_epoch1_census.py allowlists them under the native-phase reason the operator accepted on 2026-10-23 for EAWF-0461. Rename the identifiers and prose, read stored rows with the old key through a read-boundary alias, and drop the native-phase reason and its rows.",
-      "key": "EAWF-0510",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Rename native phase vocabulary to stage",
-      "uid": "22f0bab1-c596-5fa5-9650-c6ac102fe3ea",
-      "updated_at": "2026-10-23T18:13:04.062565Z",
-      "urn": "eawf://EAWF/task/EAWF-0510"
-    },
-    "EAWF-0515": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-24T01:41:13.689419Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "After the rc3 readiness shrink, _read_evidence_rows and _filter_evidence_for_scope in src/eawf/workflow/verify/readiness.py have no caller and the module docstring names the deleted hosted_close module; VerifyBlock.require_iter_audit_accepted in src/eawf/platform/profiles/models.py is still parsed and merged though nothing reads it and its repo leaf is retired. Delete the helpers, fix the docstring and retire the profile field.",
-      "key": "EAWF-0515",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Remove the dead readiness helpers and the unread verify setting",
-      "uid": "daec38cd-d76c-5a64-bd47-3ed8fe558067",
-      "updated_at": "2026-10-24T01:41:13.689419Z",
-      "urn": "eawf://EAWF/task/EAWF-0515"
-    },
-    "EAWF-0516": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-24T01:41:16.220985Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "src/eawf/workflow/release/signal_probes.py reports an unreadable dispatch-smoke-receipts.json as the canary evidence export not reading back, so the provider row names the wrong document. Name the receipt file in that message and cover it with a test.",
-      "key": "EAWF-0516",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Name the smoke receipt file when it does not read back",
-      "uid": "1129d0d8-f3bc-5724-b45d-a77a46162317",
-      "updated_at": "2026-10-24T01:41:16.220985Z",
-      "urn": "eawf://EAWF/task/EAWF-0516"
-    },
-    "EAWF-0521": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-24T10:16:07.653478Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Claude Code 2.1.310 reports every eawf agent page (auditor, domain-specialist, executor, operator, planner, polisher, researcher, reviewer) as having an invalid memory value true or false; the valid values are user, project and local. Render a valid memory scope, or omit the field, in the repository and plugin agent pages.",
-      "key": "EAWF-0521",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Give agent pages a memory value Claude Code accepts",
-      "uid": "0b0bc61b-2ec7-5082-a867-8fc9a259fd16",
-      "updated_at": "2026-10-24T10:16:07.653478Z",
-      "urn": "eawf://EAWF/task/EAWF-0521"
-    },
-    "EAWF-0523": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-24T11:18:45.914566Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "eawf plan submit with a plan whose lens findings name many Task pairs fails with \"1 validation error for DomainError: message String should have at most 1000 characters\", so the operator never sees which Tasks overlap. Truncate or page the refusal detail inside the error envelope (keeping the first findings and a count of the rest) and cover a refusal longer than the cap with a test.",
-      "key": "EAWF-0523",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P2",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Show a long plan refusal instead of a DomainError crash",
-      "uid": "dbc0022a-4784-57b7-afb0-bd616e9bd0dd",
-      "updated_at": "2026-10-24T11:18:45.914566Z",
-      "urn": "eawf://EAWF/task/EAWF-0523"
     },
     "EAWF-0538": {
       "active_run_ref": null,
@@ -347396,34 +347119,6 @@
       "updated_at": "2026-10-25T01:53:05.037795Z",
       "urn": "eawf://EAWF/task/EAWF-0539"
     },
-    "EAWF-0550": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T00:11:45.972250Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "eawf store redact-content resolves the ledger path with git ls-tree relative to the working directory but reads it with HEAD:<path> from the repository root (src/eawf/runtime/daemon/methods/store_redaction.py around lines 111 and 116), so in a project nested in a subdirectory of its repository the read fails with exit 128 and the verb always refuses. Read it as HEAD:./<path> and cover a nested project with a test.",
-      "key": "EAWF-0550",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Run content redaction in a project inside a git subdirectory",
-      "uid": "8b3ecaca-6b7a-5f97-bb11-8270985337b8",
-      "updated_at": "2026-10-26T00:11:45.972250Z",
-      "urn": "eawf://EAWF/task/EAWF-0550"
-    },
     "EAWF-0551": {
       "active_run_ref": null,
       "batch_ref": null,
@@ -347451,174 +347146,6 @@
       "uid": "4b672092-0c07-5fe3-ae6d-88401265bdda",
       "updated_at": "2026-10-26T00:11:59.453015Z",
       "urn": "eawf://EAWF/task/EAWF-0551"
-    },
-    "EAWF-0552": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T00:14:11.047289Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "eawf release canary-export takes each claim's manifest_ref and manifest_digest from the first --os-class record only (src/eawf/workflow/evidence/canary_export.py around lines 147-148), so classes certified against different manifests produce a file that later fails readiness with a digest mismatch. Refuse at export time with a typed reason naming both digests.",
-      "key": "EAWF-0552",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Refuse a canary export whose os_classes used different manifests",
-      "uid": "4c1de480-f3a5-54f0-9214-0ea45f05d39f",
-      "updated_at": "2026-10-26T00:14:11.047289Z",
-      "urn": "eawf://EAWF/task/EAWF-0552"
-    },
-    "EAWF-0553": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T00:12:14.886697Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "provider_certification.py defaults os_classes to linux and macos for exports that predate the field (src/eawf/workflow/evidence/provider_certification.py around line 237), so every committed pre-rc3 export now reads as os_class_uncertified and dispatch_smoke_missing, against the CANARY_EVIDENCE_DIRS promise. Default a field-less export to the classes its certifications name, and read the committed dev3 to rc2 evidence in a test.",
-      "key": "EAWF-0553",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Keep earlier release rungs reading the evidence they were cut on",
-      "uid": "4df3fd20-8c6d-5ed2-94ba-447283111cda",
-      "updated_at": "2026-10-26T00:12:14.886697Z",
-      "urn": "eawf://EAWF/task/EAWF-0553"
-    },
-    "EAWF-0554": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T00:12:22.891974Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "src/eawf/kernel/spec/intent.py around line 22 still names a NarrativeBundle follow-up wave although the narrative render module was deleted. Rewrite the docstring and extend the rule-reference lint, or a sibling lint, to src docstrings naming deleted classes.",
-      "key": "EAWF-0554",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Drop the deleted NarrativeBundle from the intent module docstring",
-      "uid": "ecb107a2-8b82-5c52-9d01-b8cdc23f4bec",
-      "updated_at": "2026-10-26T00:12:22.891974Z",
-      "urn": "eawf://EAWF/task/EAWF-0554"
-    },
-    "EAWF-0555": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T00:10:07.095174Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "UsageSample.billable_tokens (src/eawf/runtime/runtimes/metering.py around line 168) has no production caller since InFlightMeter.observe computes its own weighted total, and it still counts cache reads one for one, contradicting MeterReading.observed_tokens. Delete it with its test, or weight it and give it a caller.",
-      "key": "EAWF-0555",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Retire UsageSample.billable_tokens or weight its cache reads",
-      "uid": "e4f5ae34-8a98-5270-bde3-e0c3c3bddb2c",
-      "updated_at": "2026-10-26T00:10:07.095174Z",
-      "urn": "eawf://EAWF/task/EAWF-0555"
-    },
-    "EAWF-0556": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T00:06:24.371326Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "body_class_for_role (src/eawf/kernel/store/kinds/agent_report.py around line 442) has only a test caller, while its docstring says the dispatch runner uses it. Delete it with its test, or wire dispatch through it and keep the docstring true.",
-      "key": "EAWF-0556",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Retire body_class_for_role or give it its dispatch caller",
-      "uid": "0772377f-c216-5bc9-9927-5cbd63bb380a",
-      "updated_at": "2026-10-26T00:06:24.371326Z",
-      "urn": "eawf://EAWF/task/EAWF-0556"
-    },
-    "EAWF-0557": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T00:14:45.567913Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "eawf local gc lets ValueError and OSError from apply_local_gc escape as a traceback (src/eawf/surfaces/cli/commands/local.py around lines 45-46), so after a partial removal the operator cannot see which entries are gone. Raise a typed user error that lists the removed entries and the one that failed.",
-      "key": "EAWF-0557",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Report what local gc removed when a removal fails",
-      "uid": "486c6834-bd63-58c6-8063-fc4d1181623b",
-      "updated_at": "2026-10-26T00:14:45.567913Z",
-      "urn": "eawf://EAWF/task/EAWF-0557"
     },
     "EAWF-0558": {
       "active_run_ref": null,
@@ -347676,118 +347203,6 @@
       "updated_at": "2026-10-26T00:10:46.706403Z",
       "urn": "eawf://EAWF/task/EAWF-0559"
     },
-    "EAWF-0560": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T00:10:56.012946Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "register_session_log and resolve_session_log (src/eawf/runtime/daemon/session.py around lines 84 and 117) have only test callers, and the module docstring still says the registry is rebuilt from state.waves. Delete the registry, its tests and the docstring mentions in models.py and the claude adapter.",
-      "key": "EAWF-0560",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Retire the dead daemon session-log registry",
-      "uid": "c4eead48-04d2-5a43-b5da-fdcc4a582108",
-      "updated_at": "2026-10-26T00:10:56.012946Z",
-      "urn": "eawf://EAWF/task/EAWF-0560"
-    },
-    "EAWF-0561": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T00:06:55.898386Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "The purge guard _pushed_ref returns None when git for-each-ref over remote refs fails, so the purge goes ahead (src/eawf/runtime/daemon/methods/milestone_maintenance.py around line 950), and it checks only remote ref tips, not reachability. Refuse when the check fails and test reachability from every remote ref.",
-      "key": "EAWF-0561",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Fail the Milestone purge closed when its pushed check cannot answer",
-      "uid": "8f7d3c20-3eca-5a87-9006-f4d5e58d1dc3",
-      "updated_at": "2026-10-26T00:06:55.898386Z",
-      "urn": "eawf://EAWF/task/EAWF-0561"
-    },
-    "EAWF-0563": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T01:25:42.695955Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "A Batch proof copies the live daemon runtime directory into each gate sandbox with shutil.copytree (src/eawf/runtime/daemon/gate_execution.py around lines 525 and 548). When the daemon finishes a write-ahead-log record during the copy, the file vanishes, copytree raises, and the gate is filed as crashed with no exit status; close-landed then keeps the Batch open until an operator passes --rerun-failed. It hit the first proof of BAT-0344 and BAT-0347 on 2026-10-26. Skip WAL entries that vanish mid-copy, or copy under the WAL lock, and cover a record removed during the copy with a test.",
-      "key": "EAWF-0563",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P2",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Copy the runtime directory for a gate without racing live WAL records",
-      "uid": "0f742cad-824f-5ffb-8eb8-7c2f435dfc14",
-      "updated_at": "2026-10-26T01:25:42.695955Z",
-      "urn": "eawf://EAWF/task/EAWF-0563"
-    },
-    "EAWF-0569": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T01:51:06.309192Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "eawf store redact-content parses each unpublished row with LedgerRecord.model_validate_json (src/eawf/runtime/daemon/methods/store_redaction.py around line 163) and lets ValidationError escape as an internal error. Refuse with a typed REDACTION code naming the row's line, and cover a malformed row with a test.",
-      "key": "EAWF-0569",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Refuse a malformed ledger row in content redaction with a typed code",
-      "uid": "ca04cd9b-9051-571a-b7f3-f6322494d8b3",
-      "updated_at": "2026-10-26T01:51:06.309192Z",
-      "urn": "eawf://EAWF/task/EAWF-0569"
-    },
     "EAWF-0570": {
       "active_run_ref": null,
       "batch_ref": null,
@@ -347815,118 +347230,6 @@
       "uid": "69ff5a0f-e397-5cb2-a730-118a51bf1d5e",
       "updated_at": "2026-10-26T01:51:59.868573Z",
       "urn": "eawf://EAWF/task/EAWF-0570"
-    },
-    "EAWF-0571": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T01:52:25.891318Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "The reopen guard checks only that the accepted head commit is present (src/eawf/runtime/daemon/methods/domain_guards.py around lines 618-643), so a clone fetched after acceptance but before the release tag was pushed passes both guards, against the CHANGELOG wording. Compare the local tags with the remote's before allowing the reopen, or narrow the CHANGELOG claim.",
-      "key": "EAWF-0571",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Refuse a Milestone reopen until the release tags are fetched",
-      "uid": "66793269-7d68-5586-8051-0dd12a4975e8",
-      "updated_at": "2026-10-26T01:52:25.891318Z",
-      "urn": "eawf://EAWF/task/EAWF-0571"
-    },
-    "EAWF-0572": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T01:53:15.713847Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "meter_stream's cache_read_weight=1.0 default (src/eawf/runtime/runtimes/metering.py around line 256) has no production caller since the budget meter verb always passes the governor weight. Make the argument required and update the test callers.",
-      "key": "EAWF-0572",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Drop the unused default of meter_stream's cache_read_weight",
-      "uid": "8249bd54-aec3-5271-8c14-9770ef7e12a2",
-      "updated_at": "2026-10-26T01:53:15.713847Z",
-      "urn": "eawf://EAWF/task/EAWF-0572"
-    },
-    "EAWF-0576": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T11:36:57.726688Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "After eawf store drop-unpublished-row removes a ledger line, the local event firehose still holds the line it journalled at append time (src/eawf/runtime/daemon/epoch2_transaction.py around lines 884-910), and the keyed answer is filed after the session closes (src/eawf/runtime/daemon/methods/store_redaction.py around lines 413-428), so a crash in between turns a retry into redaction_row_not_found. Withhold the firehose copy and file the answer inside the session, or document both.",
-      "key": "EAWF-0576",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Keep the firehose and the drop verb's replay consistent with a drop",
-      "uid": "45190cb4-8d5d-5517-b002-385e8d72cfa8",
-      "updated_at": "2026-10-26T11:36:57.726688Z",
-      "urn": "eawf://EAWF/task/EAWF-0576"
-    },
-    "EAWF-0577": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T11:41:36.108793Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "A canary re-export checks expiry and quarantine only on kept records that join a claim (src/eawf/workflow/evidence/canary_export.py around lines 271-281), copying the rest unchecked, while one expired joined record refuses the whole export. Check every kept record, and drop an expired kept class from the claim with a warning instead of refusing the fresh class.",
-      "key": "EAWF-0577",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Check every kept canary record; let an expired one drop its class",
-      "uid": "629e0117-1abb-5ce7-b247-e61a75217a11",
-      "updated_at": "2026-10-26T11:41:36.108793Z",
-      "urn": "eawf://EAWF/task/EAWF-0577"
     },
     "EAWF-0578": {
       "active_run_ref": null,
@@ -347956,62 +347259,6 @@
       "updated_at": "2026-10-26T11:41:43.303525Z",
       "urn": "eawf://EAWF/task/EAWF-0578"
     },
-    "EAWF-0579": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T11:41:47.328339Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Since the added-line helper returns None on a failed git diff (src/eawf/surfaces/cli/commands/hook.py around line 717), the eawf014 manual-wrap gate lints the whole file and blocks in that case, where before it checked nothing. Record the change in the CHANGELOG and cover it with a test.",
-      "key": "EAWF-0579",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Note the manual-wrap gate failing closed when the staged diff fails",
-      "uid": "82df0af6-bf1c-5f5a-b89c-bdb6252462ed",
-      "updated_at": "2026-10-26T11:41:47.328339Z",
-      "urn": "eawf://EAWF/task/EAWF-0579"
-    },
-    "EAWF-0582": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T12:41:33.515681Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "eawf record evidence always sends an integer --expected-revision (src/eawf/surfaces/cli/commands/domain_integration.py around lines 828-841), and the daemon refuses an anchor on a non-lifecycle URN such as a pending action with identity_kind_mismatch (src/eawf/runtime/daemon/methods/delivery_anchor.py around lines 83-90), so an operator files decision evidence against the Milestone instead. Accept a pending-action anchor or document the Milestone anchor.",
-      "key": "EAWF-0582",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P2",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Let record evidence anchor on a pending action from the CLI",
-      "uid": "3985e741-2902-5cf4-8687-3da3ac2f45b3",
-      "updated_at": "2026-10-26T12:41:33.515681Z",
-      "urn": "eawf://EAWF/task/EAWF-0582"
-    },
     "EAWF-0583": {
       "active_run_ref": null,
       "batch_ref": null,
@@ -348040,34 +347287,6 @@
       "updated_at": "2026-10-26T12:41:38.689678Z",
       "urn": "eawf://EAWF/task/EAWF-0583"
     },
-    "EAWF-0584": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-10-26T12:41:44.893728Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "workspace registry-list marks every native tree (stale) because src/eawf/platform/registry/staleness.py (around lines 88, 115 and 166-167) still reads .ea/state.json, which a native tree never writes; the src census allowlists the file as keep-closure. Read the generation document instead and drop it from the allowlist.",
-      "key": "EAWF-0584",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P2",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Read native trees in the workspace staleness check",
-      "uid": "754cdd5f-c045-5dcc-a531-69192fb6e7cb",
-      "updated_at": "2026-10-26T12:41:44.893728Z",
-      "urn": "eawf://EAWF/task/EAWF-0584"
-    },
     "EAWF-0586": {
       "active_run_ref": null,
       "batch_ref": null,
@@ -348095,34 +347314,6 @@
       "uid": "804bced9-c2cc-5778-a479-2816b67003cf",
       "updated_at": "2026-10-26T12:41:54.323867Z",
       "urn": "eawf://EAWF/task/EAWF-0586"
-    },
-    "EAWF-0661": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-11-02T00:49:14.497761Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "A Milestone acceptance journey can declare a step that only passes after merge, such as a release preflight whose ancestry signal needs main to carry the head, while acceptance must land before merge. MLS-0103 AS-04 hit this. Refuse or flag such a step when a journey is planned, or let the journey mark a step as checked at release time by the release pipeline.",
-      "key": "EAWF-0661",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P1",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Flag acceptance steps that can only pass after merge",
-      "uid": "fee5d6cf-c930-5e8b-8779-ff6280e093a3",
-      "updated_at": "2026-11-02T00:49:14.497761Z",
-      "urn": "eawf://EAWF/task/EAWF-0661"
     },
     "EAWF-0662": {
       "active_run_ref": null,
@@ -348208,34 +347399,6 @@
       "updated_at": "2026-11-11T20:36:02.931598Z",
       "urn": "eawf://EAWF/task/EAWF-0741"
     },
-    "EAWF-0744": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-11-11T20:36:10.645121Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "The root fence added for a failed batched document write lives only in daemon memory and shows nowhere: add a dedicated refusal code, show a fenced root in status and doctor, fence the no-daemon in-process writer too, and do not fence when the document write succeeded and only an event-log append failed.",
-      "key": "EAWF-0744",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P2",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Surface a fenced root and narrow when the fence trips",
-      "uid": "4a4312d2-96a0-56ca-b0c2-084689a67e75",
-      "updated_at": "2026-11-11T20:36:10.645121Z",
-      "urn": "eawf://EAWF/task/EAWF-0744"
-    },
     "EAWF-0745": {
       "active_run_ref": null,
       "batch_ref": null,
@@ -348264,34 +347427,6 @@
       "updated_at": "2026-11-11T20:36:12.755881Z",
       "urn": "eawf://EAWF/task/EAWF-0745"
     },
-    "EAWF-0755": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-11-12T17:18:07.597827Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "The data-loss guard rule unlocked_state_commit judges git commit, git cherry-pick and pre-commit run, but these spellings still pass in a managed main checkout: a uv-wide option before run, grouped short flags of uv run, the module form of pre-commit, uvx pre-commit, pre-commit try-repo, and git merge, revert, rebase and am, which run the stashing commit-message hooks for a short window. Decide which of them to refuse or wrap, and add a case for each. Found by the audits of the 0.7.3 reliability Batch.",
-      "key": "EAWF-0755",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P2",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Close the command spellings the unlocked-commit guard misses",
-      "uid": "8197a156-dc3b-5e54-ad73-d39a8df2889c",
-      "updated_at": "2026-11-12T17:18:07.597827Z",
-      "urn": "eawf://EAWF/task/EAWF-0755"
-    },
     "EAWF-0756": {
       "active_run_ref": null,
       "batch_ref": null,
@@ -348319,34 +347454,6 @@
       "uid": "2daa16c6-6c1e-5a18-858b-57e7aca717e4",
       "updated_at": "2026-11-12T17:18:09.852295Z",
       "urn": "eawf://EAWF/task/EAWF-0756"
-    },
-    "EAWF-0757": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-11-12T17:18:12.617657Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "After the session-wide fixture that hides agent-session markers from tests: the session id variable of the host still reaches tests and can bind a test to a real Task; two older local marker strips in the operator-identity and domain-create tests are now redundant; the child-suite test sits in the unit tier under a lint waiver and would fit the integration tier; and eight older cases in the data-loss guard tests still build strings with str.format.",
-      "key": "EAWF-0757",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Tidy the test-suite leftovers of the agent-session isolation",
-      "uid": "0a58b215-9ee4-5aee-95ef-e9205660ec84",
-      "updated_at": "2026-11-12T17:18:12.617657Z",
-      "urn": "eawf://EAWF/task/EAWF-0757"
     },
     "EAWF-0758": {
       "active_run_ref": null,
@@ -348404,72 +347511,16 @@
       "updated_at": "2026-11-12T17:18:16.639813Z",
       "urn": "eawf://EAWF/task/EAWF-0759"
     },
-    "EAWF-0760": {
+    "EAWF-0779": {
       "active_run_ref": null,
       "batch_ref": null,
       "contract_revision": 1,
-      "created_at": "2026-11-12T17:18:19.667577Z",
+      "created_at": "2026-11-26T05:38:29.763100Z",
       "criteria": [],
       "due_scope": null,
       "integrated_binding": null,
-      "intent": "The host call queue retries a batch that found the document lock held, and relies on the lock wait itself for pacing. With a lock timeout of zero the drainer spins and logs one warning per loop; with a long lock timeout the drain on shutdown can outlast the 30 seconds daemon stop waits. Add a minimum pause between tries and measure the shutdown grace against the configured lock timeout. The incremental ledger index reader now exists twice; extract it if a third caller appears.",
-      "key": "EAWF-0760",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Pace host call retries independently of the lock timeout",
-      "uid": "c8741b15-b86e-5de4-b821-adf2b23d7fda",
-      "updated_at": "2026-11-12T17:18:19.667577Z",
-      "urn": "eawf://EAWF/task/EAWF-0760"
-    },
-    "EAWF-0764": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-11-13T04:33:18.032939Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "In tests/integration/runtime/daemon/test_provider_permission.py, test_run_051_an_expiry_is_recorded_once asserts only that the second expire returns nothing, so it passes with the clock frozen; assert that the first expire returns the permission key. test_run_052_a_hold_is_refused_even_on_a_lapsed_permission does not depend on the lapse either, because the hold check runs before the lapse check. Both predate 0.7.3. Found by the fresh-context audit of the 0.7.3 expiry test Batch.",
-      "key": "EAWF-0764",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P3",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Assert the first expiry in the permission expiry-once test",
-      "uid": "c4cf01f9-30f9-5887-a0c7-ad429a457f82",
-      "updated_at": "2026-11-13T04:33:18.032939Z",
-      "urn": "eawf://EAWF/task/EAWF-0764"
-    },
-    "EAWF-0765": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-11-13T06:06:54.075526Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "eawf release pipeline calls release.advance_train whenever the open checkpoint is the released one. A train with one stable rung has no next checkpoint, so the daemon answers ladder_exhausted, the pipeline exits 1 with a raw daemon error instead of a typed refusal, and the repin and evidence steps never run. Seen on the 0.7.3 release after the observe step reported released. Treat the last rung as a completed advance, journal it, and run the remaining steps; add a test with a single-rung train. Also keep the daemon answering during the publish wait: it idled out and the candidate step was refused.",
-      "key": "EAWF-0765",
+      "intent": "Record the operator's Rust plan rulings of 2026-11-22 (T1 to T30) and 2026-11-26 (V1 to V12) as the thirteen Decisions proposed in spec 11, groups A to M, after one sealed ratification answer (roadmap steps S0.1b and S0.1c). Drafts: .ea/local/research/2026-11-26-v080-review/decisions/draft/.",
+      "key": "EAWF-0779",
       "origin": {
         "confidence": "exact",
         "kind": "native",
@@ -348483,38 +347534,10 @@
       "priority": "P1",
       "revision": 1,
       "status": "DRAFT",
-      "title": "Finish the release pipeline on a train's last rung",
-      "uid": "f0c1c37f-547c-5a5d-adf6-632e423b6f73",
-      "updated_at": "2026-11-13T06:06:54.075526Z",
-      "urn": "eawf://EAWF/task/EAWF-0765"
-    },
-    "EAWF-0766": {
-      "active_run_ref": null,
-      "batch_ref": null,
-      "contract_revision": 1,
-      "created_at": "2026-11-13T06:06:55.685427Z",
-      "criteria": [],
-      "due_scope": null,
-      "integrated_binding": null,
-      "intent": "Three live console tests failed once each under load during the 0.7.3 release and passed alone and on a rerun: test_ui_030_ui_026 in test_run_stall_live.py on a CI shard, and test_run_062_an_edit_that_changes_nothing_records_no_line in test_transcript_file_live.py in the pipeline's full suite. They poll the console through a helper with a 15 second arrival timeout in test_transcript_live.py. The pipeline's full_suite gate needs a green whole run, so one such failure costs a 20 minute rerun. Find what the wait depends on and remove the wall-clock budget.",
-      "key": "EAWF-0766",
-      "origin": {
-        "confidence": "exact",
-        "kind": "native",
-        "mapping_basis": "native",
-        "source_digest": null,
-        "source_id": null,
-        "source_kind": null,
-        "source_schema_version": null,
-        "source_urn": null
-      },
-      "priority": "P2",
-      "revision": 1,
-      "status": "DRAFT",
-      "title": "Make the live console arrival tests independent of host load",
-      "uid": "21f6b876-8ce3-536e-948f-8d37c6e1b87d",
-      "updated_at": "2026-11-13T06:06:55.685427Z",
-      "urn": "eawf://EAWF/task/EAWF-0766"
+      "title": "Record the Rust plan rulings as Decisions",
+      "uid": "fd180345-01e9-5e1e-8108-7b912ae78a79",
+      "updated_at": "2026-11-26T05:38:29.763100Z",
+      "urn": "eawf://EAWF/task/EAWF-0779"
     }
   },
   "track": {
