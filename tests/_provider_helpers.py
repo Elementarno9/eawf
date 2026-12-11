@@ -205,7 +205,7 @@ def observation(capability_id: str, **overrides: Any) -> CapabilityObservation:
         "basis_refs": [CERTIFICATION_REF],
         "certification_evidence_ref": f"artifact://evidence/{capability_id}",
         "verified_at": "2026-09-01T00:00:00Z",
-        "expires_at": "2026-12-01T00:00:00Z",
+        "expires_at": "2099-12-31T00:00:00Z",
     }
     document.update(overrides)
     return CapabilityObservation.model_validate(document)
