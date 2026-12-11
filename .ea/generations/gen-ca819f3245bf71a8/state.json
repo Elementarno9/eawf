@@ -1091,7 +1091,7 @@
       "urn": "eawf://EAWF/campaign/CAM-0004"
     }
   },
-  "canonical_sequence": 119671,
+  "canonical_sequence": 121452,
   "milestone": {},
   "open_question": {
     "QST-0001": {
@@ -347538,6 +347538,34 @@
       "uid": "fd180345-01e9-5e1e-8108-7b912ae78a79",
       "updated_at": "2026-11-26T05:38:29.763100Z",
       "urn": "eawf://EAWF/task/EAWF-0779"
+    },
+    "EAWF-0780": {
+      "active_run_ref": null,
+      "batch_ref": null,
+      "contract_revision": 1,
+      "created_at": "2026-12-11T00:43:38.996510Z",
+      "criteria": [],
+      "due_scope": null,
+      "integrated_binding": null,
+      "intent": "Keep the shared provider test fixture's verified capability evidence unexpired: tests/_provider_helpers.py observation() fixed expires_at to 2026-12-01, and the canary walk compiles at the wall clock, so since that date dispatch is refused with required_capability_unavailable and four repo_state console smoke tests fail the pre-push hook.",
+      "key": "EAWF-0780",
+      "origin": {
+        "confidence": "exact",
+        "kind": "native",
+        "mapping_basis": "native",
+        "source_digest": null,
+        "source_id": null,
+        "source_kind": null,
+        "source_schema_version": null,
+        "source_urn": null
+      },
+      "priority": "P1",
+      "revision": 1,
+      "status": "DRAFT",
+      "title": "Keep the provider fixture's capability evidence from expiring",
+      "uid": "bc64b517-ae39-5a26-94b7-89df9342a55a",
+      "updated_at": "2026-12-11T00:43:38.996510Z",
+      "urn": "eawf://EAWF/task/EAWF-0780"
     }
   },
   "track": {
