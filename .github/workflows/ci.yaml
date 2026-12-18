@@ -1,0 +1,167 @@
+name: ci
+
+# Fast lane for every pull request event. ci-ok carries the verdict and is the
+# required check on dev. The trigger has no path filter: a filtered-out run
+# leaves the required check expected forever, so state-only heads short-circuit
+# inside the jobs instead.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          code=true
+          if [ ! -f Cargo.toml ]; then
+            echo "no Rust workspace: test jobs skipped"
+            code=false
+          elif ! git diff --name-only "$BASE_SHA...$HEAD_SHA" | grep -qv '^\.ea/'; then
+            echo "state-only change: test jobs skipped"
+            code=false
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Interim identity check until the identity gate and the leak scan of
+      # spec 19 replace this step: every author and committer in the range
+      # must be a GitHub noreply or bot address.
+      - name: identity
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          allowed='^([0-9]+\+[A-Za-z0-9-]+(\[bot\])?@users\.noreply\.github\.com|noreply@github\.com)$'
+          bad=$(git log --format='%H %ae%n%H %ce' "$BASE_SHA..$HEAD_SHA" \
+            | while read -r sha email; do
+                if ! grep -Eq "$allowed" <<<"$email"; then echo "$sha"; fi
+              done | sort -u)
+          if [ -n "$bad" ]; then
+            echo "::error::commits with an address other than a GitHub noreply or bot address:"
+            echo "$bad"
+            exit 1
+          fi
+          echo "identity: every author and committer is a noreply or bot address"
+
+  fast-linux:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      NEXTEST_PROFILE: ci
+      INSTA_UPDATE: "no"
+      PROPTEST_CASES: "256"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: cache summary
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" = "true" ]; then echo "cache: warm"; else echo "cache: cold"; fi >> "$GITHUB_STEP_SUMMARY"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just,cargo-nextest,cargo-deny,cargo-shear
+          fallback: none
+      - name: lint
+        run: just lint
+      - name: test
+        run: just test-all
+
+  fast-windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just
+          fallback: none
+      - name: check
+        run: just check --target x86_64-pc-windows-msvc
+
+  ci-ok:
+    if: always()
+    needs: [changes, scan, fast-linux, fast-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: verdict
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          SCAN: ${{ needs.scan.result }}
+          FAST_LINUX: ${{ needs.fast-linux.result }}
+          FAST_WINDOWS: ${{ needs.fast-windows.result }}
+        run: |
+          set -euo pipefail
+          fail=0
+          [ "$CHANGES" = success ] || { echo "::error::changes: $CHANGES"; fail=1; }
+          [ "$SCAN" = success ] || { echo "::error::scan: $SCAN"; fail=1; }
+          for pair in "fast-linux:$FAST_LINUX" "fast-windows:$FAST_WINDOWS"; do
+            case "${pair#*:}" in
+              success|skipped) ;;
+              *) echo "::error::${pair%%:*}: ${pair#*:}"; fail=1 ;;
+            esac
+          done
+          exit "$fail"

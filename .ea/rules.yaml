@@ -1,0 +1,116 @@
+schema_version: 1
+modules:
+  - eawf.core.state
+  - eawf.core.vcs
+  - eawf.core.lifecycle
+  - eawf.core.integrity
+  - eawf.core.writing
+  - eawf.core.engineering
+  - eawf.craft.code
+  - eawf.craft.markdown
+rules:
+  - rule_id: repo.crate-layering
+    obligation_id: architecture.crate-layering
+    revision: 1
+    title: Keep each crate to the dependency direction of spec 01
+    zone: steering
+    force: should
+    effectiveness: behavioral
+    instruction: >-
+      Point every workspace dependency down: binaries and eawf-ui over eawf-store, eawf-git, eawf-rules, eawf-jail and eawf-config, over the leaves eawf-model, eawf-platform and eawf-layout. eawf-cli and eawf-ui never depend on eawf-hub; eawf-hook links only std, serde_json and eawf-layout.
+    rationale: >-
+      An upward dependency couples a leaf crate to its callers, so a leaf change rebuilds and retests the whole workspace, and a client that links the hub stops reaching it only over the socket.
+    scope:
+      activities: [implement, review]
+    verification:
+      method: review
+  - rule_id: repo.closed-input-models
+    obligation_id: input.closed-models
+    revision: 1
+    title: Give every stored and wire type `deny_unknown_fields` and no `flatten`
+    zone: steering
+    force: should
+    effectiveness: behavioral
+    instruction: >-
+      Derive every stored and wire type with `#[serde(deny_unknown_fields)]` and never put `#[serde(flatten)]` on it or its fields; carry a shared field group as a named nested field instead.
+    rationale: >-
+      serde ignores an unknown key by default, so a misspelt key passes and the setting it meant to change never takes effect; serde does not support `deny_unknown_fields` together with `flatten`.
+    scope:
+      activities: [implement, review]
+    verification:
+      method: review
+  - rule_id: repo.canonical-names
+    obligation_id: naming.canonical-names
+    revision: 1
+    title: Use one canonical name per cross-cutting concept
+    zone: steering
+    force: should
+    effectiveness: behavioral
+    instruction: >-
+      Give each cross-cutting concept one canonical field, parameter and log-key name (agent_role, effort_bucket, evidence_kind, scope_id, output_dir), and rename an outlier to the dominant form before merging instead of adding an adapter.
+    rationale: >-
+      Parallel names for one concept drift across state types, wire types and logs until a search for one misses the others.
+    scope:
+      activities: [implement, review]
+    verification:
+      method: review
+  - rule_id: repo.gate-fire-proof
+    obligation_id: gate.fire-proof
+    revision: 1
+    title: Prove each new gate on a real defect
+    zone: steering
+    force: should
+    effectiveness: behavioral
+    instruction: >-
+      Ship each new lint, xtask check or CI job with a fire-proof test that fails on a real defect taken from this repository, so the gate is seen to fire before it is trusted.
+    rationale: >-
+      A gate that has never fired reads as protection while proving nothing, and it costs time on every run.
+    scope:
+      activities: [implement, review]
+    verification:
+      method: review
+  - rule_id: repo.test.float-tolerance
+    obligation_id: test.float-tolerance
+    revision: 1
+    title: Compare floats with a tolerance, never with `==`
+    zone: steering
+    force: should
+    effectiveness: behavioral
+    instruction: >-
+      Compare floats with a tolerance (`approx` or an explicit epsilon), never with `==`.
+    rationale: >-
+      A floating-point result can differ in its last bits across platforms and optimisation levels, so an exact comparison fails on a correct result.
+    scope:
+      activities: [test]
+    verification:
+      method: review
+  - rule_id: repo.test.naming
+    obligation_id: test.naming
+    revision: 1
+    title: Name a test after the behaviour it proves
+    zone: steering
+    force: should
+    effectiveness: behavioral
+    instruction: >-
+      Name a test after the behaviour it proves (`refuses_seal_when_batch_open`), in the module of the code it covers. Assert an error path by matching the typed error variant, not its message, unless the message is the contract.
+    rationale: >-
+      A behaviour name reads as the broken requirement in the runner output, and matching the typed variant keeps a reworded message from breaking a correct test.
+    scope:
+      activities: [test]
+    verification:
+      method: review
+  - rule_id: repo.test.nextest-forms
+    obligation_id: test.nextest-forms
+    revision: 1
+    title: Run the edited crate's tests with `cargo nextest run -p <crate>`
+    zone: steering
+    force: should
+    effectiveness: behavioral
+    instruction: >-
+      While iterating, run the edited crate's tests with `cargo nextest run -p <crate>`. Before a Batch commit, run the affected crates and their dependents. The gate lane runs the full suite on the exact SHA.
+    rationale: >-
+      A one-crate run keeps the edit and test loop inside its build budget on a shared machine, and the affected-crate run and the gate's full suite catch what the edit breaks in a dependent crate.
+    scope:
+      activities: [test]
+    verification:
+      method: review

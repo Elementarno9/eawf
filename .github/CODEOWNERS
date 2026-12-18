@@ -1,0 +1,6 @@
+# CI, release automation and the install scripts run with the repository's
+# publishing rights or on users' machines, so a change to them requests the
+# owner's review.
+/.github/ @Elementarno9
+/scripts/install.sh @Elementarno9
+/scripts/install.ps1 @Elementarno9

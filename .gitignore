@@ -1,0 +1,59 @@
+# Rust build output.
+/target/
+
+# Secrets never enter the tree.
+.env
+*.pem
+*.key
+
+# The marketplace pointers are committed, even under a global ignore of
+# .agents or .claude-plugin. A directory negation must come before the
+# negation of a file inside it.
+!.claude-plugin/
+!.claude-plugin/marketplace.json
+!.agents/
+!.agents/plugins/
+!.agents/plugins/marketplace.json
+
+# eawf init writes and owns the block below. It ignores the files eawf 0.7.4
+# renders outside .ea/ (CLAUDE.md, .claude/, .codex/, AGENTS.override.md,
+# .ea/rules/views/ and the eawf-rules skills) and the machine-local state.
+# BEGIN EAWF:gitignore
+CLAUDE.md
+.claude/
+.codex/
+.opencode/
+.mcp.json
+opencode.json
+AGENTS.override.md
+.ea/rules/views/
+.claude/skills/eawf-rules-*/
+.eawf-mcp/
+.ea/locks/
+.ea/**/*.lock
+.ea/local/
+.ea/generations/gen-*/local/
+.ea/generations/gen-*/indexes/
+.ea/worktrees/
+.ea/indexes/
+.ea/instrument-probe.json
+.ea/telemetry.db
+*.db
+.ea/store/event.jsonl
+.ea/state.json
+.ea/store/*.jsonl
+!.ea/store/release.jsonl
+!.ea/store/release_record.jsonl
+!.ea/store/release_checkpoint_receipt.jsonl
+!.ea/store/release_train_advance.jsonl
+!.ea/store/conformance_stage.jsonl
+!.ea/store/rewrite_map.jsonl
+.ea/generations/.staging-*/
+.ea/generations/restore/
+.ea/generations/journal.jsonl
+.ea/epoch2-disposable-canary.json
+.ea/artifacts/rendered/
+.ea/artifacts/**
+!.ea/artifacts/**/
+.ea/**/.DS_Store
+# END EAWF:gitignore

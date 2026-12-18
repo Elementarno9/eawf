@@ -1,0 +1,263 @@
+name: release
+
+# prepare turns a successful gate run of a push to dev or main into a draft
+# GitHub Release carrying the gated files. A person publishes the draft; the
+# release event then starts publish-npm and smoke. A release published with
+# the built-in token starts no workflow, so publishing stays a human act.
+#
+# The npm trusted publishers are bound to this filename and to the release
+# environment: renaming the file or the environment breaks npm publishing.
+# The release environment admits only v* tags, so a manual retry of
+# publish-npm runs on the tag: gh workflow run release.yaml --ref v<version>
+# -f version=<version>.
+
+on:
+  # Runs with this repository's token on a gate run it filters below to
+  # pushes to dev and main of this repository; it checks out only the gated
+  # commit and runs no code of a pull request.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [gate]
+    types: [completed]
+    branches: [dev, main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish to npm, without the leading v
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.event.workflow_run.head_sha || github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    if: >-
+      github.event_name == 'workflow_run'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # create the draft release
+      actions: read # find and download the gate run's dist artifact
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just
+          fallback: none
+      - id: version
+        run: |
+          set -euo pipefail
+          if [ ! -f Cargo.toml ]; then
+            echo "nothing to release: no Rust workspace" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          rustup toolchain install
+          version=$(just metadata \
+            | jq -r '[.packages[].version] | unique | if length == 1 then .[0] else error("workspace crate versions differ") end')
+          if gh release view "v$version" >/dev/null 2>&1 \
+            || git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null 2>&1; then
+            echo "nothing to release: v$version exists" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "release=true"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+      - name: preflight
+        if: steps.version.outputs.release == 'true'
+        run: just release-facts "$SHA"
+      - name: gated files
+        id: gated
+        if: steps.version.outputs.release == 'true'
+        run: |
+          set -euo pipefail
+          # The files come from the gate run that built them: the head, or
+          # the nearest first-parent ancestor a state-only head reused.
+          cand=$SHA
+          for _ in $(seq 1 50); do
+            run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=dist-$cand" \
+              --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .workflow_run.id // empty')
+            if [ -n "$run_id" ]; then
+              gh run download "$run_id" --name "dist-$cand" --dir dist
+              echo "sha=$cand" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            cand=$(git rev-parse --verify --quiet "$cand^1") || break
+          done
+          echo "::error::no dist artifact for $SHA or its first-parent ancestors"
+          exit 1
+      - name: draft release
+        if: steps.version.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GATED_SHA: ${{ steps.gated.outputs.sha }}
+        run: |
+          set -euo pipefail
+          awk -v h="## [$VERSION]" 'index($0, h) == 1 { on = 1; next } on && /^## \[/ { exit } on' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "::error::CHANGELOG.md has no section for $VERSION"; exit 1; }
+          pre=()
+          case "$VERSION" in *-*) pre=(--prerelease) ;; esac
+          gh release create "v$VERSION" --draft --target "$GATED_SHA" "${pre[@]}" \
+            --title "v$VERSION" --notes-file notes.md dist/*
+
+  publish-npm:
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing and provenance
+      attestations: read # gh attestation verify
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: version
+        id: version
+        env:
+          VERSION: ${{ inputs.version || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          version=${VERSION#v}
+          if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' <<<"$version"; then
+            echo "::error::not a release version: $VERSION"; exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/tags/v$version" ]; then
+            echo "::error::run on the tag: expected refs/tags/v$version, got $GITHUB_REF"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: verify release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release verify "v$VERSION" --repo "$GITHUB_REPOSITORY"
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir assets \
+            --pattern '*.tgz' --pattern SHA256SUMS
+          (cd assets && sha256sum --check --ignore-missing SHA256SUMS)
+          for f in assets/*.tgz; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY"
+          done
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: publish
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag=latest
+          case "$VERSION" in *-*) tag=next ;; esac
+          main="@elementarno/eawf"
+          publish() {
+            local f=$1 name integrity served
+            name=$(tar -xzOf "$f" package/package.json | jq -r .name)
+            integrity="sha512-$(openssl dgst -sha512 -binary "$f" | base64 -w0)"
+            served=$(npm view "$name@$VERSION" dist.integrity 2>/dev/null || true)
+            if [ "$served" = "$integrity" ]; then
+              echo "$name@$VERSION: already published with equal integrity"
+            elif [ -n "$served" ]; then
+              echo "::error::$name@$VERSION is published with a different integrity"; exit 1
+            else
+              npm publish "$f" --access public --tag "$tag" --provenance
+            fi
+          }
+          # Platform packages first, so the main package never names a
+          # missing optional dependency.
+          last=""
+          for f in assets/*.tgz; do
+            if [ "$(tar -xzOf "$f" package/package.json | jq -r .name)" = "$main" ]; then
+              last=$f
+            else
+              publish "$f"
+            fi
+          done
+          [ -n "$last" ] || { echo "::error::no $main tarball in the release"; exit 1; }
+          publish "$last"
+      - name: keep next at or above latest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          case "$VERSION" in *-*) exit 0 ;; esac
+          next=$(npm view @elementarno/eawf dist-tags.next 2>/dev/null || true)
+          core=${next%%-*}
+          newer=false
+          if [ -z "$next" ]; then
+            newer=true
+          elif [ "$core" = "$VERSION" ]; then
+            if [ "$next" != "$VERSION" ]; then newer=true; fi
+          elif [ "$(printf '%s\n%s\n' "$core" "$VERSION" | sort -V | tail -n 1)" = "$VERSION" ]; then
+            newer=true
+          fi
+          [ "$newer" = true ] || exit 0
+          for f in assets/*.tgz; do
+            name=$(tar -xzOf "$f" package/package.json | jq -r .name)
+            npm dist-tag add "$name@$VERSION" next
+          done
+
+  smoke:
+    needs: publish-npm
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version || github.event.release.tag_name }}
+    steps:
+      - name: install script
+        run: |
+          set -euo pipefail
+          version=${VERSION#v}
+          prefix="$RUNNER_TEMP/eawf-bin"
+          case "$RUNNER_OS" in
+            Windows)
+              gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern install.ps1 --dir "$RUNNER_TEMP"
+              pwsh -NoProfile -File "$RUNNER_TEMP/install.ps1" -Version "$version" -Prefix "$prefix" -NoSetup
+              "$prefix/eawf.exe" --version
+              ;;
+            *)
+              gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern install.sh --dir "$RUNNER_TEMP"
+              sh "$RUNNER_TEMP/install.sh" --version "$version" --prefix "$prefix" --no-setup
+              "$prefix/eawf" --version
+              ;;
+          esac
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      # The smoke test installs the version just published, by design.
+      - name: npm
+        run: | # zizmor: ignore[adhoc-packages]
+          set -euo pipefail
+          version=${VERSION#v}
+          npm install --global "@elementarno/eawf@$version"
+          eawf --version

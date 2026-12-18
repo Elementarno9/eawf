@@ -1,0 +1,187 @@
+name: nightly
+
+# Nightly content on dev with retries. Job names keep the nightly- prefix so a
+# nightly result never satisfies a required check or a gate reuse lookup.
+# Never required.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  nightly-plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      has_workspace: ${{ steps.plan.outputs.has_workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          persist-credentials: false
+      - id: plan
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "has_workspace=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "no Rust workspace: nightly jobs skipped" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "has_workspace=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  nightly-linux:
+    needs: nightly-plan
+    if: needs.nightly-plan.outputs.has_workspace == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      NEXTEST_PROFILE: nightly
+      INSTA_UPDATE: "no"
+      PROPTEST_CASES: "10000"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: "false"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just,cargo-nextest
+          fallback: none
+      - name: test
+        run: just test-all
+
+  nightly-macos:
+    needs: nightly-plan
+    if: needs.nightly-plan.outputs.has_workspace == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      NEXTEST_PROFILE: nightly
+      INSTA_UPDATE: "no"
+      PROPTEST_CASES: "10000"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: "false"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just,cargo-nextest
+          fallback: none
+      - name: test
+        run: just test-all
+
+  nightly-windows:
+    needs: nightly-plan
+    if: needs.nightly-plan.outputs.has_workspace == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      NEXTEST_PROFILE: nightly
+      INSTA_UPDATE: "no"
+      PROPTEST_CASES: "10000"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: "false"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just,cargo-nextest
+          fallback: none
+      - name: test
+        run: just test-all
+
+  # Mutation report over the last day's commits on dev for the model and the
+  # store; skipped until both crates exist.
+  nightly-mutants:
+    needs: nightly-plan
+    if: needs.nightly-plan.outputs.has_workspace == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: "false"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just,cargo-mutants
+          fallback: none
+      - name: mutants
+        run: |
+          set -euo pipefail
+          crates=$(just metadata \
+            | jq -r '[.packages[].name | select(. == "eawf-model" or . == "eawf-store")] | length')
+          if [ "$crates" != 2 ]; then
+            echo "eawf-model and eawf-store do not both exist yet" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          oldest=$(git rev-list --first-parent --since=24.hours HEAD | tail -n 1)
+          if [ -z "$oldest" ]; then
+            echo "no commits on dev in the last day" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          base=$(git rev-parse --verify --quiet "$oldest^1" || git hash-object -t tree /dev/null)
+          git diff "$base" HEAD > day.diff
+          # Exit 2 (missed mutants) and 3 (timeouts) are findings of the
+          # report, not failures of the job.
+          status=0
+          just mutants --in-diff day.diff -p eawf-model -p eawf-store --timeout 60 --output mutants-report || status=$?
+          case "$status" in
+            0|2|3) echo "cargo mutants exit $status" | tee -a "$GITHUB_STEP_SUMMARY" ;;
+            *) exit "$status" ;;
+          esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-report
+          path: mutants-report/
+          if-no-files-found: ignore
+          retention-days: 14

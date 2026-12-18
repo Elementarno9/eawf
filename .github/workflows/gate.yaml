@@ -1,0 +1,392 @@
+name: gate
+
+# Full gate. gate-ok carries the verdict and is the required check on dev and
+# main. plan decides which commit is gated and whether an earlier gate-suite
+# success on it, or on its nearest first-parent ancestor followed only by
+# state commits, is reused. gate-ok always runs: a skipped required check
+# would count as passed.
+
+on:
+  pull_request:
+    types: [ready_for_review, synchronize, labeled]
+  push:
+    branches: [dev, main]
+
+permissions: {}
+
+concurrency:
+  # A label other than gate gets its own group so that adding it never cancels
+  # a gate run in progress.
+  group: >-
+    gate-${{ github.event.pull_request.number || github.ref }}${{
+    (github.event.action == 'labeled' && github.event.label.name != 'gate')
+    && format('-label-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read # look up earlier gate-suite check runs for reuse
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      run: ${{ steps.plan.outputs.run }}
+      reuse: ${{ steps.plan.outputs.reuse }}
+      jail: ${{ steps.plan.outputs.jail }}
+      has_workspace: ${{ steps.plan.outputs.has_workspace }}
+      own: ${{ steps.plan.outputs.own }}
+      draft: ${{ steps.plan.outputs.draft }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          zero=0000000000000000000000000000000000000000
+
+          gated() {
+            local n
+            n=$(gh api "repos/$GITHUB_REPOSITORY/commits/$1/check-runs?check_name=gate-suite&filter=all" \
+              --jq '[.check_runs[] | select(.conclusion == "success")] | length')
+            [ "$n" -gt 0 ]
+          }
+          state_only() {
+            ! git diff-tree --root --no-commit-id --name-only -r "$1" | grep -qv '^\.ea/'
+          }
+
+          # The gated commit: the head, or its nearest first-parent ancestor
+          # with a gate-suite success when every commit after it is state-only.
+          sha=$HEAD_SHA
+          reuse=false
+          cand=$HEAD_SHA
+          for _ in $(seq 1 50); do
+            if gated "$cand"; then sha=$cand; reuse=true; break; fi
+            state_only "$cand" || break
+            cand=$(git rev-parse --verify --quiet "$cand^1") || break
+          done
+
+          has_workspace=false
+          git cat-file -e "$sha:Cargo.toml" 2>/dev/null && has_workspace=true
+
+          draft=false
+          [ "$DRAFT" = "true" ] && draft=true
+
+          run=false
+          if [ "$has_workspace" = true ] && [ "$draft" = false ]; then
+            case "$EVENT/$ACTION" in
+              push/*|pull_request/ready_for_review) run=true ;;
+              pull_request/labeled) [ "$LABEL" = gate ] && run=true ;;
+            esac
+          fi
+
+          own=true
+          if [ "$EVENT" = pull_request ] && [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then own=false; fi
+
+          # Spec 05 jail path filter: a pathspec of .github/jail-paths.txt
+          # changed, or Cargo.lock changed a mxc-sdk or windows* package. An
+          # unknown base (a branch creation) counts as a match.
+          jail=false
+          if [ "$BASE_SHA" = "$zero" ] || [ -z "$BASE_SHA" ] || ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            jail=true
+          else
+            mapfile -t specs < <(git show "$sha:.github/jail-paths.txt" | sed -e 's/#.*//' -e 's/[[:space:]]*$//' | grep -v '^$')
+            if [ "${#specs[@]}" -gt 0 ] && [ -n "$(git diff --name-only "$BASE_SHA...$sha" -- "${specs[@]}")" ]; then
+              jail=true
+            elif git diff "$BASE_SHA...$sha" -- Cargo.lock | grep -Eq '^[ +-]name = "(mxc-sdk"|windows)'; then
+              jail=true
+            fi
+          fi
+
+          {
+            echo "sha=$sha"
+            echo "run=$run"
+            echo "reuse=$reuse"
+            echo "jail=$jail"
+            echo "has_workspace=$has_workspace"
+            echo "own=$own"
+            echo "draft=$draft"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  gate-linux:
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      NEXTEST_PROFILE: ci
+      INSTA_UPDATE: "no"
+      PROPTEST_CASES: "256"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just,cargo-nextest,cargo-deny
+          fallback: none
+      - name: supply chain
+        run: just deny
+      - name: test
+        run: just test-all
+
+  gate-macos:
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      NEXTEST_PROFILE: ci
+      INSTA_UPDATE: "no"
+      PROPTEST_CASES: "256"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just,cargo-nextest
+          fallback: none
+      - name: test
+        run: just test-all
+
+  gate-windows:
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      NEXTEST_PROFILE: ci
+      INSTA_UPDATE: "no"
+      PROPTEST_CASES: "256"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just,cargo-nextest
+          fallback: none
+      - name: test
+        run: just test-all
+
+  # Due only when the jail paths changed. No jail exists before S2 Batch 2, so
+  # the job fails loudly if the filter ever makes it due before its content
+  # lands.
+  windows-jail:
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.jail == 'true'
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: jail rows J-1 and J-2
+        run: |
+          echo "::error::the windows-jail content (spec 26 J-1 and J-2) is not built yet"
+          exit 1
+
+  gate-suite:
+    if: always() && needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true'
+    needs: [plan, gate-linux, gate-macos, gate-windows, windows-jail]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: aggregate
+        env:
+          LINUX: ${{ needs.gate-linux.result }}
+          MACOS: ${{ needs.gate-macos.result }}
+          WINDOWS: ${{ needs.gate-windows.result }}
+          JAIL: ${{ needs.windows-jail.result }}
+          JAIL_DUE: ${{ needs.plan.outputs.jail }}
+        run: |
+          set -euo pipefail
+          fail=0
+          for pair in "gate-linux:$LINUX" "gate-macos:$MACOS" "gate-windows:$WINDOWS"; do
+            [ "${pair#*:}" = success ] || { echo "::error::${pair%%:*}: ${pair#*:}"; fail=1; }
+          done
+          if [ "$JAIL_DUE" = true ] && [ "$JAIL" != success ]; then
+            echo "::error::windows-jail: $JAIL"; fail=1
+          fi
+          exit "$fail"
+
+  # Release build of one platform archive. dist below assembles, sums and
+  # attests the set.
+  dist-build:
+    needs: plan
+    if: >-
+      needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true'
+      && needs.plan.outputs.own == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      TARGET: ${{ matrix.target }}
+      SHA: ${{ needs.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install && rustup target add "$TARGET"
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just
+          fallback: none
+      - name: build
+        run: just build-release "$TARGET"
+      - name: package
+        run: |
+          set -euo pipefail
+          name="eawf-$TARGET"
+          exe=""
+          case "$TARGET" in *windows*) exe=".exe" ;; esac
+          mkdir -p "stage/$name" out
+          found=0
+          for bin in eawf eawfd eawf-hook; do
+            if [ -f "target/$TARGET/release/$bin$exe" ]; then
+              cp "target/$TARGET/release/$bin$exe" "stage/$name/"
+              found=1
+            fi
+          done
+          [ "$found" = 1 ] || { echo "::error::no eawf binary built for $TARGET"; exit 1; }
+          case "$TARGET" in
+            *windows*) (cd stage && 7z a -tzip "../out/$name.zip" "$name" >/dev/null) ;;
+            *) tar -C stage -czf "out/$name.tar.gz" "$name" ;;
+          esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-build-${{ needs.plan.outputs.sha }}-${{ matrix.target }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  dist:
+    needs: [plan, dist-build]
+    if: >-
+      needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true'
+      && needs.plan.outputs.own == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # sign the build provenance
+      attestations: write # store the attestation
+    env:
+      SHA: ${{ needs.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-build-${{ needs.plan.outputs.sha }}-*
+          path: dist
+          merge-multiple: true
+      - name: installers and sums
+        run: |
+          set -euo pipefail
+          for f in scripts/install.sh scripts/install.ps1; do
+            if [ -f "$f" ]; then cp "$f" dist/; fi
+          done
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+          create-storage-record: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ needs.plan.outputs.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  gate-ok:
+    if: always()
+    needs: [plan, gate-suite, dist]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: verdict
+        env:
+          PLAN: ${{ needs.plan.result }}
+          SUITE: ${{ needs.gate-suite.result }}
+          DIST: ${{ needs.dist.result }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          RUN: ${{ needs.plan.outputs.run }}
+          REUSE: ${{ needs.plan.outputs.reuse }}
+          HAS_WORKSPACE: ${{ needs.plan.outputs.has_workspace }}
+          OWN: ${{ needs.plan.outputs.own }}
+          DRAFT: ${{ needs.plan.outputs.draft }}
+        run: |
+          set -euo pipefail
+          pass() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+          fail() { echo "::error::$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          [ "$PLAN" = success ] || fail "plan: $PLAN"
+          [ "$HAS_WORKSPACE" = true ] || pass "no Rust workspace to gate"
+          [ "$REUSE" = true ] && pass "reused the gate-suite success of $SHA"
+          if [ "$RUN" != true ]; then
+            [ "$DRAFT" = true ] && fail "not gated: mark the PR ready or add label gate"
+            fail "not gated: the hub re-gates this head"
+          fi
+          [ "$SUITE" = success ] || fail "gate-suite: $SUITE"
+          [ "$OWN" = true ] || fail "fork pull request: a maintainer pushes the head to a branch of this repository and re-gates"
+          [ "$DIST" = success ] || fail "dist: $DIST"
+          pass "gated $SHA"

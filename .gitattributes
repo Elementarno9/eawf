@@ -1,0 +1,4 @@
+# BEGIN EAWF:gitattributes
+.ea/** -text
+.ea/state/*.jsonl merge=union
+# END EAWF:gitattributes
