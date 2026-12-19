@@ -1,0 +1,49 @@
+{
+  "$defs": {
+    "CriterionKey": {
+      "description": "A Criterion id, `c<N>`, unique only inside its Task.",
+      "type": "string"
+    },
+    "Digest": {
+      "description": "A digest, `sha256:` plus 64 lowercase hex.",
+      "type": "string"
+    },
+    "RepoPath": {
+      "description": "A repository-relative path with `/` separators; a directory ends with\n`/`. It cannot leave the repository, so a write claim or an evidence\ncitation names the same file on every platform.",
+      "type": "string"
+    },
+    "TaskKey": {
+      "description": "A Task key, `<PROJECT>-<NNNN>`, prefixed by its project's code.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A `criterion.evidence` record: a Task criterion cites an evidence file\nby its path and digest.",
+  "properties": {
+    "criterion": {
+      "$ref": "#/$defs/CriterionKey",
+      "description": "The citing criterion."
+    },
+    "path": {
+      "$ref": "#/$defs/RepoPath",
+      "description": "The evidence file."
+    },
+    "sha256": {
+      "$ref": "#/$defs/Digest",
+      "description": "The digest of the evidence file."
+    },
+    "task": {
+      "$ref": "#/$defs/TaskKey",
+      "description": "The Task whose criterion cites the file."
+    }
+  },
+  "required": [
+    "task",
+    "criterion",
+    "path",
+    "sha256"
+  ],
+  "title": "CriterionEvidence",
+  "type": "object"
+}

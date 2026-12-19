@@ -1,0 +1,21 @@
+# Every shape the closed fixture type holds.
+name: valid
+enabled: true
+answer: no
+text: |
+  First line.
+  Second line.
+folded: >-
+  One paragraph
+  over two lines.
+items:
+  - name: first
+    tags:
+      - alpha
+      - beta
+  - name: second
+    tags: []
+matrix:
+  - [1, 2]
+  - - 3
+    - 4

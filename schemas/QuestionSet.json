@@ -1,0 +1,115 @@
+{
+  "$defs": {
+    "AskedBy": {
+      "additionalProperties": false,
+      "description": "Who asked a set.",
+      "properties": {
+        "principal": {
+          "description": "The asking principal.",
+          "type": "string"
+        },
+        "run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Run it asked from; none for a hub task."
+        }
+      },
+      "required": [
+        "principal"
+      ],
+      "type": "object"
+    },
+    "Bulk": {
+      "additionalProperties": false,
+      "description": "The bulk answer a set offers.",
+      "properties": {
+        "all_recommended": {
+          "description": "Whether \"accept all recommended options\" is offered.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "all_recommended"
+      ],
+      "type": "object"
+    },
+    "QuestionKey": {
+      "description": "A question key, `ACT-<NNNN>`.",
+      "type": "string"
+    },
+    "QuestionSetKey": {
+      "description": "A question set key, `QSET-<NNNN>`.",
+      "type": "string"
+    },
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    },
+    "Urn": {
+      "description": "A parsed URN. Equality and hashing use the parsed value, so the\ncollapsed and the five-slot spelling of one entity are equal.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A set of questions asked together; a set of one question is the normal\ncase for an approval.",
+  "properties": {
+    "asked_by": {
+      "$ref": "#/$defs/AskedBy",
+      "description": "Who asked."
+    },
+    "bulk": {
+      "$ref": "#/$defs/Bulk",
+      "description": "The bulk answer offered."
+    },
+    "intro": {
+      "description": "What is being decided as a whole, Markdown of at most 2,000\ncharacters.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "key": {
+      "$ref": "#/$defs/QuestionSetKey",
+      "description": "The set's key."
+    },
+    "questions": {
+      "description": "1 to 64 questions in authored order.",
+      "items": {
+        "$ref": "#/$defs/QuestionKey"
+      },
+      "type": "array"
+    },
+    "revision": {
+      "description": "Rises when membership or order changes.",
+      "format": "uint32",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "scope_ref": {
+      "$ref": "#/$defs/Urn",
+      "description": "The Milestone, plan, Task or skill job the set belongs to."
+    },
+    "title": {
+      "description": "At most 72 characters.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "key",
+    "revision",
+    "title",
+    "scope_ref",
+    "asked_by",
+    "questions",
+    "bulk"
+  ],
+  "title": "QuestionSet",
+  "type": "object"
+}

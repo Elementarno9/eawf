@@ -1,0 +1,52 @@
+{
+  "$defs": {
+    "JobAction": {
+      "description": "The closed set of `job.control` actions.",
+      "oneOf": [
+        {
+          "const": "deepen",
+          "description": "Add one round to a research job.",
+          "type": "string"
+        },
+        {
+          "const": "cancel",
+          "description": "Cancel the job's live Runs and the job.",
+          "type": "string"
+        },
+        {
+          "const": "retry",
+          "description": "Re-run the last failed step.",
+          "type": "string"
+        }
+      ]
+    },
+    "JobKey": {
+      "description": "A skill job key, `JOB-<NNNN>`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The request of `job.control`.",
+  "properties": {
+    "action": {
+      "$ref": "#/$defs/JobAction",
+      "description": "The action."
+    },
+    "idempotency_key": {
+      "description": "The key that makes a repeated request a replay.",
+      "type": "string"
+    },
+    "job": {
+      "$ref": "#/$defs/JobKey",
+      "description": "The job to act on."
+    }
+  },
+  "required": [
+    "job",
+    "action",
+    "idempotency_key"
+  ],
+  "title": "JobControlParams",
+  "type": "object"
+}

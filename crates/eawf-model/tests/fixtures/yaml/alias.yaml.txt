@@ -1,0 +1,5 @@
+# Refers to an anchor by alias.
+name: aliased
+enabled: true
+items:
+  - *base

@@ -1,0 +1,179 @@
+{
+  "$defs": {
+    "CriterionKey": {
+      "description": "A Criterion id, `c<N>`, unique only inside its Task.",
+      "type": "string"
+    },
+    "FindingDisposition": {
+      "description": "What became of a finding. Only an `open` finding moves, to any of the\nother four.",
+      "oneOf": [
+        {
+          "const": "open",
+          "description": "Not dealt with yet.",
+          "type": "string"
+        },
+        {
+          "const": "fixed",
+          "description": "Fixed by a commit.",
+          "type": "string"
+        },
+        {
+          "const": "rebutted",
+          "description": "Answered as not a defect.",
+          "type": "string"
+        },
+        {
+          "const": "deferred",
+          "description": "Moved to the backlog.",
+          "type": "string"
+        },
+        {
+          "const": "escalated",
+          "description": "Handed to the operator.",
+          "type": "string"
+        }
+      ]
+    },
+    "FindingKey": {
+      "description": "A review Finding id, `R<round>-<NN>`.",
+      "type": "string"
+    },
+    "FindingKind": {
+      "description": "What a finding is about.",
+      "oneOf": [
+        {
+          "const": "unmet_criterion",
+          "description": "A declared criterion is not met.",
+          "type": "string"
+        },
+        {
+          "const": "defect",
+          "description": "The change is wrong.",
+          "type": "string"
+        },
+        {
+          "const": "quality",
+          "description": "The change works but is poorly made.",
+          "type": "string"
+        },
+        {
+          "const": "scope_drift",
+          "description": "The change does more or less than its declared scope.",
+          "type": "string"
+        },
+        {
+          "const": "design",
+          "description": "The change's design is unsound.",
+          "type": "string"
+        }
+      ]
+    },
+    "FindingLens": {
+      "description": "The verify lens that raised a finding.",
+      "oneOf": [
+        {
+          "const": "audit",
+          "description": "Is each declared criterion met, with evidence.",
+          "type": "string"
+        },
+        {
+          "const": "review",
+          "description": "Is the change sound.",
+          "type": "string"
+        }
+      ]
+    },
+    "FindingSeverity": {
+      "description": "How much a finding weighs; a `minor` finding never blocks.",
+      "oneOf": [
+        {
+          "const": "blocking",
+          "description": "Blocks the landing until fixed.",
+          "type": "string"
+        },
+        {
+          "const": "major",
+          "description": "Must be fixed or answered.",
+          "type": "string"
+        },
+        {
+          "const": "minor",
+          "description": "Becomes a deferred draft backlog Task.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One finding of an audit or a review.",
+  "properties": {
+    "criterion_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CriterionKey"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The unmet criterion, set when the finding is one."
+    },
+    "disposition": {
+      "$ref": "#/$defs/FindingDisposition",
+      "description": "What became of it."
+    },
+    "evidence": {
+      "description": "A command and its exit status, or a file and line.",
+      "type": "string"
+    },
+    "fix_commit_tree": {
+      "description": "The tree hash of the fix commit, set when it is `fixed`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "id": {
+      "$ref": "#/$defs/FindingKey",
+      "description": "The finding's id, also the value of the `Finding:` trailer of its\nfix commit."
+    },
+    "kind": {
+      "$ref": "#/$defs/FindingKind",
+      "description": "What it is about."
+    },
+    "lens": {
+      "$ref": "#/$defs/FindingLens",
+      "description": "The lens that raised it."
+    },
+    "paths": {
+      "description": "The repository-relative paths where it is.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "rule_id": {
+      "description": "The rule the finding breaches, such as `eawf.scope`, taken from the\nrule projection the verifying Run received; `None` when it names no\nrule.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "severity": {
+      "$ref": "#/$defs/FindingSeverity",
+      "description": "How much it weighs."
+    }
+  },
+  "required": [
+    "id",
+    "lens",
+    "kind",
+    "severity",
+    "paths",
+    "evidence",
+    "disposition"
+  ],
+  "title": "Finding",
+  "type": "object"
+}

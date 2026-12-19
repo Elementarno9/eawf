@@ -1,0 +1,22 @@
+#:schema https://github.com/example/eawf/releases/download/v0.1.0/config.schema.json
+schema_version = "2.0"
+project.code = "ABC"
+project.name = "${PROJECT_NAME}"
+
+# Mechanical work goes to the second provider.
+[routing.routes]
+test = { provider = "codex", model = "gpt-6.1-terra", effort = "medium" }
+
+[[routing.routes.review]]
+provider = "claude"
+model = "claude-opus-5-5"
+effort = "high"
+
+[[routing.routes.review]]
+provider = "codex"
+model = "gpt-6.1-sol"
+effort = "high"
+
+[approvals]
+accept = "ask"
+fix_loop.max_rounds = 2 # dotted key inside a table

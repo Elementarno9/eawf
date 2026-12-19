@@ -1,0 +1,555 @@
+[
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "config.propose",
+    "request_type": "ConfigProposal",
+    "result_type": "ConfigProposeAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "conformance.certify",
+    "request_type": "CertificationRequest",
+    "result_type": "CertifyStageResult"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "daemon.ping",
+    "request_type": "PingParams",
+    "result_type": "PingResult"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "daemon.shutdown",
+    "request_type": "ShutdownParams",
+    "result_type": "ShutdownResult"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "daemon.status",
+    "request_type": "StatusParams",
+    "result_type": "StatusResult"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "dispatch.next",
+    "request_type": "DispatchNextParams",
+    "result_type": "DispatchNext"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "doctor.apply_repair",
+    "request_type": "DoctorApplyParams",
+    "result_type": "RepairAnswer"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "domain.batch.create",
+    "request_type": "CreateRequest",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "domain.edit",
+    "request_type": "EditRequest",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "domain.milestone.create",
+    "request_type": "CreateRequest",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "domain.milestone.purge",
+    "request_type": "MilestonePurgeRequest",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "domain.record.append",
+    "request_type": "RecordAppendRequest",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "domain.repository.create",
+    "request_type": "CreateRequest",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "domain.run.create",
+    "request_type": "CreateRequest",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "domain.task.create",
+    "request_type": "CreateRequest",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "domain.track.create",
+    "request_type": "CreateRequest",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "domain.transition.apply",
+    "request_type": "TransitionRequest",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "natural_key",
+    "mutating": true,
+    "name": "egress.request",
+    "request_type": "EgressRequestParams",
+    "result_type": "GrantAnswer"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "event.list",
+    "request_type": "ListParams",
+    "result_type": "ListResult"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "event.show",
+    "request_type": "ShowParams",
+    "result_type": "ShowResult"
+  },
+  {
+    "idempotency": "natural_key",
+    "mutating": true,
+    "name": "guard.judge",
+    "request_type": "GuardJudgeParams",
+    "result_type": "GuardVerdict"
+  },
+  {
+    "idempotency": "exempt_host_event",
+    "mutating": true,
+    "name": "host.event",
+    "request_type": "HostEvent",
+    "result_type": "HostEventAnswer"
+  },
+  {
+    "idempotency": "natural_key",
+    "mutating": true,
+    "name": "host.spawn.join",
+    "request_type": "SpawnJoinParams",
+    "result_type": "SpawnJoinAnswer"
+  },
+  {
+    "idempotency": "natural_key",
+    "mutating": true,
+    "name": "host.spawn.prepare",
+    "request_type": "SpawnPrepareParams",
+    "result_type": "SpawnPrepareAnswer"
+  },
+  {
+    "idempotency": "exempt_host_event",
+    "mutating": true,
+    "name": "host.subagent.start",
+    "request_type": "HostSubagentStart",
+    "result_type": "HostSubagentAnswer"
+  },
+  {
+    "idempotency": "exempt_host_event",
+    "mutating": true,
+    "name": "host.subagent.stop",
+    "request_type": "HostSubagentStop",
+    "result_type": "HostSubagentAnswer"
+  },
+  {
+    "idempotency": "exempt_local_setup",
+    "mutating": true,
+    "name": "hub.drain",
+    "request_type": "HubDrainParams",
+    "result_type": "HubDrainAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "job.control",
+    "request_type": "JobControlParams",
+    "result_type": "JobControlAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "job.start",
+    "request_type": "JobStartParams",
+    "result_type": "JobStartAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "memory.apply",
+    "request_type": "MemoryChangeSet",
+    "result_type": "MemoryApplyAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "memory.put",
+    "request_type": "MemoryPut",
+    "result_type": "MemoryNoteAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "memory.review",
+    "request_type": "MemoryReviewParams",
+    "result_type": "MemoryReviewAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "milestone.request",
+    "request_type": "MilestoneRequestParams",
+    "result_type": "MilestoneRequestAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "operation.submit",
+    "request_type": "OperationSubmitParams",
+    "result_type": "OperationReply"
+  },
+  {
+    "idempotency": "natural_key",
+    "mutating": true,
+    "name": "path.request",
+    "request_type": "PathRequestParams",
+    "result_type": "GrantAnswer"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "planning.plan_revision.apply",
+    "request_type": "ApplyPlanParams",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "planning.plan_revision.approve",
+    "request_type": "ApprovePlanParams",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "planning.plan_revision.submit",
+    "request_type": "SubmitPlanParams",
+    "result_type": "DomainEnvelope"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "projection.read",
+    "request_type": "RouteReadParams",
+    "result_type": "RouteProjection"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "projection.subscribe",
+    "request_type": "SubscribeParams",
+    "result_type": "SubscribeAck"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "question.answer",
+    "request_type": "QuestionAnswerParams",
+    "result_type": "QuestionAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "question.open",
+    "request_type": "QuestionSet",
+    "result_type": "QuestionOpenAnswer"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "question.read",
+    "request_type": "QuestionReadParams",
+    "result_type": "QuestionView"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "reflect.start",
+    "request_type": "ReflectStartParams",
+    "result_type": "ReflectStartAnswer"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "release.compute_readiness",
+    "request_type": "ComputeReadinessParams",
+    "result_type": "Readiness"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "release.observe_target",
+    "request_type": "ObserveTargetParams",
+    "result_type": "ReleaseObserveReply"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "release.publish",
+    "request_type": "PublishParams",
+    "result_type": "ReleaseStepReply"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "release.run",
+    "request_type": "ReleaseRunParams",
+    "result_type": "ReleaseRunAnswer"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "release.show",
+    "request_type": "ReleaseShowParams",
+    "result_type": "ReleaseView"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "repo.add",
+    "request_type": "RepoAddParams",
+    "result_type": "RepoEntry"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "repo.handover",
+    "request_type": "RepoHandoverParams",
+    "result_type": "RepoHandoverAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "repo.init",
+    "request_type": "RepoInitParams",
+    "result_type": "RepoInitAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "repo.move",
+    "request_type": "RepoMoveParams",
+    "result_type": "RepoEntry"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "repo.prune",
+    "request_type": "RepoPruneParams",
+    "result_type": "RepoPruneAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "repo.remove",
+    "request_type": "RepoCodeParams",
+    "result_type": "RepoRemoveAnswer"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "rules.check",
+    "request_type": "RuleCheckParams",
+    "result_type": "RuleCheckReport"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "rules.delete",
+    "request_type": "RuleDeleteParams",
+    "result_type": "RuleDeleteAnswer"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "rules.put",
+    "request_type": "RulePut",
+    "result_type": "RuleSaveAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "runtime.delivery.assemble",
+    "request_type": "DeliveryAssembleParams",
+    "result_type": "DeliveryIntegrateParams"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "runtime.delivery.close_landed",
+    "request_type": "CloseLandedParams",
+    "result_type": "CloseLandedAnswer"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "runtime.delivery.integrate",
+    "request_type": "DeliveryIntegrateParams",
+    "result_type": "DeliveryIntegrateAnswer"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "runtime.delivery.prove_task",
+    "request_type": "TaskProveParams",
+    "result_type": "TaskProveAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "runtime.delivery.rebind_rewritten",
+    "request_type": "RebindRewrittenParams",
+    "result_type": "RebindRewrittenAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "runtime.delivery.rebind_squashed",
+    "request_type": "RebindSquashedParams",
+    "result_type": "RebindSquashedAnswer"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "runtime.delivery.record_evidence",
+    "request_type": "RecordEvidenceParams",
+    "result_type": "RecordEvidenceAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "runtime.delivery.verify_batch",
+    "request_type": "BatchVerifyParams",
+    "result_type": "BatchVerifyAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "runtime.dispatch.control.request",
+    "request_type": "DispatchControlParams",
+    "result_type": "DispatchControlReply"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "runtime.dispatch.queue.read",
+    "request_type": "DispatchQueueRead",
+    "result_type": "DispatchQueueView"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "runtime.run.control.request",
+    "request_type": "RunControlParams",
+    "result_type": "RunControlAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "runtime.run.retry",
+    "request_type": "RetryParams",
+    "result_type": "RetryAnswer"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "runtime.run.stalls.read",
+    "request_type": "RunStallsRead",
+    "result_type": "RunStallsAnswer"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "runtime.run.usage.read",
+    "request_type": "RunUsageReadParams",
+    "result_type": "RunUsageView"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "runtime.spend.ceiling.read",
+    "request_type": "CeilingReadParams",
+    "result_type": "CostCeilingView"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "runtime.store.redact_content",
+    "request_type": "RedactContentParams",
+    "result_type": "RedactContentAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "runtime.task.dispatch",
+    "request_type": "TaskDispatchParams",
+    "result_type": "TaskDispatchAnswer"
+  },
+  {
+    "idempotency": "key_required_rev",
+    "mutating": true,
+    "name": "ship.open",
+    "request_type": "ShipOpenParams",
+    "result_type": "ShipOpenAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "store.upgrade",
+    "request_type": "RepoCodeParams",
+    "result_type": "StoreUpgradeAnswer"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "workspace.add",
+    "request_type": "WorkspaceCreateParams",
+    "result_type": "WorkspaceResult"
+  },
+  {
+    "idempotency": "key_required",
+    "mutating": true,
+    "name": "workspace.member",
+    "request_type": "WorkspaceMembershipParams",
+    "result_type": "WorkspaceResult"
+  }
+]

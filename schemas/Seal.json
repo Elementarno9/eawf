@@ -1,0 +1,433 @@
+{
+  "$defs": {
+    "ApprovalBy": {
+      "description": "Who answered an approval: an operator, a setting, a window default or\nthe hosting service's merge. The merging account is never recorded.",
+      "type": "string"
+    },
+    "ApprovalChoice": {
+      "anyOf": [
+        {
+          "description": "One option id.",
+          "type": "string"
+        },
+        {
+          "description": "The option ids of a multi-select fork.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "The option id an answer chose: one, or several for a multi-select\nfork."
+    },
+    "ApprovalKind": {
+      "description": "The closed set of answers an approval row records.",
+      "oneOf": [
+        {
+          "const": "plan",
+          "description": "Approval of a PlanRevision.",
+          "type": "string"
+        },
+        {
+          "const": "envelope",
+          "description": "Approval of an envelope amendment, a child PlanRevision.",
+          "type": "string"
+        },
+        {
+          "const": "fork",
+          "description": "The answer to a fork question.",
+          "type": "string"
+        },
+        {
+          "const": "ship_open",
+          "description": "Approval to open the Milestone's pull request.",
+          "type": "string"
+        },
+        {
+          "const": "accept",
+          "description": "Acceptance of a Milestone.",
+          "type": "string"
+        },
+        {
+          "const": "unmet_criterion",
+          "description": "Acceptance of a Milestone with a criterion left unmet, in place of\n`accept`.",
+          "type": "string"
+        },
+        {
+          "const": "prerelease",
+          "description": "Approval of a Milestone's pre-release.",
+          "type": "string"
+        },
+        {
+          "const": "release",
+          "description": "Approval of a release version.",
+          "type": "string"
+        }
+      ]
+    },
+    "ApprovalRow": {
+      "additionalProperties": false,
+      "description": "One sealed answer. Its `ref` takes the form its kind names, and only a\n`fork` row carries an array choice or `added`, so a parsed row that\nbreaks either rule is refused.",
+      "properties": {
+        "added": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "at": {
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "by": {
+          "$ref": "#/$defs/ApprovalBy"
+        },
+        "choice": {
+          "$ref": "#/$defs/ApprovalChoice"
+        },
+        "kind": {
+          "$ref": "#/$defs/ApprovalKind"
+        },
+        "ref": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "ref",
+        "choice",
+        "at",
+        "by"
+      ],
+      "type": "object"
+    },
+    "Correction": {
+      "additionalProperties": false,
+      "description": "A later correction of a criterion outcome an earlier seal recorded;\nthe earlier seal is never edited.",
+      "properties": {
+        "criterion": {
+          "$ref": "#/$defs/CriterionKey",
+          "description": "The corrected criterion."
+        },
+        "milestone": {
+          "$ref": "#/$defs/MilestoneKey",
+          "description": "The Milestone whose seal holds the corrected row."
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome",
+          "description": "The outcome now in force."
+        },
+        "task": {
+          "$ref": "#/$defs/TaskKey",
+          "description": "The Task of the corrected row."
+        }
+      },
+      "required": [
+        "milestone",
+        "task",
+        "criterion",
+        "outcome"
+      ],
+      "type": "object"
+    },
+    "CriterionKey": {
+      "description": "A Criterion id, `c<N>`, unique only inside its Task.",
+      "type": "string"
+    },
+    "High": {
+      "additionalProperties": false,
+      "description": "The highest number allocated per key kind at seal time, so a clone\nnever reuses the key of a draft or cancelled entity.",
+      "properties": {
+        "batch": {
+          "description": "Batch keys.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "decision": {
+          "description": "Decision keys.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "milestone": {
+          "description": "Milestone keys.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "plan": {
+          "description": "PlanRevision keys.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "question": {
+          "description": "Question keys.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "task": {
+          "description": "Task keys.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "milestone",
+        "batch",
+        "task",
+        "plan",
+        "decision",
+        "question"
+      ],
+      "type": "object"
+    },
+    "Imported": {
+      "additionalProperties": false,
+      "description": "The block an imported seal adds: the facts git cannot rebuild for a\nlegacy Milestone, because the new repository starts from one root\ncommit.",
+      "properties": {
+        "batches": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/TaskKey"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "from": {
+          "$ref": "#/$defs/ImportedFrom"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Version"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "from",
+        "batches"
+      ],
+      "type": "object"
+    },
+    "ImportedFrom": {
+      "description": "The eawf release whose tree an imported seal came from.",
+      "oneOf": [
+        {
+          "const": "0.7.4",
+          "description": "eawf 0.7.4, the only release the importer reads.",
+          "type": "string"
+        }
+      ]
+    },
+    "MilestoneKey": {
+      "description": "A Milestone key, `MLS-<NNNN>`.",
+      "type": "string"
+    },
+    "Outcome": {
+      "description": "The outcome of one declared criterion.",
+      "oneOf": [
+        {
+          "const": "met",
+          "description": "The criterion holds and its evidence is recorded.",
+          "type": "string"
+        },
+        {
+          "const": "unmet",
+          "description": "The criterion was attempted and does not hold.",
+          "type": "string"
+        },
+        {
+          "const": "not_attempted",
+          "description": "Nobody attempted the criterion.",
+          "type": "string"
+        }
+      ]
+    },
+    "PlanRevisionKey": {
+      "description": "A PlanRevision key, `PRV-<NNNN>`.",
+      "type": "string"
+    },
+    "SealPlan": {
+      "additionalProperties": false,
+      "description": "The applied PlanRevision of the sealed Milestone.",
+      "properties": {
+        "approved_at": {
+          "$ref": "#/$defs/UtcTimestamp",
+          "description": "When its approval sealed."
+        },
+        "revision": {
+          "$ref": "#/$defs/PlanRevisionKey",
+          "description": "The applied PlanRevision; its body is a local blob."
+        }
+      },
+      "required": [
+        "revision",
+        "approved_at"
+      ],
+      "type": "object"
+    },
+    "SealTask": {
+      "additionalProperties": false,
+      "description": "One Task the plan declared, delivered or not.",
+      "properties": {
+        "criteria": {
+          "description": "One `[id, outcome]` pair per declared criterion.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "$ref": "#/$defs/CriterionKey"
+              },
+              {
+                "$ref": "#/$defs/Outcome"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "key": {
+          "$ref": "#/$defs/TaskKey",
+          "description": "The Task's key."
+        },
+        "status": {
+          "$ref": "#/$defs/SealTaskStatus",
+          "description": "Its final status at the seal."
+        }
+      },
+      "required": [
+        "key",
+        "status",
+        "criteria"
+      ],
+      "type": "object"
+    },
+    "SealTaskStatus": {
+      "description": "The final status of a Task at the seal.",
+      "oneOf": [
+        {
+          "const": "COMPLETED",
+          "description": "Delivered.",
+          "type": "string"
+        },
+        {
+          "const": "DROPPED",
+          "description": "Left out of the delivery by its plan.",
+          "type": "string"
+        },
+        {
+          "const": "CANCELLED",
+          "description": "Stopped before delivery.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskKey": {
+      "description": "A Task key, `<PROJECT>-<NNNN>`, prefixed by its project's code.",
+      "type": "string"
+    },
+    "TrackKey": {
+      "description": "A Track key, `TRK-<NAME>`, chosen by the operator.",
+      "type": "string"
+    },
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    },
+    "Version": {
+      "description": "A release version, `MAJOR.MINOR.PATCH` with an optional\n`-<pre-release>`, such as `0.3.0` or `0.1.0-dev.1`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The seal of one Milestone, written once when its pull request opens\nand never edited.",
+  "properties": {
+    "abandoned": {
+      "description": "Sealed Milestones whose pull request was closed unmerged.",
+      "items": {
+        "$ref": "#/$defs/MilestoneKey"
+      },
+      "type": "array"
+    },
+    "approvals": {
+      "description": "Every answer sealed since the previous seal on this branch, in\n`at` order.",
+      "items": {
+        "$ref": "#/$defs/ApprovalRow"
+      },
+      "type": "array"
+    },
+    "corrections": {
+      "description": "Corrections of earlier seals' rows.",
+      "items": {
+        "$ref": "#/$defs/Correction"
+      },
+      "type": "array"
+    },
+    "format": {
+      "description": "The store format of this file.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "high": {
+      "$ref": "#/$defs/High",
+      "description": "The key counters at seal time."
+    },
+    "imported": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Imported"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Present only on a seal the 0.7.4 importer wrote."
+    },
+    "milestone": {
+      "$ref": "#/$defs/MilestoneKey",
+      "description": "The sealed Milestone; equals the file name."
+    },
+    "plan": {
+      "$ref": "#/$defs/SealPlan",
+      "description": "The applied PlanRevision."
+    },
+    "tasks": {
+      "description": "Every Task the plan declared, delivered or not.",
+      "items": {
+        "$ref": "#/$defs/SealTask"
+      },
+      "type": "array"
+    },
+    "track": {
+      "$ref": "#/$defs/TrackKey",
+      "description": "The Track the Milestone serves."
+    }
+  },
+  "required": [
+    "format",
+    "milestone",
+    "track",
+    "plan",
+    "tasks",
+    "approvals",
+    "corrections",
+    "abandoned",
+    "high"
+  ],
+  "title": "Seal",
+  "type": "object"
+}

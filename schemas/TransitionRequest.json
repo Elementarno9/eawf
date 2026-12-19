@@ -1,0 +1,267 @@
+{
+  "$defs": {
+    "BatchKey": {
+      "description": "A Batch key, `BAT-<NNNN>`.",
+      "type": "string"
+    },
+    "EntityRef": {
+      "description": "The entity a [`TransitionRequest`] moves, by kind and key, such as\n`{\"kind\": \"task\", \"key\": \"ABC-0001\"}`. The kind is explicit because a\nMilestone or Batch key also matches the Task key grammar.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A Track.",
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/TrackKey"
+            },
+            "kind": {
+              "const": "track",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A Milestone.",
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/MilestoneKey"
+            },
+            "kind": {
+              "const": "milestone",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A Batch.",
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/BatchKey"
+            },
+            "kind": {
+              "const": "batch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A Task.",
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/TaskKey"
+            },
+            "kind": {
+              "const": "task",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A Run.",
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/RunKey"
+            },
+            "kind": {
+              "const": "run",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "MilestoneKey": {
+      "description": "A Milestone key, `MLS-<NNNN>`.",
+      "type": "string"
+    },
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    },
+    "Status": {
+      "description": "Every status of the five entities a [`TransitionRequest`] moves: the\nclosed set of its `to` field.",
+      "oneOf": [
+        {
+          "const": "DRAFT",
+          "description": "Task DRAFT.",
+          "type": "string"
+        },
+        {
+          "const": "DEFERRED",
+          "description": "Task DEFERRED.",
+          "type": "string"
+        },
+        {
+          "const": "DROPPED",
+          "description": "Task DROPPED.",
+          "type": "string"
+        },
+        {
+          "const": "PLANNED",
+          "description": "Milestone, Batch or Task PLANNED.",
+          "type": "string"
+        },
+        {
+          "const": "CLAIMED",
+          "description": "Task CLAIMED.",
+          "type": "string"
+        },
+        {
+          "const": "RUNNING",
+          "description": "Task or Run RUNNING.",
+          "type": "string"
+        },
+        {
+          "const": "READY_TO_INTEGRATE",
+          "description": "Task READY_TO_INTEGRATE.",
+          "type": "string"
+        },
+        {
+          "const": "COMPLETED",
+          "description": "Batch, Task or Run COMPLETED.",
+          "type": "string"
+        },
+        {
+          "const": "CANCELLED",
+          "description": "Milestone, Batch, Task or Run CANCELLED.",
+          "type": "string"
+        },
+        {
+          "const": "FAILED",
+          "description": "Batch, Task or Run FAILED.",
+          "type": "string"
+        },
+        {
+          "const": "QUEUED",
+          "description": "Run QUEUED.",
+          "type": "string"
+        },
+        {
+          "const": "SUSPENDED",
+          "description": "Run SUSPENDED.",
+          "type": "string"
+        },
+        {
+          "const": "INTERRUPTED",
+          "description": "Run INTERRUPTED.",
+          "type": "string"
+        },
+        {
+          "const": "ACTIVE",
+          "description": "Track, Milestone or Batch ACTIVE.",
+          "type": "string"
+        },
+        {
+          "const": "READY_TO_MERGE",
+          "description": "Batch READY_TO_MERGE.",
+          "type": "string"
+        },
+        {
+          "const": "MERGING",
+          "description": "Batch MERGING.",
+          "type": "string"
+        },
+        {
+          "const": "MERGED_PENDING_RECONCILIATION",
+          "description": "Batch MERGED_PENDING_RECONCILIATION.",
+          "type": "string"
+        },
+        {
+          "const": "SEALED",
+          "description": "Milestone SEALED.",
+          "type": "string"
+        },
+        {
+          "const": "ACCEPTED",
+          "description": "Milestone ACCEPTED.",
+          "type": "string"
+        },
+        {
+          "const": "RELEASED",
+          "description": "Milestone RELEASED.",
+          "type": "string"
+        },
+        {
+          "const": "RETIRED",
+          "description": "Track RETIRED.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskKey": {
+      "description": "A Task key, `<PROJECT>-<NNNN>`, prefixed by its project's code.",
+      "type": "string"
+    },
+    "TrackKey": {
+      "description": "A Track key, `TRK-<NAME>`, chosen by the operator.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The request of `domain.transition.apply`: move one entity to `to`.",
+  "properties": {
+    "entity": {
+      "$ref": "#/$defs/EntityRef",
+      "description": "The entity to move."
+    },
+    "expected_revision": {
+      "description": "The revision of the entity the sender read; a stale one is a\n`revision_conflict`.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "idempotency_key": {
+      "description": "The sender's name for this request; a retry with the same key\nreplays the first answer.",
+      "type": "string"
+    },
+    "reason": {
+      "description": "Why the move is asked for, if the sender says.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "to": {
+      "$ref": "#/$defs/Status",
+      "description": "The target status; [`check_transition`] judges it against the\nentity's current status."
+    }
+  },
+  "required": [
+    "entity",
+    "to",
+    "expected_revision",
+    "idempotency_key"
+  ],
+  "title": "TransitionRequest",
+  "type": "object"
+}

@@ -1,0 +1,237 @@
+{
+  "$defs": {
+    "InterruptCause": {
+      "description": "Why a Run is INTERRUPTED.",
+      "oneOf": [
+        {
+          "const": "drain",
+          "description": "The drain before a hub upgrade checkpointed the Run.",
+          "type": "string"
+        },
+        {
+          "const": "hub_restart",
+          "description": "Recovery found the Run live after a hub stop without a drain.",
+          "type": "string"
+        }
+      ]
+    },
+    "JobKey": {
+      "description": "A skill job key, `JOB-<NNNN>`.",
+      "type": "string"
+    },
+    "RunExitClass": {
+      "description": "Why a worker Run ended without a valid report. INTERRUPTED is no exit\nclass: it is the Run status between a hub stop and recovery's decision.",
+      "oneOf": [
+        {
+          "const": "no_report",
+          "description": "The Run ended normally without a valid report.",
+          "type": "string"
+        },
+        {
+          "const": "crash",
+          "description": "The worker, its bridge or the provider process exited by itself\nwith an error or a signal the hub did not send; also an\nout-of-memory kill on a platform that reports none.",
+          "type": "string"
+        },
+        {
+          "const": "oom",
+          "description": "The Run's scope or job object reports an out-of-memory kill.",
+          "type": "string"
+        },
+        {
+          "const": "turn_cap",
+          "description": "The provider stopped the Run at its turn cap.",
+          "type": "string"
+        },
+        {
+          "const": "budget_cap",
+          "description": "The Run reached its spend or token cap.",
+          "type": "string"
+        },
+        {
+          "const": "schema_retry",
+          "description": "The provider gave up retrying the structured report.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "The provider refused the turn on a rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "login_expired",
+          "description": "The provider refused the login.",
+          "type": "string"
+        },
+        {
+          "const": "hub_restart",
+          "description": "The Run was live when the hub stopped without a drain, and recovery\ncould not resume it.",
+          "type": "string"
+        },
+        {
+          "const": "protocol_violation",
+          "description": "The worker sent an unknown message kind or field.",
+          "type": "string"
+        },
+        {
+          "const": "auth_mismatch",
+          "description": "The worker's `hello` reports another login source than the\nconfigured one.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "An operator cancel, a job cancel or the budget interlock stopped the\nRun.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    },
+    "RunStatus": {
+      "description": "The status of a Run.",
+      "oneOf": [
+        {
+          "const": "QUEUED",
+          "description": "Admitted, not started.",
+          "type": "string"
+        },
+        {
+          "const": "RUNNING",
+          "description": "Its process runs.",
+          "type": "string"
+        },
+        {
+          "const": "SUSPENDED",
+          "description": "Waiting for an operator answer; holds no process.",
+          "type": "string"
+        },
+        {
+          "const": "INTERRUPTED",
+          "description": "Stopped by a hub stop; recovery has not decided yet.",
+          "type": "string"
+        },
+        {
+          "const": "COMPLETED",
+          "description": "Finished.",
+          "type": "string"
+        },
+        {
+          "const": "FAILED",
+          "description": "Ended with a failure.",
+          "type": "string"
+        },
+        {
+          "const": "CANCELLED",
+          "description": "Cancelled.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskKey": {
+      "description": "A Task key, `<PROJECT>-<NNNN>`, prefixed by its project's code.",
+      "type": "string"
+    },
+    "WorktreeDisposition": {
+      "description": "What recovery did with an interrupted Run's worktree.",
+      "oneOf": [
+        {
+          "const": "keep",
+          "description": "The Run can resume, so the worktree stays as it is.",
+          "type": "string"
+        },
+        {
+          "const": "reset_saved",
+          "description": "No resumable session: the uncommitted work was saved as a patch and\nthe worktree reset.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "The Run had no worktree.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The record of one Run. It binds to a Task, to a skill job or to\nneither, never to both, so a parsed record with both keys is refused.",
+  "properties": {
+    "exit_class": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunExitClass"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "interrupted_cause": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/InterruptCause"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "job_key": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/JobKey"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "key": {
+      "$ref": "#/$defs/RunKey"
+    },
+    "retry_of": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunKey"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "salvaged": {
+      "type": "boolean"
+    },
+    "status": {
+      "$ref": "#/$defs/RunStatus"
+    },
+    "task_key": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskKey"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "worktree_disposition": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorktreeDisposition"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "key",
+    "status",
+    "salvaged"
+  ],
+  "title": "RunRecord",
+  "type": "object"
+}

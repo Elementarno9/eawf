@@ -1,0 +1,341 @@
+{
+  "$defs": {
+    "AddedOption": {
+      "additionalProperties": false,
+      "description": "An option the operator added while answering.",
+      "properties": {
+        "id": {
+          "description": "`own_1` to `own_4`.",
+          "type": "string"
+        },
+        "label": {
+          "description": "The operator's label, under the rules of an authored label.",
+          "type": "string"
+        },
+        "note": {
+          "description": "The operator's note on it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "type": "object"
+    },
+    "Attestation": {
+      "additionalProperties": false,
+      "description": "Proof of how a host-carried answer arrived.",
+      "properties": {
+        "elicitation_id": {
+          "description": "The MCP elicitation that carried the answer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "harness": {
+          "description": "The host harness.",
+          "type": "string"
+        },
+        "host_session_digest": {
+          "$ref": "#/$defs/Digest",
+          "description": "Digest of the host session id."
+        },
+        "payload_digest": {
+          "$ref": "#/$defs/Digest",
+          "description": "Digest of the answer payload."
+        },
+        "permission_mode": {
+          "description": "The host's permission mode.",
+          "type": "string"
+        },
+        "raise_gap_ms": {
+          "description": "Milliseconds from raising the question to the answer.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tool_use_id": {
+          "description": "The Claude Code tool call that carried the answer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transcript_check": {
+          "description": "The outcome of comparing the payload with the transcript.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "harness",
+        "host_session_digest",
+        "payload_digest",
+        "transcript_check",
+        "raise_gap_ms",
+        "permission_mode"
+      ],
+      "type": "object"
+    },
+    "Channel": {
+      "description": "The surface that carried an answer.",
+      "oneOf": [
+        {
+          "const": "console",
+          "description": "The console.",
+          "type": "string"
+        },
+        {
+          "const": "cli",
+          "description": "`eawf question reply` in a terminal.",
+          "type": "string"
+        },
+        {
+          "const": "claude_ask",
+          "description": "The Claude Code question tool.",
+          "type": "string"
+        },
+        {
+          "const": "mcp_elicitation",
+          "description": "An MCP elicitation form.",
+          "type": "string"
+        }
+      ]
+    },
+    "Digest": {
+      "description": "A digest, `sha256:` plus 64 lowercase hex.",
+      "type": "string"
+    },
+    "PolicyAnswer": {
+      "additionalProperties": false,
+      "description": "The setting that answered a question: its leaf, value and the layer\nthat won. The layer stays in the local log; no committed form carries\nit.",
+      "properties": {
+        "layer": {
+          "$ref": "#/$defs/PolicyLayer",
+          "description": "The layer the value came from."
+        },
+        "leaf": {
+          "$ref": "#/$defs/SettingLeaf",
+          "description": "The leaf."
+        },
+        "value": {
+          "description": "Its effective value, never empty.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "leaf",
+        "value",
+        "layer"
+      ],
+      "type": "object"
+    },
+    "PolicyLayer": {
+      "description": "What a resolution with a policy read.",
+      "oneOf": [
+        {
+          "const": "built_in",
+          "description": "The value compiled into the build.",
+          "type": "string"
+        },
+        {
+          "const": "user",
+          "description": "The user file.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "A `projects.<CODE>` table of the user file.",
+          "type": "string"
+        },
+        {
+          "const": "repository",
+          "description": "The repository file.",
+          "type": "string"
+        },
+        {
+          "const": "local",
+          "description": "The local file.",
+          "type": "string"
+        }
+      ]
+    },
+    "ResolutionBy": {
+      "description": "The wire `by` of a resolution.",
+      "enum": [
+        "operator",
+        "policy",
+        "window_default"
+      ],
+      "type": "string"
+    },
+    "SettingLeaf": {
+      "description": "A configuration leaf, such as `accounts.claude.auth`.",
+      "type": "string"
+    },
+    "Shown": {
+      "additionalProperties": false,
+      "description": "What the operator could see when answering; recorded, never checked.",
+      "properties": {
+        "display": {
+          "$ref": "#/$defs/ShownDisplay",
+          "description": "The display blocks."
+        },
+        "explanation": {
+          "$ref": "#/$defs/ShownExplanation",
+          "description": "The explanation."
+        }
+      },
+      "required": [
+        "explanation",
+        "display"
+      ],
+      "type": "object"
+    },
+    "ShownDisplay": {
+      "description": "How the display blocks reached the operator.",
+      "oneOf": [
+        {
+          "const": "full",
+          "description": "Rendered in full.",
+          "type": "string"
+        },
+        {
+          "const": "ascii",
+          "description": "As their ascii.",
+          "type": "string"
+        },
+        {
+          "const": "link",
+          "description": "As a link to the static page.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "Not at all.",
+          "type": "string"
+        }
+      ]
+    },
+    "ShownExplanation": {
+      "description": "How much of the explanation the operator could see.",
+      "oneOf": [
+        {
+          "const": "full",
+          "description": "Summary and body.",
+          "type": "string"
+        },
+        {
+          "const": "summary",
+          "description": "The summary only.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "Nothing.",
+          "type": "string"
+        }
+      ]
+    },
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    },
+    "Via": {
+      "description": "How an answer was given.",
+      "oneOf": [
+        {
+          "const": "direct",
+          "description": "Answered on its own.",
+          "type": "string"
+        },
+        {
+          "const": "bulk",
+          "description": "Covered by one bulk answer over the set.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The sealed answer of one question.",
+  "properties": {
+    "added_options": {
+      "items": {
+        "$ref": "#/$defs/AddedOption"
+      },
+      "type": "array"
+    },
+    "at": {
+      "$ref": "#/$defs/UtcTimestamp"
+    },
+    "attestation": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Attestation"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "by": {
+      "$ref": "#/$defs/ResolutionBy"
+    },
+    "channel": {
+      "$ref": "#/$defs/Channel"
+    },
+    "decision_digest": {
+      "$ref": "#/$defs/Digest"
+    },
+    "note": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "option_ids": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "policy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PolicyAnswer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "principal": {
+      "type": "string"
+    },
+    "shown": {
+      "$ref": "#/$defs/Shown"
+    },
+    "via": {
+      "$ref": "#/$defs/Via"
+    }
+  },
+  "required": [
+    "by",
+    "principal",
+    "option_ids",
+    "added_options",
+    "via",
+    "channel",
+    "shown",
+    "decision_digest",
+    "at"
+  ],
+  "title": "Resolution",
+  "type": "object"
+}

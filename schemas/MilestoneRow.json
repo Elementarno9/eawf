@@ -1,0 +1,81 @@
+{
+  "$defs": {
+    "MilestoneKey": {
+      "description": "A Milestone key, `MLS-<NNNN>`.",
+      "type": "string"
+    },
+    "StoredMilestoneStatus": {
+      "description": "A Milestone status the store may write: PLANNED, ACTIVE, SEALED or\nCANCELLED. ACCEPTED and RELEASED are derived from git and the hosting\nservice, so a row carrying one is refused.",
+      "oneOf": [
+        {
+          "const": "PLANNED",
+          "description": "Waiting for its plan.",
+          "type": "string"
+        },
+        {
+          "const": "ACTIVE",
+          "description": "Delivering its Batches.",
+          "type": "string"
+        },
+        {
+          "const": "SEALED",
+          "description": "Its seal commit is written.",
+          "type": "string"
+        },
+        {
+          "const": "ACCEPTED",
+          "description": "A commit adding its seal file is in the integration branch.",
+          "type": "string"
+        },
+        {
+          "const": "RELEASED",
+          "description": "A release tag contains that commit and every target is observed.",
+          "type": "string"
+        },
+        {
+          "const": "CANCELLED",
+          "description": "Cancelled on an operator answer; no seal is written.",
+          "type": "string"
+        }
+      ]
+    },
+    "TrackKey": {
+      "description": "A Track key, `TRK-<NAME>`, chosen by the operator.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The local row of a Milestone.",
+  "properties": {
+    "description": {
+      "description": "The Milestone's long-form purpose.",
+      "type": "string"
+    },
+    "key": {
+      "$ref": "#/$defs/MilestoneKey",
+      "description": "The Milestone's key."
+    },
+    "status": {
+      "$ref": "#/$defs/StoredMilestoneStatus",
+      "description": "The Milestone's stored status."
+    },
+    "title": {
+      "description": "The Milestone's title.",
+      "type": "string"
+    },
+    "track": {
+      "$ref": "#/$defs/TrackKey",
+      "description": "The Track it belongs to."
+    }
+  },
+  "required": [
+    "key",
+    "track",
+    "title",
+    "description",
+    "status"
+  ],
+  "title": "MilestoneRow",
+  "type": "object"
+}

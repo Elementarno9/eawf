@@ -1,0 +1,4 @@
+# Anchors a mapping.
+name: anchored
+base: &base
+  enabled: true

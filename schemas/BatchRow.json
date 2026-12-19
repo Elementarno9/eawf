@@ -1,0 +1,81 @@
+{
+  "$defs": {
+    "BatchKey": {
+      "description": "A Batch key, `BAT-<NNNN>`.",
+      "type": "string"
+    },
+    "BatchStatus": {
+      "description": "The status of a Batch.",
+      "oneOf": [
+        {
+          "const": "PLANNED",
+          "description": "Appended, not started.",
+          "type": "string"
+        },
+        {
+          "const": "ACTIVE",
+          "description": "Its Tasks are being delivered.",
+          "type": "string"
+        },
+        {
+          "const": "READY_TO_MERGE",
+          "description": "Delivered and audited, waiting to land.",
+          "type": "string"
+        },
+        {
+          "const": "MERGING",
+          "description": "Landing on the Milestone branch.",
+          "type": "string"
+        },
+        {
+          "const": "MERGED_PENDING_RECONCILIATION",
+          "description": "Landed; its records are not reconciled yet.",
+          "type": "string"
+        },
+        {
+          "const": "COMPLETED",
+          "description": "Landed and reconciled.",
+          "type": "string"
+        },
+        {
+          "const": "CANCELLED",
+          "description": "Cancelled with its Milestone.",
+          "type": "string"
+        },
+        {
+          "const": "FAILED",
+          "description": "Failed.",
+          "type": "string"
+        }
+      ]
+    },
+    "MilestoneKey": {
+      "description": "A Milestone key, `MLS-<NNNN>`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The local row of a Batch.",
+  "properties": {
+    "key": {
+      "$ref": "#/$defs/BatchKey",
+      "description": "The Batch's key."
+    },
+    "milestone": {
+      "$ref": "#/$defs/MilestoneKey",
+      "description": "The Milestone it belongs to."
+    },
+    "status": {
+      "$ref": "#/$defs/BatchStatus",
+      "description": "The Batch's status."
+    }
+  },
+  "required": [
+    "key",
+    "milestone",
+    "status"
+  ],
+  "title": "BatchRow",
+  "type": "object"
+}

@@ -1,0 +1,89 @@
+{
+  "$defs": {
+    "JobKey": {
+      "description": "A skill job key, `JOB-<NNNN>`.",
+      "type": "string"
+    },
+    "JobStepKind": {
+      "description": "The closed set of steps a `job.step` journal entry records.",
+      "oneOf": [
+        {
+          "const": "round_started",
+          "description": "A round began.",
+          "type": "string"
+        },
+        {
+          "const": "drafted",
+          "description": "The round's lead Run reported its draft.",
+          "type": "string"
+        },
+        {
+          "const": "reviewed",
+          "description": "Every reviewer Run of the round reported.",
+          "type": "string"
+        },
+        {
+          "const": "asked",
+          "description": "A round Run ended blocked on a question.",
+          "type": "string"
+        },
+        {
+          "const": "reconciled",
+          "description": "A Run reconciled the review findings.",
+          "type": "string"
+        },
+        {
+          "const": "finished",
+          "description": "The brief is written and the job has its verdict.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One `job.step` journal entry: a step of a job that completed.",
+  "properties": {
+    "at": {
+      "description": "When the step completed, RFC 3339.",
+      "type": "string"
+    },
+    "job": {
+      "$ref": "#/$defs/JobKey",
+      "description": "The job's key."
+    },
+    "round": {
+      "description": "The round the step belongs to, from 1.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "run": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunKey"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The Run the step belongs to; null before the round's Run starts."
+    },
+    "step": {
+      "$ref": "#/$defs/JobStepKind",
+      "description": "The step that completed."
+    }
+  },
+  "required": [
+    "job",
+    "round",
+    "step",
+    "at"
+  ],
+  "title": "JobStep",
+  "type": "object"
+}

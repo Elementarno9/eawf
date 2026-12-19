@@ -1,0 +1,4 @@
+# Merges a mapping into another.
+name: merged
+settings:
+  <<: {enabled: true}

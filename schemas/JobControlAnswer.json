@@ -1,0 +1,74 @@
+{
+  "$defs": {
+    "JobKey": {
+      "description": "A skill job key, `JOB-<NNNN>`.",
+      "type": "string"
+    },
+    "JobStatus": {
+      "description": "The closed set of job statuses.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Started, with no Run launched yet.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "A round Run is live.",
+          "type": "string"
+        },
+        {
+          "const": "waiting",
+          "description": "A question of the job is open.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "The job finished with a brief.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "A step failed; `retry` re-runs it.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The operator cancelled the job.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `job.control`.",
+  "properties": {
+    "job": {
+      "$ref": "#/$defs/JobKey",
+      "description": "The job acted on."
+    },
+    "replayed": {
+      "description": "Whether this answer replays an earlier request with the same key.",
+      "type": "boolean"
+    },
+    "round": {
+      "description": "The round now running or next.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "status": {
+      "$ref": "#/$defs/JobStatus",
+      "description": "The job's status after the action."
+    }
+  },
+  "required": [
+    "job",
+    "status",
+    "round",
+    "replayed"
+  ],
+  "title": "JobControlAnswer",
+  "type": "object"
+}

@@ -1,0 +1,4 @@
+schema_version = "2.0"
+project.code = "ABC"
+flow.budget.enforce = true
+approvals.accept = "auto_when_green"

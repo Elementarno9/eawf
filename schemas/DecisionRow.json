@@ -1,0 +1,58 @@
+{
+  "$defs": {
+    "DecisionBy": {
+      "description": "Who decided.",
+      "type": "string"
+    },
+    "DecisionKey": {
+      "description": "A Decision key, `D<N>`.",
+      "type": "string"
+    },
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One Decision. A key named in `supersedes` is superseded; no status is\nstored.",
+  "properties": {
+    "at": {
+      "$ref": "#/$defs/UtcTimestamp",
+      "description": "When it was ratified."
+    },
+    "by": {
+      "$ref": "#/$defs/DecisionBy",
+      "description": "Who decided."
+    },
+    "key": {
+      "$ref": "#/$defs/DecisionKey",
+      "description": "The Decision's key."
+    },
+    "ruling": {
+      "description": "The decision itself, at most 1,000 characters.",
+      "type": "string"
+    },
+    "supersedes": {
+      "description": "The Decisions this one supersedes.",
+      "items": {
+        "$ref": "#/$defs/DecisionKey"
+      },
+      "type": "array"
+    },
+    "title": {
+      "description": "An imperative noun phrase of at most 72 characters.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "key",
+    "at",
+    "title",
+    "ruling",
+    "supersedes",
+    "by"
+  ],
+  "title": "DecisionRow",
+  "type": "object"
+}

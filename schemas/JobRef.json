@@ -1,0 +1,74 @@
+{
+  "$defs": {
+    "EffectJobRef": {
+      "additionalProperties": false,
+      "description": "The [`JobRef`] of an effect job.",
+      "properties": {
+        "effect_job": {
+          "description": "The effect job's id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "effect_job"
+      ],
+      "type": "object"
+    },
+    "JobKey": {
+      "description": "A skill job key, `JOB-<NNNN>`.",
+      "type": "string"
+    },
+    "JobKind": {
+      "description": "The closed set of job kinds; a kind is also the id of the skill the job\nruns.",
+      "oneOf": [
+        {
+          "const": "research",
+          "description": "A study in rounds with peer review.",
+          "type": "string"
+        },
+        {
+          "const": "spike",
+          "description": "A proof of concept built in a scratch worktree.",
+          "type": "string"
+        },
+        {
+          "const": "mockup",
+          "description": "Design options the operator chooses between.",
+          "type": "string"
+        }
+      ]
+    },
+    "SkillJobRef": {
+      "additionalProperties": false,
+      "description": "The [`JobRef`] of a skill job.",
+      "properties": {
+        "job": {
+          "$ref": "#/$defs/JobKey",
+          "description": "The job's key."
+        },
+        "kind": {
+          "$ref": "#/$defs/JobKind",
+          "description": "The job's kind."
+        }
+      },
+      "required": [
+        "job",
+        "kind"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SkillJobRef",
+      "description": "A skill job."
+    },
+    {
+      "$ref": "#/$defs/EffectJobRef",
+      "description": "An effect job."
+    }
+  ],
+  "description": "A reference to a job some operation started: a skill job, or the job an\n`on_seal` effect or `memory.review` starts.",
+  "title": "JobRef"
+}

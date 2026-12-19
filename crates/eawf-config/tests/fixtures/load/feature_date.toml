@@ -1,0 +1,5 @@
+schema_version = "2.0"
+
+[reflect.pricing.overrides.claude-opus-5-5]
+note = "list price"
+effective_from = 2026-11-10

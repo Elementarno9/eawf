@@ -1,0 +1,241 @@
+{
+  "$defs": {
+    "JobBudget": {
+      "additionalProperties": false,
+      "description": "The run limits of a job, derived from the skill argument `budget_eu`.",
+      "properties": {
+        "tokens": {
+          "description": "The cap on summed tokens.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turns": {
+          "description": "The cap on summed agent turns.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "turns",
+        "tokens"
+      ],
+      "type": "object"
+    },
+    "JobKey": {
+      "description": "A skill job key, `JOB-<NNNN>`.",
+      "type": "string"
+    },
+    "JobKind": {
+      "description": "The closed set of job kinds; a kind is also the id of the skill the job\nruns.",
+      "oneOf": [
+        {
+          "const": "research",
+          "description": "A study in rounds with peer review.",
+          "type": "string"
+        },
+        {
+          "const": "spike",
+          "description": "A proof of concept built in a scratch worktree.",
+          "type": "string"
+        },
+        {
+          "const": "mockup",
+          "description": "Design options the operator chooses between.",
+          "type": "string"
+        }
+      ]
+    },
+    "JobRound": {
+      "additionalProperties": false,
+      "description": "One round of a job in `job.json`.",
+      "properties": {
+        "converged": {
+          "description": "Whether the reviewers left no finding open.",
+          "type": "boolean"
+        },
+        "n": {
+          "description": "The round number, from 1.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "qset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionSetKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The question set the round opened, if it asked."
+        },
+        "reviewers": {
+          "description": "The reviewer Runs of the round.",
+          "items": {
+            "$ref": "#/$defs/RunKey"
+          },
+          "type": "array"
+        },
+        "run": {
+          "$ref": "#/$defs/RunKey",
+          "description": "The round's lead Run."
+        }
+      },
+      "required": [
+        "n",
+        "run",
+        "reviewers",
+        "converged"
+      ],
+      "type": "object"
+    },
+    "JobStatus": {
+      "description": "The closed set of job statuses.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Started, with no Run launched yet.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "A round Run is live.",
+          "type": "string"
+        },
+        {
+          "const": "waiting",
+          "description": "A question of the job is open.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "The job finished with a brief.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "A step failed; `retry` re-runs it.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The operator cancelled the job.",
+          "type": "string"
+        }
+      ]
+    },
+    "QuestionSetKey": {
+      "description": "A question set key, `QSET-<NNNN>`.",
+      "type": "string"
+    },
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    },
+    "Urn": {
+      "description": "A parsed URN. Equality and hashing use the parsed value, so the\ncollapsed and the five-slot spelling of one entity are equal.",
+      "type": "string"
+    },
+    "WebAccess": {
+      "description": "The egress class of a job, the top-level `web` field of `job.start`.",
+      "oneOf": [
+        {
+          "const": "docs",
+          "description": "The documentation domains only; the value of an absent `web`.",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "Up to 20 new public domains admitted by rule before a reviewer\ndecides.",
+          "type": "string"
+        },
+        {
+          "const": "open",
+          "description": "Any public domain, after the operator seals an open-web question.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The `job.json` record of one job, written by the hub into the job\nfolder.",
+  "properties": {
+    "args": {
+      "additionalProperties": true,
+      "description": "The skill arguments as `job.start` received them.",
+      "type": "object"
+    },
+    "budget": {
+      "$ref": "#/$defs/JobBudget",
+      "description": "The job's run limits."
+    },
+    "job": {
+      "$ref": "#/$defs/JobKey",
+      "description": "The job's key."
+    },
+    "kind": {
+      "$ref": "#/$defs/JobKind",
+      "description": "The job's kind."
+    },
+    "rounds": {
+      "description": "The rounds so far, oldest first.",
+      "items": {
+        "$ref": "#/$defs/JobRound"
+      },
+      "type": "array"
+    },
+    "scope_ref": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Urn"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The Milestone or Task the job informs, if any."
+    },
+    "skill": {
+      "$ref": "#/$defs/JobKind",
+      "description": "The skill the job runs."
+    },
+    "status": {
+      "$ref": "#/$defs/JobStatus",
+      "description": "The job's status."
+    },
+    "stop_reason": {
+      "description": "Why the job stopped, such as `budget`, set when it stops.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "verdict": {
+      "description": "The verdict, set when the job finishes.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "web": {
+      "$ref": "#/$defs/WebAccess",
+      "description": "The resolved egress class."
+    }
+  },
+  "required": [
+    "job",
+    "kind",
+    "skill",
+    "args",
+    "web",
+    "status",
+    "budget",
+    "rounds"
+  ],
+  "title": "JobRecord",
+  "type": "object"
+}

@@ -1,0 +1,257 @@
+{
+  "actor": "EAWF-PLANNER",
+  "idempotency_key": "plan-submit-PRV-0358",
+  "proposal": {
+    "author": {
+      "principal_id": "EAWF-PLANNER",
+      "principal_kind": "service"
+    },
+    "body": {
+      "batches": [
+        {
+          "repository_ref": "eawf://EAWF/repository/EAWF",
+          "title": "Recognise the 0.8 layout on every entry path",
+          "urn": "eawf://EAWF/batch/BAT-0405"
+        },
+        {
+          "repository_ref": "eawf://EAWF/repository/EAWF",
+          "title": "Rebind recorded commits from a history-rewrite map",
+          "urn": "eawf://EAWF/batch/BAT-0406"
+        }
+      ],
+      "citations": [],
+      "dropped_atoms": [
+        {
+          "atom_ref": "A-13",
+          "reason": "an owner action on each machine after the release, not repository work"
+        }
+      ],
+      "dropped_tasks": [],
+      "milestone": {
+        "acceptance_journey": [
+          {
+            "action": "in a throwaway git repository holding only an empty .ea/state directory, run the installed 0.7.4 hook wrapper for the Claude and the Codex runtime with a session_start event, then with a pre_tool_use event",
+            "actor": "operator",
+            "evidence_kinds": [
+              "artifact"
+            ],
+            "expected_observation": "session_start prints the 0.8-layout line once and exits 0 for both runtimes; pre_tool_use prints nothing and exits 0",
+            "required": true,
+            "step_id": "AS-01"
+          },
+          {
+            "action": "in the same repository run uv run eawf status and uv run eawf doctor",
+            "actor": "operator",
+            "evidence_kinds": [
+              "artifact"
+            ],
+            "expected_observation": "status refuses with the 0.8-layout line and a non-zero exit; doctor shows the authority row as fail with the same line",
+            "required": true,
+            "step_id": "AS-02"
+          }
+        ],
+        "appetite": {
+          "amount": 20,
+          "budget_kind": "duration",
+          "unit": "hours"
+        },
+        "contributing_track_refs": [],
+        "description": "Last planned Python patch release before the v0.8 rewrite. A 0.7.4 client recognises a repository in the 0.8 layout on every entry path, and recorded commit hashes are rebound through a history-rewrite commit map.",
+        "exclusions": [
+          "no rewrite of the event log, of machine-local files or of the plan-revision head bindings in the state document: they keep old hashes and the checks translate them through the recorded map",
+          "no rebind run in the nine rewritten repositories as part of this Milestone; it is proven on throwaway copies and run by the operator after the release",
+          "no repository rename, visibility change, repository creation, registry or account change",
+          "no change of the status line on a 0.8-layout tree"
+        ],
+        "key": "MLS-0110",
+        "outcome": "eawf 0.7.4 is released with the 0.8-layout line printed once at session start by the hook wrapper of both runtimes, and eawf batch rebind-rewritten translating recorded commit hashes through a commit map.",
+        "primary_track_ref": "eawf://EAWF/track/TRK-EAWF-CORE",
+        "required_batch_refs": [
+          "eawf://EAWF/batch/BAT-0405",
+          "eawf://EAWF/batch/BAT-0406"
+        ],
+        "target_date": null,
+        "title": "Ship 0.7.4 to bridge to v0.8 and rebind rewritten histories"
+      },
+      "milestone_urn": "eawf://EAWF/milestone/MLS-0110",
+      "new_surfaces": [],
+      "source_atoms": [
+        {
+          "atom_id": "A-01",
+          "mapped_criterion_ids": [
+            "CR-1018"
+          ],
+          "text": "The hook wrapper prints the 0.8-layout line once at session start on a 0.8 tree"
+        },
+        {
+          "atom_id": "A-02",
+          "mapped_criterion_ids": [
+            "CR-1019"
+          ],
+          "text": "The hook wrapper stands down silently on other events and keeps the line's text in one place"
+        },
+        {
+          "atom_id": "A-05",
+          "mapped_criterion_ids": [
+            "CR-1025",
+            "CR-1026"
+          ],
+          "text": "A rebind step translates recorded commit hashes through a history-rewrite commit map"
+        }
+      ],
+      "tasks": [
+        {
+          "batch_ref": "eawf://EAWF/batch/BAT-0405",
+          "criteria": [
+            {
+              "acceptance_style": "binary",
+              "accepted_risk_decision_ref": null,
+              "contract_refs": [],
+              "evidence_kind": "deterministic",
+              "gate_ids": [
+                "G-01"
+              ],
+              "grounding": "measured",
+              "id": "CR-1018",
+              "kind": "behavioral",
+              "measurable_signal": "0.8-layout line at session start for both runtimes; gate: `uv run pytest tests/integration/runtime/hooks/test_hook_wrapper_fail_open.py -k v08 -q` exits zero",
+              "oracle_tier": null,
+              "quality_dimension": "compatibility",
+              "required": true,
+              "response": {
+                "expected": "0",
+                "gate_ref": "command_exit_zero",
+                "jury_reason": null,
+                "locus": "pytest",
+                "object": "zero from tests/integration/runtime/hooks/test_hook_wrapper_fail_open.py -k v08",
+                "observe": "exits",
+                "quantifier": "single"
+              },
+              "text": "The wrapper rendered from hook.sh.j2 for the runtimes claude and codex, run in a git repository whose main checkout has a directory .ea/state and no .ea/generations, on the event session_start prints exactly the line `eawf: this repository uses the eawf 0.8 layout; install eawf 0.8 or later` once on stdout, exits 0 and does not invoke eawf (a recording stub named eawf first on PATH sees zero calls).",
+              "waiver_reason": null
+            },
+            {
+              "acceptance_style": "binary",
+              "accepted_risk_decision_ref": null,
+              "contract_refs": [],
+              "evidence_kind": "deterministic",
+              "gate_ids": [
+                "G-01"
+              ],
+              "grounding": "measured",
+              "id": "CR-1019",
+              "kind": "behavioral",
+              "measurable_signal": "silent stand-down on tool and prompt events; no regression on 0.7 trees; gate: `uv run pytest tests/integration/runtime/hooks/test_hook_wrapper_fail_open.py -k v08 -q` exits zero",
+              "oracle_tier": null,
+              "quality_dimension": "safety",
+              "required": true,
+              "response": {
+                "expected": "0",
+                "gate_ref": "command_exit_zero",
+                "jury_reason": null,
+                "locus": "pytest",
+                "object": "zero from tests/integration/runtime/hooks/test_hook_wrapper_fail_open.py -k v08",
+                "observe": "exits",
+                "quantifier": "single"
+              },
+              "text": "On the same tree the rendered wrapper exits 0 and prints nothing on stdout for the events user_prompt_submit, pre_tool_use, post_tool_use and subagent_stop, and invokes neither eawf nor the data-loss guard (the recording stub sees zero calls). A tree that has both .ea/state and .ea/generations, and a 0.7 managed tree with .ea/state.json, behave exactly as before this change.",
+              "waiver_reason": null
+            }
+          ],
+          "depends_on": [],
+          "effort": "S",
+          "intent": "Measured on 0.7.3 with a throwaway repository holding only an empty .ea/state directory: the installed hook wrapper classes the tree as unmanaged-git on session_start and exits before calling eawf, so no real session prints the 0.8-layout line; on user_prompt_submit and pre_tool_use it calls eawf and runs the 0.7 data-loss guard on a tree 0.7 cannot read. The template src/eawf/platform/templates/claude/hook.sh.j2 is rendered for both the Claude and the Codex runtime by src/eawf/surfaces/render/hooks.py. Add the 0.8 test to the wrapper's probe (the main checkout has a directory .ea/state and no .ea/generations, the same test as uses_v08_layout in src/eawf/kernel/migration/epoch2/canary.py) and stand down on every event, printing the line once at session start. Gives up running the 0.7 guard on 0.8 trees, which the v0.8 design asks for.",
+          "priority": "P1",
+          "role": "executor",
+          "run_purpose": "implement",
+          "title": "Print the 0.8-layout line from the hook wrapper",
+          "urn": "eawf://EAWF/task/EAWF-0767",
+          "write_claims": [
+            "src/eawf/platform/templates/claude/hook.sh.j2",
+            "src/eawf/surfaces/render/hooks.py",
+            "tests/integration/runtime/hooks/test_hook_wrapper_fail_open.py",
+            "tests/golden/plugin_install"
+          ]
+        },
+        {
+          "batch_ref": "eawf://EAWF/batch/BAT-0406",
+          "criteria": [
+            {
+              "acceptance_style": "binary",
+              "accepted_risk_decision_ref": null,
+              "contract_refs": [],
+              "evidence_kind": "deterministic",
+              "gate_ids": [
+                "G-01"
+              ],
+              "grounding": "measured",
+              "id": "CR-1025",
+              "kind": "behavioral",
+              "measurable_signal": "rewrite-map model and loader over valid and many-to-one maps; gate: `uv run pytest tests/unit/workflow/integration/test_rebind.py -k rewrite -q` exits zero",
+              "oracle_tier": null,
+              "quality_dimension": "reliability",
+              "required": true,
+              "response": {
+                "expected": "0",
+                "gate_ref": "command_exit_zero",
+                "jury_reason": null,
+                "locus": "pytest",
+                "object": "zero from tests/unit/workflow/integration/test_rebind.py -k rewrite",
+                "observe": "exits",
+                "quantifier": "single"
+              },
+              "text": "RewriteMap in src/eawf/workflow/integration/rebind.py is a closed model (extra='forbid') with one field commits: a mapping of old to new full 40-character lowercase hexadecimal commit hashes. Its loader reads a git filter-repo commit-map file: first the header line 'old' and 'new' separated by whitespace, then one pair per line. It accepts several old hashes mapped to one new hash and an entry mapped to itself.",
+              "waiver_reason": null
+            },
+            {
+              "acceptance_style": "binary",
+              "accepted_risk_decision_ref": null,
+              "contract_refs": [],
+              "evidence_kind": "deterministic",
+              "gate_ids": [
+                "G-01"
+              ],
+              "grounding": "measured",
+              "id": "CR-1026",
+              "kind": "behavioral",
+              "measurable_signal": "rewrite-map loader refusals; gate: `uv run pytest tests/unit/workflow/integration/test_rebind.py -k rewrite -q` exits zero",
+              "oracle_tier": null,
+              "quality_dimension": "reliability",
+              "required": true,
+              "response": {
+                "expected": "0",
+                "gate_ref": "command_exit_zero",
+                "jury_reason": null,
+                "locus": "pytest",
+                "object": "zero from tests/unit/workflow/integration/test_rebind.py -k rewrite",
+                "observe": "exits",
+                "quantifier": "single"
+              },
+              "text": "The RewriteMap loader refuses with the code rewrite_map_invalid, naming the line number: a line that is not two full hashes, a repeated old hash, and a new hash of forty zeros.",
+              "waiver_reason": null
+            }
+          ],
+          "depends_on": [],
+          "effort": "L",
+          "intent": "Recorded commit hashes go stale when a history rewrite changes every commit while every tree stays identical. Add a sibling daemon method that translates them through a commit map in git filter-repo format, reusing plan_rebind (src/eawf/workflow/integration/rebind.py) commit by commit. Gives up rewriting the event log and machine-local files, which keep old hashes.",
+          "priority": "P1",
+          "role": "executor",
+          "run_purpose": "implement",
+          "title": "Rebind recorded commits from a history-rewrite map",
+          "urn": "eawf://EAWF/task/EAWF-0769",
+          "write_claims": [
+            "src/eawf/workflow/integration/rebind.py",
+            "src/eawf/runtime/daemon/methods/delivery_rebind.py",
+            "src/eawf/surfaces/cli/commands/batch.py",
+            "src/eawf/kernel/store/commit_policy.py",
+            "tests/integration/runtime/daemon/methods/test_delivery_rebind_rewritten.py",
+            "tests/unit/workflow/integration/test_rebind.py",
+            "tests/fixtures/rewrite_map"
+          ]
+        }
+      ]
+    },
+    "key": "PRV-0358",
+    "parent_key": "PRV-0357"
+  }
+}

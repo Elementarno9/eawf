@@ -1,0 +1,101 @@
+{
+  "$defs": {
+    "BlobRef": {
+      "additionalProperties": false,
+      "description": "A body kept in the blob store, cited by its digest.",
+      "properties": {
+        "blob": {
+          "$ref": "#/$defs/Digest",
+          "description": "The digest of the body, which names its blob file."
+        },
+        "bytes": {
+          "description": "The body's length in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "blob",
+        "bytes"
+      ],
+      "type": "object"
+    },
+    "Digest": {
+      "description": "A digest, `sha256:` plus 64 lowercase hex.",
+      "type": "string"
+    },
+    "MilestoneKey": {
+      "description": "A Milestone key, `MLS-<NNNN>`.",
+      "type": "string"
+    },
+    "PlanRevisionKey": {
+      "description": "A PlanRevision key, `PRV-<NNNN>`.",
+      "type": "string"
+    },
+    "PlanRevisionStatus": {
+      "description": "The status of a PlanRevision.",
+      "oneOf": [
+        {
+          "const": "DRAFT",
+          "description": "Submitted, not validated.",
+          "type": "string"
+        },
+        {
+          "const": "VALIDATED",
+          "description": "Passed every plan rule.",
+          "type": "string"
+        },
+        {
+          "const": "APPROVED",
+          "description": "Approved by the sealed plan answer.",
+          "type": "string"
+        },
+        {
+          "const": "APPLIED",
+          "description": "Applied to the Milestone.",
+          "type": "string"
+        },
+        {
+          "const": "REJECTED",
+          "description": "Failed a plan rule.",
+          "type": "string"
+        },
+        {
+          "const": "SUPERSEDED",
+          "description": "Replaced by a child revision.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The local row of a PlanRevision.",
+  "properties": {
+    "body": {
+      "$ref": "#/$defs/BlobRef",
+      "description": "The revision's body, kept as a blob."
+    },
+    "key": {
+      "$ref": "#/$defs/PlanRevisionKey",
+      "description": "The PlanRevision's key."
+    },
+    "milestone": {
+      "$ref": "#/$defs/MilestoneKey",
+      "description": "The Milestone it plans."
+    },
+    "status": {
+      "$ref": "#/$defs/PlanRevisionStatus",
+      "description": "The PlanRevision's status."
+    }
+  },
+  "required": [
+    "key",
+    "milestone",
+    "status",
+    "body"
+  ],
+  "title": "PlanRevisionRow",
+  "type": "object"
+}

@@ -1,0 +1,37 @@
+{
+  "$defs": {
+    "OkStatus": {
+      "description": "The `status` value of a success envelope.",
+      "oneOf": [
+        {
+          "const": "ok",
+          "description": "The operation succeeded.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The `--json` document of a command that succeeded.",
+  "properties": {
+    "operation": {
+      "description": "The command path, such as `milestone show`.",
+      "type": "string"
+    },
+    "result": {
+      "description": "The typed result of the operation."
+    },
+    "status": {
+      "$ref": "#/$defs/OkStatus",
+      "description": "Always `ok`."
+    }
+  },
+  "required": [
+    "status",
+    "operation",
+    "result"
+  ],
+  "title": "SuccessEnvelope",
+  "type": "object"
+}

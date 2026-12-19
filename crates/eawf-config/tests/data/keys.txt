@@ -1,0 +1,82 @@
+# The 78 keys of the spec 22 settings catalogue, one row per key:
+# key | group | layers | guard
+# Layers: U user, P the user file's projects.<CODE> table, R repository,
+# L local, env a named environment variable.
+hub.max_runs | hub | U | user-only
+hub.auto_certify | hub | U | user-only
+operator.principal | hub | U | user-only
+budget.inflight_tokens | hub | U | user-only
+schema_version | projects | U R L | no
+project.code | projects | R | no
+project.name | projects | R | no
+approvals.plan | approvals | U P R L | guarded
+approvals.plan_auto_max_eu | approvals | U P R L | guarded
+approvals.ship_open | approvals | U P R L | guarded
+approvals.accept | approvals | U P R L | guarded
+approvals.prerelease | approvals | U P R L | guarded
+approvals.forks | approvals | U P R L | guarded
+approvals.forks_window_minutes | approvals | U P R L | guarded
+approvals.fix_loop.max_rounds | approvals | U P R L | guarded
+approvals.fix_loop.effort_percent | approvals | U P R L | guarded
+approvals.budget_overrun | approvals | U P R L | guarded
+questions.bulk.accept_recommended | questions | U L | no
+questions.delivery | questions | U L | no
+questions.page.publish | questions | U | user-only
+dispatch.driver | dispatch and routing | U R L | no
+routing.routes | dispatch and routing | U R L | no
+routing.fallback | dispatch and routing | U R L | no
+providers.<p>.models | dispatch and routing | U | user-only
+providers.<p>.stall_seconds | dispatch and routing | U | user-only
+providers.<p>.wall_seconds | dispatch and routing | U | user-only
+providers.claude.permission_wait_seconds | dispatch and routing | U | user-only
+accounts.<p>.auth | dispatch and routing | U | user-only
+providers.claude.driver | dispatch and routing | U | user-only
+agents.extra_tools | dispatch and routing | U P R L | guarded
+dispatch.helper_max_turns | dispatch and routing | U P R L | guarded
+dispatch.helper_max_tokens | dispatch and routing | U P R L | guarded
+research.default_rounds | dispatch and routing | U P R L | guarded
+research.reviewers | dispatch and routing | U P R L | guarded
+research.agent_count | dispatch and routing | U P R L | guarded
+jail.profile | jail | U P R L | guarded
+network.allow.run | jail | U P R L | guarded
+network.allow.gate | jail | U P R L | guarded
+local.scratch_root | jail | U | user-only
+rules.profiles | rules and memory | U R L | no
+rules.budget.always_bytes | rules and memory | U R L | no
+rules.budget.pack_bytes | rules and memory | U R L | no
+rules.budget.trigger_bytes | rules and memory | U R L | no
+rules.budget.delta_bytes | rules and memory | U R L | no
+rules.budget.run_bytes | rules and memory | U R L | no
+rules.review.every_days | rules and memory | U R L | no
+rules.review.apply_idle | rules and memory | U P R L | guarded
+memory.budget.index_bytes | rules and memory | U R L | no
+memory.budget.body_bytes | rules and memory | U R L | no
+memory.approve.project | rules and memory | U P R L | guarded
+memory.approve.behaviour | rules and memory | U P R L | guarded
+memory.approve.retire | rules and memory | U P R L | guarded
+memory.approve.widen | rules and memory | U P R L | guarded
+memory.runs.scopes | rules and memory | U R L | no
+memory.consolidate.max_tokens | rules and memory | U P R L | guarded
+memory.providers | rules and memory | U | user-only
+memory.mirror.hosts | rules and memory | U | user-only
+vcs.integration_branch | version control and release | U R L | no
+vcs.release_branch | version control and release | U R L | no
+vcs.accept_via | version control and release | U R L | no
+vcs.merge_method | version control and release | U R L | no
+vcs.host | version control and release | U R L | no
+release.targets | version control and release | U R L | no
+vcs.coauthor.mode | version control and release | U R L env | no
+vcs.coauthor.require_trailer | version control and release | U R L | no
+statusline.theme | status line and console | U L env | no
+statusline.glyphs | status line and console | U L env | no
+statusline.ink | status line and console | U L | no
+statusline.bar_width | status line and console | U L | no
+statusline.weekly_split | status line and console | U L | no
+statusline.limit_scale | status line and console | U L | no
+statusline.ctx_segments | status line and console | U L | no
+console.theme | status line and console | U L | no
+console.glyphs | status line and console | U L | no
+telemetry.enabled | telemetry and reflect | U | user-only
+reflect.pricing.overrides | telemetry and reflect | U | user-only
+reflect.headline | telemetry and reflect | U L | no
+reflect.pricing.fetch | telemetry and reflect | U | user-only

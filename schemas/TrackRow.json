@@ -1,0 +1,47 @@
+{
+  "$defs": {
+    "TrackKey": {
+      "description": "A Track key, `TRK-<NAME>`, chosen by the operator.",
+      "type": "string"
+    },
+    "TrackStatus": {
+      "description": "The status of a Track.",
+      "oneOf": [
+        {
+          "const": "ACTIVE",
+          "description": "Open for new Milestones.",
+          "type": "string"
+        },
+        {
+          "const": "RETIRED",
+          "description": "Closed; holds no PLANNED or ACTIVE Milestone.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The local row of a Track.",
+  "properties": {
+    "key": {
+      "$ref": "#/$defs/TrackKey",
+      "description": "The Track's key."
+    },
+    "name": {
+      "description": "The Track's name.",
+      "type": "string"
+    },
+    "status": {
+      "$ref": "#/$defs/TrackStatus",
+      "description": "The Track's status."
+    }
+  },
+  "required": [
+    "key",
+    "name",
+    "status"
+  ],
+  "title": "TrackRow",
+  "type": "object"
+}

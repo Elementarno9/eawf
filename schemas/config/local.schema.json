@@ -1,0 +1,1672 @@
+{
+  "$defs": {
+    "AcceptApproval": {
+      "description": "`approvals.accept`.",
+      "oneOf": [
+        {
+          "const": "ask",
+          "description": "Ask before acceptance.",
+          "type": "string"
+        },
+        {
+          "const": "auto_when_green",
+          "description": "Accept once CI is green.",
+          "type": "string"
+        }
+      ]
+    },
+    "AcceptVia": {
+      "description": "`vcs.accept_via`.",
+      "oneOf": [
+        {
+          "const": "push",
+          "description": "Fast-forward the integration branch to the reviewed head.",
+          "type": "string"
+        },
+        {
+          "const": "host_merge",
+          "description": "Call the hosting service's merge.",
+          "type": "string"
+        },
+        {
+          "const": "observe",
+          "description": "Accept when the seal file reaches the integration branch.",
+          "type": "string"
+        }
+      ]
+    },
+    "Agents": {
+      "additionalProperties": false,
+      "description": "`agents.*`.",
+      "properties": {
+        "extra_tools": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExtraTools"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`agents.extra_tools`."
+        }
+      },
+      "type": "object"
+    },
+    "Approvals": {
+      "additionalProperties": false,
+      "description": "`approvals.*`.",
+      "properties": {
+        "accept": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AcceptApproval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`approvals.accept`."
+        },
+        "budget_overrun": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetOverrun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`approvals.budget_overrun`."
+        },
+        "fix_loop": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FixLoop"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`approvals.fix_loop.*`."
+        },
+        "forks": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ForksApproval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`approvals.forks`."
+        },
+        "forks_window_minutes": {
+          "description": "`approvals.forks_window_minutes`.",
+          "maximum": 1440,
+          "minimum": 5,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "plan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlanApproval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`approvals.plan`."
+        },
+        "plan_auto_max_eu": {
+          "description": "`approvals.plan_auto_max_eu`.",
+          "maximum": 40,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "prerelease": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrereleaseApproval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`approvals.prerelease`."
+        },
+        "ship_open": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AskOrAuto"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`approvals.ship_open`."
+        }
+      },
+      "type": "object"
+    },
+    "AskOrAuto": {
+      "description": "`ask` or `auto`: `approvals.ship_open`, `rules.review.apply_idle` and\n`memory.approve.*`.",
+      "oneOf": [
+        {
+          "const": "ask",
+          "description": "Ask the operator.",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "Proceed without asking.",
+          "type": "string"
+        }
+      ]
+    },
+    "BranchName": {
+      "description": "A branch name that `git check-ref-format --branch` accepts.",
+      "type": "string"
+    },
+    "BudgetOverrun": {
+      "description": "`approvals.budget_overrun`.",
+      "oneOf": [
+        {
+          "const": "ask",
+          "description": "Ask the operator.",
+          "type": "string"
+        },
+        {
+          "const": "pause",
+          "description": "Stop dispatch without a question.",
+          "type": "string"
+        }
+      ]
+    },
+    "Coauthor": {
+      "additionalProperties": false,
+      "description": "`vcs.coauthor.*`.",
+      "properties": {
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CoauthorMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`vcs.coauthor.mode`."
+        },
+        "require_trailer": {
+          "description": "`vcs.coauthor.require_trailer`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CoauthorMode": {
+      "description": "`vcs.coauthor.mode`.",
+      "oneOf": [
+        {
+          "const": "runtime",
+          "description": "The runtime's co-author trailer.",
+          "type": "string"
+        },
+        {
+          "const": "disabled",
+          "description": "No co-author trailer.",
+          "type": "string"
+        }
+      ]
+    },
+    "Console": {
+      "additionalProperties": false,
+      "description": "`console.*`.",
+      "properties": {
+        "glyphs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConsoleGlyphs"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`console.glyphs`."
+        },
+        "theme": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConsoleTheme"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`console.theme`."
+        }
+      },
+      "type": "object"
+    },
+    "ConsoleGlyphs": {
+      "description": "`console.glyphs`.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Chosen from the terminal.",
+          "type": "string"
+        },
+        {
+          "const": "ascii",
+          "description": "ASCII only.",
+          "type": "string"
+        },
+        {
+          "const": "unicode",
+          "description": "Unicode glyphs.",
+          "type": "string"
+        }
+      ]
+    },
+    "ConsoleTheme": {
+      "description": "`console.theme`.",
+      "oneOf": [
+        {
+          "const": "dark",
+          "description": "Dark palette.",
+          "type": "string"
+        },
+        {
+          "const": "light",
+          "description": "Light palette.",
+          "type": "string"
+        },
+        {
+          "const": "cb",
+          "description": "Colour-blind palette.",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "Chosen from the terminal.",
+          "type": "string"
+        }
+      ]
+    },
+    "Dispatch": {
+      "additionalProperties": false,
+      "description": "`dispatch.*`.",
+      "properties": {
+        "driver": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DispatchDriver"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`dispatch.driver`."
+        },
+        "helper_max_tokens": {
+          "description": "`dispatch.helper_max_tokens`.",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "helper_max_turns": {
+          "description": "`dispatch.helper_max_turns`.",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DispatchDriver": {
+      "description": "`dispatch.driver`.",
+      "oneOf": [
+        {
+          "const": "hub",
+          "description": "The hub drives the Batch loop.",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "The operator's session drives it.",
+          "type": "string"
+        }
+      ]
+    },
+    "ExtraTools": {
+      "additionalProperties": false,
+      "description": "`agents.extra_tools`: tool names appended per role, or for every role\nunder `*`.",
+      "properties": {
+        "*": {
+          "description": "`*`: every role.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "auditor": {
+          "description": "`auditor`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "executor": {
+          "description": "`executor`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "memory": {
+          "description": "`memory`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "planner": {
+          "description": "`planner`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "researcher": {
+          "description": "`researcher`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "reviewer": {
+          "description": "`reviewer`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Fallback": {
+      "additionalProperties": false,
+      "description": "`routing.fallback`.",
+      "properties": {
+        "on": {
+          "description": "The launch failures that reroute.",
+          "items": {
+            "$ref": "#/$defs/FallbackCause"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "to": {
+          "description": "The providers to reroute to, in order.",
+          "items": {
+            "$ref": "#/$defs/Provider"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "FallbackCause": {
+      "description": "A typed launch failure that `routing.fallback` reroutes on.",
+      "oneOf": [
+        {
+          "const": "rate_limited",
+          "description": "The login is rate limited.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "The provider is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "entitlement",
+          "description": "The login lacks the entitlement.",
+          "type": "string"
+        }
+      ]
+    },
+    "FixLoop": {
+      "additionalProperties": false,
+      "description": "`approvals.fix_loop.*`.",
+      "properties": {
+        "effort_percent": {
+          "description": "`approvals.fix_loop.effort_percent`.",
+          "maximum": 100,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_rounds": {
+          "description": "`approvals.fix_loop.max_rounds`.",
+          "maximum": 6,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "FixedSchemaVersion": {
+      "description": "`schema_version` of the user and local files, which carry the literal\n`\"2.0\"` and no store format.",
+      "oneOf": [
+        {
+          "const": "2.0",
+          "description": "`\"2.0\"`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ForksApproval": {
+      "description": "`approvals.forks`.",
+      "oneOf": [
+        {
+          "const": "ask",
+          "description": "Wait for the answer.",
+          "type": "string"
+        },
+        {
+          "const": "recommended_after",
+          "description": "Take the recommended option when the window closes.",
+          "type": "string"
+        }
+      ]
+    },
+    "HostPattern": {
+      "description": "A host name or a `*.<domain>` pattern, without scheme or port.",
+      "type": "string"
+    },
+    "Jail": {
+      "additionalProperties": false,
+      "description": "`jail.*`.",
+      "properties": {
+        "profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JailProfile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`jail.profile`."
+        }
+      },
+      "type": "object"
+    },
+    "JailProfile": {
+      "description": "`jail.profile`.",
+      "oneOf": [
+        {
+          "const": "strict",
+          "description": "The strictest profile.",
+          "type": "string"
+        },
+        {
+          "const": "standard",
+          "description": "The default profile.",
+          "type": "string"
+        },
+        {
+          "const": "trusting",
+          "description": "The loosest profile.",
+          "type": "string"
+        }
+      ]
+    },
+    "LimitScale": {
+      "description": "A usage-report limit scale: a number above 0 and at most 1.",
+      "format": "double",
+      "type": "number"
+    },
+    "Memory": {
+      "additionalProperties": false,
+      "description": "`memory.*` of the repository and local files.",
+      "properties": {
+        "approve": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryApprove"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`memory.approve.*`."
+        },
+        "budget": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryBudget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`memory.budget.*`."
+        },
+        "consolidate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryConsolidate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`memory.consolidate.*`."
+        },
+        "runs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryRuns"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`memory.runs.*`."
+        }
+      },
+      "type": "object"
+    },
+    "MemoryApprove": {
+      "additionalProperties": false,
+      "description": "`memory.approve.*`.",
+      "properties": {
+        "behaviour": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AskOrAuto"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`memory.approve.behaviour`."
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AskOrAuto"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`memory.approve.project`."
+        },
+        "retire": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AskOrAuto"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`memory.approve.retire`."
+        },
+        "widen": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AskOrAuto"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`memory.approve.widen`."
+        }
+      },
+      "type": "object"
+    },
+    "MemoryBudget": {
+      "additionalProperties": false,
+      "description": "`memory.budget.*`.",
+      "properties": {
+        "body_bytes": {
+          "description": "`memory.budget.body_bytes`.",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "index_bytes": {
+          "description": "`memory.budget.index_bytes`.",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MemoryConsolidate": {
+      "additionalProperties": false,
+      "description": "`memory.consolidate.*`.",
+      "properties": {
+        "max_tokens": {
+          "description": "`memory.consolidate.max_tokens`.",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MemoryRuns": {
+      "additionalProperties": false,
+      "description": "`memory.runs.*`.",
+      "properties": {
+        "scopes": {
+          "description": "`memory.runs.scopes`.",
+          "items": {
+            "$ref": "#/$defs/MemoryScope"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MemoryScope": {
+      "description": "A scope of memory notes a worker receives.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "The operator's own notes.",
+          "type": "string"
+        },
+        {
+          "const": "workspace",
+          "description": "The workspace's notes.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "The project's notes.",
+          "type": "string"
+        },
+        {
+          "const": "track",
+          "description": "The Track's notes.",
+          "type": "string"
+        },
+        {
+          "const": "role",
+          "description": "The role's notes.",
+          "type": "string"
+        }
+      ]
+    },
+    "MergeMethod": {
+      "description": "`vcs.merge_method`.",
+      "oneOf": [
+        {
+          "const": "squash",
+          "description": "Squash merge.",
+          "type": "string"
+        },
+        {
+          "const": "rebase",
+          "description": "Rebase merge.",
+          "type": "string"
+        },
+        {
+          "const": "merge",
+          "description": "Merge commit.",
+          "type": "string"
+        }
+      ]
+    },
+    "Network": {
+      "additionalProperties": false,
+      "description": "`network.*`.",
+      "properties": {
+        "allow": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NetworkAllow"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`network.allow.*`."
+        }
+      },
+      "type": "object"
+    },
+    "NetworkAllow": {
+      "additionalProperties": false,
+      "description": "`network.allow.*`.",
+      "properties": {
+        "gate": {
+          "description": "`network.allow.gate`.",
+          "items": {
+            "$ref": "#/$defs/HostPattern"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "run": {
+          "description": "`network.allow.run`.",
+          "items": {
+            "$ref": "#/$defs/HostPattern"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PersonalQuestions": {
+      "additionalProperties": false,
+      "description": "`questions.*` of the local file: the personal keys.",
+      "properties": {
+        "bulk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionsBulk"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`questions.bulk.*`."
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`questions.delivery`."
+        }
+      },
+      "type": "object"
+    },
+    "PersonalReflect": {
+      "additionalProperties": false,
+      "description": "`reflect.*` of the local file: the personal key.",
+      "properties": {
+        "headline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReflectHeadline"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`reflect.headline`."
+        }
+      },
+      "type": "object"
+    },
+    "PlanApproval": {
+      "description": "`approvals.plan`.",
+      "oneOf": [
+        {
+          "const": "ask",
+          "description": "Ask for every plan.",
+          "type": "string"
+        },
+        {
+          "const": "auto_patch",
+          "description": "Approve a patch plan within `approvals.plan_auto_max_eu`.",
+          "type": "string"
+        }
+      ]
+    },
+    "PrereleaseApproval": {
+      "description": "`approvals.prerelease`.",
+      "oneOf": [
+        {
+          "const": "ask",
+          "description": "Ask a separate question.",
+          "type": "string"
+        },
+        {
+          "const": "with_accept",
+          "description": "Release with the acceptance answer.",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "Release without asking.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProfileId": {
+      "description": "A rule profile id; the profiles that exist are those `eawf-rules`\nbuilds in.",
+      "type": "string"
+    },
+    "Provider": {
+      "description": "A worker provider.",
+      "oneOf": [
+        {
+          "const": "claude",
+          "description": "Claude.",
+          "type": "string"
+        },
+        {
+          "const": "codex",
+          "description": "Codex.",
+          "type": "string"
+        }
+      ]
+    },
+    "QuestionDelivery": {
+      "description": "`questions.delivery`.",
+      "oneOf": [
+        {
+          "const": "session",
+          "description": "The host session only.",
+          "type": "string"
+        },
+        {
+          "const": "console",
+          "description": "The console only.",
+          "type": "string"
+        },
+        {
+          "const": "both",
+          "description": "Both surfaces.",
+          "type": "string"
+        }
+      ]
+    },
+    "QuestionsBulk": {
+      "additionalProperties": false,
+      "description": "`questions.bulk.*`.",
+      "properties": {
+        "accept_recommended": {
+          "description": "`questions.bulk.accept_recommended`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ReflectHeadline": {
+      "description": "`reflect.headline`.",
+      "oneOf": [
+        {
+          "const": "api_equivalent",
+          "description": "The API-equivalent cost.",
+          "type": "string"
+        },
+        {
+          "const": "tokens",
+          "description": "Token counts.",
+          "type": "string"
+        }
+      ]
+    },
+    "Release": {
+      "additionalProperties": false,
+      "description": "`release.*`.",
+      "properties": {
+        "targets": {
+          "description": "`release.targets`.",
+          "items": {
+            "$ref": "#/$defs/ReleaseTarget"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ReleaseTarget": {
+      "description": "One entry of `release.targets`.",
+      "oneOf": [
+        {
+          "const": "github",
+          "description": "A GitHub Release.",
+          "type": "string"
+        },
+        {
+          "const": "npm",
+          "description": "The npm packages.",
+          "type": "string"
+        },
+        {
+          "const": "tag",
+          "description": "Only the tag; the repository's own workflow releases.",
+          "type": "string"
+        }
+      ]
+    },
+    "Research": {
+      "additionalProperties": false,
+      "description": "`research.*`.",
+      "properties": {
+        "agent_count": {
+          "description": "`research.agent_count`.",
+          "maximum": 16,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "default_rounds": {
+          "description": "`research.default_rounds`.",
+          "maximum": 6,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reviewers": {
+          "description": "`research.reviewers`.",
+          "maximum": 4,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Route": {
+      "additionalProperties": false,
+      "description": "One route.",
+      "properties": {
+        "effort": {
+          "description": "The reasoning effort.",
+          "type": "string"
+        },
+        "max_turns": {
+          "description": "The turn limit; unset means none.",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "The model id, bounded by `providers.<p>.models`.",
+          "type": "string"
+        },
+        "provider": {
+          "$ref": "#/$defs/Provider",
+          "description": "The provider."
+        }
+      },
+      "required": [
+        "provider",
+        "model",
+        "effort"
+      ],
+      "type": "object"
+    },
+    "RouteChoice": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Route",
+          "description": "One route."
+        },
+        {
+          "description": "Several routes; the hub runs each and requires all to pass.",
+          "items": {
+            "$ref": "#/$defs/Route"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "The value of one route selector."
+    },
+    "Routing": {
+      "additionalProperties": false,
+      "description": "`routing.*`.",
+      "properties": {
+        "fallback": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Fallback"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`routing.fallback`."
+        },
+        "routes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/RouteChoice"
+          },
+          "description": "`routing.routes`: selector to one route or a list of routes.",
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Rules": {
+      "additionalProperties": false,
+      "description": "`rules.*`.",
+      "properties": {
+        "budget": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RulesBudget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`rules.budget.*`."
+        },
+        "profiles": {
+          "description": "`rules.profiles`.",
+          "items": {
+            "$ref": "#/$defs/ProfileId"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RulesReview"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`rules.review.*`."
+        }
+      },
+      "type": "object"
+    },
+    "RulesBudget": {
+      "additionalProperties": false,
+      "description": "`rules.budget.*`.",
+      "properties": {
+        "always_bytes": {
+          "description": "`rules.budget.always_bytes`.",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "delta_bytes": {
+          "description": "`rules.budget.delta_bytes`.",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pack_bytes": {
+          "description": "`rules.budget.pack_bytes`.",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_bytes": {
+          "description": "`rules.budget.run_bytes`.",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "trigger_bytes": {
+          "description": "`rules.budget.trigger_bytes`.",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RulesReview": {
+      "additionalProperties": false,
+      "description": "`rules.review.*`.",
+      "properties": {
+        "apply_idle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AskOrAuto"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`rules.review.apply_idle`."
+        },
+        "every_days": {
+          "description": "`rules.review.every_days`.",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Statusline": {
+      "additionalProperties": false,
+      "description": "`statusline.*`.",
+      "properties": {
+        "bar_width": {
+          "description": "`statusline.bar_width`.",
+          "maximum": 40,
+          "minimum": 10,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ctx_segments": {
+          "description": "`statusline.ctx_segments`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "glyphs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StatuslineGlyphs"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`statusline.glyphs`."
+        },
+        "ink": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StatuslineInk"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`statusline.ink`."
+        },
+        "limit_scale": {
+          "additionalProperties": {
+            "$ref": "#/$defs/LimitScale"
+          },
+          "description": "`statusline.limit_scale`: usage-report limit label to its scale.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "theme": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StatuslineTheme"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`statusline.theme`."
+        },
+        "weekly_split": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WeeklySplit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`statusline.weekly_split`."
+        }
+      },
+      "type": "object"
+    },
+    "StatuslineGlyphs": {
+      "description": "`statusline.glyphs`.",
+      "oneOf": [
+        {
+          "const": "nerd",
+          "description": "Nerd Font glyphs.",
+          "type": "string"
+        },
+        {
+          "const": "unicode",
+          "description": "Plain Unicode glyphs.",
+          "type": "string"
+        },
+        {
+          "const": "ascii",
+          "description": "ASCII only.",
+          "type": "string"
+        }
+      ]
+    },
+    "StatuslineInk": {
+      "description": "`statusline.ink`.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Chosen from the theme.",
+          "type": "string"
+        },
+        {
+          "const": "30",
+          "description": "ANSI colour 30.",
+          "type": "string"
+        },
+        {
+          "const": "97",
+          "description": "ANSI colour 97.",
+          "type": "string"
+        }
+      ]
+    },
+    "StatuslineTheme": {
+      "description": "`statusline.theme`.",
+      "oneOf": [
+        {
+          "const": "ansi",
+          "description": "The terminal's ANSI colours.",
+          "type": "string"
+        },
+        {
+          "const": "catppuccin-latte",
+          "description": "Catppuccin Latte.",
+          "type": "string"
+        },
+        {
+          "const": "catppuccin-frappe",
+          "description": "Catppuccin Frappe.",
+          "type": "string"
+        },
+        {
+          "const": "catppuccin-macchiato",
+          "description": "Catppuccin Macchiato.",
+          "type": "string"
+        },
+        {
+          "const": "catppuccin-mocha",
+          "description": "Catppuccin Mocha.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "No colour.",
+          "type": "string"
+        }
+      ]
+    },
+    "Vcs": {
+      "additionalProperties": false,
+      "description": "`vcs.*`.",
+      "properties": {
+        "accept_via": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AcceptVia"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`vcs.accept_via`."
+        },
+        "coauthor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Coauthor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`vcs.coauthor.*`."
+        },
+        "host": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VcsHost"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`vcs.host`."
+        },
+        "integration_branch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BranchName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`vcs.integration_branch`."
+        },
+        "merge_method": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MergeMethod"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`vcs.merge_method`."
+        },
+        "release_branch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BranchName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`vcs.release_branch`."
+        }
+      },
+      "type": "object"
+    },
+    "VcsHost": {
+      "description": "`vcs.host`.",
+      "oneOf": [
+        {
+          "const": "github",
+          "description": "GitHub.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "No hosting service.",
+          "type": "string"
+        }
+      ]
+    },
+    "WeeklySplit": {
+      "description": "`statusline.weekly_split`.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Drawn when the data is fresh.",
+          "type": "string"
+        },
+        {
+          "const": "off",
+          "description": "Never drawn.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The local file `.ea/local/config.toml`: repository, personal and\nguarded keys.",
+  "properties": {
+    "agents": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Agents"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`agents.*`."
+    },
+    "approvals": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Approvals"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`approvals.*`."
+    },
+    "console": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Console"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`console.*`."
+    },
+    "dispatch": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Dispatch"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`dispatch.*`."
+    },
+    "jail": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Jail"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`jail.*`."
+    },
+    "memory": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Memory"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`memory.*`."
+    },
+    "network": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Network"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`network.*`."
+    },
+    "questions": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PersonalQuestions"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`questions.*`."
+    },
+    "reflect": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PersonalReflect"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`reflect.*`."
+    },
+    "release": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Release"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`release.*`."
+    },
+    "research": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Research"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`research.*`."
+    },
+    "routing": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Routing"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`routing.*`."
+    },
+    "rules": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Rules"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`rules.*`."
+    },
+    "schema_version": {
+      "$ref": "#/$defs/FixedSchemaVersion",
+      "description": "`schema_version`."
+    },
+    "statusline": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Statusline"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`statusline.*`."
+    },
+    "vcs": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Vcs"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`vcs.*`."
+    }
+  },
+  "required": [
+    "schema_version"
+  ],
+  "title": "LocalFile",
+  "type": "object"
+}

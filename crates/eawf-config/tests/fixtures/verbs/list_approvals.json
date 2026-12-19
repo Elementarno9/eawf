@@ -1,0 +1,198 @@
+{
+  "operation": "config list",
+  "result": {
+    "keys": [
+      {
+        "default": "\"ask\"",
+        "key": "approvals.plan",
+        "reader": "eawf-hub approval classifier on plan submit",
+        "scope": "guarded",
+        "type": "one of ask, auto_patch",
+        "values": [
+          {
+            "key": "approvals.plan",
+            "layer": {
+              "file": null,
+              "layer": "builtin",
+              "line": null,
+              "variable": null
+            },
+            "value": "ask"
+          }
+        ]
+      },
+      {
+        "default": "8",
+        "key": "approvals.plan_auto_max_eu",
+        "reader": "eawf-hub patch classifier",
+        "scope": "guarded",
+        "type": "integer 1 to 40",
+        "values": [
+          {
+            "key": "approvals.plan_auto_max_eu",
+            "layer": {
+              "file": null,
+              "layer": "builtin",
+              "line": null,
+              "variable": null
+            },
+            "value": 8
+          }
+        ]
+      },
+      {
+        "default": "\"auto\"",
+        "key": "approvals.ship_open",
+        "reader": "eawf-hub: check before ship open pushes",
+        "scope": "guarded",
+        "type": "one of ask, auto",
+        "values": [
+          {
+            "key": "approvals.ship_open",
+            "layer": {
+              "file": null,
+              "layer": "builtin",
+              "line": null,
+              "variable": null
+            },
+            "value": "auto"
+          }
+        ]
+      },
+      {
+        "default": "\"ask\"",
+        "key": "approvals.accept",
+        "reader": "eawf-hub acceptance question",
+        "scope": "guarded",
+        "type": "one of ask, auto_when_green",
+        "values": [
+          {
+            "key": "approvals.accept",
+            "layer": {
+              "file": "config.toml",
+              "layer": "user",
+              "line": 5,
+              "variable": null
+            },
+            "value": "ask"
+          }
+        ]
+      },
+      {
+        "default": "\"with_accept\"",
+        "key": "approvals.prerelease",
+        "reader": "eawf-hub acceptance question builder",
+        "scope": "guarded",
+        "type": "one of ask, with_accept, auto",
+        "values": [
+          {
+            "key": "approvals.prerelease",
+            "layer": {
+              "file": null,
+              "layer": "builtin",
+              "line": null,
+              "variable": null
+            },
+            "value": "with_accept"
+          }
+        ]
+      },
+      {
+        "default": "\"ask\"",
+        "key": "approvals.forks",
+        "reader": "eawf-hub question timer",
+        "scope": "guarded",
+        "type": "one of ask, recommended_after",
+        "values": [
+          {
+            "key": "approvals.forks",
+            "layer": {
+              "file": null,
+              "layer": "builtin",
+              "line": null,
+              "variable": null
+            },
+            "value": "ask"
+          }
+        ]
+      },
+      {
+        "default": "30",
+        "key": "approvals.forks_window_minutes",
+        "reader": "eawf-hub question timer",
+        "scope": "guarded",
+        "type": "integer 5 to 1440",
+        "values": [
+          {
+            "key": "approvals.forks_window_minutes",
+            "layer": {
+              "file": null,
+              "layer": "builtin",
+              "line": null,
+              "variable": null
+            },
+            "value": 30
+          }
+        ]
+      },
+      {
+        "default": "3",
+        "key": "approvals.fix_loop.max_rounds",
+        "reader": "eawf-hub fix loop",
+        "scope": "guarded",
+        "type": "integer 1 to 6",
+        "values": [
+          {
+            "key": "approvals.fix_loop.max_rounds",
+            "layer": {
+              "file": null,
+              "layer": "builtin",
+              "line": null,
+              "variable": null
+            },
+            "value": 3
+          }
+        ]
+      },
+      {
+        "default": "25",
+        "key": "approvals.fix_loop.effort_percent",
+        "reader": "eawf-hub fix loop allowance",
+        "scope": "guarded",
+        "type": "integer 0 to 100",
+        "values": [
+          {
+            "key": "approvals.fix_loop.effort_percent",
+            "layer": {
+              "file": null,
+              "layer": "builtin",
+              "line": null,
+              "variable": null
+            },
+            "value": 25
+          }
+        ]
+      },
+      {
+        "default": "\"ask\"",
+        "key": "approvals.budget_overrun",
+        "reader": "eawf-hub budget interlock: overrun answer",
+        "scope": "guarded",
+        "type": "one of ask, pause",
+        "values": [
+          {
+            "key": "approvals.budget_overrun",
+            "layer": {
+              "file": null,
+              "layer": "builtin",
+              "line": null,
+              "variable": null
+            },
+            "value": "ask"
+          }
+        ]
+      }
+    ]
+  },
+  "status": "ok"
+}

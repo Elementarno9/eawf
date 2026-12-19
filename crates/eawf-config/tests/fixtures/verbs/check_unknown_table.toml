@@ -1,0 +1,5 @@
+schema_version = "2.0"
+
+[foo]
+bar = 1
+baz = 2

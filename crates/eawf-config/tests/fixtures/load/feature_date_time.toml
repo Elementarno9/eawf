@@ -1,0 +1,4 @@
+schema_version = "2.0"
+# A timestamp is not a setting value.
+[statusline]
+theme = 2026-12-19T07:30:00Z

@@ -1,0 +1,104 @@
+{
+  "$defs": {
+    "JobKind": {
+      "description": "The closed set of job kinds; a kind is also the id of the skill the job\nruns.",
+      "oneOf": [
+        {
+          "const": "research",
+          "description": "A study in rounds with peer review.",
+          "type": "string"
+        },
+        {
+          "const": "spike",
+          "description": "A proof of concept built in a scratch worktree.",
+          "type": "string"
+        },
+        {
+          "const": "mockup",
+          "description": "Design options the operator chooses between.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectCode": {
+      "description": "A project code: one capital, then 1 to 15 capitals, digits, `_` or\n`-`. It names a repository and fills the container slots of a URN.",
+      "type": "string"
+    },
+    "Urn": {
+      "description": "A parsed URN. Equality and hashing use the parsed value, so the\ncollapsed and the five-slot spelling of one entity are equal.",
+      "type": "string"
+    },
+    "WebAccess": {
+      "description": "The egress class of a job, the top-level `web` field of `job.start`.",
+      "oneOf": [
+        {
+          "const": "docs",
+          "description": "The documentation domains only; the value of an absent `web`.",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "Up to 20 new public domains admitted by rule before a reviewer\ndecides.",
+          "type": "string"
+        },
+        {
+          "const": "open",
+          "description": "Any public domain, after the operator seals an open-web question.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The request of `job.start`.",
+  "properties": {
+    "args": {
+      "additionalProperties": true,
+      "description": "The skill arguments, checked against the skill's closed schema.",
+      "type": "object"
+    },
+    "idempotency_key": {
+      "description": "The key that makes a repeated request a replay.",
+      "type": "string"
+    },
+    "repo": {
+      "$ref": "#/$defs/ProjectCode",
+      "description": "The repository the job runs in."
+    },
+    "scope_ref": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Urn"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The Milestone or Task the job informs; it adds no Task."
+    },
+    "skill": {
+      "$ref": "#/$defs/JobKind",
+      "description": "The skill to run as a job."
+    },
+    "web": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WebAccess"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The egress class; absent means [`WebAccess::Docs`]."
+    }
+  },
+  "required": [
+    "repo",
+    "skill",
+    "args",
+    "idempotency_key"
+  ],
+  "title": "JobStartParams",
+  "type": "object"
+}

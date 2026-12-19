@@ -1,0 +1,1292 @@
+{
+  "$defs": {
+    "AcceptanceActor": {
+      "description": "Who performs an [`AcceptanceStep`].",
+      "oneOf": [
+        {
+          "const": "operator",
+          "description": "A person at a terminal.",
+          "type": "string"
+        },
+        {
+          "const": "system",
+          "description": "eawf itself.",
+          "type": "string"
+        }
+      ]
+    },
+    "AcceptanceStep": {
+      "additionalProperties": false,
+      "description": "One step of the journey that demonstrates a Milestone's outcome.",
+      "properties": {
+        "action": {
+          "description": "What is done.",
+          "type": "string"
+        },
+        "actor": {
+          "$ref": "#/$defs/AcceptanceActor",
+          "description": "Who performs the step."
+        },
+        "evidence_kinds": {
+          "description": "The kinds of proof the step yields.",
+          "items": {
+            "$ref": "#/$defs/EvidenceKind"
+          },
+          "type": "array"
+        },
+        "expected_observation": {
+          "description": "What is seen when it works.",
+          "type": "string"
+        },
+        "required": {
+          "default": true,
+          "description": "Whether the step counts toward a required acceptance gate.",
+          "type": "boolean"
+        },
+        "step_id": {
+          "description": "The step id, such as `AS-01`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "step_id",
+        "actor",
+        "action",
+        "expected_observation",
+        "evidence_kinds"
+      ],
+      "type": "object"
+    },
+    "AcceptanceStyle": {
+      "description": "How a criterion is scored.",
+      "oneOf": [
+        {
+          "const": "binary",
+          "description": "Pass or fail.",
+          "type": "string"
+        },
+        {
+          "const": "graded",
+          "description": "A score the gate machinery thresholds.",
+          "type": "string"
+        }
+      ]
+    },
+    "Appetite": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EffortBucket",
+          "description": "An effort bucket, written as its plain name."
+        },
+        {
+          "$ref": "#/$defs/DurationBudget",
+          "description": "A duration, written as an object."
+        }
+      ],
+      "description": "A Milestone appetite: an effort bucket or a stretch of calendar time."
+    },
+    "BudgetKind": {
+      "description": "The `budget_kind` of a [`DurationBudget`].",
+      "oneOf": [
+        {
+          "const": "duration",
+          "description": "A calendar duration.",
+          "type": "string"
+        }
+      ]
+    },
+    "CampaignCitation": {
+      "additionalProperties": false,
+      "description": "A provenance edge from the planned Milestone to a promoted finding.",
+      "properties": {
+        "finding_ref": {
+          "description": "The promoted finding, as 0.7.4 spells its URN.",
+          "type": "string"
+        },
+        "note": {
+          "description": "What the plan took from it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "finding_ref",
+        "note"
+      ],
+      "type": "object"
+    },
+    "CriterionEvidenceKind": {
+      "description": "How a criterion is proved.",
+      "oneOf": [
+        {
+          "const": "deterministic",
+          "description": "By running its gates.",
+          "type": "string"
+        },
+        {
+          "const": "jury",
+          "description": "By a jury's judgment.",
+          "type": "string"
+        },
+        {
+          "const": "attested",
+          "description": "By a principal's attestation; it binds no gate.",
+          "type": "string"
+        },
+        {
+          "const": "rendered_run",
+          "description": "By running its gates over a rendered artifact.",
+          "type": "string"
+        }
+      ]
+    },
+    "CriterionGrounding": {
+      "description": "Whether a criterion's subject was measured, assumed or accepted as a\nrisk.",
+      "oneOf": [
+        {
+          "const": "measured",
+          "description": "Probed by a gate or a measured contract.",
+          "type": "string"
+        },
+        {
+          "const": "assumed",
+          "description": "Assumed from reading.",
+          "type": "string"
+        },
+        {
+          "const": "accepted-risk",
+          "description": "Shipped unverified under a Decision.",
+          "type": "string"
+        }
+      ]
+    },
+    "CriterionSpec": {
+      "additionalProperties": false,
+      "description": "One success criterion of a Task.",
+      "properties": {
+        "acceptance_style": {
+          "$ref": "#/$defs/AcceptanceStyle",
+          "description": "How the criterion is scored."
+        },
+        "accepted_risk_decision_ref": {
+          "description": "The Decision an `accepted-risk` grade cites.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contract_refs": {
+          "default": [],
+          "description": "The measured contracts a `measured` grade cites.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "evidence_kind": {
+          "$ref": "#/$defs/CriterionEvidenceKind",
+          "description": "How the criterion is proved."
+        },
+        "gate_ids": {
+          "default": [],
+          "description": "The ids of the Task's gates that prove the criterion.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "grounding": {
+          "$ref": "#/$defs/CriterionGrounding",
+          "default": "assumed",
+          "description": "Whether the criterion's subject was measured, assumed or accepted\nas a risk."
+        },
+        "id": {
+          "description": "The criterion id, unique inside its Task.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "The criterion's category, such as `behavioral`.",
+          "type": "string"
+        },
+        "measurable_signal": {
+          "description": "The signal a reader observes, naming the gate command.",
+          "type": "string"
+        },
+        "oracle_tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OracleTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The oracle tier, computed by the hub and never authored."
+        },
+        "quality_dimension": {
+          "$ref": "#/$defs/QualityDimension",
+          "description": "The product-quality characteristic the criterion targets."
+        },
+        "required": {
+          "default": true,
+          "description": "Whether the criterion must pass.",
+          "type": "boolean"
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResponseClause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The typed response clause."
+        },
+        "text": {
+          "description": "What must hold.",
+          "type": "string"
+        },
+        "waiver_reason": {
+          "description": "Why the criterion's gate is skipped, when it is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "kind",
+        "acceptance_style",
+        "evidence_kind",
+        "quality_dimension",
+        "measurable_signal"
+      ],
+      "type": "object"
+    },
+    "DroppedAtom": {
+      "additionalProperties": false,
+      "description": "A source atom the plan leaves unmapped on purpose.",
+      "properties": {
+        "atom_ref": {
+          "description": "The dropped atom's id.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why no criterion covers it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "atom_ref",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "DroppedTask": {
+      "additionalProperties": false,
+      "description": "A parent-revision Task a repair plan no longer creates.",
+      "properties": {
+        "reason": {
+          "description": "Why the repair drops it.",
+          "type": "string"
+        },
+        "task_ref": {
+          "$ref": "#/$defs/TaskUrn",
+          "description": "The parent Task this revision no longer creates."
+        }
+      },
+      "required": [
+        "task_ref",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "DurationBudget": {
+      "additionalProperties": false,
+      "description": "An appetite as a bounded stretch of calendar time, in the unit declared.",
+      "properties": {
+        "amount": {
+          "description": "How many units.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "budget_kind": {
+          "$ref": "#/$defs/BudgetKind",
+          "description": "Always `duration`."
+        },
+        "unit": {
+          "$ref": "#/$defs/DurationUnit",
+          "description": "The unit of `amount`."
+        }
+      },
+      "required": [
+        "budget_kind",
+        "amount",
+        "unit"
+      ],
+      "type": "object"
+    },
+    "DurationUnit": {
+      "description": "The unit of a [`DurationBudget`].",
+      "oneOf": [
+        {
+          "const": "hours",
+          "description": "Hours.",
+          "type": "string"
+        },
+        {
+          "const": "days",
+          "description": "Days.",
+          "type": "string"
+        },
+        {
+          "const": "weeks",
+          "description": "Weeks.",
+          "type": "string"
+        }
+      ]
+    },
+    "EffortBucket": {
+      "description": "An effort size.",
+      "oneOf": [
+        {
+          "const": "XS",
+          "description": "Extra small.",
+          "type": "string"
+        },
+        {
+          "const": "S",
+          "description": "Small.",
+          "type": "string"
+        },
+        {
+          "const": "M",
+          "description": "Medium.",
+          "type": "string"
+        },
+        {
+          "const": "L",
+          "description": "Large.",
+          "type": "string"
+        },
+        {
+          "const": "XL",
+          "description": "Extra large.",
+          "type": "string"
+        }
+      ]
+    },
+    "EvidenceKind": {
+      "description": "A kind of proof an [`AcceptanceStep`] yields.",
+      "oneOf": [
+        {
+          "const": "audit",
+          "description": "An audit.",
+          "type": "string"
+        },
+        {
+          "const": "artifact",
+          "description": "An artifact.",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "A Decision.",
+          "type": "string"
+        },
+        {
+          "const": "store_record",
+          "description": "A store record.",
+          "type": "string"
+        },
+        {
+          "const": "external_url",
+          "description": "An external http(s) URL.",
+          "type": "string"
+        }
+      ]
+    },
+    "MilestoneCreateSpec": {
+      "additionalProperties": false,
+      "description": "The create document of a Milestone.",
+      "properties": {
+        "acceptance_journey": {
+          "description": "The steps that demonstrate the outcome, in order.",
+          "items": {
+            "$ref": "#/$defs/AcceptanceStep"
+          },
+          "type": "array"
+        },
+        "appetite": {
+          "$ref": "#/$defs/Appetite",
+          "description": "The effort the Milestone is worth."
+        },
+        "contributing_track_refs": {
+          "default": [],
+          "description": "The Tracks that contribute to it.",
+          "items": {
+            "$ref": "#/$defs/Urn"
+          },
+          "type": "array"
+        },
+        "description": {
+          "description": "The long-form purpose.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exclusions": {
+          "description": "What the Milestone does not do.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "key": {
+          "$ref": "#/$defs/MilestoneKey",
+          "description": "The Milestone's key."
+        },
+        "outcome": {
+          "description": "What is true once the Milestone is accepted.",
+          "type": "string"
+        },
+        "primary_track_ref": {
+          "$ref": "#/$defs/Urn",
+          "description": "The Track that leads the Milestone."
+        },
+        "required_batch_refs": {
+          "default": [],
+          "description": "The Batches that must close before acceptance.",
+          "items": {
+            "$ref": "#/$defs/Urn"
+          },
+          "type": "array"
+        },
+        "target_date": {
+          "description": "The calendar day the Milestone is aimed at, as `YYYY-MM-DD`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "The Milestone's title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "primary_track_ref",
+        "title",
+        "outcome",
+        "appetite",
+        "exclusions",
+        "acceptance_journey"
+      ],
+      "type": "object"
+    },
+    "MilestoneKey": {
+      "description": "A Milestone key, `MLS-<NNNN>`.",
+      "type": "string"
+    },
+    "NewSurfaceKind": {
+      "description": "The kind of a [`SurfaceProducerRef`].",
+      "oneOf": [
+        {
+          "const": "field",
+          "description": "A record field.",
+          "type": "string"
+        },
+        {
+          "const": "model",
+          "description": "A model.",
+          "type": "string"
+        },
+        {
+          "const": "event",
+          "description": "An event.",
+          "type": "string"
+        },
+        {
+          "const": "rpc",
+          "description": "A hub operation.",
+          "type": "string"
+        },
+        {
+          "const": "gate",
+          "description": "A gate.",
+          "type": "string"
+        }
+      ]
+    },
+    "ObserveVerb": {
+      "description": "The verb a [`ResponseClause`] asserts.",
+      "oneOf": [
+        {
+          "const": "returns",
+          "description": "Returns a value.",
+          "type": "string"
+        },
+        {
+          "const": "raises",
+          "description": "Raises an error.",
+          "type": "string"
+        },
+        {
+          "const": "holds_for_all",
+          "description": "Holds for every input.",
+          "type": "string"
+        },
+        {
+          "const": "exits",
+          "description": "Exits with a status.",
+          "type": "string"
+        },
+        {
+          "const": "emits",
+          "description": "Emits an output.",
+          "type": "string"
+        },
+        {
+          "const": "validates",
+          "description": "Validates against a schema.",
+          "type": "string"
+        },
+        {
+          "const": "matches_pattern",
+          "description": "Matches a pattern.",
+          "type": "string"
+        },
+        {
+          "const": "transitions_to",
+          "description": "Moves to a status.",
+          "type": "string"
+        },
+        {
+          "const": "renders_token",
+          "description": "Renders a token.",
+          "type": "string"
+        },
+        {
+          "const": "triggers_action",
+          "description": "Triggers an action.",
+          "type": "string"
+        },
+        {
+          "const": "file_matches",
+          "description": "A file matches.",
+          "type": "string"
+        },
+        {
+          "const": "judged",
+          "description": "A jury judges it.",
+          "type": "string"
+        }
+      ]
+    },
+    "OracleTier": {
+      "description": "The oracle tier of a criterion; a lower tier is cheaper and more\ndeterministic. The wire carries the tier number.",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "OwnerPrincipal": {
+      "additionalProperties": false,
+      "description": "Who owns something: a principal kind and its key.",
+      "properties": {
+        "principal_id": {
+          "description": "The principal's key, such as `EAWF-PLANNER`.",
+          "type": "string"
+        },
+        "principal_kind": {
+          "$ref": "#/$defs/PrincipalKind",
+          "description": "The kind of principal."
+        }
+      },
+      "required": [
+        "principal_kind",
+        "principal_id"
+      ],
+      "type": "object"
+    },
+    "PlanBody": {
+      "additionalProperties": false,
+      "description": "Everything one apply materialises.",
+      "properties": {
+        "batches": {
+          "description": "The Batches the plan creates.",
+          "items": {
+            "$ref": "#/$defs/PlannedBatch"
+          },
+          "type": "array"
+        },
+        "citations": {
+          "default": [],
+          "description": "Provenance edges to promoted findings; never work.",
+          "items": {
+            "$ref": "#/$defs/CampaignCitation"
+          },
+          "type": "array"
+        },
+        "dropped_atoms": {
+          "default": [],
+          "description": "The source atoms the plan leaves unmapped on purpose.",
+          "items": {
+            "$ref": "#/$defs/DroppedAtom"
+          },
+          "type": "array"
+        },
+        "dropped_tasks": {
+          "default": [],
+          "description": "The parent revision's Tasks this repair no longer creates.",
+          "items": {
+            "$ref": "#/$defs/DroppedTask"
+          },
+          "type": "array"
+        },
+        "milestone": {
+          "$ref": "#/$defs/MilestoneCreateSpec",
+          "description": "The Milestone's create document."
+        },
+        "milestone_urn": {
+          "$ref": "#/$defs/Urn",
+          "description": "The Milestone the plan creates."
+        },
+        "new_surfaces": {
+          "default": [],
+          "description": "The new surfaces the plan introduces, with their producers.",
+          "items": {
+            "$ref": "#/$defs/SurfaceProducerRef"
+          },
+          "type": "array"
+        },
+        "source_atoms": {
+          "default": [],
+          "description": "The units of design intent the plan covers.",
+          "items": {
+            "$ref": "#/$defs/SourceAtom"
+          },
+          "type": "array"
+        },
+        "tasks": {
+          "description": "The Tasks the plan creates.",
+          "items": {
+            "$ref": "#/$defs/PlannedTask"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "milestone_urn",
+        "milestone",
+        "batches",
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "PlanRevisionKey": {
+      "description": "A PlanRevision key, `PRV-<NNNN>`.",
+      "type": "string"
+    },
+    "PlanRevisionProposal": {
+      "additionalProperties": false,
+      "description": "The create document one planner submits. Status, digest, bindings and\napproval are absent: the hub observes them when it records the revision.",
+      "properties": {
+        "author": {
+          "$ref": "#/$defs/OwnerPrincipal",
+          "description": "Who emitted the proposal."
+        },
+        "body": {
+          "$ref": "#/$defs/PlanBody",
+          "description": "What an apply of it would materialise."
+        },
+        "key": {
+          "$ref": "#/$defs/PlanRevisionKey",
+          "description": "The key the revision is filed under."
+        },
+        "parent_key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlanRevisionKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The revision this one repairs, when it repairs one."
+        }
+      },
+      "required": [
+        "key",
+        "author",
+        "body"
+      ],
+      "type": "object"
+    },
+    "PlannedBatch": {
+      "additionalProperties": false,
+      "description": "One Batch an apply materialises, in one repository.",
+      "properties": {
+        "repository_ref": {
+          "description": "The repository it integrates into, as 0.7.4 spells it, such as\n`eawf://ABC/repository/ABC`.",
+          "type": "string"
+        },
+        "title": {
+          "description": "What the Batch delivers.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "urn": {
+          "$ref": "#/$defs/Urn",
+          "description": "The Batch the apply creates."
+        }
+      },
+      "required": [
+        "urn",
+        "repository_ref"
+      ],
+      "type": "object"
+    },
+    "PlannedGate": {
+      "additionalProperties": false,
+      "description": "A gate a Task declares: the command whose exit status proves the\ncriteria that name its id.",
+      "properties": {
+        "argv": {
+          "description": "The command line, program first, such as `just test -p eawf-model`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "The id criteria list in `gate_ids`, unique inside its Task.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "argv"
+      ],
+      "type": "object"
+    },
+    "PlannedTask": {
+      "additionalProperties": false,
+      "description": "One Task an apply materialises inside one Batch.",
+      "properties": {
+        "batch_ref": {
+          "$ref": "#/$defs/Urn",
+          "description": "The Batch it belongs to."
+        },
+        "criteria": {
+          "description": "Its success criteria.",
+          "items": {
+            "$ref": "#/$defs/CriterionSpec"
+          },
+          "type": "array"
+        },
+        "depends_on": {
+          "default": [],
+          "description": "The Tasks this one must not start ahead of.",
+          "items": {
+            "$ref": "#/$defs/TaskUrn"
+          },
+          "type": "array"
+        },
+        "description": {
+          "description": "The long-form purpose.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortBucket"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The effort the Task is sized at."
+        },
+        "exclusive": {
+          "description": "Whether the Task's Run holds the only leased workspace.",
+          "type": "boolean"
+        },
+        "gates": {
+          "description": "The gates the Task's criteria may name in `gate_ids`.",
+          "items": {
+            "$ref": "#/$defs/PlannedGate"
+          },
+          "type": "array"
+        },
+        "intent": {
+          "description": "What the Task is for.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "The Task kind as written. [`check`] resolves it, because the\nrefusal of an unknown kind names the Task.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "priority": {
+          "$ref": "#/$defs/TaskPriority",
+          "description": "How it orders against its siblings."
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The agent role the Task is sized for."
+        },
+        "run_purpose": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunPurpose"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The purpose the Task is planned to run under."
+        },
+        "title": {
+          "description": "The short name the Task is shown by.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "urn": {
+          "$ref": "#/$defs/TaskUrn",
+          "description": "The Task the apply creates."
+        },
+        "write_claims": {
+          "default": [],
+          "description": "The repository paths the Task intends to write.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "urn",
+        "batch_ref",
+        "priority",
+        "intent",
+        "criteria"
+      ],
+      "type": "object"
+    },
+    "PrincipalKind": {
+      "description": "The kind of an [`OwnerPrincipal`].",
+      "oneOf": [
+        {
+          "const": "operator",
+          "description": "A person at a terminal.",
+          "type": "string"
+        },
+        {
+          "const": "team",
+          "description": "A group of people.",
+          "type": "string"
+        },
+        {
+          "const": "service",
+          "description": "A machine principal, such as a planner.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProofLocus": {
+      "description": "Where a [`ResponseClause`]'s proof is observed.",
+      "oneOf": [
+        {
+          "const": "pytest",
+          "description": "A pytest run.",
+          "type": "string"
+        },
+        {
+          "const": "hypothesis",
+          "description": "A property test run.",
+          "type": "string"
+        },
+        {
+          "const": "cli_exit",
+          "description": "A command's exit status.",
+          "type": "string"
+        },
+        {
+          "const": "log_capture",
+          "description": "Captured log lines.",
+          "type": "string"
+        },
+        {
+          "const": "schema",
+          "description": "A schema.",
+          "type": "string"
+        },
+        {
+          "const": "source",
+          "description": "Source text.",
+          "type": "string"
+        },
+        {
+          "const": "state_json",
+          "description": "The state document.",
+          "type": "string"
+        },
+        {
+          "const": "tui_snapshot",
+          "description": "A terminal UI snapshot.",
+          "type": "string"
+        },
+        {
+          "const": "tui_pilot",
+          "description": "A driven terminal UI session.",
+          "type": "string"
+        },
+        {
+          "const": "golden",
+          "description": "A golden file.",
+          "type": "string"
+        },
+        {
+          "const": "human",
+          "description": "A person.",
+          "type": "string"
+        },
+        {
+          "const": "jury",
+          "description": "A jury.",
+          "type": "string"
+        }
+      ]
+    },
+    "QualityDimension": {
+      "description": "The ISO 25010:2023 product-quality characteristic a criterion targets.",
+      "oneOf": [
+        {
+          "const": "functional_suitability",
+          "description": "Functional suitability.",
+          "type": "string"
+        },
+        {
+          "const": "performance_efficiency",
+          "description": "Performance efficiency.",
+          "type": "string"
+        },
+        {
+          "const": "interaction_capability",
+          "description": "Interaction capability.",
+          "type": "string"
+        },
+        {
+          "const": "reliability",
+          "description": "Reliability.",
+          "type": "string"
+        },
+        {
+          "const": "security",
+          "description": "Security.",
+          "type": "string"
+        },
+        {
+          "const": "operability",
+          "description": "Operability, kept so 0.7.4 rows still parse.",
+          "type": "string"
+        },
+        {
+          "const": "compatibility",
+          "description": "Compatibility.",
+          "type": "string"
+        },
+        {
+          "const": "maintainability",
+          "description": "Maintainability.",
+          "type": "string"
+        },
+        {
+          "const": "flexibility",
+          "description": "Flexibility.",
+          "type": "string"
+        },
+        {
+          "const": "safety",
+          "description": "Safety.",
+          "type": "string"
+        }
+      ]
+    },
+    "Quantifier": {
+      "description": "Whether one witness or every input proves a [`ResponseClause`].",
+      "oneOf": [
+        {
+          "const": "single",
+          "description": "One witness.",
+          "type": "string"
+        },
+        {
+          "const": "forall",
+          "description": "Every input.",
+          "type": "string"
+        }
+      ]
+    },
+    "ResponseClause": {
+      "additionalProperties": false,
+      "description": "The typed `shall <response>` clause of a criterion.",
+      "properties": {
+        "expected": {
+          "description": "The expected value, when one applies.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gate_ref": {
+          "description": "The gate kind that proves the clause, such as `command_exit_zero`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "jury_reason": {
+          "description": "Why only a jury can judge the clause; set exactly when `observe` is\n`judged`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "locus": {
+          "$ref": "#/$defs/ProofLocus",
+          "description": "Where the proof is observed."
+        },
+        "object": {
+          "description": "What is observed.",
+          "type": "string"
+        },
+        "observe": {
+          "$ref": "#/$defs/ObserveVerb",
+          "description": "The verb the clause asserts."
+        },
+        "quantifier": {
+          "$ref": "#/$defs/Quantifier",
+          "default": "single",
+          "description": "Whether one witness or every input proves the clause."
+        }
+      },
+      "required": [
+        "observe",
+        "object",
+        "locus"
+      ],
+      "type": "object"
+    },
+    "RunPurpose": {
+      "description": "What a Run is executed to do.",
+      "oneOf": [
+        {
+          "const": "implement",
+          "description": "Change code.",
+          "type": "string"
+        },
+        {
+          "const": "integrate",
+          "description": "Land work on the integration branch.",
+          "type": "string"
+        },
+        {
+          "const": "repair",
+          "description": "Repair a defect.",
+          "type": "string"
+        },
+        {
+          "const": "review",
+          "description": "Review a change.",
+          "type": "string"
+        },
+        {
+          "const": "audit",
+          "description": "Audit a change.",
+          "type": "string"
+        },
+        {
+          "const": "research",
+          "description": "Study a question.",
+          "type": "string"
+        },
+        {
+          "const": "plan",
+          "description": "Write a plan.",
+          "type": "string"
+        },
+        {
+          "const": "observe",
+          "description": "Watch without changing anything.",
+          "type": "string"
+        }
+      ]
+    },
+    "SourceAtom": {
+      "additionalProperties": false,
+      "description": "One unit of design intent and the criteria that claim to cover it.",
+      "properties": {
+        "atom_id": {
+          "description": "The plan-local atom id.",
+          "type": "string"
+        },
+        "mapped_criterion_ids": {
+          "default": [],
+          "description": "The criteria, from any Task of the plan, that cover it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "text": {
+          "description": "The unit of design intent.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "atom_id",
+        "text"
+      ],
+      "type": "object"
+    },
+    "SurfaceProducerRef": {
+      "additionalProperties": false,
+      "description": "One new field, model, event, RPC or gate a plan introduces, and the\nTask that builds it.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/NewSurfaceKind",
+          "description": "What kind of surface it is."
+        },
+        "producer_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskUrn"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Task planned to build it; `None` when nobody is assigned."
+        },
+        "surface_id": {
+          "description": "The plan-local surface id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "surface_id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "TaskPriority": {
+      "description": "How a Task orders against its siblings; never over a dependency edge.",
+      "oneOf": [
+        {
+          "const": "P0",
+          "description": "Highest.",
+          "type": "string"
+        },
+        {
+          "const": "P1",
+          "description": "High.",
+          "type": "string"
+        },
+        {
+          "const": "P2",
+          "description": "Normal.",
+          "type": "string"
+        },
+        {
+          "const": "P3",
+          "description": "Low.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskRole": {
+      "description": "The agent role a Task is sized for.",
+      "oneOf": [
+        {
+          "const": "executor",
+          "description": "Implements the Task.",
+          "type": "string"
+        },
+        {
+          "const": "auditor",
+          "description": "Audits the Task.",
+          "type": "string"
+        },
+        {
+          "const": "researcher",
+          "description": "Researches the Task.",
+          "type": "string"
+        },
+        {
+          "const": "domain-specialist",
+          "description": "Brings domain knowledge to the Task.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskUrn": {
+      "description": "The URN of a Task, with the Task key it addresses.",
+      "type": "string"
+    },
+    "Urn": {
+      "description": "A parsed URN. Equality and hashing use the parsed value, so the\ncollapsed and the five-slot spelling of one entity are equal.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `planning.plan_revision.submit`.",
+  "properties": {
+    "actor": {
+      "description": "Who asked, as a principal key such as `EAWF-PLANNER`.",
+      "type": "string"
+    },
+    "dry_run": {
+      "default": false,
+      "description": "Run every plan rule and write nothing: no record, no event and no\nidempotency entry.",
+      "type": "boolean"
+    },
+    "idempotency_key": {
+      "description": "The client's name for this request.",
+      "type": "string"
+    },
+    "proposal": {
+      "$ref": "#/$defs/PlanRevisionProposal",
+      "description": "The proposal the planner emitted."
+    }
+  },
+  "required": [
+    "proposal",
+    "actor",
+    "idempotency_key"
+  ],
+  "title": "SubmitPlanParams",
+  "type": "object"
+}

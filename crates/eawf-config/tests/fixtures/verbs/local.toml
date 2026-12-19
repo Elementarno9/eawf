@@ -1,0 +1,5 @@
+#:schema https://github.com/example/eawf/releases/download/v0.1.0/config.schema.json
+schema_version = "2.0"
+
+[statusline]
+theme = "catppuccin-latte"

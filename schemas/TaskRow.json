@@ -1,0 +1,155 @@
+{
+  "$defs": {
+    "CriterionKey": {
+      "description": "A Criterion id, `c<N>`, unique only inside its Task.",
+      "type": "string"
+    },
+    "RepoPath": {
+      "description": "A repository-relative path with `/` separators; a directory ends with\n`/`. It cannot leave the repository, so a write claim or an evidence\ncitation names the same file on every platform.",
+      "type": "string"
+    },
+    "TaskCriterion": {
+      "additionalProperties": false,
+      "description": "One declared criterion of a Task.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/CriterionKey",
+          "description": "The criterion's id, unique inside its Task."
+        },
+        "text": {
+          "description": "What the criterion requires.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ],
+      "type": "object"
+    },
+    "TaskKey": {
+      "description": "A Task key, `<PROJECT>-<NNNN>`, prefixed by its project's code.",
+      "type": "string"
+    },
+    "TaskOrigin": {
+      "description": "The `origin` of a Task record, written only on a Task imported from\n0.7.4.",
+      "oneOf": [
+        {
+          "const": "legacy",
+          "description": "Imported from a 0.7.4 store.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskStatus": {
+      "description": "The status of a Task.",
+      "oneOf": [
+        {
+          "const": "DRAFT",
+          "description": "A backlog row, not in a plan.",
+          "type": "string"
+        },
+        {
+          "const": "DEFERRED",
+          "description": "A backlog row set aside.",
+          "type": "string"
+        },
+        {
+          "const": "DROPPED",
+          "description": "Removed; final.",
+          "type": "string"
+        },
+        {
+          "const": "PLANNED",
+          "description": "In the approved plan, unclaimed.",
+          "type": "string"
+        },
+        {
+          "const": "CLAIMED",
+          "description": "Claimed by a session.",
+          "type": "string"
+        },
+        {
+          "const": "RUNNING",
+          "description": "Being worked.",
+          "type": "string"
+        },
+        {
+          "const": "READY_TO_INTEGRATE",
+          "description": "Reported done, waiting for the Batch to land it.",
+          "type": "string"
+        },
+        {
+          "const": "COMPLETED",
+          "description": "Landed; final.",
+          "type": "string"
+        },
+        {
+          "const": "CANCELLED",
+          "description": "Cancelled with its Milestone; final.",
+          "type": "string"
+        },
+        {
+          "const": "FAILED",
+          "description": "Failed; the fix loop retries it or an operator drops it.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The local row of a Task. It declares a kind, or `origin: \"legacy\"` on a\nTask imported from 0.7.4, never both and never neither: the default\nkind applies to a plan that names none, and the store writes the\nresolved value.",
+  "properties": {
+    "criteria": {
+      "items": {
+        "$ref": "#/$defs/TaskCriterion"
+      },
+      "type": "array"
+    },
+    "intent": {
+      "type": "string"
+    },
+    "key": {
+      "$ref": "#/$defs/TaskKey"
+    },
+    "kind": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "origin": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskOrigin"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "status": {
+      "$ref": "#/$defs/TaskStatus"
+    },
+    "title": {
+      "type": "string"
+    },
+    "write_claims": {
+      "items": {
+        "$ref": "#/$defs/RepoPath"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "key",
+    "title",
+    "intent",
+    "criteria",
+    "write_claims",
+    "status"
+  ],
+  "title": "TaskRow",
+  "type": "object"
+}

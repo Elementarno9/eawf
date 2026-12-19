@@ -1,0 +1,7 @@
+# Tags a sequence.
+name: tagged
+enabled: true
+text: |
+  plain
+items: !custom
+  - one

@@ -1,0 +1,106 @@
+{
+  "$defs": {
+    "JobKey": {
+      "description": "A skill job key, `JOB-<NNNN>`.",
+      "type": "string"
+    },
+    "JobKind": {
+      "description": "The closed set of job kinds; a kind is also the id of the skill the job\nruns.",
+      "oneOf": [
+        {
+          "const": "research",
+          "description": "A study in rounds with peer review.",
+          "type": "string"
+        },
+        {
+          "const": "spike",
+          "description": "A proof of concept built in a scratch worktree.",
+          "type": "string"
+        },
+        {
+          "const": "mockup",
+          "description": "Design options the operator chooses between.",
+          "type": "string"
+        }
+      ]
+    },
+    "JobStatus": {
+      "description": "The closed set of job statuses.",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "Started, with no Run launched yet.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "A round Run is live.",
+          "type": "string"
+        },
+        {
+          "const": "waiting",
+          "description": "A question of the job is open.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "The job finished with a brief.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "A step failed; `retry` re-runs it.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The operator cancelled the job.",
+          "type": "string"
+        }
+      ]
+    },
+    "QuestionKey": {
+      "description": "A question key, `ACT-<NNNN>`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `job.start`. Its folder lies under the root of its kind,\nso a parsed answer whose folder is elsewhere is refused.",
+  "properties": {
+    "folder": {
+      "type": "string"
+    },
+    "job": {
+      "$ref": "#/$defs/JobKey"
+    },
+    "kind": {
+      "$ref": "#/$defs/JobKind"
+    },
+    "question": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/QuestionKey"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "replayed": {
+      "type": "boolean"
+    },
+    "status": {
+      "$ref": "#/$defs/JobStatus"
+    }
+  },
+  "required": [
+    "job",
+    "kind",
+    "status",
+    "folder",
+    "replayed"
+  ],
+  "title": "JobStartAnswer",
+  "type": "object"
+}

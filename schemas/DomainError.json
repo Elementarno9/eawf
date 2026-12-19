@@ -1,0 +1,397 @@
+{
+  "$defs": {
+    "ErrorCode": {
+      "description": "The closed set of domain refusal codes carried in\n`errors[].code`.",
+      "oneOf": [
+        {
+          "const": "schema_validation_failed",
+          "description": "A request or record fails its schema.",
+          "type": "string"
+        },
+        {
+          "const": "workspace_not_registered",
+          "description": "The workspace is not in the registry.",
+          "type": "string"
+        },
+        {
+          "const": "workspace_ambiguous",
+          "description": "The workspace flag names two workspaces.",
+          "type": "string"
+        },
+        {
+          "const": "project_not_member",
+          "description": "The project is not a member of the workspace.",
+          "type": "string"
+        },
+        {
+          "const": "identity_not_found",
+          "description": "The key does not exist.",
+          "type": "string"
+        },
+        {
+          "const": "identity_kind_mismatch",
+          "description": "The key is of the wrong kind for the operation.",
+          "type": "string"
+        },
+        {
+          "const": "revision_conflict",
+          "description": "The expected revision is stale.",
+          "type": "string"
+        },
+        {
+          "const": "idempotency_conflict",
+          "description": "The idempotency key was used with a different request.",
+          "type": "string"
+        },
+        {
+          "const": "illegal_transition",
+          "description": "No lifecycle edge leads to the requested status.",
+          "type": "string"
+        },
+        {
+          "const": "transition_guard_failed",
+          "description": "The guard of a lifecycle edge fails.",
+          "type": "string"
+        },
+        {
+          "const": "child_scope_active",
+          "description": "A child scope is still active.",
+          "type": "string"
+        },
+        {
+          "const": "proof_stale",
+          "description": "The proof was made at a revision that has since moved.",
+          "type": "string"
+        },
+        {
+          "const": "merge_truth_ambiguous",
+          "description": "The landed commit cannot be told apart.",
+          "type": "string"
+        },
+        {
+          "const": "protected_approval_required",
+          "description": "A mandatory approval is not sealed yet.",
+          "type": "string"
+        },
+        {
+          "const": "usage_error",
+          "description": "The command line names an unknown command or flag, misses an argument or gives a value outside a closed set.",
+          "type": "string"
+        },
+        {
+          "const": "bundle_invalid",
+          "description": "The import bundle is changed or truncated.",
+          "type": "string"
+        },
+        {
+          "const": "bundle_refused",
+          "description": "The import bundle belongs to another project or plan, or conflicts with a file.",
+          "type": "string"
+        },
+        {
+          "const": "bundle_key_collision",
+          "description": "Both machines minted a key the import bundle holds.",
+          "type": "string"
+        },
+        {
+          "const": "export_inside_repository",
+          "description": "The export path is inside a git working tree.",
+          "type": "string"
+        },
+        {
+          "const": "ruling_too_long",
+          "description": "A Decision ruling exceeds 1,000 characters.",
+          "type": "string"
+        },
+        {
+          "const": "ruling_empty",
+          "description": "A Decision ruling is empty.",
+          "type": "string"
+        },
+        {
+          "const": "store_format_newer",
+          "description": "The repository was written in a newer store format.",
+          "type": "string"
+        },
+        {
+          "const": "store_upgrade_required",
+          "description": "The repository store format must be upgraded before a write.",
+          "type": "string"
+        },
+        {
+          "const": "task_kind_unknown",
+          "description": "A Task kind is outside the closed set.",
+          "type": "string"
+        },
+        {
+          "const": "hub_unsupervised",
+          "description": "No supervisor unit runs the hub.",
+          "type": "string"
+        },
+        {
+          "const": "hub_unreachable",
+          "description": "The hub does not answer within 30 seconds.",
+          "type": "string"
+        },
+        {
+          "const": "hub_protocol_mismatch",
+          "description": "The hub speaks another protocol major version.",
+          "type": "string"
+        },
+        {
+          "const": "owner_instance_missing",
+          "description": "The instance that owns the repository is not installed.",
+          "type": "string"
+        },
+        {
+          "const": "repo_owned_by_instance",
+          "description": "Another instance owns the repository.",
+          "type": "string"
+        },
+        {
+          "const": "handover_blocked",
+          "description": "Live Runs or open questions block the handover.",
+          "type": "string"
+        },
+        {
+          "const": "handover_format_unsupported",
+          "description": "The receiving instance reads only an older store format.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "The writer queue is full.",
+          "type": "string"
+        },
+        {
+          "const": "run_admission_refused",
+          "description": "Run admission limits refuse the Run.",
+          "type": "string"
+        },
+        {
+          "const": "auth_source_mismatch",
+          "description": "The worker login source differs from the configured one.",
+          "type": "string"
+        },
+        {
+          "const": "login_unset",
+          "description": "No Claude login source is configured.",
+          "type": "string"
+        },
+        {
+          "const": "login_missing",
+          "description": "Claude Code is not signed in.",
+          "type": "string"
+        },
+        {
+          "const": "driver_not_certified",
+          "description": "The cli driver is not certified for the installed Claude Code.",
+          "type": "string"
+        },
+        {
+          "const": "worker_sdk_missing",
+          "description": "The Claude worker SDK is not installed.",
+          "type": "string"
+        },
+        {
+          "const": "job_skill_unknown",
+          "description": "The job names no known skill.",
+          "type": "string"
+        },
+        {
+          "const": "job_skill_not_launchable",
+          "description": "The skill is not a job kind.",
+          "type": "string"
+        },
+        {
+          "const": "job_args_invalid",
+          "description": "The job arguments fail the skill's schema.",
+          "type": "string"
+        },
+        {
+          "const": "job_action_refused",
+          "description": "The job is in a state that refuses the action.",
+          "type": "string"
+        },
+        {
+          "const": "operator_identity_refused",
+          "description": "An agent session names an operator principal.",
+          "type": "string"
+        },
+        {
+          "const": "acceptance_resolver_not_operator",
+          "description": "An acceptance answer is sealed by a principal that is not an operator.",
+          "type": "string"
+        },
+        {
+          "const": "question_set_cycle",
+          "description": "The question dependencies form a cycle.",
+          "type": "string"
+        },
+        {
+          "const": "import_key_collision",
+          "description": "The cutover import finds one key in both inputs.",
+          "type": "string"
+        },
+        {
+          "const": "linked_worktree",
+          "description": "The import runs in or reads from a linked worktree.",
+          "type": "string"
+        },
+        {
+          "const": "protected_branch",
+          "description": "The import runs on a protected branch.",
+          "type": "string"
+        },
+        {
+          "const": "hub_running",
+          "description": "A daemon or hub is bound during the import.",
+          "type": "string"
+        },
+        {
+          "const": "old_client",
+          "description": "An eawf plugin older than 0.7.4 is installed.",
+          "type": "string"
+        },
+        {
+          "const": "generation_mismatch",
+          "description": "A marker names another generation than the selected one.",
+          "type": "string"
+        },
+        {
+          "const": "write_claim_violation",
+          "description": "A path is outside the Task's write claims.",
+          "type": "string"
+        },
+        {
+          "const": "committed_write_refused",
+          "description": "A committed path under .ea is written without the committed-writer token.",
+          "type": "string"
+        },
+        {
+          "const": "fork_contribution_unsupported",
+          "description": "The login may not push to origin.",
+          "type": "string"
+        },
+        {
+          "const": "windows_jail_unproven",
+          "description": "No passing Windows jail check is recorded for the stable release.",
+          "type": "string"
+        },
+        {
+          "const": "approval_void",
+          "description": "The release facts differ from the sealed approval.",
+          "type": "string"
+        },
+        {
+          "const": "config_layer_refused",
+          "description": "A configuration value sits in a layer its scope excludes.",
+          "type": "string"
+        },
+        {
+          "const": "config_key_retired",
+          "description": "A configuration key is retired.",
+          "type": "string"
+        },
+        {
+          "const": "config_toml_feature_refused",
+          "description": "A configuration file uses a TOML feature outside the supported subset.",
+          "type": "string"
+        },
+        {
+          "const": "release_targets_invalid",
+          "description": "The release targets are not admitted by the host or the tag rule.",
+          "type": "string"
+        },
+        {
+          "const": "accept_via_needs_host",
+          "description": "The acceptance path needs a VCS host but none is configured.",
+          "type": "string"
+        },
+        {
+          "const": "guarded_loosening_held",
+          "description": "A guarded loosening waits for its question.",
+          "type": "string"
+        },
+        {
+          "const": "project_code_taken",
+          "description": "The project code is taken.",
+          "type": "string"
+        },
+        {
+          "const": "repo_not_registered",
+          "description": "The repository is not registered.",
+          "type": "string"
+        },
+        {
+          "const": "workspace_already_registered",
+          "description": "The workspace key is registered already.",
+          "type": "string"
+        },
+        {
+          "const": "cross_workspace_mutation_forbidden",
+          "description": "The member belongs to another workspace or has its own identifiers.",
+          "type": "string"
+        },
+        {
+          "const": "jail_unavailable",
+          "description": "The worker jail cannot start; the Run is refused and no CLI process exits with it.",
+          "type": "string"
+        },
+        {
+          "const": "rules_yaml_feature_refused",
+          "description": "The rules file uses a YAML anchor, alias, merge key or tag.",
+          "type": "string"
+        },
+        {
+          "const": "rule_param_refused",
+          "description": "A rule parameter is not declared by its check.",
+          "type": "string"
+        },
+        {
+          "const": "rule_unaccountable",
+          "description": "A rule has no check, guard or measured signal.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One refusal item of `errors[]`.",
+  "properties": {
+    "code": {
+      "$ref": "#/$defs/ErrorCode",
+      "description": "The refusal code."
+    },
+    "entity_ref": {
+      "description": "The key or command-line word the refusal is about, if any.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "guard": {
+      "description": "The name of the guard that refused, if a guard did.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "message": {
+      "description": "The cause in one sentence.",
+      "type": "string"
+    },
+    "remediation": {
+      "description": "The next step for the reader; empty when there is none.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "code",
+    "message",
+    "remediation"
+  ],
+  "title": "DomainError",
+  "type": "object"
+}
