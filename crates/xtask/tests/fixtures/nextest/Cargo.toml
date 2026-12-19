@@ -1,0 +1,10 @@
+# A crate outside the eawf workspace whose tests outlast the slow-test
+# timeout of .config/nextest.toml. The slow-timeout fire proof copies it into
+# a temporary folder and runs nextest on it there.
+[package]
+name = "nextest-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]

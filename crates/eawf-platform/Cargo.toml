@@ -1,0 +1,35 @@
+[package]
+name = "eawf-platform"
+description = "The only crate that calls windows-sys and the only crate allowed unsafe code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.cargo-shear]
+# Planned dependencies with no use yet, or used by tests only; each
+# name leaves this list with the change that first uses it in code.
+ignored = ["thiserror", "windows-sys"]
+
+[dependencies]
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+# The workspace tables with unsafe_code lowered from forbid to deny, so a
+# single item can allow it; keep the clippy table equal to the workspace one.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+wildcard_enum_match_arm = "deny"
+match_wildcard_for_single_variants = "deny"
+disallowed_methods = "deny"

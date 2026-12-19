@@ -1,0 +1,47 @@
+{
+ "record_format": 1,
+ "exchange": "F1-X220",
+ "fixture": {
+  "id": "F1",
+  "seed_sha256": "sha256:eb45004906dee31fab5a36933e58dec0a8de9a9a4c9d123ddfd5566ae0c08a89",
+  "tree_sha256": "sha256:d58753336b97018f5582cf2f0ae1aba8d20d7daaa2e59c25a1e255a017b47020"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:27:14.757Z",
+ "surface": "rpc",
+ "context": {
+  "root": "/parity/F1/repo",
+  "runtime": "/parity/F1-runtime",
+  "home": "/parity/F1-scratch-home",
+  "base": "/parity/F1"
+ },
+ "template": {
+  "raw": {
+   "jsonrpc": "2.0",
+   "id": "s07-unknown-method",
+   "method": "s07.no_such_method",
+   "params": {}
+  }
+ },
+ "operation": "s07.no_such_method",
+ "rpc": {
+  "request": {
+   "jsonrpc": "2.0",
+   "id": "s07-unknown-method",
+   "method": "s07.no_such_method",
+   "params": {
+    "agent_session": "claude"
+   }
+  },
+  "response": {
+   "jsonrpc": "2.0",
+   "id": "s07-unknown-method",
+   "error": {
+    "code": -32601,
+    "message": "method not found: 's07.no_such_method'"
+   }
+  }
+ }
+}

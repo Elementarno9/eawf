@@ -21,3 +21,19 @@ repos:
         # SERVICE_TOKEN=<value> line in an env file. Only the hosting
         # platform's secret scanning and push protection cover them.
         args: [--baseline, .secrets.baseline, --disable-plugin, HexHighEntropyString, --disable-plugin, Base64HighEntropyString]
+
+  # The leak gates: the staged files must hold no absolute path, private
+  # hostname or personal email address outside a line marked
+  # `eawf: allow-leak`.
+  - repo: local
+    hooks:
+      - id: path-leak-lint
+        name: path-leak-lint
+        entry: cargo xtask scan --staged --only absolute_path,hostname
+        language: system
+        pass_filenames: false
+      - id: email-leak-lint
+        name: email-leak-lint
+        entry: cargo xtask scan --staged --only personal_email
+        language: system
+        pass_filenames: false

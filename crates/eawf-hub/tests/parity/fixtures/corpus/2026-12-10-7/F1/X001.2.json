@@ -1,0 +1,81 @@
+{
+ "record_format": 1,
+ "exchange": "F1-X001.2",
+ "fixture": {
+  "id": "F1",
+  "seed_sha256": "sha256:eb45004906dee31fab5a36933e58dec0a8de9a9a4c9d123ddfd5566ae0c08a89",
+  "tree_sha256": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:25:49.764Z",
+ "surface": "rpc",
+ "context": {
+  "root": "/parity/F1/repo",
+  "runtime": "/parity/F1-runtime",
+  "home": "/parity/F1-scratch-home",
+  "base": "/parity/F1"
+ },
+ "operation": "registry.workspace.create",
+ "rpc": {
+  "request": {
+   "jsonrpc": "2.0",
+   "id": "35a59965b64b4dc0806bb12df18f262e",
+   "method": "registry.workspace.create",
+   "params": {
+    "record": {
+     "key": "PRFA",
+     "title": null,
+     "member_project_codes": [
+      "PRFA"
+     ],
+     "home_project_code": "PRFA",
+     "revision": 1,
+     "updated_at": null
+    },
+    "registry_path": "/parity/F1-scratch-home/.eawf/registry.json"
+   }
+  },
+  "response": {
+   "jsonrpc": "2.0",
+   "id": "35a59965b64b4dc0806bb12df18f262e",
+   "result": {
+    "workspace": {
+     "key": "PRFA",
+     "title": null,
+     "member_project_codes": [
+      "PRFA"
+     ],
+     "home_project_code": "PRFA",
+     "revision": 1,
+     "updated_at": null
+    },
+    "registry_path": "/parity/F1-scratch-home/.eawf/registry.json",
+    "envelope": {
+     "schema_version": "1.0",
+     "id": "REG-7d2253773469",
+     "kind": "registry_updated",
+     "scope_id": null,
+     "created_at": "2026-12-10T19:25:57.727031Z",
+     "updated_at": null,
+     "summary": "registry.workspace.create key=PRFA",
+     "payload": {
+      "operation": "workspace_create",
+      "repo_id": "PRFA",
+      "registry_path": "/parity/F1-scratch-home/.eawf/registry.json",
+      "fields": {
+       "workspace_key": "PRFA",
+       "member_project_codes": [
+        "PRFA"
+       ],
+       "revision": 1
+      }
+     },
+     "blob_refs": [],
+     "artifact_ids": []
+    }
+   }
+  }
+ }
+}

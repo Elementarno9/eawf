@@ -1,0 +1,61 @@
+{
+ "record_format": 1,
+ "exchange": "F1-X094",
+ "fixture": {
+  "id": "F1",
+  "seed_sha256": "sha256:eb45004906dee31fab5a36933e58dec0a8de9a9a4c9d123ddfd5566ae0c08a89",
+  "tree_sha256": "sha256:d58753336b97018f5582cf2f0ae1aba8d20d7daaa2e59c25a1e255a017b47020"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:27:13.415Z",
+ "surface": "rpc",
+ "context": {
+  "root": "/parity/F1/repo",
+  "runtime": "/parity/F1-runtime",
+  "home": "/parity/F1-scratch-home",
+  "base": "/parity/F1"
+ },
+ "template": {
+  "method": "domain.transition.apply",
+  "params": {
+   "s07_unknown_field": 1
+  }
+ },
+ "operation": "domain.transition.apply",
+ "rpc": {
+  "request": {
+   "jsonrpc": "2.0",
+   "id": "s07-F1-99",
+   "method": "domain.transition.apply",
+   "params": {
+    "s07_unknown_field": 1,
+    "agent_session": "claude"
+   }
+  },
+  "response": {
+   "jsonrpc": "2.0",
+   "id": "s07-F1-99",
+   "result": {
+    "schema_version": "1",
+    "status": "error",
+    "operation": "domain.transition.apply",
+    "revision_before": null,
+    "revision_after": null,
+    "result": null,
+    "warnings": [],
+    "errors": [
+     {
+      "code": "schema_validation_failed",
+      "message": "the request is not a valid domain.transition.apply; check actor, expected_revision, idempotency_key, s07_unknown_field, to_status, urn",
+      "entity_ref": "unknown",
+      "guard": null,
+      "remediation": "Correct the named parameters and retry."
+     }
+    ],
+    "links": {}
+   }
+  }
+ }
+}

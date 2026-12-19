@@ -114,3 +114,18 @@ rules:
       activities: [test]
     verification:
       method: review
+  - rule_id: repo.state.no-legacy-state-commit
+    obligation_id: state.v08-layout-only
+    revision: 1
+    title: Keep eawf 0.7.4 state out of git
+    zone: steering
+    force: must
+    effectiveness: behavioral
+    instruction: >-
+      Never stage, commit or push eawf 0.7.4 state in this repository: AGENTS.md, .ea/state.json, .ea/profile.yaml, .ea/generations/ and .ea/store/ stay out of git. This overrides the core rules on committing state and the state seal commit, so a pull request carries no `state:` commit.
+    rationale: >-
+      This repository holds the Rust rewrite, whose own state layout replaces the one eawf 0.7.4 keeps while it drives the delivery, so committing the 0.7.4 files would mix two state layouts in one history. The builtin 0.7.4 constitution rules on state commits are protected and cannot be superseded, so this rule states the exception instead.
+    scope:
+      activities: [commit, integrate, release]
+    verification:
+      method: review

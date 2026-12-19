@@ -125,6 +125,9 @@ jobs:
             echo "draft=$draft"
           } | tee -a "$GITHUB_OUTPUT"
 
+  # The full suite on each hosted image, all through the just recipes.
+  # gate-suite aggregates them; gate-linux also reports coverage and uploads
+  # the parity report.
   gate-linux:
     needs: plan
     if: needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true'
@@ -143,16 +146,67 @@ jobs:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - name: toolchain
-        run: rustup toolchain install
+        run: rustup toolchain install && rustup component add llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
-          tool: just,cargo-nextest,cargo-deny
+          tool: just,cargo-nextest,cargo-deny,cargo-llvm-cov
           fallback: none
+      # The secret-scan configuration test runs the pinned hook through
+      # pre-commit. It is compiled on Linux only, so only this job installs
+      # pre-commit.
+      - name: pre-commit
+        run: pipx install pre-commit==4.7.0
       - name: supply chain
         run: just deny
       - name: test
         run: just test-all
+      - name: coverage
+        run: just coverage
+      # Report only: the gate sets no coverage threshold.
+      - name: coverage summary
+        run: |
+          set -euo pipefail
+          {
+            echo "## Line coverage per crate"
+            echo
+            echo "| Crate | Lines | Covered | Percent |"
+            echo "| --- | --- | --- | --- |"
+            # lcov: SF names a source file, LF and LH count its found and
+            # hit lines. A file outside crates/<name>/ counts as other.
+            awk -F: '
+              /^SF:/ {
+                path = "/" substr($0, 4)
+                crate = "other"
+                at = index(path, "/crates/")
+                if (at > 0) {
+                  rest = substr(path, at + 8)
+                  slash = index(rest, "/")
+                  if (slash > 1) crate = substr(rest, 1, slash - 1)
+                }
+              }
+              /^LF:/ { lines[crate] += $2 }
+              /^LH:/ { covered[crate] += $2 }
+              END {
+                for (name in lines) {
+                  percent = lines[name] ? sprintf("%.1f%%", 100 * covered[name] / lines[name]) : "n/a"
+                  printf "| %s | %d | %d | %s |\n", name, lines[name], covered[name], percent
+                }
+              }
+            ' target/lcov.info | sort
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-lcov-${{ needs.plan.outputs.sha }}
+          path: target/lcov.info
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parity-report-${{ needs.plan.outputs.sha }}
+          path: target/parity/report.json
+          if-no-files-found: error
+          retention-days: 30
 
   gate-macos:
     needs: plan
@@ -290,24 +344,7 @@ jobs:
       - name: build
         run: just build-release "$TARGET"
       - name: package
-        run: |
-          set -euo pipefail
-          name="eawf-$TARGET"
-          exe=""
-          case "$TARGET" in *windows*) exe=".exe" ;; esac
-          mkdir -p "stage/$name" out
-          found=0
-          for bin in eawf eawfd eawf-hook; do
-            if [ -f "target/$TARGET/release/$bin$exe" ]; then
-              cp "target/$TARGET/release/$bin$exe" "stage/$name/"
-              found=1
-            fi
-          done
-          [ "$found" = 1 ] || { echo "::error::no eawf binary built for $TARGET"; exit 1; }
-          case "$TARGET" in
-            *windows*) (cd stage && 7z a -tzip "../out/$name.zip" "$name" >/dev/null) ;;
-            *) tar -C stage -czf "out/$name.tar.gz" "$name" ;;
-          esac
+        run: just dist-archive "$TARGET" out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-build-${{ needs.plan.outputs.sha }}-${{ matrix.target }}
@@ -321,7 +358,7 @@ jobs:
       needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true'
       && needs.plan.outputs.own == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
       id-token: write # sign the build provenance
@@ -338,13 +375,50 @@ jobs:
           pattern: dist-build-${{ needs.plan.outputs.sha }}-*
           path: dist
           merge-multiple: true
-      - name: installers and sums
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just
+          fallback: none
+      # The version and tree recorded in the manifest are those of the gated
+      # commit, never of the run's merge ref.
+      - id: version
         run: |
           set -euo pipefail
-          for f in scripts/install.sh scripts/install.ps1; do
-            if [ -f "$f" ]; then cp "$f" dist/; fi
+          version=$(just metadata | jq -r '[.packages[].version] | unique | if length == 1 then .[0] else error("the workspace members disagree on the version") end')
+          {
+            echo "version=$version"
+            echo "tree=$(git rev-parse "$SHA^{tree}")"
+          } | tee -a "$GITHUB_OUTPUT"
+      - name: npm packages
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          just npm-stage --version "$VERSION" --archives dist --out "$RUNNER_TEMP/npm"
+          for package in "$RUNNER_TEMP"/npm/*/; do
+            npm pack "$package" --ignore-scripts --pack-destination dist
           done
+      # The installers are release assets, so a release's installer is the
+      # one of the gated commit and is attested with the archives.
+      - name: installers
+        run: cp scripts/install.sh scripts/install.ps1 dist/
+      - name: manifest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TREE: ${{ steps.version.outputs.tree }}
+        run: >-
+          just dist-manifest --dir dist --sha "$SHA" --tree "$TREE"
+          --version "$VERSION" --repository "$GITHUB_REPOSITORY"
+          --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+      # SHA256SUMS covers every file, the manifest included, so the one
+      # attestation below vouches for all of them.
+      - name: sums
+        run: |
+          set -euo pipefail
           (cd dist && sha256sum -- * > SHA256SUMS)
+          grep -q '  release-manifest.json$' dist/SHA256SUMS
           cat dist/SHA256SUMS
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:

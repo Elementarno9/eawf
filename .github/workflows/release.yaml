@@ -46,7 +46,7 @@ jobs:
       && github.event.workflow_run.event == 'push'
       && github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: write # create the draft release
       actions: read # find and download the gate run's dist artifact
@@ -63,7 +63,8 @@ jobs:
         with:
           tool: just
           fallback: none
-      - id: version
+      - name: version
+        id: version
         run: |
           set -euo pipefail
           if [ ! -f Cargo.toml ]; then
@@ -74,22 +75,27 @@ jobs:
           rustup toolchain install
           version=$(just metadata \
             | jq -r '[.packages[].version] | unique | if length == 1 then .[0] else error("workspace crate versions differ") end')
-          if gh release view "v$version" >/dev/null 2>&1 \
-            || git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null 2>&1; then
-            echo "nothing to release: v$version exists" | tee -a "$GITHUB_STEP_SUMMARY"
-            echo "release=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           {
             echo "release=true"
             echo "version=$version"
           } >> "$GITHUB_OUTPUT"
+      # release-facts exits 0 both when every fact holds and when there is
+      # nothing to release (no release target, or the version is already
+      # tagged or released); only its output tells the two apart.
       - name: preflight
+        id: preflight
         if: steps.version.outputs.release == 'true'
-        run: just release-facts "$SHA"
+        run: |
+          set -euo pipefail
+          just release-facts "$SHA" | tee "$RUNNER_TEMP/facts.txt"
+          if grep '^nothing to release:' "$RUNNER_TEMP/facts.txt" >> "$GITHUB_STEP_SUMMARY"; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: gated files
         id: gated
-        if: steps.version.outputs.release == 'true'
+        if: steps.preflight.outputs.release == 'true'
         run: |
           set -euo pipefail
           # The files come from the gate run that built them: the head, or
@@ -100,6 +106,10 @@ jobs:
               --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .workflow_run.id // empty')
             if [ -n "$run_id" ]; then
               gh run download "$run_id" --name "dist-$cand" --dir dist
+              if ! jq -e --arg sha "$cand" '.sha == $sha' dist/release-manifest.json >/dev/null; then
+                echo "::error::dist/release-manifest.json is not the manifest of $cand"
+                exit 1
+              fi
               echo "sha=$cand" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -107,19 +117,26 @@ jobs:
           done
           echo "::error::no dist artifact for $SHA or its first-parent ancestors"
           exit 1
+      - name: notes
+        if: steps.preflight.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: >-
+          cargo xtask release-notes --version "$VERSION"
+          --manifest dist/release-manifest.json > "$RUNNER_TEMP/notes.md"
       - name: draft release
-        if: steps.version.outputs.release == 'true'
+        if: steps.preflight.outputs.release == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
           GATED_SHA: ${{ steps.gated.outputs.sha }}
         run: |
           set -euo pipefail
-          awk -v h="## [$VERSION]" 'index($0, h) == 1 { on = 1; next } on && /^## \[/ { exit } on' CHANGELOG.md > notes.md
-          [ -s notes.md ] || { echo "::error::CHANGELOG.md has no section for $VERSION"; exit 1; }
           pre=()
-          case "$VERSION" in *-*) pre=(--prerelease) ;; esac
+          if [ "$(jq -r .channel dist/release-manifest.json)" = prerelease ]; then
+            pre=(--prerelease)
+          fi
           gh release create "v$VERSION" --draft --target "$GATED_SHA" "${pre[@]}" \
-            --title "v$VERSION" --notes-file notes.md dist/*
+            --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md" dist/*
 
   publish-npm:
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
@@ -130,6 +147,8 @@ jobs:
       contents: read
       id-token: write # npm trusted publishing and provenance
       attestations: read # gh attestation verify
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -147,16 +166,51 @@ jobs:
             echo "::error::run on the tag: expected refs/tags/v$version, got $GITHUB_REF"; exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: verify release
+      - name: download
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           gh release verify "v$VERSION" --repo "$GITHUB_REPOSITORY"
-          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir assets \
-            --pattern '*.tgz' --pattern SHA256SUMS
-          (cd assets && sha256sum --check --ignore-missing SHA256SUMS)
-          for f in assets/*.tgz; do
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir assets
+      # SHA256SUMS lists the manifest too, and the attestation below covers
+      # SHA256SUMS, so a matching asset is one the gate built.
+      - name: compare with manifest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          manifest=assets/release-manifest.json
+          if ! jq -e --arg v "$VERSION" '.schema == "eawf.release-manifest/1" and .version == $v' "$manifest" >/dev/null; then
+            echo "::error::release-manifest.json is not the manifest of $VERSION"; exit 1
+          fi
+          (cd assets && sha256sum --check --strict --quiet SHA256SUMS)
+          listed=$(jq -r '.artefacts[].name' "$manifest" | sort)
+          present=$(find assets -mindepth 1 -maxdepth 1 -printf '%f\n' \
+            | grep -vx -e release-manifest.json -e SHA256SUMS | sort)
+          if [ "$listed" != "$present" ]; then
+            echo "::error::the release assets are not the files release-manifest.json lists"
+            diff <(echo "$listed") <(echo "$present") || true
+            exit 1
+          fi
+          while IFS=$'\t' read -r name bytes sha256; do
+            size=$(wc -c < "assets/$name" | tr -d ' ')
+            digest=$(sha256sum "assets/$name" | cut -d' ' -f1)
+            if [ "$size" != "$bytes" ] || [ "$digest" != "$sha256" ]; then
+              echo "::error::$name differs from release-manifest.json"; exit 1
+            fi
+          done < <(jq -r '.artefacts[] | [.name, .bytes, .sha256] | @tsv' "$manifest")
+          while IFS=$'\t' read -r tarball integrity; do
+            actual="sha512-$(openssl dgst -sha512 -binary "assets/$tarball" | base64 -w0)"
+            if [ "$actual" != "$integrity" ]; then
+              echo "::error::$tarball has another integrity than release-manifest.json"; exit 1
+            fi
+          done < <(jq -r '.npm[] | [.tarball, .integrity] | @tsv' "$manifest")
+          echo "every asset matches release-manifest.json"
+      - name: attestations
+        run: |
+          set -euo pipefail
+          for f in assets/release-manifest.json assets/*.tgz; do
             gh attestation verify "$f" --repo "$GITHUB_REPOSITORY"
           done
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -164,13 +218,25 @@ jobs:
           node-version: "24"
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
+      # Trusted publishing needs npm 11.5.1 or later, which the npm bundled
+      # with a Node release may predate.
+      - name: npm floor
+        run: | # zizmor: ignore[adhoc-packages]
+          set -euo pipefail
+          npm install --global "npm@^11.5.1"
+          npm --version
+      # Authentication is the OIDC exchange of trusted publishing alone: a
+      # token in the environment would take precedence over it.
       - name: publish
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          tag=latest
-          case "$VERSION" in *-*) tag=next ;; esac
+          case "$(jq -r .channel assets/release-manifest.json)" in
+            prerelease) tag=next ;;
+            stable) tag=latest ;;
+            *) echo "::error::release-manifest.json names no channel"; exit 1 ;;
+          esac
           main="@elementarno/eawf"
           publish() {
             local f=$1 name integrity served
@@ -202,7 +268,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          case "$VERSION" in *-*) exit 0 ;; esac
+          [ "$(jq -r .channel assets/release-manifest.json)" = stable ] || exit 0
           next=$(npm view @elementarno/eawf dist-tags.next 2>/dev/null || true)
           core=${next%%-*}
           newer=false
@@ -226,38 +292,196 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
+      attestations: read # the installers run gh attestation verify
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: ${{ inputs.version || github.event.release.tag_name }}
+      VERSION: ${{ needs.publish-npm.outputs.version }}
     steps:
       - name: install script
+        if: runner.os != 'Windows'
         run: |
           set -euo pipefail
-          version=${VERSION#v}
           prefix="$RUNNER_TEMP/eawf-bin"
-          case "$RUNNER_OS" in
-            Windows)
-              gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern install.ps1 --dir "$RUNNER_TEMP"
-              pwsh -NoProfile -File "$RUNNER_TEMP/install.ps1" -Version "$version" -Prefix "$prefix" -NoSetup
-              "$prefix/eawf.exe" --version
-              ;;
-            *)
-              gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern install.sh --dir "$RUNNER_TEMP"
-              sh "$RUNNER_TEMP/install.sh" --version "$version" --prefix "$prefix" --no-setup
-              "$prefix/eawf" --version
-              ;;
-          esac
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern install.sh --dir "$RUNNER_TEMP"
+          sh "$RUNNER_TEMP/install.sh" --version "$VERSION" --prefix "$prefix" --no-setup
+          printed=$("$prefix/eawf" --version)
+          if [ "$printed" != "eawf $VERSION" ]; then
+            echo "::error::eawf --version printed '$printed', expected 'eawf $VERSION'"; exit 1
+          fi
+      # Windows check B-2: install.ps1 prints the unsigned-binary notice,
+      # installs the three binaries, adds the prefix to the user Path once
+      # over two installs, and refuses a tampered archive with exit 1 and
+      # the prefix untouched.
+      - name: B-2
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:VERSION
+          $prefix = Join-Path $env:RUNNER_TEMP 'eawf-b2'
+          $installer = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          $tamperer = Join-Path $env:RUNNER_TEMP 'install-tampered.ps1'
+          # The notice after the brand name, whose letter a console code
+          # page may change on its way through a pipe.
+          $notice = " binaries for Windows are not code-signed in 0.1.0. Their SHA-256 sums matched the release's sums file. Windows SmartScreen may warn when one first starts."
+
+          function Fail {
+              param([string]$Message)
+              Write-Output "::error::B-2: $Message"
+              exit 1
+          }
+
+          # Runs a native command and returns its exit code and its output
+          # with standard error merged in.
+          function Invoke-Native {
+              param([string]$File, [string[]]$Arguments)
+              $ErrorActionPreference = 'Continue'
+              $text = & $File @Arguments 2>&1 | Out-String
+              return [pscustomobject]@{ Code = $LASTEXITCODE; Output = $text }
+          }
+
+          # The user Path value and how many of its entries name the prefix.
+          function Get-PrefixEntries {
+              $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+              try {
+                  $value = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+              } finally {
+                  $key.Close()
+              }
+              $count = @($value -split ';' | Where-Object { $_.TrimEnd('\') -eq $prefix.TrimEnd('\') }).Count
+              return [pscustomobject]@{ Value = $value; Count = $count }
+          }
+
+          # Every file and folder under the prefix, with each file's digest.
+          function Get-Snapshot {
+              Get-ChildItem -LiteralPath $prefix -Recurse -Force | Sort-Object FullName | ForEach-Object {
+                  if ($_.PSIsContainer) { "$($_.FullName)\" } else { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }
+              } | Out-String
+          }
+
+          $download = Invoke-Native 'gh' @('release', 'download', "v$version", '--repo', $env:GITHUB_REPOSITORY, '--pattern', 'install.ps1', '--dir', $env:RUNNER_TEMP)
+          if ($download.Code -ne 0) { Fail "gh release download exited $($download.Code): $($download.Output)" }
+          $install = @('-NoProfile', '-File', $installer, '-Version', $version, '-Prefix', $prefix, '-NoSetup')
+          if ((Get-PrefixEntries).Count -ne 0) { Fail "the user Path names $prefix before the first install" }
+
+          $first = Invoke-Native 'pwsh' $install
+          if ($first.Code -ne 0) { Fail "the first install exited $($first.Code): $($first.Output)" }
+          if (-not $first.Output.Contains($notice)) { Fail "the first install printed no unsigned-binary notice: $($first.Output)" }
+          if (-not $first.Output.Contains("added $prefix to your user Path")) { Fail "the first install reported no Path entry: $($first.Output)" }
+          foreach ($name in @('eawf.exe', 'eawfd.exe', 'eawf-hook.exe')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $prefix $name) -PathType Leaf)) { Fail "the prefix holds no $name" }
+          }
+          $printed = Invoke-Native (Join-Path $prefix 'eawf.exe') @('--version')
+          if ($printed.Code -ne 0 -or $printed.Output.Trim() -ne "eawf $version") { Fail "eawf.exe --version printed '$($printed.Output.Trim())', expected 'eawf $version'" }
+          $added = Get-PrefixEntries
+          if ($added.Count -ne 1) { Fail "the user Path names $prefix $($added.Count) times after the first install" }
+
+          $second = Invoke-Native 'pwsh' $install
+          if ($second.Code -ne 0) { Fail "the second install exited $($second.Code): $($second.Output)" }
+          if ((Get-PrefixEntries).Value -cne $added.Value) { Fail 'the second install changed the user Path' }
+
+          Set-Content -LiteralPath $tamperer -Encoding utf8 -Value @'
+          param([string]$Installer, [string]$Version, [string]$Prefix)
+          # A command name resolves to a function before a cmdlet, so every
+          # download of the installer runs through this one, which alters
+          # each archive after it arrives.
+          function Invoke-WebRequest {
+              param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing)
+              Microsoft.PowerShell.Utility\Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing
+              if ($OutFile.EndsWith('.zip')) { [System.IO.File]::AppendAllText($OutFile, 'tampered') }
+          }
+          & $Installer -Version $Version -Prefix $Prefix -NoSetup
+          exit $LASTEXITCODE
+          '@
+          $snapshot = Get-Snapshot
+          $tampered = Invoke-Native 'pwsh' @('-NoProfile', '-File', $tamperer, '-Installer', $installer, '-Version', $version, '-Prefix', $prefix)
+          if ($tampered.Code -ne 1) { Fail "the install of a tampered archive exited $($tampered.Code): $($tampered.Output)" }
+          if (-not $tampered.Output.Contains('checksum mismatch')) { Fail "the install of a tampered archive printed no checksum mismatch: $($tampered.Output)" }
+          if ((Get-Snapshot) -cne $snapshot) { Fail 'the install of a tampered archive changed the prefix' }
+          if ((Get-PrefixEntries).Value -cne $added.Value) { Fail 'the install of a tampered archive changed the user Path' }
+          Write-Output 'B-2 passed'
+          # The runner fails a pwsh step on the last native exit code, which
+          # the refused install left at 1.
+          $global:LASTEXITCODE = 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
-      # The smoke test installs the version just published, by design.
+      # The smoke test installs the version just published, by design. The
+      # registry serves a new version some minutes after its publication.
       - name: npm
         run: | # zizmor: ignore[adhoc-packages]
           set -euo pipefail
-          version=${VERSION#v}
-          npm install --global "@elementarno/eawf@$version"
-          eawf --version
+          for attempt in $(seq 1 10); do
+            if npm install --global "@elementarno/eawf@$VERSION"; then
+              break
+            fi
+            if [ "$attempt" -eq 10 ]; then
+              echo "::error::npm install of @elementarno/eawf@$VERSION failed 10 times"; exit 1
+            fi
+            sleep 30
+          done
+          printed=$(eawf --version)
+          if [ "$printed" != "eawf $VERSION" ]; then
+            echo "::error::eawf --version printed '$printed', expected 'eawf $VERSION'"; exit 1
+          fi
+
+  # The Claude plugin travels inside @elementarno/eawf, which the Claude
+  # marketplace file names as an npm source. The Codex marketplace file
+  # names a git-subdir source on branch plugins-dist, so this job lays the
+  # Codex tree of the package publish-npm published there. A package that
+  # carries no Codex tree ends the job with no commit.
+  plugins-dist:
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    needs: publish-npm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # push the plugins-dist branch
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.publish-npm.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The registry serves a new version some minutes after its
+      # publication. Packing a registry version runs none of its scripts.
+      - name: package
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/npm"
+          for attempt in $(seq 1 10); do
+            if npm pack "@elementarno/eawf@$VERSION" --ignore-scripts --pack-destination "$RUNNER_TEMP/npm"; then
+              break
+            fi
+            if [ "$attempt" -eq 10 ]; then
+              echo "::error::npm pack of @elementarno/eawf@$VERSION failed 10 times"; exit 1
+            fi
+            sleep 30
+          done
+          tar -xzf "$RUNNER_TEMP"/npm/*.tgz -C "$RUNNER_TEMP/npm"
+      # A push without --force refuses to replace a concurrent publish.
+      - name: plugins-dist
+        env:
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          set -euo pipefail
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "$remote" plugins-dist >/dev/null; then
+            git fetch --no-tags "$remote" "+refs/heads/plugins-dist:refs/heads/plugins-dist"
+          else
+            status=$?
+            [ "$status" -eq 2 ] || exit "$status"
+          fi
+          before=$(git rev-parse --verify --quiet refs/heads/plugins-dist || true)
+          sh scripts/plugins-dist.sh "$VERSION" "$RUNNER_TEMP/npm/package/codex/plugins/eawf"
+          after=$(git rev-parse --verify --quiet refs/heads/plugins-dist || true)
+          if [ "$after" != "$before" ]; then
+            git push "$remote" refs/heads/plugins-dist:refs/heads/plugins-dist
+          fi

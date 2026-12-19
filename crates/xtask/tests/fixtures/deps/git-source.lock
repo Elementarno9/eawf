@@ -1,0 +1,22 @@
+# A lockfile with one crates.io package, one workspace path crate and one
+# git source, the shape of a dependency pinned to a fork.
+version = 4
+
+[[package]]
+name = "fixture"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "regex",
+]
+
+[[package]]
+name = "anyhow"
+version = "1.0.105"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "git+https://github.com/rust-lang/regex?rev=0000000#0000000000000000000000000000000000000000"

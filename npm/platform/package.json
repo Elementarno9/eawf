@@ -1,0 +1,11 @@
+{
+  "description": "The eawf, eawfd and eawf-hook binaries of one platform, installed through @elementarno/eawf",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Elementarno9/eawf.git"
+  },
+  "files": [
+    "bin/"
+  ]
+}

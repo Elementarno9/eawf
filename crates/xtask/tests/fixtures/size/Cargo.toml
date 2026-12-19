@@ -1,0 +1,7 @@
+# A workspace outside the eawf workspace for the line-count tests. Each
+# source file notes its hand count; alpha has 12 counted lines, beta 11
+# and zz-last (in folder crates/aa, so name order differs from folder
+# order) none.
+[workspace]
+resolver = "3"
+members = ["crates/*"]

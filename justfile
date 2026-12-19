@@ -42,9 +42,42 @@ check *args:
 build-release target:
     cargo build --locked --release --bins --target "$1"
 
+# Pack the release binaries of one target triple into its archive, e.g. `just dist-archive x86_64-unknown-linux-gnu out`.
+dist-archive target out:
+    cargo xtask dist-archive --target "$1" --out "$2"
+
+# Stage the five npm package folders from the release archives.
+npm-stage *args:
+    cargo xtask npm-stage "$@"
+
+# Write release-manifest.json over a dist folder.
+dist-manifest *args:
+    cargo xtask dist-manifest "$@"
+
 # Print the workspace metadata (no dependencies) as JSON.
 metadata:
     cargo metadata --locked --no-deps --format-version 1
+
+# Print the crates a change affects, e.g. `just affected --base origin/dev --format nextest`.
+# The xtask recipes get --locked from the cargo xtask alias.
+affected *args:
+    cargo xtask affected "$@"
+
+# Print the nextest filterset that leaves the quarantined tests out.
+quarantine:
+    cargo xtask quarantine --filter
+
+# Check commit identities and scan for leaks, e.g. `just scan --base <sha> --head <sha>`.
+scan *args:
+    cargo xtask scan "$@"
+
+# Check the dependency lines of the commit bodies after one base commit.
+deps base:
+    cargo xtask deps --base "$1"
+
+# Measure the line coverage of the whole workspace's tests into target/lcov.info.
+coverage:
+    cargo llvm-cov nextest --workspace --locked --lcov --output-path target/lcov.info
 
 # Run the release preflight facts for one commit.
 release-facts sha:

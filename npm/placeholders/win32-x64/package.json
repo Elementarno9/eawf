@@ -1,0 +1,16 @@
+{
+  "name": "@elementarno/eawf-win32-x64",
+  "version": "0.0.0",
+  "description": "Placeholder for the eawf binaries for Windows x64; holds no files",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Elementarno9/eawf.git"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ]
+}

@@ -1,0 +1,65 @@
+{
+ "record_format": 1,
+ "exchange": "F1-X001.3",
+ "fixture": {
+  "id": "F1",
+  "seed_sha256": "sha256:eb45004906dee31fab5a36933e58dec0a8de9a9a4c9d123ddfd5566ae0c08a89",
+  "tree_sha256": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:25:49.764Z",
+ "surface": "rpc",
+ "context": {
+  "root": "/parity/F1/repo",
+  "runtime": "/parity/F1-runtime",
+  "home": "/parity/F1-scratch-home",
+  "base": "/parity/F1"
+ },
+ "operation": "domain.repository.create",
+ "rpc": {
+  "request": {
+   "jsonrpc": "2.0",
+   "id": "490b186baefa408a81750c9fc11e5fde",
+   "method": "domain.repository.create",
+   "params": {
+    "repo_root": "/parity/F1/repo",
+    "urn": "eawf://PRFA/PRFA/PRFA/repository/PRFA",
+    "expected_revision": 0,
+    "idempotency_key": "init-repository-row",
+    "actor": "EAWF-INIT",
+    "spec": {
+     "key": "PRFA"
+    },
+    "correlation_id": null,
+    "agent_session": "claude"
+   }
+  },
+  "response": {
+   "jsonrpc": "2.0",
+   "id": "490b186baefa408a81750c9fc11e5fde",
+   "result": {
+    "schema_version": "1",
+    "status": "ok",
+    "operation": "domain.repository.create",
+    "revision_before": null,
+    "revision_after": 1,
+    "result": {
+     "event_name": "admission.repository.created",
+     "entity_ref": "eawf://PRFA/PRFA/PRFA/repository/PRFA",
+     "revision_before": null,
+     "revision_after": 1,
+     "canonical_sequence": 1,
+     "event_id": "evt-0b603db2a25341cc940beb3cc3e01eb2",
+     "idempotency_key": "init-repository-row",
+     "occurred_at": "2026-12-10T19:25:57.760860Z",
+     "wal_record_id": "26616664a21b49d39037a88409b0874d"
+    },
+    "warnings": [],
+    "errors": [],
+    "links": {}
+   }
+  }
+ }
+}

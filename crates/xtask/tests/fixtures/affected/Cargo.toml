@@ -1,0 +1,7 @@
+# A workspace outside the eawf workspace with the shape of its crate graph:
+# model under store under cli, cli testing through testkit, and hook with no
+# dependents. The affected-selection tests copy it into a temporary git
+# repository and change one path at a time.
+[workspace]
+resolver = "3"
+members = ["crates/*"]

@@ -1,0 +1,24 @@
+# The state exception written as a supersession of the protected builtin
+# rule it overrides, which eawf 0.7.4 refuses with rule_protected. The
+# digest is a placeholder: the check reads only the superseded rule_id.
+schema_version: 1
+modules:
+  - eawf.core.state
+rules:
+  - rule_id: repo.state.no-legacy-state-commit
+    obligation_id: state.v08-layout-only
+    revision: 1
+    title: Keep eawf 0.7.4 state out of git
+    zone: steering
+    force: must
+    effectiveness: behavioral
+    instruction: >-
+      Never stage, commit or push eawf 0.7.4 state in this repository.
+    scope:
+      activities: [commit, integrate, release]
+    verification:
+      method: review
+    supersedes:
+      - rule_id: eawf.core.state.ea-directory-committed
+        revision: 3
+        digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

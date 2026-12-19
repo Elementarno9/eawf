@@ -1,0 +1,80 @@
+{
+ "record_format": 1,
+ "exchange": "F2-X003",
+ "fixture": {
+  "id": "F2",
+  "seed_sha256": "sha256:aedcd492fba803e8c78753a58f4051e4c6a78fc7acdf5d6708a77e5f54725efa",
+  "tree_sha256": "sha256:7a38b051619648c6085b3a28fbb869b724b22784d5c6db7af3894fd3c586de0a"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:27:30.322Z",
+ "surface": "cli",
+ "context": {
+  "root": "/parity/F2/repo",
+  "runtime": "/parity/F2-runtime",
+  "home": "/parity/F2-scratch-home",
+  "base": "/parity/F2"
+ },
+ "template": {
+  "of": "F2-X001",
+  "argv": [
+   "eawf",
+   "--json",
+   "track",
+   "create",
+   "eawf://PRFB/PRFB/PRFB/track/TRK-PRFB",
+   "--expected-revision",
+   "{response:result.canonical_sequence}",
+   "--idempotency-key",
+   "create-TRK-PRFB",
+   "--actor",
+   "OPERATOR",
+   "--from-spec",
+   ".ea/local/s07/track.json",
+   "--yes"
+  ]
+ },
+ "operation": "eawf track create",
+ "cli": {
+  "argv": [
+   "eawf",
+   "--json",
+   "track",
+   "create",
+   "eawf://PRFB/PRFB/PRFB/track/TRK-PRFB",
+   "--expected-revision",
+   "2",
+   "--idempotency-key",
+   "create-TRK-PRFB",
+   "--actor",
+   "OPERATOR",
+   "--from-spec",
+   ".ea/local/s07/track.json",
+   "--yes"
+  ],
+  "exit": 3,
+  "stdout": {
+   "errors": [
+    {
+     "code": "idempotency_conflict",
+     "entity_ref": "eawf://PRFB/PRFB/PRFB/track/TRK-PRFB",
+     "guard": null,
+     "message": "idempotency key 'create-TRK-PRFB' already committed a request with different parameters, so this one is not a retry of it",
+     "remediation": "Retry with the original parameters, or choose a new idempotency key."
+    }
+   ],
+   "links": {},
+   "operation": "domain.track.create",
+   "result": null,
+   "revision_after": 1,
+   "revision_before": 1,
+   "schema_version": "1",
+   "status": "error",
+   "warnings": []
+  },
+  "stdout_raw": null,
+  "stderr": "consequence: domain.track.create eawf://PRFB/PRFB/PRFB/track/TRK-PRFB at revision 2 · exact\n  effect: a new track record is admitted from the create document\n  not: no existing record moves\n  not: nothing is dispatched or started by it\n  if stale: if revision 2 moves before you confirm, this card reloads at the current revision and the authorization is withdrawn, never re-targeted\n"
+ }
+}

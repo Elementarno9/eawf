@@ -1,0 +1,18 @@
+# A deny.toml that breaks every dependency policy key the check reads.
+
+[advisories]
+yanked = "warn"
+
+[licenses]
+allow-osi-fsf-free = "both"
+allow = ["MIT"]
+
+[bans]
+multiple-versions = "warn"
+skip = ["syn@2", { crate = "windows-sys@0.101" }]
+
+[sources]
+unknown-registry = "allow"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index", "https://github.com/rust-lang/other-index"]
+allow-git = ["https://github.com/rust-lang/regex"]

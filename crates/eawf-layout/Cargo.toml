@@ -1,0 +1,11 @@
+[package]
+name = "eawf-layout"
+description = "Every .ea path and per-user path, and instance selection; standard library only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

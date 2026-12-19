@@ -1,0 +1,15 @@
+{
+  "name": "@elementarno/eawf",
+  "description": "The eawf command line, installed with the binaries of this platform",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Elementarno9/eawf.git"
+  },
+  "bin": {
+    "eawf": "bin/eawf.js"
+  },
+  "files": [
+    "bin/"
+  ]
+}

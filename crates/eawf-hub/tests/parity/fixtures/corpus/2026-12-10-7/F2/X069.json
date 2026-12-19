@@ -1,0 +1,70 @@
+{
+ "record_format": 1,
+ "exchange": "F2-X069",
+ "fixture": {
+  "id": "F2",
+  "seed_sha256": "sha256:aedcd492fba803e8c78753a58f4051e4c6a78fc7acdf5d6708a77e5f54725efa",
+  "tree_sha256": "sha256:8f62fad96c3de230827d24add86230046c8ceef122d098966ddfd0613b2d75a7"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:28:59.408Z",
+ "surface": "rpc",
+ "context": {
+  "root": "/parity/F2/repo",
+  "runtime": "/parity/F2-runtime",
+  "home": "/parity/F2-scratch-home",
+  "base": "/parity/F2"
+ },
+ "template": {
+  "of": "F2-X067",
+  "method": "domain.task.release",
+  "params": {
+   "urn": "eawf://PRFB/PRFB/PRFB/task/PRFB-0002",
+   "expected_revision": "{response:result.revision_after}",
+   "idempotency_key": "release-2",
+   "actor": "OPERATOR",
+   "reason_code": "fixture-release"
+  }
+ },
+ "operation": "domain.task.release",
+ "rpc": {
+  "request": {
+   "jsonrpc": "2.0",
+   "id": "s07-F2-369-conflict",
+   "method": "domain.task.release",
+   "params": {
+    "urn": "eawf://PRFB/PRFB/PRFB/task/PRFB-0002",
+    "expected_revision": 4,
+    "idempotency_key": "release-2",
+    "actor": "OPERATOR",
+    "reason_code": "fixture-release",
+    "agent_session": "claude"
+   }
+  },
+  "response": {
+   "jsonrpc": "2.0",
+   "id": "s07-F2-369-conflict",
+   "result": {
+    "schema_version": "1",
+    "status": "error",
+    "operation": "domain.task.release",
+    "revision_before": 4,
+    "revision_after": 4,
+    "result": null,
+    "warnings": [],
+    "errors": [
+     {
+      "code": "idempotency_conflict",
+      "message": "idempotency key 'release-2' already committed a request with different parameters, so this one is not a retry of it",
+      "entity_ref": "eawf://PRFB/PRFB/PRFB/task/PRFB-0002",
+      "guard": null,
+      "remediation": "Retry with the original parameters, or choose a new idempotency key."
+     }
+    ],
+    "links": {}
+   }
+  }
+ }
+}

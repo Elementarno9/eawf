@@ -1,0 +1,27 @@
+[package]
+name = "eawf-config"
+description = "Built-in settings catalogue, TOML layers, merge and the guarded-key rule"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.cargo-shear]
+# Planned dependencies with no use yet, or used by tests only; each
+# name leaves this list with the change that first uses it in code.
+ignored = ["eawf-model", "insta", "schemars", "serde", "thiserror", "toml", "toml_edit"]
+
+[dependencies]
+eawf-model = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+toml_edit = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+
+[lints]
+workspace = true

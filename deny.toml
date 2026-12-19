@@ -1,0 +1,32 @@
+[graph]
+all-features = false
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# Workspace crates name each other by path through [workspace.dependencies].
+allow-wildcard-paths = true
+skip = [
+    { crate = "syn@2", reason = "proc-macro crates of ratatui, crossterm and zip have not moved to syn 3" },
+    { crate = "windows-sys@0.101", reason = "zip and the clap terminal styling crates moved ahead of tokio, mio and tempfile" },
+    { crate = "windows-link@0.101", reason = "pulled by windows-sys 0.101, see that entry" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

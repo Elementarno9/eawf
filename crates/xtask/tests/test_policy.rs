@@ -1,0 +1,361 @@
+//! The test policy the runner and the source tree enforce: the nextest
+//! profiles and slow-test timeout, the quarantine filter, and the rule that
+//! only end-to-end and live tests spawn a binary.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use anyhow::{Context, Result};
+use serde_json::json;
+use tempfile::TempDir;
+
+/// The fire proof of the slow-test timeout; the one override of
+/// `.config/nextest.toml` names it.
+const SLOW_TIMEOUT_TEST: &str = "nextest_slow_timeout_reports_slow_and_terminates_hung_tests";
+
+fn workspace_root() -> Result<&'static Path> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .context("the xtask crate sits two levels below the workspace root")
+}
+
+/// The value at the dotted `path` of `table`.
+fn lookup<'a>(table: &'a toml::Table, path: &str) -> Result<&'a toml::Value> {
+    let mut keys = path.split('.');
+    let first = keys.next().context("a non-empty path")?;
+    let mut value = table.get(first).with_context(|| format!("{path} is set"))?;
+    for key in keys {
+        value = value.get(key).with_context(|| format!("{path} is set"))?;
+    }
+    Ok(value)
+}
+
+/// Copies the folder `from` into `to`, recursively.
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<()> {
+    let path = workspace_root()?.join(".config/nextest.toml");
+    let config: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
+    let integer = |key: &str| -> Result<i64> {
+        lookup(&config, key)?
+            .as_integer()
+            .with_context(|| format!("{key} is an integer"))
+    };
+    let string = |key: &str| -> Result<&str> {
+        lookup(&config, key)?
+            .as_str()
+            .with_context(|| format!("{key} is a string"))
+    };
+
+    assert_eq!(integer("profile.default.retries")?, 0);
+    assert_eq!(
+        lookup(&config, "profile.default.fail-fast")?.as_bool(),
+        Some(false)
+    );
+    assert_eq!(string("profile.default.slow-timeout.period")?, "5s");
+    assert_eq!(integer("profile.default.slow-timeout.terminate-after")?, 4);
+
+    assert_eq!(integer("profile.ci.retries")?, 0);
+    assert_eq!(integer("profile.nightly.retries")?, 2);
+    // JUnit paths are relative to `<store.dir>/<profile>`, and the store
+    // stays at its default `target/nextest`.
+    assert!(!config.contains_key("store"), "the store keeps its default");
+    assert_eq!(string("profile.ci.junit.path")?, "junit.xml");
+    assert_eq!(string("profile.nightly.junit.path")?, "junit.xml");
+    assert!(lookup(&config, "profile.default.junit").is_err());
+
+    assert_eq!(string("profile.live.default-filter")?, "test(/^live_/)");
+    assert_eq!(integer("test-groups.serial.max-threads")?, 1);
+
+    let mut overrides = Vec::new();
+    for (name, profile) in lookup(&config, "profile")?
+        .as_table()
+        .context("profile is a table")?
+    {
+        for entry in profile
+            .get("overrides")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            overrides.push((name.as_str(), entry));
+        }
+    }
+    assert_eq!(overrides.len(), 1, "one override in every profile");
+    let (profile, entry) = overrides[0];
+    assert_eq!(profile, "default");
+    let entry = entry.as_table().context("an override is a table")?;
+    assert_eq!(
+        entry.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["filter", "slow-timeout"]
+    );
+    assert_eq!(
+        entry.get("filter").and_then(toml::Value::as_str),
+        Some(format!("test(={SLOW_TIMEOUT_TEST})").as_str())
+    );
+    Ok(())
+}
+
+#[test]
+fn nextest_slow_timeout_reports_slow_and_terminates_hung_tests() -> Result<()> {
+    let root = workspace_root()?;
+    let fixture = TempDir::new()?;
+    let target = TempDir::new()?;
+    copy_tree(
+        &root.join("crates/xtask/tests/fixtures/nextest"),
+        fixture.path(),
+    )?;
+
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let mut command = Command::new(cargo);
+    command
+        .args(["nextest", "run", "--profile", "default", "--color", "never"])
+        .arg("--config-file")
+        .arg(root.join(".config/nextest.toml"))
+        .current_dir(fixture.path())
+        .env("CARGO_TARGET_DIR", target.path());
+    // The outer nextest run exports its own settings; the nested run must
+    // read only the repository's configuration.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("NEXTEST") {
+            command.env_remove(name);
+        }
+    }
+    let output = command.output().context("start cargo nextest")?;
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let line = |status: &str, test: &str| {
+        report.lines().any(|line| {
+            line.trim_start().starts_with(status) && line.ends_with(&format!("tests::{test}"))
+        })
+    };
+
+    assert!(!output.status.success(), "a timed-out test fails the run");
+    assert!(line("SLOW", "sleeps_past_the_slow_period"), "{report}");
+    assert!(line("PASS", "sleeps_past_the_slow_period"), "{report}");
+    assert!(
+        line("TIMEOUT", "sleeps_past_the_terminate_limit"),
+        "{report}"
+    );
+    assert!(!line("PASS", "sleeps_past_the_terminate_limit"), "{report}");
+    Ok(())
+}
+
+/// Runs `cargo xtask quarantine` with `args` in `cwd`.
+fn quarantine(cwd: &Path, args: &[&str]) -> Result<Output> {
+    Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("quarantine")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .context("start the xtask binary")
+}
+
+/// A folder whose `tests/quarantine.json` holds `contents`.
+fn quarantine_file(contents: &serde_json::Value) -> Result<TempDir> {
+    let dir = TempDir::new()?;
+    fs::create_dir_all(dir.path().join("tests"))?;
+    fs::write(
+        dir.path().join("tests/quarantine.json"),
+        serde_json::to_string_pretty(contents)?,
+    )?;
+    Ok(dir)
+}
+
+fn entries(count: usize) -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = (0..count)
+        .map(|index| {
+            json!({
+                "test_id": format!("flaky_{index}"),
+                "backlog_ref": format!("FIXTURE-{index:04}"),
+                "fix_by": "2026-12-31",
+                "reason": "fails, then passes, on one revision",
+            })
+        })
+        .collect();
+    json!({ "entries": entries })
+}
+
+/// The exit status and standard output of `quarantine --filter` on a file
+/// holding `contents`.
+fn filter(contents: &serde_json::Value) -> Result<(Option<i32>, String)> {
+    let dir = quarantine_file(contents)?;
+    let output = quarantine(dir.path(), &["--filter"])?;
+    Ok((output.status.code(), String::from_utf8(output.stdout)?))
+}
+
+#[test]
+fn quarantine_filter_prints_all_for_zero_entries() -> Result<()> {
+    assert_eq!(filter(&entries(0))?, (Some(0), "all()\n".to_owned()));
+    Ok(())
+}
+
+#[test]
+fn quarantine_filter_excludes_one_entry() -> Result<()> {
+    assert_eq!(
+        filter(&entries(1))?,
+        (Some(0), "not (test(=flaky_0))\n".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn quarantine_filter_excludes_two_entries() -> Result<()> {
+    let contents = json!({ "entries": [
+        { "test_id": "a", "backlog_ref": "FIXTURE-0001", "fix_by": "2026-12-31", "reason": "flaky" },
+        { "test_id": "b", "backlog_ref": "FIXTURE-0002", "fix_by": "2026-12-31", "reason": "flaky" },
+    ]});
+    assert_eq!(
+        filter(&contents)?,
+        (Some(0), "not (test(=a) | test(=b))\n".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn quarantine_filter_accepts_ten_entries() -> Result<()> {
+    let (code, stdout) = filter(&entries(10))?;
+    assert_eq!(code, Some(0));
+    assert!(stdout.starts_with("not (test(=flaky_0) | "), "{stdout}");
+    assert!(stdout.ends_with(" | test(=flaky_9))\n"), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn quarantine_filter_exits_1_at_eleven_entries() -> Result<()> {
+    assert_eq!(filter(&entries(11))?, (Some(1), String::new()));
+    Ok(())
+}
+
+#[test]
+fn quarantine_filter_refuses_an_unknown_field() -> Result<()> {
+    let mut contents = entries(1);
+    contents["entries"][0]["owner"] = json!("someone");
+    assert_eq!(filter(&contents)?, (Some(2), String::new()));
+    let mut contents = entries(0);
+    contents["version"] = json!(1);
+    assert_eq!(filter(&contents)?, (Some(2), String::new()));
+    Ok(())
+}
+
+#[test]
+fn quarantine_filter_refuses_an_entry_without_a_field() -> Result<()> {
+    for field in ["test_id", "backlog_ref", "fix_by", "reason"] {
+        let mut contents = entries(1);
+        let entry = contents["entries"][0]
+            .as_object_mut()
+            .context("an entry is an object")?;
+        entry.remove(field);
+        assert_eq!(filter(&contents)?, (Some(2), String::new()), "no {field}");
+    }
+    Ok(())
+}
+
+#[test]
+fn quarantine_filter_exits_2_without_the_file_or_the_flag() -> Result<()> {
+    let empty = TempDir::new()?;
+    assert_eq!(
+        quarantine(empty.path(), &["--filter"])?.status.code(),
+        Some(2)
+    );
+    let dir = quarantine_file(&entries(0))?;
+    assert_eq!(quarantine(dir.path(), &[])?.status.code(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn quarantine_filter_reads_the_committed_empty_file() -> Result<()> {
+    let root = workspace_root()?;
+    let committed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("tests/quarantine.json"))?)?;
+    assert_eq!(committed, json!({ "entries": [] }));
+    let output = quarantine(root, &["--filter"])?;
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8(output.stdout)?, "all()\n");
+    Ok(())
+}
+
+/// The files under `crates/*/src` and `crates/*/tests` of `root`, outside
+/// each crate's `tests/e2e/` and `tests/live/`, that hold a binary-spawning
+/// helper.
+fn spawning_files(root: &Path) -> Result<Vec<PathBuf>> {
+    // Built from parts so this file does not hold the needles it scans for.
+    let needles = [["assert", "_cmd"].concat(), ["Hub", "::spawn"].concat()];
+    let mut found = Vec::new();
+    for crate_dir in fs::read_dir(root.join("crates"))? {
+        let crate_dir = crate_dir?.path();
+        let tests = crate_dir.join("tests");
+        let allowed = [tests.join("e2e"), tests.join("live")];
+        let mut stack = vec![crate_dir.join("src"), tests];
+        while let Some(path) = stack.pop() {
+            if allowed.contains(&path) {
+                continue;
+            }
+            if path.is_dir() {
+                for entry in fs::read_dir(&path)? {
+                    stack.push(entry?.path());
+                }
+            } else if path.is_file() {
+                let bytes = fs::read(&path)?;
+                let text = String::from_utf8_lossy(&bytes);
+                if needles.iter().any(|needle| text.contains(needle.as_str())) {
+                    found.push(path.strip_prefix(root)?.to_path_buf());
+                }
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+#[test]
+fn spawn_confined_to_e2e_finds_no_spawning_helper_in_the_workspace() -> Result<()> {
+    assert_eq!(spawning_files(workspace_root()?)?, Vec::<PathBuf>::new());
+    Ok(())
+}
+
+#[test]
+fn spawn_confined_to_e2e_flags_a_helper_outside_the_end_to_end_folders() -> Result<()> {
+    let root = TempDir::new()?;
+    let spawn = ["Hub", "::spawn()"].concat();
+    let command = ["use ", "assert", "_cmd::Command;"].concat();
+    let files = [
+        ("crates/demo/src/lib.rs", spawn.as_str()),
+        ("crates/demo/tests/cli.rs", command.as_str()),
+        ("crates/demo/tests/e2e/main.rs", spawn.as_str()),
+        ("crates/demo/tests/live/main.rs", command.as_str()),
+        ("crates/demo/tests/plain.rs", "fn plain() {}"),
+    ];
+    for (path, contents) in files {
+        let path = root.path().join(path);
+        fs::create_dir_all(path.parent().context("a file has a parent")?)?;
+        fs::write(path, contents)?;
+    }
+    assert_eq!(
+        spawning_files(root.path())?,
+        [
+            PathBuf::from("crates/demo/src/lib.rs"),
+            PathBuf::from("crates/demo/tests/cli.rs"),
+        ]
+    );
+    Ok(())
+}

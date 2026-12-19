@@ -1,0 +1,22 @@
+[package]
+name = "eawf-testkit"
+description = "Test hub in a temporary home with a throwaway test instance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.cargo-shear]
+# Planned dependencies with no use yet, or used by tests only; each
+# name leaves this list with the change that first uses it in code.
+ignored = ["eawf-hub", "tempfile"]
+
+[dependencies]
+tempfile = { workspace = true }
+
+[dev-dependencies]
+eawf-hub = { workspace = true }
+
+[lints]
+workspace = true

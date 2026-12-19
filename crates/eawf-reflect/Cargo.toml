@@ -1,0 +1,11 @@
+[package]
+name = "eawf-reflect"
+description = "Session index reader and the reflect job"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

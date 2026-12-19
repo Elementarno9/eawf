@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Stand-in for gh in the plan job's step script. Answers the gate-suite
+# check-run lookup of one commit as `gh api ... --jq` prints it: 1 when
+# FAKE_GH_GATED (a space-separated list of SHAs) names the commit, else 0.
+set -euo pipefail
+case "${1:-} ${2:-}" in
+  "api repos/"*"/check-runs?check_name=gate-suite&filter=all") ;;
+  *) echo "fake gh: unexpected call: $*" >&2; exit 2 ;;
+esac
+sha=${2#*/commits/}
+sha=${sha%%/*}
+for gated in ${FAKE_GH_GATED:-}; do
+  if [ "$gated" = "$sha" ]; then echo 1; exit 0; fi
+done
+echo 0

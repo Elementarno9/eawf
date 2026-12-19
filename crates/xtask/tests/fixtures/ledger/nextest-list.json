@@ -1,0 +1,34 @@
+{
+  "test-count": 3,
+  "rust-suites": {
+    "xtask": {
+      "package-name": "xtask",
+      "binary-id": "xtask",
+      "binary-name": "xtask",
+      "kind": "lib",
+      "status": "listed",
+      "testcases": {
+        "ledger::tests::source_forms_are_closed": {"kind": "test", "ignored": false, "filter-match": {"status": "matches"}}
+      }
+    },
+    "xtask::ledger": {
+      "package-name": "xtask",
+      "binary-id": "xtask::ledger",
+      "binary-name": "ledger",
+      "kind": "test",
+      "status": "listed",
+      "testcases": {
+        "ledger_check_stage_fails_naming_the_row_whose_test_is_missing": {"kind": "test", "ignored": false, "filter-match": {"status": "matches"}},
+        "ledger_row_identity_refuses_duplicate_sources_naming_both_lines": {"kind": "test", "ignored": false, "filter-match": {"status": "matches"}}
+      }
+    },
+    "xtask::bin/xtask": {
+      "package-name": "xtask",
+      "binary-id": "xtask::bin/xtask",
+      "binary-name": "xtask",
+      "kind": "bin",
+      "status": "listed",
+      "testcases": {}
+    }
+  }
+}

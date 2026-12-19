@@ -1,0 +1,162 @@
+{
+  "jobs": [
+    {
+      "completedAt": "2026-01-05T11:00:20Z",
+      "conclusion": "success",
+      "name": "plan",
+      "startedAt": "2026-01-05T11:00:00Z",
+      "status": "completed",
+      "steps": [
+        {
+          "completedAt": "2026-01-05T11:00:02Z",
+          "conclusion": "success",
+          "name": "Set up job",
+          "number": 1,
+          "startedAt": "2026-01-05T11:00:00Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-01-05T11:00:20Z",
+          "conclusion": "success",
+          "name": "Run",
+          "number": 2,
+          "startedAt": "2026-01-05T11:00:02Z",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "completedAt": "2026-01-05T11:12:30Z",
+      "conclusion": "success",
+      "name": "gate-linux",
+      "startedAt": "2026-01-05T11:00:30Z",
+      "status": "completed",
+      "steps": [
+        {
+          "completedAt": "2026-01-05T11:00:32Z",
+          "conclusion": "success",
+          "name": "Set up job",
+          "number": 1,
+          "startedAt": "2026-01-05T11:00:30Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-01-05T11:12:30Z",
+          "conclusion": "success",
+          "name": "Run",
+          "number": 2,
+          "startedAt": "2026-01-05T11:00:32Z",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "completedAt": "2026-01-05T11:14:35Z",
+      "conclusion": "success",
+      "name": "gate-macos",
+      "startedAt": "2026-01-05T11:00:35Z",
+      "status": "completed",
+      "steps": [
+        {
+          "completedAt": "2026-01-05T11:00:37Z",
+          "conclusion": "success",
+          "name": "Set up job",
+          "number": 1,
+          "startedAt": "2026-01-05T11:00:35Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-01-05T11:14:35Z",
+          "conclusion": "success",
+          "name": "Run",
+          "number": 2,
+          "startedAt": "2026-01-05T11:00:37Z",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "completedAt": "2026-01-05T11:16:02Z",
+      "conclusion": "success",
+      "name": "gate-windows",
+      "startedAt": "2026-01-05T11:00:32Z",
+      "status": "completed",
+      "steps": [
+        {
+          "completedAt": "2026-01-05T11:00:34Z",
+          "conclusion": "success",
+          "name": "Set up job",
+          "number": 1,
+          "startedAt": "2026-01-05T11:00:32Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-01-05T11:16:02Z",
+          "conclusion": "success",
+          "name": "Run",
+          "number": 2,
+          "startedAt": "2026-01-05T11:00:34Z",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "completedAt": "2026-01-05T11:00:21Z",
+      "conclusion": "skipped",
+      "name": "windows-jail",
+      "startedAt": "2026-01-05T11:00:21Z",
+      "status": "completed",
+      "steps": []
+    },
+    {
+      "completedAt": "2026-01-05T11:16:10Z",
+      "conclusion": "success",
+      "name": "gate-suite",
+      "startedAt": "2026-01-05T11:16:05Z",
+      "status": "completed",
+      "steps": [
+        {
+          "completedAt": "2026-01-05T11:16:07Z",
+          "conclusion": "success",
+          "name": "Set up job",
+          "number": 1,
+          "startedAt": "2026-01-05T11:16:05Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-01-05T11:16:10Z",
+          "conclusion": "success",
+          "name": "Run",
+          "number": 2,
+          "startedAt": "2026-01-05T11:16:07Z",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "completedAt": "2026-01-05T11:16:17Z",
+      "conclusion": "success",
+      "name": "gate-ok",
+      "startedAt": "2026-01-05T11:16:12Z",
+      "status": "completed",
+      "steps": [
+        {
+          "completedAt": "2026-01-05T11:16:14Z",
+          "conclusion": "success",
+          "name": "Set up job",
+          "number": 1,
+          "startedAt": "2026-01-05T11:16:12Z",
+          "status": "completed"
+        },
+        {
+          "completedAt": "2026-01-05T11:16:17Z",
+          "conclusion": "success",
+          "name": "Run",
+          "number": 2,
+          "startedAt": "2026-01-05T11:16:14Z",
+          "status": "completed"
+        }
+      ]
+    }
+  ]
+}

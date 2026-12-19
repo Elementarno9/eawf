@@ -1,0 +1,29 @@
+[package]
+name = "eawf-cli"
+description = "The eawf command line: commands, output envelope and completions over a blocking socket client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.cargo-shear]
+# Planned dependencies with no use yet, or used by tests only; each
+# name leaves this list with the change that first uses it in code.
+ignored = ["anyhow", "clap_complete", "insta", "serde_json"]
+
+[[bin]]
+name = "eawf"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+clap_complete = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+
+[lints]
+workspace = true

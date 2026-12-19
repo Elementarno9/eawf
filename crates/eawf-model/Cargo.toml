@@ -1,0 +1,28 @@
+[package]
+name = "eawf-model"
+description = "Entity types, keys, statuses, transitions, the JSON Schema dump and the rules.yaml loader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.cargo-shear]
+# Planned dependencies with no use yet, or used by tests only; each
+# name leaves this list with the change that first uses it in code.
+ignored = ["insta", "proptest", "schemars", "serde", "serde-saphyr", "serde_json", "sha2", "thiserror"]
+
+[dependencies]
+schemars = { workspace = true }
+serde = { workspace = true }
+serde-saphyr = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+proptest = { workspace = true }
+
+[lints]
+workspace = true

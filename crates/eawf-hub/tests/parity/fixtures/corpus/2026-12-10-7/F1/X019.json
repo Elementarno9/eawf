@@ -1,0 +1,45 @@
+{
+ "record_format": 1,
+ "exchange": "F1-X019",
+ "fixture": {
+  "id": "F1",
+  "seed_sha256": "sha256:eb45004906dee31fab5a36933e58dec0a8de9a9a4c9d123ddfd5566ae0c08a89",
+  "tree_sha256": "sha256:4bfbbb038b9e7f48a45fdea5cfbb0fc2a14ac512a130832612f8cb7cfe2b679f"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:26:14.166Z",
+ "surface": "cli",
+ "context": {
+  "root": "/parity/F1/repo",
+  "runtime": "/parity/F1-runtime",
+  "home": "/parity/F1-scratch-home",
+  "base": "/parity/F1"
+ },
+ "template": {
+  "argv": [
+   "eawf",
+   "--json",
+   "paths",
+   "local",
+   "--kind",
+   "research"
+  ]
+ },
+ "operation": "eawf paths local",
+ "cli": {
+  "argv": [
+   "eawf",
+   "--json",
+   "paths",
+   "local",
+   "--kind",
+   "research"
+  ],
+  "exit": 0,
+  "stdout": null,
+  "stdout_raw": "/parity/F1/repo/.ea/local/research\n",
+  "stderr": ""
+ }
+}

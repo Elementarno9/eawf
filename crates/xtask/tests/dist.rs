@@ -1,0 +1,790 @@
+//! Tests of `cargo xtask dist-archive`, `cargo xtask dist-manifest` and the
+//! gate's `dist-build` and `dist` jobs. The verbs run through the built
+//! binary on fixture folders; the jobs are read from the parsed workflow,
+//! and the sums step runs under bash as the runner runs it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use anyhow::{Context, Result};
+use eawf_release::{Channel, PLATFORMS, Platform, ReleaseManifest};
+use regex::Regex;
+use saphyr::{LoadableYamlNode, YamlOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const VERSION: &str = "0.1.0-dev.1";
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const TREE: &str = "89abcdef0123456789abcdef0123456789abcdef";
+const REPOSITORY: &str = "owner/eawf";
+const MAIN_PACKAGE: &str = "@elementarno/eawf";
+
+fn workspace_root() -> Result<&'static Path> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .context("the xtask crate sits two levels below the workspace root")
+}
+
+fn xtask(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+    command.args(args);
+    command
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn exe_suffix(platform: &Platform) -> &'static str {
+    if platform.os == "win32" { ".exe" } else { "" }
+}
+
+fn binary_names(platform: &Platform) -> Vec<String> {
+    ["eawf", "eawfd", "eawf-hook"]
+        .iter()
+        .map(|name| format!("{name}{}", exe_suffix(platform)))
+        .collect()
+}
+
+/// Distinct per platform and binary, and not valid UTF-8, so a mix-up or a
+/// text conversion shows.
+fn binary_bytes(platform: &Platform, name: &str) -> Vec<u8> {
+    let mut bytes = format!("{} {name}\n", platform.triple).into_bytes();
+    bytes.extend([0x00, 0xff, 0x7f, 0x80, b'\r', b'\n']);
+    bytes
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+// dist-archive
+
+/// A cargo target folder holding the release binaries of every platform,
+/// leaving out the binary `omit` names for its triple.
+struct TargetDir {
+    dir: TempDir,
+}
+
+impl TargetDir {
+    fn new(omit: Option<(&str, &str)>) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        for platform in &PLATFORMS {
+            let release = dir
+                .path()
+                .join("target")
+                .join(platform.triple)
+                .join("release");
+            fs::create_dir_all(&release)?;
+            for name in binary_names(platform) {
+                if omit != Some((platform.triple, name.as_str())) {
+                    fs::write(release.join(&name), binary_bytes(platform, &name))?;
+                }
+            }
+        }
+        Ok(Self { dir })
+    }
+
+    fn out(&self) -> PathBuf {
+        self.dir.path().join("out")
+    }
+
+    fn archive(&self, triple: &str) -> Result<Output> {
+        xtask(&["dist-archive", "--target", triple, "--out"])
+            .arg(self.out())
+            .env("CARGO_TARGET_DIR", self.dir.path().join("target"))
+            .output()
+            .context("run xtask dist-archive")
+    }
+}
+
+/// Every entry of the archive at `path`: its name, its Unix mode and its
+/// bytes (empty for a folder).
+fn archive_entries(path: &Path) -> Result<BTreeMap<String, (u32, Vec<u8>)>> {
+    let mut entries = BTreeMap::new();
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    if path.extension().is_some_and(|extension| extension == "zip") {
+        let mut archive = zip::ZipArchive::new(file)?;
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index)?;
+            let mode = entry.unix_mode().context("the entry has a Unix mode")? & 0o777;
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            entries.insert(entry.name()?.into_owned(), (mode, bytes));
+        }
+    } else {
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let name = entry.path()?.to_string_lossy().into_owned();
+            let mode = entry.header().mode()?;
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            entries.insert(name, (mode, bytes));
+        }
+    }
+    Ok(entries)
+}
+
+#[test]
+fn dist_archive_three_binaries_packs_each_platform_under_its_folder() -> Result<()> {
+    let target = TargetDir::new(None)?;
+    for platform in &PLATFORMS {
+        let output = target.archive(platform.triple)?;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let path = target.out().join(platform.archive);
+        assert_eq!(
+            String::from_utf8(output.stdout)?.trim_end(),
+            path.display().to_string()
+        );
+
+        let folder = format!("eawf-{}", platform.triple);
+        let mut expected = BTreeMap::from([(format!("{folder}/"), (0o755, Vec::new()))]);
+        for name in binary_names(platform) {
+            let bytes = binary_bytes(platform, &name);
+            expected.insert(format!("{folder}/{name}"), (0o755, bytes));
+        }
+        assert_eq!(archive_entries(&path)?, expected, "{}", platform.archive);
+    }
+
+    let written: BTreeSet<String> = fs::read_dir(target.out())?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_>>()?;
+    let mapped: BTreeSet<String> = PLATFORMS.iter().map(|p| p.archive.to_owned()).collect();
+    assert_eq!(written, mapped);
+    Ok(())
+}
+
+#[test]
+fn dist_archive_three_binaries_feed_npm_stage() -> Result<()> {
+    let target = TargetDir::new(None)?;
+    for platform in &PLATFORMS {
+        let output = target.archive(platform.triple)?;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    }
+    let staged = target.dir.path().join("npm");
+    let output = xtask(&["npm-stage", "--version", VERSION, "--archives"])
+        .arg(target.out())
+        .arg("--out")
+        .arg(&staged)
+        .output()?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    for platform in &PLATFORMS {
+        let folder = platform
+            .package
+            .strip_prefix("@elementarno/")
+            .context("a platform package is scoped")?;
+        for name in binary_names(platform) {
+            let staged_bytes = fs::read(staged.join(folder).join("bin").join(&name))?;
+            assert_eq!(
+                staged_bytes,
+                binary_bytes(platform, &name),
+                "{folder} {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dist_archive_three_binaries_refuses_a_missing_binary() -> Result<()> {
+    for platform in [&PLATFORMS[0], &PLATFORMS[3]] {
+        for name in binary_names(platform) {
+            let target = TargetDir::new(Some((platform.triple, &name)))?;
+            let output = target.archive(platform.triple)?;
+            assert_eq!(output.status.code(), Some(1), "{} {name}", platform.triple);
+            let message = stderr(&output);
+            let missing = Path::new(platform.triple).join("release").join(&name);
+            assert!(
+                message.contains(&missing.display().to_string()),
+                "{message}"
+            );
+            assert!(output.stdout.is_empty());
+            assert!(!target.out().join(platform.archive).exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dist_archive_three_binaries_refuses_a_triple_outside_the_platform_map() -> Result<()> {
+    let target = TargetDir::new(None)?;
+    for triple in ["x86_64-apple-darwin", "", "npm"] {
+        let output = target.archive(triple)?;
+        assert_eq!(output.status.code(), Some(2), "{triple:?}");
+    }
+    assert!(!target.out().exists());
+    Ok(())
+}
+
+// dist-manifest
+
+/// An `npm pack` tarball of the package `name` at `version`.
+fn npm_tarball(name: &str, version: &str) -> Result<Vec<u8>> {
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gzip);
+    let files = [
+        (
+            "package/package.json",
+            serde_json::to_vec_pretty(
+                &json!({"name": name, "version": version, "license": "MIT"}),
+            )?,
+        ),
+        ("package/bin/eawf", format!("{name} binary\n").into_bytes()),
+    ];
+    for (path, bytes) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(u64::try_from(bytes.len())?);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, path, bytes.as_slice())?;
+    }
+    Ok(tar.into_inner()?.finish()?)
+}
+
+/// The file name `npm pack` gives the tarball of `package` at `version`.
+fn tarball_name(package: &str, version: &str) -> String {
+    format!(
+        "{}-{version}.tgz",
+        package.trim_start_matches('@').replace('/', "-")
+    )
+}
+
+fn packages() -> Vec<&'static str> {
+    std::iter::once(MAIN_PACKAGE)
+        .chain(PLATFORMS.iter().map(|p| p.package))
+        .collect()
+}
+
+/// A dist folder as the dist job assembles it before the manifest step.
+struct DistDir {
+    dir: TempDir,
+}
+
+impl DistDir {
+    fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        for platform in &PLATFORMS {
+            let bytes = format!("{} archive\n", platform.triple).into_bytes();
+            fs::write(dir.path().join(platform.archive), bytes)?;
+        }
+        for package in packages() {
+            let bytes = npm_tarball(package, VERSION)?;
+            fs::write(dir.path().join(tarball_name(package, VERSION)), bytes)?;
+        }
+        let scripts = workspace_root()?.join("scripts");
+        for installer in ["install.sh", "install.ps1"] {
+            fs::copy(scripts.join(installer), dir.path().join(installer))?;
+        }
+        Ok(Self { dir })
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn manifest_path(&self) -> PathBuf {
+        self.path().join("release-manifest.json")
+    }
+
+    fn run(&self, sha: &str, repository: &str) -> Result<Output> {
+        xtask(&["dist-manifest", "--dir"])
+            .arg(self.path())
+            .args(["--sha", sha, "--tree", TREE, "--version", VERSION])
+            .args(["--repository", repository, "--run-id", "4242"])
+            .args(["--run-attempt", "2"])
+            .output()
+            .context("run xtask dist-manifest")
+    }
+}
+
+/// npm's integrity string of each file, as node computes it.
+fn node_integrity(paths: &[PathBuf]) -> Result<Vec<String>> {
+    let script = "const c=require('crypto'),f=require('fs');\
+        for(const p of process.argv.slice(1))\
+        console.log('sha512-'+c.createHash('sha512').update(f.readFileSync(p)).digest('base64'))";
+    let output = Command::new("node")
+        .args(["-e", script])
+        .args(paths)
+        .output()
+        .context("run node")?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    Ok(String::from_utf8(output.stdout)?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+#[test]
+fn dist_manifest_lists_assets_with_matching_bytes_digests_and_integrity() -> Result<()> {
+    let dist = DistDir::new()?;
+    let output = dist.run(SHA, REPOSITORY)?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    let text = fs::read_to_string(dist.manifest_path())?;
+    let manifest = ReleaseManifest::from_json(&text)?;
+    let fields = manifest.fields();
+    assert_eq!(fields.repository, REPOSITORY);
+    assert_eq!(fields.version.to_string(), VERSION);
+    assert_eq!(fields.channel, Channel::Prerelease);
+    assert_eq!((fields.sha.as_str(), fields.tree.as_str()), (SHA, TREE));
+    assert_eq!(
+        (
+            fields.gate.workflow.as_str(),
+            fields.gate.run_id,
+            fields.gate.run_attempt
+        ),
+        ("gate.yaml", 4242, 2)
+    );
+
+    // Both seal keys are present and null.
+    let raw: Value = serde_json::from_str(&text)?;
+    assert_eq!(raw.get("milestone"), Some(&Value::Null));
+    assert_eq!(raw.get("seal_sha256"), Some(&Value::Null));
+
+    let mut expected = BTreeMap::new();
+    for entry in fs::read_dir(dist.path())? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name == "release-manifest.json" {
+            continue;
+        }
+        let bytes = fs::read(dist.path().join(&name))?;
+        let target = PLATFORMS.iter().find(|p| p.archive == name).map_or_else(
+            || {
+                if name.ends_with(".tgz") {
+                    "npm"
+                } else {
+                    "installer"
+                }
+            },
+            |p| p.triple,
+        );
+        let row = (
+            target.to_owned(),
+            u64::try_from(bytes.len())?,
+            hex_sha256(&bytes),
+        );
+        expected.insert(name, row);
+    }
+    assert_eq!(
+        expected.len(),
+        11,
+        "four archives, five tarballs, two scripts"
+    );
+    let listed: BTreeMap<String, (String, u64, String)> = fields
+        .artefacts
+        .iter()
+        .map(|a| {
+            (
+                a.name.clone(),
+                (a.target.clone(), a.bytes, a.sha256.clone()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed.len(),
+        fields.artefacts.len(),
+        "each file is listed once"
+    );
+    assert_eq!(listed, expected);
+
+    let tarballs: Vec<String> = packages()
+        .into_iter()
+        .map(|package| tarball_name(package, VERSION))
+        .collect();
+    let paths: Vec<PathBuf> = tarballs.iter().map(|name| dist.path().join(name)).collect();
+    let integrity = node_integrity(&paths)?;
+    let expected: BTreeSet<(String, String, String, String)> = packages()
+        .into_iter()
+        .zip(tarballs)
+        .zip(integrity)
+        .map(|((package, tarball), integrity)| {
+            (package.to_owned(), VERSION.to_owned(), tarball, integrity)
+        })
+        .collect();
+    let listed: BTreeSet<(String, String, String, String)> = fields
+        .npm
+        .iter()
+        .map(|p| {
+            let row = (p.name.clone(), p.version.to_string(), p.tarball.clone());
+            (row.0, row.1, row.2, p.integrity.clone())
+        })
+        .collect();
+    assert_eq!(fields.npm.len(), 5);
+    assert_eq!(listed, expected);
+    Ok(())
+}
+
+#[test]
+fn dist_manifest_lists_assets_only_from_a_complete_release_folder() -> Result<()> {
+    type Change = fn(&Path) -> Result<()>;
+    let cases: [(&str, Change); 9] = [
+        ("an archive missing", |dir| {
+            Ok(fs::remove_file(dir.join(PLATFORMS[3].archive))?)
+        }),
+        ("an installer missing", |dir| {
+            Ok(fs::remove_file(dir.join("install.ps1"))?)
+        }),
+        ("a tarball missing", |dir| {
+            Ok(fs::remove_file(
+                dir.join(tarball_name(MAIN_PACKAGE, VERSION)),
+            )?)
+        }),
+        ("an unknown file", |dir| {
+            Ok(fs::write(dir.join("notes.txt"), "x")?)
+        }),
+        ("a folder", |dir| Ok(fs::create_dir(dir.join("extra"))?)),
+        ("a tarball of another version", |dir| {
+            let package = PLATFORMS[1].package;
+            fs::remove_file(dir.join(tarball_name(package, VERSION)))?;
+            let bytes = npm_tarball(package, "0.1.0-dev.2")?;
+            Ok(fs::write(
+                dir.join(tarball_name(package, "0.1.0-dev.2")),
+                bytes,
+            )?)
+        }),
+        ("a second tarball of one package", |dir| {
+            let bytes = npm_tarball(MAIN_PACKAGE, VERSION)?;
+            Ok(fs::write(dir.join("copy.tgz"), bytes)?)
+        }),
+        ("a foreign package", |dir| {
+            let bytes = npm_tarball("left-pad", VERSION)?;
+            Ok(fs::write(
+                dir.join(tarball_name("left-pad", VERSION)),
+                bytes,
+            )?)
+        }),
+        ("a tarball that is no gzip tarball", |dir| {
+            Ok(fs::write(dir.join("broken.tgz"), b"not a tarball")?)
+        }),
+    ];
+    for (case, change) in cases {
+        let dist = DistDir::new()?;
+        change(dist.path())?;
+        let output = dist.run(SHA, REPOSITORY)?;
+        assert_eq!(output.status.code(), Some(1), "{case}: {}", stderr(&output));
+        assert!(!dist.manifest_path().exists(), "{case}");
+    }
+
+    let dist = DistDir::new()?;
+    let output = dist.run(&SHA[..39], REPOSITORY)?;
+    assert_eq!(output.status.code(), Some(1), "a short sha");
+    assert!(!dist.manifest_path().exists());
+
+    for repository in ["owner", "/eawf", "owner/", "a/b/c"] {
+        let output = dist.run(SHA, repository)?;
+        assert_eq!(output.status.code(), Some(2), "{repository}");
+    }
+    assert!(!dist.manifest_path().exists());
+
+    // A second run finds the first run's manifest, which is no release file.
+    assert_eq!(dist.run(SHA, REPOSITORY)?.status.code(), Some(0));
+    let first = fs::read(dist.manifest_path())?;
+    assert_eq!(dist.run(SHA, REPOSITORY)?.status.code(), Some(1));
+    assert_eq!(fs::read(dist.manifest_path())?, first);
+    Ok(())
+}
+
+// The gate's dist-build and dist jobs.
+
+const DIST_DUE: &str = "needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true' \
+    && needs.plan.outputs.own == 'true'";
+
+fn gate() -> Result<YamlOwned> {
+    let path = workspace_root()?.join(".github/workflows/gate.yaml");
+    let text = fs::read_to_string(&path)?;
+    YamlOwned::load_from_str(&text)?
+        .into_iter()
+        .next()
+        .context("gate.yaml holds a YAML document")
+}
+
+fn job<'a>(workflow: &'a YamlOwned, name: &str) -> Result<&'a YamlOwned> {
+    workflow
+        .as_mapping_get("jobs")
+        .and_then(|jobs| jobs.as_mapping_get(name))
+        .with_context(|| format!("gate.yaml has job {name}"))
+}
+
+fn text<'a>(node: &'a YamlOwned, key: &str) -> Option<&'a str> {
+    node.as_mapping_get(key).and_then(YamlOwned::as_str)
+}
+
+fn steps(job: &YamlOwned) -> Result<&[YamlOwned]> {
+    job.as_mapping_get("steps")
+        .and_then(YamlOwned::as_sequence)
+        .map(Vec::as_slice)
+        .context("the job has a steps list")
+}
+
+/// The position of the first step whose name or id is `key`, or which uses
+/// the action `key` at a pinned version.
+fn position(job: &YamlOwned, key: &str) -> Result<usize> {
+    let action = format!("{key}@");
+    steps(job)?
+        .iter()
+        .position(|step| {
+            text(step, "name") == Some(key)
+                || text(step, "id") == Some(key)
+                || text(step, "uses").is_some_and(|uses| uses.starts_with(&action))
+        })
+        .with_context(|| format!("the job has a step {key}"))
+}
+
+fn step<'a>(job: &'a YamlOwned, key: &str) -> Result<&'a YamlOwned> {
+    let index = position(job, key)?;
+    steps(job)?.get(index).context("the step exists")
+}
+
+/// The key and value pairs of the mapping `node`, both as strings.
+fn pairs(node: &YamlOwned) -> Result<BTreeMap<&str, &str>> {
+    node.as_mapping()
+        .context("a mapping")?
+        .iter()
+        .map(|(key, value)| {
+            Ok((
+                key.as_str().context("a string key")?,
+                value.as_str().context("a string value")?,
+            ))
+        })
+        .collect()
+}
+
+/// Every `uses` value of every step of every job.
+fn every_uses(workflow: &YamlOwned) -> Result<Vec<&str>> {
+    let jobs = workflow
+        .as_mapping_get("jobs")
+        .and_then(YamlOwned::as_mapping)
+        .context("gate.yaml has jobs")?;
+    let mut found = Vec::new();
+    for job in jobs.values() {
+        found.extend(steps(job)?.iter().filter_map(|step| text(step, "uses")));
+    }
+    Ok(found)
+}
+
+#[test]
+fn gate_dist_job_shape_builds_the_four_pinned_platforms() -> Result<()> {
+    let gate = gate()?;
+    let build = job(&gate, "dist-build")?;
+    assert_eq!(text(build, "if"), Some(DIST_DUE));
+    let rows: Vec<(&str, &str)> = build
+        .as_mapping_get("strategy")
+        .and_then(|strategy| strategy.as_mapping_get("matrix"))
+        .and_then(|matrix| matrix.as_mapping_get("include"))
+        .and_then(YamlOwned::as_sequence)
+        .context("dist-build has a target matrix")?
+        .iter()
+        .map(|row| {
+            let pairs = pairs(row)?;
+            assert_eq!(pairs.len(), 2, "{pairs:?}");
+            Ok((
+                *pairs.get("target").context("a target")?,
+                *pairs.get("os").context("an os")?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    assert_eq!(
+        rows,
+        [
+            ("x86_64-unknown-linux-gnu", "ubuntu-24.04"),
+            ("aarch64-unknown-linux-gnu", "ubuntu-24.04-arm"),
+            ("aarch64-apple-darwin", "macos-15"),
+            ("x86_64-pc-windows-msvc", "windows-2025"),
+        ]
+    );
+    let triples: Vec<&str> = PLATFORMS.iter().map(|p| p.triple).collect();
+    let built: Vec<&str> = rows.iter().map(|(target, _)| *target).collect();
+    assert_eq!(built, triples, "the matrix is the platform map");
+
+    assert!(position(build, "build")? < position(build, "package")?);
+    assert_eq!(
+        text(step(build, "package")?, "run"),
+        Some("just dist-archive \"$TARGET\" out")
+    );
+    Ok(())
+}
+
+#[test]
+fn gate_dist_job_shape_assembles_attests_and_uploads_the_release_files() -> Result<()> {
+    let gate = gate()?;
+    let dist = job(&gate, "dist")?;
+    let needs: Vec<&str> = dist
+        .as_mapping_get("needs")
+        .and_then(YamlOwned::as_sequence)
+        .context("dist needs a list")?
+        .iter()
+        .filter_map(YamlOwned::as_str)
+        .collect();
+    assert_eq!(needs, ["plan", "dist-build"]);
+    assert_eq!(text(dist, "if"), Some(DIST_DUE));
+    assert_eq!(
+        pairs(dist.as_mapping_get("permissions").context("permissions")?)?,
+        BTreeMap::from([
+            ("contents", "read"),
+            ("id-token", "write"),
+            ("attestations", "write"),
+        ])
+    );
+
+    // The files exist before the manifest lists them, and the sums cover
+    // the manifest before the attestation covers the sums.
+    let order = [
+        "actions/download-artifact",
+        "npm packages",
+        "installers",
+        "manifest",
+        "sums",
+        "actions/attest",
+        "actions/upload-artifact",
+    ];
+    let indexes = order
+        .iter()
+        .map(|key| position(dist, key))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(indexes.is_sorted(), "{order:?} at {indexes:?}");
+
+    let download = step(dist, "actions/download-artifact")?
+        .as_mapping_get("with")
+        .context("download inputs")?;
+    assert_eq!(text(download, "path"), Some("dist"));
+    let npm = text(step(dist, "npm packages")?, "run").context("npm packages script")?;
+    assert!(
+        npm.contains("just npm-stage --version \"$VERSION\" --archives dist"),
+        "{npm}"
+    );
+    assert!(npm.contains("--pack-destination dist"), "{npm}");
+    assert_eq!(
+        text(step(dist, "installers")?, "run"),
+        Some("cp scripts/install.sh scripts/install.ps1 dist/")
+    );
+    let manifest = text(step(dist, "manifest")?, "run").context("manifest script")?;
+    assert!(
+        manifest.starts_with("just dist-manifest --dir dist "),
+        "{manifest}"
+    );
+    for option in [
+        "--sha \"$SHA\"",
+        "--tree \"$TREE\"",
+        "--version \"$VERSION\"",
+        "--repository \"$GITHUB_REPOSITORY\"",
+        "--run-id \"$GITHUB_RUN_ID\"",
+        "--run-attempt \"$GITHUB_RUN_ATTEMPT\"",
+    ] {
+        assert!(manifest.contains(option), "{option}: {manifest}");
+    }
+
+    let attest = step(dist, "actions/attest")?
+        .as_mapping_get("with")
+        .context("attest inputs")?;
+    assert_eq!(text(attest, "subject-checksums"), Some("dist/SHA256SUMS"));
+    let upload = step(dist, "actions/upload-artifact")?
+        .as_mapping_get("with")
+        .context("upload inputs")?;
+    assert_eq!(
+        text(upload, "name"),
+        Some("dist-${{ needs.plan.outputs.sha }}")
+    );
+    assert_eq!(text(upload, "path"), Some("dist/"));
+    Ok(())
+}
+
+#[test]
+fn gate_dist_job_shape_pins_every_action_to_a_full_commit() -> Result<()> {
+    let pinned = Regex::new(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")?;
+    assert!(!pinned.is_match("actions/attest@v4"));
+    assert!(!pinned.is_match("actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d"));
+    let gate = gate()?;
+    let uses = every_uses(&gate)?;
+    assert!(uses.len() > 10, "{uses:?}");
+    for action in uses {
+        assert!(pinned.is_match(action), "{action}");
+    }
+    Ok(())
+}
+
+#[test]
+fn gate_dist_job_shape_recipes_call_the_dist_verbs() -> Result<()> {
+    let justfile = fs::read_to_string(workspace_root()?.join("justfile"))?;
+    for (head, body) in [
+        (
+            "dist-archive target out:",
+            "cargo xtask dist-archive --target \"$1\" --out \"$2\"",
+        ),
+        ("npm-stage *args:", "cargo xtask npm-stage \"$@\""),
+        ("dist-manifest *args:", "cargo xtask dist-manifest \"$@\""),
+    ] {
+        let recipe = format!("\n{head}\n    {body}\n");
+        assert!(justfile.contains(&recipe), "{recipe}");
+    }
+    Ok(())
+}
+
+/// Runs the dist job's sums step under bash in `cwd`.
+#[cfg(unix)]
+fn run_sums(cwd: &Path) -> Result<Output> {
+    let gate = gate()?;
+    let script = text(step(job(&gate, "dist")?, "sums")?, "run").context("the sums script")?;
+    Command::new("bash")
+        .args([
+            "--noprofile",
+            "--norc",
+            "-e",
+            "-o",
+            "pipefail",
+            "-c",
+            script,
+        ])
+        .current_dir(cwd)
+        .output()
+        .context("run bash")
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_dist_job_shape_sums_list_every_file_and_the_manifest() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let dist = scratch.path().join("dist");
+    fs::create_dir(&dist)?;
+    let files = [
+        ("eawf-x86_64-unknown-linux-gnu.tar.gz", "archive"),
+        ("elementarno-eawf-0.1.0-dev.1.tgz", "tarball"),
+        ("install.sh", "script"),
+    ];
+    for (name, contents) in files {
+        fs::write(dist.join(name), contents)?;
+    }
+
+    // Without the manifest the step fails, so no attestation omits it.
+    let output = run_sums(scratch.path())?;
+    assert_ne!(output.status.code(), Some(0));
+
+    fs::remove_file(dist.join("SHA256SUMS"))?;
+    fs::write(dist.join("release-manifest.json"), "{}\n")?;
+    let output = run_sums(scratch.path())?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let sums = fs::read_to_string(dist.join("SHA256SUMS"))?;
+    let listed: BTreeMap<&str, &str> = sums
+        .lines()
+        .map(|line| line.split_once("  ").context("a sha256sum line"))
+        .map(|pair| pair.map(|(digest, name)| (name, digest)))
+        .collect::<Result<_>>()?;
+    let mut expected: BTreeMap<&str, String> = files
+        .iter()
+        .map(|(name, contents)| (*name, hex_sha256(contents.as_bytes())))
+        .collect();
+    expected.insert("release-manifest.json", hex_sha256(b"{}\n"));
+    let listed: BTreeMap<&str, String> = listed
+        .into_iter()
+        .map(|(name, digest)| (name, digest.to_owned()))
+        .collect();
+    assert_eq!(listed, expected);
+    Ok(())
+}

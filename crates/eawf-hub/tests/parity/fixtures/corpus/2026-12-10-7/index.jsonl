@@ -1,0 +1,20 @@
+{"exchange": "F1-X001", "operation": "eawf init", "surface": "cli", "path": "F1/X001.json", "sha256": "sha256:9f4643942a2629347372f3c97793ded9cbe019b506b17f537820ac3732db87b9"}
+{"exchange": "F1-X001.1", "operation": "registry.update", "surface": "rpc", "path": "F1/X001.1.json", "sha256": "sha256:0e733eedb28d45a4abf0b022635d2ea9b04ebb13673b313229b43a7523dd5ca0", "via": "F1-X001"}
+{"exchange": "F1-X001.2", "operation": "registry.workspace.create", "surface": "rpc", "path": "F1/X001.2.json", "sha256": "sha256:03cfb31bcb7cb88a0bcc1cf3537875310488154747f2c6d05f54d88cb2791062", "via": "F1-X001"}
+{"exchange": "F1-X001.3", "operation": "domain.repository.create", "surface": "rpc", "path": "F1/X001.3.json", "sha256": "sha256:3c892e1c15cba6a2f8ce7410161f11f0aa955e62c5e146566b345487fd6e32fc", "via": "F1-X001"}
+{"exchange": "F1-X002", "operation": "eawf status", "surface": "cli", "path": "F1/X002.json", "sha256": "sha256:cc3ed3377cc64c3e534fdbb8387baf7b5c39253d1fc65084d4cff9d355d0dcb2"}
+{"exchange": "F1-X004", "operation": "eawf daemon ping", "surface": "cli", "path": "F1/X004.json", "sha256": "sha256:d0cd558a9cea9dc0a148339da7e45ec8b2e4e138bf1df5481e9e20af6a91dd9a"}
+{"exchange": "F1-X004.1", "operation": "daemon.ping", "surface": "rpc", "path": "F1/X004.1.json", "sha256": "sha256:464ca8a2e10d02043bb82a238e24077f8588fc1782df95ab13cf282065527d37", "via": "F1-X004"}
+{"exchange": "F1-X019", "operation": "eawf paths local", "surface": "cli", "path": "F1/X019.json", "sha256": "sha256:ffd2925d9465b6ab2c8dc3314c1861c3a5e0ab21f30caf6e66ea25a4ec70cb6f"}
+{"exchange": "F1-X037", "operation": "eawf cc statusline", "surface": "cli", "path": "F1/X037.json", "sha256": "sha256:c1d9660affebefc5179c8a715153dd81258a2028e841ebb842d47aa05d2fbd7a"}
+{"exchange": "F1-X077", "operation": "daemon.ping", "surface": "rpc", "path": "F1/X077.json", "sha256": "sha256:e7560dfc62158e6e9a101d93eaffe230c80794831e49a432fff9166c0703e174"}
+{"exchange": "F1-X094", "operation": "domain.transition.apply", "surface": "rpc", "path": "F1/X094.json", "sha256": "sha256:f4abf6b14f786821d4562191cf04b158d305b602eca0ae2f8d10c76d76ae3958", "kind": "schema"}
+{"exchange": "F1-X218", "operation": "(malformed frame)", "surface": "rpc", "path": "F1/X218.json", "sha256": "sha256:2fc863a303dd1156a2b7402701fe1ac9256beaedefc9dd190229b0b6b73f85e2", "kind": "refusal:-32700"}
+{"exchange": "F1-X220", "operation": "s07.no_such_method", "surface": "rpc", "path": "F1/X220.json", "sha256": "sha256:e1498a419cf21917c860b53b36ee2c4600588b69f62fee5a4b28646b9fafa9d2", "kind": "refusal:-32601"}
+{"exchange": "F1-X221", "operation": "daemon.status", "surface": "rpc", "path": "F1/X221.json", "sha256": "sha256:9db1924aa3779947b666fff9013bb932eb78d3300130998fd8a91ac263065d4f", "kind": "refusal:-32602"}
+{"exchange": "F2-X002", "operation": "eawf track create", "surface": "cli", "path": "F2/X002.json", "sha256": "sha256:dcdc5bff28512a442b5833eecf2ee889598ae69c265a40046054d27cf7728c9c", "kind": "replay"}
+{"exchange": "F2-X003", "operation": "eawf track create", "surface": "cli", "path": "F2/X003.json", "sha256": "sha256:7f2863e04c9c53da413b0c776ff4191d05c0ba734b70529caf769749d9930eb6", "kind": "conflict"}
+{"exchange": "F2-X004", "operation": "eawf track create", "surface": "cli", "path": "F2/X004.json", "sha256": "sha256:6614a75285cf6ad2357b09407c15a1243308faeb1ac36d75f341fbc3d292578c", "kind": "stale"}
+{"exchange": "F2-X068", "operation": "domain.task.release", "surface": "rpc", "path": "F2/X068.json", "sha256": "sha256:23631fc1f6099f2eea62067829d8849f0f2ccc0498ff6f6a3e8a80331fed5031", "kind": "replay"}
+{"exchange": "F2-X069", "operation": "domain.task.release", "surface": "rpc", "path": "F2/X069.json", "sha256": "sha256:5fd643e4035142381465d5121a7937f2ddbc5dbd9f2cd1db0ceeb1d699a2d734", "kind": "conflict"}
+{"exchange": "F2-X070", "operation": "domain.task.release", "surface": "rpc", "path": "F2/X070.json", "sha256": "sha256:f2f6c36b4640c3a32993c23c0f246a83071860bf4fb028512f96ba93faea4932", "kind": "stale"}

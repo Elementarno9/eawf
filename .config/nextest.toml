@@ -1,0 +1,39 @@
+# Test runner configuration. Blocking lanes never retry: a red test is red.
+# JUnit paths are relative to target/nextest/<profile>/.
+
+[profile.default]
+retries = 0
+fail-fast = false
+# A test slower than 5 s outside the end-to-end and live tests is a defect:
+# it is reported slow at 5 s and terminated at 20 s.
+slow-timeout = { period = "5s", terminate-after = 4 }
+
+# The fire proof of the slow-test timeout runs a nested nextest run that
+# waits for that timeout to terminate a fixture test, so it needs longer.
+[[profile.default.overrides]]
+filter = "test(=nextest_slow_timeout_reports_slow_and_terminates_hung_tests)"
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[profile.ci]
+retries = 0
+
+[profile.ci.junit]
+path = "junit.xml"
+
+[profile.nightly]
+# A test that fails, then passes, is a flake candidate in the JUnit output.
+retries = 2
+
+[profile.nightly.junit]
+path = "junit.xml"
+
+# The live tests under tests/live/ drive real agent runtimes and are ignored
+# by default; the live lane runs this profile with --run-ignored only. Their
+# names start with live_ because nextest refuses a binary() filter that
+# matches no test binary, and no live test exists yet.
+[profile.live]
+default-filter = "test(/^live_/)"
+
+# The end-to-end tests run one at a time.
+[test-groups]
+serial = { max-threads = 1 }

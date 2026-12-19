@@ -1,0 +1,58 @@
+{
+ "record_format": 1,
+ "exchange": "F1-X002",
+ "fixture": {
+  "id": "F1",
+  "seed_sha256": "sha256:eb45004906dee31fab5a36933e58dec0a8de9a9a4c9d123ddfd5566ae0c08a89",
+  "tree_sha256": "sha256:37663f71ecca682d89efb6106497b2a7172bd91c0079dbce0191762035fd8e47"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:25:58.377Z",
+ "surface": "cli",
+ "context": {
+  "root": "/parity/F1/repo",
+  "runtime": "/parity/F1-runtime",
+  "home": "/parity/F1-scratch-home",
+  "base": "/parity/F1"
+ },
+ "template": {
+  "argv": [
+   "eawf",
+   "--json",
+   "status"
+  ]
+ },
+ "operation": "eawf status",
+ "cli": {
+  "argv": [
+   "eawf",
+   "--json",
+   "status"
+  ],
+  "exit": 0,
+  "stdout": {
+   "authority": {
+    "epoch": 2,
+    "gap": null,
+    "generation_id": "gen-45180b699cb576da"
+   },
+   "blockers": [],
+   "git": {
+    "branch": "main",
+    "dirty": true,
+    "head": "44fa5012a1d32a1f3dccfcc3beb563870a25df3d"
+   },
+   "native": {
+    "milestone_key": null,
+    "open_task_count": 0,
+    "open_tasks": [],
+    "track_key": null
+   },
+   "recent_decisions": []
+  },
+  "stdout_raw": null,
+  "stderr": ""
+ }
+}

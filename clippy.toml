@@ -1,0 +1,6 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+disallowed-methods = [
+    { path = "std::process::exit", reason = "return an ExitCode from main so destructors run and the exit status stays testable" },
+]

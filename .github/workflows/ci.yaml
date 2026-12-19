@@ -49,37 +49,43 @@ jobs:
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
+  # The identity gate, the leak scan and the secret scan over base...head. No
+  # needs and no if: a state-only pull request can carry personal data too,
+  # so it is scanned.
   scan:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      # Interim identity check until the identity gate and the leak scan of
-      # spec 19 replace this step: every author and committer in the range
-      # must be a GitHub noreply or bot address.
-      - name: identity
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just
+          fallback: none
+      - name: pre-commit
+        run: pipx install pre-commit==4.7.0
+      - name: scan
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          allowed='^([0-9]+\+[A-Za-z0-9-]+(\[bot\])?@users\.noreply\.github\.com|noreply@github\.com)$'
-          bad=$(git log --format='%H %ae%n%H %ce' "$BASE_SHA..$HEAD_SHA" \
-            | while read -r sha email; do
-                if ! grep -Eq "$allowed" <<<"$email"; then echo "$sha"; fi
-              done | sort -u)
-          if [ -n "$bad" ]; then
-            echo "::error::commits with an address other than a GitHub noreply or bot address:"
-            echo "$bad"
-            exit 1
-          fi
-          echo "identity: every author and committer is a noreply or bot address"
+          # Digests of private hostnames; a fork run, or a repository
+          # without the secret, scans with the built-in patterns only.
+          EAWF_LEAK_DENY_SHA256: ${{ secrets.LEAK_DENY_SHA256 }}
+        run: just scan --base "$BASE_SHA" --head "$HEAD_SHA"
+      # The pinned hook of .pre-commit-config.yaml, pattern detectors only,
+      # over the files the range changed as they are at the head.
+      - name: detect-secrets
+        run: pre-commit run detect-secrets --from-ref "$BASE_SHA" --to-ref "$HEAD_SHA"
 
   fast-linux:
     needs: changes
@@ -93,28 +99,51 @@ jobs:
       NEXTEST_PROFILE: ci
       INSTA_UPDATE: "no"
       PROPTEST_CASES: "256"
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          # Affected selection and the dependency check diff against the base.
+          fetch-depth: 0
           persist-credentials: false
       - name: toolchain
         run: rustup toolchain install
       - id: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: cache summary
-        env:
-          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+      # Exactly one of the two runs. Its name is the line it writes to the job
+      # summary, which the lane budget and the cold-build trip condition read.
+      - name: "cache: warm"
+        if: steps.cache.outputs.cache-hit == 'true'
         run: |
-          if [ "$CACHE_HIT" = "true" ]; then echo "cache: warm"; else echo "cache: cold"; fi >> "$GITHUB_STEP_SUMMARY"
+          echo "cache: warm" >> "$GITHUB_STEP_SUMMARY"
+      - name: "cache: cold"
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          echo "cache: cold" >> "$GITHUB_STEP_SUMMARY"
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: just,cargo-nextest,cargo-deny,cargo-shear
           fallback: none
+      # The secret-scan configuration tests run the hooks through pre-commit.
+      - name: pre-commit
+        run: pipx install pre-commit==4.7.0
       - name: lint
         run: just lint
+      - name: deps
+        run: just deps "$BASE_SHA"
       - name: test
-        run: just test-all
+        run: |
+          set -euo pipefail
+          crates=$(just affected --base "$BASE_SHA" --format nextest)
+          if [ -z "$crates" ]; then
+            echo "no crate affected: tests skipped" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          filter=$(just quarantine)
+          # crates holds the -p <crate> pairs, split into words on purpose.
+          # shellcheck disable=SC2086
+          just test $crates -E "$filter"
 
   fast-windows:
     needs: changes
