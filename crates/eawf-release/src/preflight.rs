@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use eawf_store::Repo;
+
 use crate::facts::{Attestation, CheckRun, Facts, FactsError, GateManifest, Release};
 use crate::manifest::ReleaseManifest;
 use crate::p10;
@@ -27,21 +29,16 @@ const MAIN_PACKAGE: &str = "@elementarno/eawf";
 
 /// The paths of the eawf 0.7.4 state, which this repository never commits
 /// before its state is imported.
-const LEGACY_STATE_PATHS: [&str; 7] = [
-    "AGENTS.md",
-    ".ea/config.yaml",
-    ".ea/epoch2-opt-in.json",
-    ".ea/generations/",
-    ".ea/store/",
-    ".ea/indexes/",
-    ".ea/state.json",
-];
+const LEGACY_STATE_PATHS: [&str; 7] = Repo::LEGACY_STATE_PATHS;
 
 /// The folder of the seal files.
-const SEAL_DIR: &str = ".ea/state/";
+const SEAL_DIR: &str = Repo::SEAL_DIR_REL;
 
 /// The folder of the eawf 0.7.4 generations.
-const GENERATIONS_DIR: &str = ".ea/generations/";
+const GENERATIONS_DIR: &str = Repo::GENERATIONS_DIR_REL;
+
+/// The `.ea/` folder, whose commits P3 counts.
+const EA_DIR: &str = Repo::EA_DIR_REL;
 
 /// One preflight check, numbered as the release design numbers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -348,12 +345,12 @@ fn p3(subject: &Subject<'_>, seal: SealMode) -> Result<Outcome, GitError> {
             )))
         }
         SealMode::Sealed => {
-            let touching = range.commits_touching(subject.repo, &[".ea/"])?;
+            let touching = range.commits_touching(subject.repo, &[EA_DIR])?;
             if touching.len() == 1 {
                 return Ok(Outcome::Passed);
             }
             Ok(Outcome::Failed(format!(
-                "{} commits of {range} touch .ea/, expected exactly one, the seal commit{}",
+                "{} commits of {range} touch {EA_DIR}, expected exactly one, the seal commit{}",
                 touching.len(),
                 if touching.is_empty() {
                     String::new()

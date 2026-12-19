@@ -1,13 +1,15 @@
 //! The schema dump: every object schema in it is closed, the checked-in
 //! copy under `schemas/` matches a fresh dump, no source file flattens a
-//! field, and `format.lock` matches the row schemas.
+//! field, and `format.lock` matches the stored record schemas.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use eawf_model::format::{FORMAT_READ_MIN, FORMAT_WRITE, FormatLock, ROW_TYPES, row_schema_sha256};
+use eawf_model::format::{
+    FORMAT_READ_MIN, FORMAT_WRITE, FormatLock, STORED_TYPES, WIRE_TYPES, row_schema_sha256,
+};
 use eawf_model::schema;
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
@@ -269,12 +271,12 @@ fn schema_no_flatten_in_source_reports_a_flattened_field() {
 // ---------------------------------------------------------------------------
 // format.lock.
 
-/// Why `format.lock` does not match the row schemas.
+/// Why `format.lock` does not match the stored record schemas.
 #[derive(Debug, PartialEq, Eq)]
 enum LockMismatch {
     /// The lock names another format than the binary writes.
     Format { locked: u32 },
-    /// The row schemas changed while the format stayed.
+    /// The stored record schemas changed while the format stayed.
     Schemas { locked: String, computed: String },
 }
 
@@ -302,13 +304,10 @@ fn format_lock_matches() {
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("format.lock")).unwrap();
     let lock: FormatLock = serde_json::from_str(&text).unwrap();
     let schemas = schema::schemas();
-    for row in ROW_TYPES {
-        assert!(schemas.contains_key(row), "{row} is not dumped");
-    }
     assert_eq!(
         lock_mismatch(&lock, &schemas),
         None,
-        "a row schema changed: bump FORMAT_WRITE and record the new format and digest in format.lock"
+        "a stored record schema changed: bump FORMAT_WRITE and record the new format and digest in format.lock"
     );
 
     let mut changed = schemas;
@@ -359,5 +358,107 @@ fn format_lock_matches_ignores_descriptions() {
     assert_eq!(
         row_schema_sha256(&unrelated),
         row_schema_sha256(&BTreeMap::new())
+    );
+}
+
+/// How a dumped or listed type fails to be classed as stored or wire.
+#[derive(Debug, PartialEq, Eq)]
+enum ClassGap {
+    /// A dumped type in neither list.
+    Unclassified(String),
+    /// A type in both lists.
+    Both(String),
+    /// A listed type the dump does not hold.
+    NotDumped(String),
+}
+
+/// Returns every gap between the dumped types of `schemas` and the stored
+/// and wire lists, in name order.
+fn class_gaps(schemas: &BTreeMap<&str, Schema>) -> Vec<ClassGap> {
+    let mut names: Vec<&str> = schemas
+        .keys()
+        .copied()
+        .chain(STORED_TYPES)
+        .chain(WIRE_TYPES)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let stored = STORED_TYPES.contains(&name);
+            let wire = WIRE_TYPES.contains(&name);
+            if !schemas.contains_key(name) {
+                Some(ClassGap::NotDumped(name.to_owned()))
+            } else if stored && wire {
+                Some(ClassGap::Both(name.to_owned()))
+            } else if !stored && !wire {
+                Some(ClassGap::Unclassified(name.to_owned()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Returns `schemas` with an optional `probe` property added to `name`, or
+/// `None` when `name` is not dumped, has no root properties or already holds
+/// `probe`.
+fn with_optional_field<'a>(
+    schemas: &BTreeMap<&'a str, Schema>,
+    name: &str,
+) -> Option<BTreeMap<&'a str, Schema>> {
+    let mut changed = schemas.clone();
+    let properties = changed
+        .get_mut(name)
+        .and_then(|schema| schema.get_mut("properties"))
+        .and_then(Value::as_object_mut)?;
+    if properties.contains_key("probe") {
+        return None;
+    }
+    properties.insert("probe".to_owned(), json!({"type": ["string", "null"]}));
+    Some(changed)
+}
+
+#[test]
+fn format_lock_covers_every_row_type() {
+    let schemas = schema::schemas();
+    assert_eq!(
+        class_gaps(&schemas),
+        Vec::<ClassGap>::new(),
+        "class every dumped type in STORED_TYPES or WIRE_TYPES, once"
+    );
+
+    let mut extra = schemas.clone();
+    extra.insert("AuditRow", schemas["DecisionRow"].clone());
+    extra.remove("JobRef");
+    assert_eq!(
+        class_gaps(&extra),
+        vec![
+            ClassGap::Unclassified("AuditRow".to_owned()),
+            ClassGap::NotDumped("JobRef".to_owned()),
+        ]
+    );
+
+    let text =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("format.lock")).unwrap();
+    let lock: FormatLock = serde_json::from_str(&text).unwrap();
+    assert_eq!(lock_mismatch(&lock, &schemas), None);
+    for name in ["DecisionRow", "RunRecord"].into_iter().chain(STORED_TYPES) {
+        assert!(
+            matches!(
+                lock_mismatch(&lock, &with_optional_field(&schemas, name).unwrap()),
+                Some(LockMismatch::Schemas { .. })
+            ),
+            "an optional field added to {name} leaves the hash unchanged"
+        );
+    }
+    assert_eq!(FORMAT_WRITE, 2);
+    let mut stored_only = schemas.clone();
+    stored_only.retain(|name, _| !WIRE_TYPES.contains(name));
+    assert_eq!(
+        row_schema_sha256(&stored_only),
+        row_schema_sha256(&schemas),
+        "a wire type is hashed"
     );
 }

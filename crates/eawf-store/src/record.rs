@@ -1,0 +1,634 @@
+//! The log record envelope, the closed set of record kinds with one typed
+//! payload each, and the record id.
+//!
+//! A line is read in two steps: the envelope with `data` kept as JSON, then
+//! `data` with the closed type its `kind` selects. Both steps run through
+//! `Fields`, which keeps the path of the field a refusal is about, so an
+//! error names `data.path` rather than only the cause.
+
+use std::fmt;
+use std::marker::PhantomData;
+
+use eawf_layout::Instance;
+use eawf_model::keys::{CriterionKey, Digest, MilestoneKey, ProjectCode, RunKey, TaskKey};
+use eawf_model::rows::BlobRef;
+use eawf_model::seal::{FormError, Version};
+use eawf_model::status::{RunStatus, TaskStatus};
+use serde::de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
+
+use crate::error::StoreError;
+use crate::relpath::RelPath;
+
+/// A write time, RFC 3339 in UTC to the millisecond:
+/// `2027-01-14T09:12:40.118Z`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct UtcMillis(String);
+
+impl UtcMillis {
+    /// Returns the time as written.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for UtcMillis {
+    type Error = FormError;
+
+    /// Accepts `value` when it is `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FormError`] naming the expected form otherwise.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if is_utc_millis(&value) {
+            Ok(Self(value))
+        } else {
+            Err(FormError {
+                what: "an RFC 3339 UTC time with milliseconds such as 2027-01-14T09:12:40.118Z",
+                value,
+            })
+        }
+    }
+}
+
+impl From<UtcMillis> for String {
+    fn from(at: UtcMillis) -> Self {
+        at.0
+    }
+}
+
+fn is_utc_millis(s: &str) -> bool {
+    let b = s.as_bytes();
+    let number = |range: std::ops::Range<usize>, low: u32, high: u32| {
+        s[range]
+            .parse::<u32>()
+            .is_ok_and(|n| (low..=high).contains(&n))
+    };
+    // ASCII first, so the slices below fall on character boundaries.
+    s.is_ascii()
+        && b.len() == 24
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'.'
+        && b[23] == b'Z'
+        && [0..4, 5..7, 8..10, 11..13, 14..16, 17..19, 20..23]
+            .into_iter()
+            .all(|range| b[range].iter().all(u8::is_ascii_digit))
+        && number(5..7, 1, 12)
+        && number(8..10, 1, 31)
+        && number(11..13, 0, 23)
+        && number(14..16, 0, 59)
+        && number(17..19, 0, 60)
+}
+
+/// The two log streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamName {
+    /// Entity mutations, `state.jsonl`.
+    State,
+    /// Run facts, one `run-YYYY-MM.jsonl` per UTC month.
+    Run,
+}
+
+/// The binary and instance that opened a segment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriterInfo {
+    /// The eawf version.
+    pub version: Version,
+    /// The instance name, such as `default` or `dev`.
+    #[serde(serialize_with = "write_instance", deserialize_with = "read_instance")]
+    pub instance: Instance,
+}
+
+fn write_instance<S: Serializer>(instance: &Instance, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(instance.as_str())
+}
+
+fn read_instance<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Instance, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    Instance::parse(&name).map_err(de::Error::custom)
+}
+
+/// `segment.open`: the first line of every segment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SegmentOpen {
+    /// The stream the segment belongs to.
+    pub stream: StreamName,
+    /// The segment's name: `1`, `2` and so on in `state`, `YYYY-MM` in
+    /// `run`.
+    pub segment: String,
+    /// The digest of the last line of the previous segment; present and
+    /// null on a stream's first segment.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub prev_segment_head: Option<Digest>,
+    /// The store format the segment is written in.
+    pub format: u32,
+    /// The binary that opened the segment.
+    pub writer: WriterInfo,
+}
+
+/// `milestone.sealed`: ties the log to a committed seal file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MilestoneSealed {
+    /// The sealed Milestone.
+    pub milestone: MilestoneKey,
+    /// The digest of the seal file's bytes.
+    pub seal_sha256: Digest,
+    /// The `seq` of the last record the seal reflects.
+    pub log_seq: u64,
+}
+
+/// `criterion.evidence`: a Task criterion cites an evidence file by path
+/// and digest. Its path refuses a NUL, which the committed row type does
+/// not, because a log line can carry one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CriterionEvidence {
+    /// The Task whose criterion cites the file.
+    pub task: TaskKey,
+    /// The citing criterion.
+    pub criterion: CriterionKey,
+    /// The evidence file.
+    pub path: RelPath,
+    /// The digest of the evidence file.
+    pub sha256: Digest,
+}
+
+/// `task.status`: a Task moved to a status; a `state` record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStatusSet {
+    /// The Task.
+    pub task: TaskKey,
+    /// Its new status.
+    pub status: TaskStatus,
+}
+
+/// `run.status`: a Run moved to a status; a `run` record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunStatusSet {
+    /// The Run.
+    pub run: RunKey,
+    /// Its new status.
+    pub status: RunStatus,
+}
+
+/// Declares [`Kind`] and [`Body`] from one row per kind, so a kind's wire
+/// name, stream and payload type cannot drift apart.
+macro_rules! kinds {
+    ($($(#[$doc:meta])* $variant:ident($ty:ty) = $wire:literal, $stream:expr;)*) => {
+        /// The closed set of record kinds.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum Kind {
+            $(
+                $(#[$doc])*
+                #[serde(rename = $wire)]
+                $variant,
+            )*
+        }
+
+        impl Kind {
+            /// Returns the wire name, such as `segment.open`.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)*
+                }
+            }
+
+            /// Returns the stream a record of this kind is written to, or
+            /// `None` for `segment.open`, which opens a segment of either.
+            #[must_use]
+            pub const fn stream(self) -> Option<StreamName> {
+                match self {
+                    $(Self::$variant => $stream,)*
+                }
+            }
+        }
+
+        /// A typed record payload, one variant per kind.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum Body {
+            $(
+                $(#[$doc])*
+                $variant($ty),
+            )*
+        }
+
+        impl Body {
+            /// Returns the kind of this payload.
+            #[must_use]
+            pub const fn kind(&self) -> Kind {
+                match self {
+                    $(Self::$variant(_) => Kind::$variant,)*
+                }
+            }
+
+            fn parse(kind: Kind, data: Map<String, Value>) -> Result<Self, FieldError> {
+                match kind {
+                    $(Kind::$variant => <$ty>::deserialize(Fields::new(data)).map(Self::$variant),)*
+                }
+            }
+        }
+
+        impl Serialize for Body {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                match self {
+                    $(Self::$variant(body) => body.serialize(serializer),)*
+                }
+            }
+        }
+    };
+}
+
+kinds! {
+    /// `segment.open`.
+    SegmentOpen(SegmentOpen) = "segment.open", None;
+    /// `milestone.sealed`.
+    MilestoneSealed(MilestoneSealed) = "milestone.sealed", Some(StreamName::State);
+    /// `criterion.evidence`.
+    CriterionEvidence(CriterionEvidence) = "criterion.evidence", Some(StreamName::State);
+    /// `task.status`.
+    TaskStatus(TaskStatusSet) = "task.status", Some(StreamName::State);
+    /// `run.status`.
+    RunStatus(RunStatusSet) = "run.status", Some(StreamName::Run);
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A record's payload: inline, or the reference to a blob holding a
+/// `state` body over the record cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Payload {
+    /// The typed payload.
+    Inline(Body),
+    /// The body is in the blob store; the envelope keeps its kind.
+    Blob {
+        /// The record's kind.
+        kind: Kind,
+        /// The blob holding the body.
+        blob: BlobRef,
+    },
+}
+
+impl Payload {
+    /// Returns the record's kind.
+    #[must_use]
+    pub const fn kind(&self) -> Kind {
+        match self {
+            Self::Inline(body) => body.kind(),
+            Self::Blob { kind, .. } => *kind,
+        }
+    }
+
+    fn parse(kind: Kind, data: Value) -> Result<Self, FieldError> {
+        let Value::Object(data) = data else {
+            return Err(de::Error::custom("is not a JSON object"));
+        };
+        // `{blob, bytes}` is the only shape no kind's payload has, so it
+        // marks a body moved to the blob store.
+        let is_blob = data.len() == 2 && data.contains_key("blob") && data.contains_key("bytes");
+        if !is_blob {
+            return Body::parse(kind, data).map(Self::Inline);
+        }
+        if kind.stream() != Some(StreamName::State) {
+            return Err(de::Error::custom(format!(
+                "a {kind} record cannot cite a blob; only state records do"
+            )));
+        }
+        let blob = BlobRef::deserialize(Fields::new(data))?;
+        Ok(Self::Blob { kind, blob })
+    }
+}
+
+impl Serialize for Payload {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Inline(body) => body.serialize(serializer),
+            Self::Blob { blob, .. } => blob.serialize(serializer),
+        }
+    }
+}
+
+/// One log line, parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// The counter of the line in its stream, from 0, without gaps.
+    pub seq: u64,
+    /// The digest of the previous line; `None` only on a stream's first
+    /// line.
+    pub prev: Option<Digest>,
+    /// The write time.
+    pub at: UtcMillis,
+    /// `hub`, a principal or a host harness id.
+    pub actor: String,
+    /// The repository's project code.
+    pub repo: ProjectCode,
+    /// The typed payload.
+    pub payload: Payload,
+}
+
+/// The wire form of a line, in envelope field order. Read with `data` as
+/// JSON and written with `data` as the typed payload.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope<D> {
+    seq: u64,
+    // Present and null on a stream's first line; never absent.
+    #[serde(deserialize_with = "Option::deserialize")]
+    prev: Option<Digest>,
+    at: UtcMillis,
+    kind: Kind,
+    actor: String,
+    repo: ProjectCode,
+    data: D,
+}
+
+/// The fields the record id covers: the envelope without `seq` and
+/// `prev`, which differ between machines for the same record.
+#[derive(Serialize)]
+struct IdView<'a> {
+    at: &'a UtcMillis,
+    kind: Kind,
+    actor: &'a str,
+    repo: &'a ProjectCode,
+    data: &'a Payload,
+}
+
+impl Record {
+    /// Parses one log line, without its newline, in the closed envelope
+    /// and the closed payload of its kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Record`] when the line is not JSON, misses an
+    /// envelope field or carries another, has a `prev`, `at`, `repo` or
+    /// `kind` outside its form, or a `data` outside the payload of its
+    /// kind; the error names the line's `seq` when it has a readable one,
+    /// and the dotted path of the refused field.
+    pub fn parse_line(line: &str) -> Result<Self, StoreError> {
+        let value: Value = serde_json::from_str(line).map_err(|e| StoreError::Record {
+            seq: None,
+            field: None,
+            reason: e.to_string(),
+        })?;
+        let seq = value.get("seq").and_then(Value::as_u64);
+        let envelope: Envelope<Value> = typed(value).map_err(|e| e.into_store(seq, &[]))?;
+        let payload = Payload::parse(envelope.kind, envelope.data)
+            .map_err(|e| e.into_store(seq, &["data"]))?;
+        Ok(Self {
+            seq: envelope.seq,
+            prev: envelope.prev,
+            at: envelope.at,
+            actor: envelope.actor,
+            repo: envelope.repo,
+            payload,
+        })
+    }
+
+    /// Writes the record as one line, without the newline, with the
+    /// envelope fields in their spec order and each payload's fields in
+    /// declaration order, so a parsed line writes back byte for byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Encode`] when the encoder refuses a value.
+    pub fn to_line(&self) -> Result<String, StoreError> {
+        let envelope = Envelope {
+            seq: self.seq,
+            prev: self.prev.clone(),
+            at: self.at.clone(),
+            kind: self.payload.kind(),
+            actor: self.actor.clone(),
+            repo: self.repo.clone(),
+            data: &self.payload,
+        };
+        serde_json::to_string(&envelope).map_err(|e| self.encode_error(e))
+    }
+
+    /// Returns the record id: `sha256:` and 64 lowercase hex over the
+    /// canonical JSON (keys sorted, separators `,` and `:`, UTF-8) of the
+    /// envelope without `seq` and `prev`, so one record has one id in
+    /// every machine's log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Encode`] when the encoder refuses a value.
+    pub fn id(&self) -> Result<Digest, StoreError> {
+        let view = IdView {
+            at: &self.at,
+            kind: self.payload.kind(),
+            actor: &self.actor,
+            repo: &self.repo,
+            data: &self.payload,
+        };
+        let value = serde_json::to_value(&view).map_err(|e| self.encode_error(e))?;
+        let mut text = String::new();
+        write_canonical(&value, &mut text);
+        let hex: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Digest::try_from(format!("sha256:{hex}")).map_err(|e| self.encode_error(e))
+    }
+
+    fn encode_error(&self, cause: impl fmt::Display) -> StoreError {
+        StoreError::Encode {
+            kind: self.payload.kind().as_str(),
+            reason: cause.to_string(),
+        }
+    }
+}
+
+/// Appends `value` as canonical JSON. Keys are sorted here rather than
+/// left to the map type, whose order a crate feature elsewhere in the
+/// build could change.
+fn write_canonical(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            // Byte order of UTF-8 is code point order, the order other
+            // canonical JSON writers sort by.
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            out.push('{');
+            for (index, (key, item)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                write_canonical(item, out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(']');
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            out.push_str(&value.to_string());
+        }
+    }
+}
+
+/// A refusal raised while reading through [`Fields`]: the path of the
+/// field it is about, innermost last, and its cause.
+#[derive(Debug)]
+struct FieldError {
+    path: Vec<String>,
+    message: String,
+}
+
+impl FieldError {
+    fn from_json(error: &serde_json::Error) -> Self {
+        Self {
+            path: Vec::new(),
+            message: error.to_string(),
+        }
+    }
+
+    fn into_store(self, seq: Option<u64>, prefix: &[&str]) -> StoreError {
+        let path: Vec<&str> = prefix
+            .iter()
+            .copied()
+            .chain(self.path.iter().map(String::as_str))
+            .collect();
+        StoreError::Record {
+            seq,
+            field: (!path.is_empty()).then(|| path.join(".")),
+            reason: self.message,
+        }
+    }
+}
+
+impl fmt::Display for FieldError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FieldError {}
+
+impl de::Error for FieldError {
+    fn custom<T: fmt::Display>(message: T) -> Self {
+        Self {
+            path: Vec::new(),
+            message: message.to_string(),
+        }
+    }
+
+    fn unknown_field(field: &str, _expected: &'static [&'static str]) -> Self {
+        Self {
+            path: vec![field.to_owned()],
+            message: "is not a field of this record".to_owned(),
+        }
+    }
+
+    fn missing_field(field: &'static str) -> Self {
+        Self {
+            path: vec![field.to_owned()],
+            message: "is missing".to_owned(),
+        }
+    }
+}
+
+/// Deserialises `value` as `T`, naming the field of any refusal.
+fn typed<T: DeserializeOwned>(value: Value) -> Result<T, FieldError> {
+    seeded(PhantomData::<T>, value)
+}
+
+fn seeded<'de, S: DeserializeSeed<'de>>(seed: S, value: Value) -> Result<S::Value, FieldError> {
+    if let Value::Object(map) = value {
+        seed.deserialize(Fields::new(map))
+    } else {
+        seed.deserialize(value)
+            .map_err(|e| FieldError::from_json(&e))
+    }
+}
+
+/// A JSON object read as a map whose value refusals carry their key.
+struct Fields {
+    entries: serde_json::map::IntoIter,
+    /// The entry whose key was read last, held until its value is read.
+    key: String,
+    value: Value,
+}
+
+impl Fields {
+    fn new(map: Map<String, Value>) -> Self {
+        Self {
+            entries: map.into_iter(),
+            key: String::new(),
+            value: Value::Null,
+        }
+    }
+}
+
+impl<'de> MapAccess<'de> for Fields {
+    type Error = FieldError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, FieldError> {
+        let Some((key, value)) = self.entries.next() else {
+            return Ok(None);
+        };
+        let read = seed.deserialize(key.clone().into_deserializer())?;
+        self.key = key;
+        self.value = value;
+        Ok(Some(read))
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, FieldError> {
+        let value = std::mem::take(&mut self.value);
+        seeded(seed, value).map_err(|mut error| {
+            error.path.insert(0, std::mem::take(&mut self.key));
+            error
+        })
+    }
+}
+
+impl<'de> Deserializer<'de> for Fields {
+    type Error = FieldError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, FieldError> {
+        visitor.visit_map(self)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, FieldError> {
+        visitor.visit_some(self)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct
+        map struct enum identifier ignored_any
+    }
+}

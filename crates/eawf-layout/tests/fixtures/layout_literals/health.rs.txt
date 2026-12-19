@@ -1,0 +1,14 @@
+//! The hook health record: one row per handler failure, kept under the
+//! tree's `.ea/local/hooks/` folder.
+
+use std::path::{Path, PathBuf};
+
+/// Where the record lives in the tree rooted at `root`.
+pub fn health_record(root: &Path) -> PathBuf {
+    root.join(".ea/local/hooks/health.jsonl")
+}
+
+/// The session-start warning's read cursor, beside the record.
+pub fn health_cursor(root: &Path) -> PathBuf {
+    health_record(root).with_file_name("health.cursor")
+}

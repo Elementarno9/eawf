@@ -9,10 +9,11 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
+use eawf_store::Repo;
 use serde::Deserialize;
 
 /// The path of the repository file, relative to the top of the tree.
-pub const PATH: &str = ".ea/config.toml";
+pub const PATH: &str = Repo::CONFIG_REL;
 
 /// The integration branch of a repository whose file does not name one.
 const DEFAULT_INTEGRATION_BRANCH: &str = "main";

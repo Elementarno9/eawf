@@ -4,8 +4,8 @@
 
 use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_model::job::{
-    JobAction, JobControlAnswer, JobControlParams, JobKind, JobRecord, JobRef, JobStartAnswer,
-    JobStartParams, JobStatus, JobStep, JobStepKind, WebAccess,
+    JobAction, JobControlAnswer, JobControlParams, JobFolderError, JobKind, JobRecord, JobRef,
+    JobStartAnswer, JobStartParams, JobStatus, JobStep, JobStepKind, WebAccess,
 };
 use eawf_model::keys::JobKey;
 use serde_json::{Value, json};
@@ -321,6 +321,15 @@ fn job_record_closed_journal_step_refuses_an_unknown_field_and_admits_a_null_run
     assert!(error.is_data(), "{error:?}");
 }
 
+/// The repository-relative folder root of each kind, as the caller that
+/// parses an answer supplies it.
+fn root_of(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::Research | JobKind::Mockup => ".ea/local/research/",
+        JobKind::Spike => ".ea/local/spikes/",
+    }
+}
+
 fn start_answer(kind: &str, folder: &str) -> Value {
     json!({
         "job": "JOB-0007",
@@ -341,7 +350,7 @@ fn job_record_closed_answer_folder_follows_the_kind_root() {
     ] {
         let answer: JobStartAnswer = serde_json::from_value(start_answer(kind, folder)).unwrap();
         assert_eq!(answer.folder, folder);
-        assert!(answer.folder.starts_with(answer.kind.folder_root()));
+        assert_eq!(answer.check_folder(root_of(answer.kind)), Ok(()));
         assert_eq!(
             serde_json::to_value(&answer).unwrap(),
             start_answer(kind, folder)
@@ -365,9 +374,33 @@ fn job_record_closed_answer_refuses_any_other_folder_root() {
         ("research", ".ea/local/research/"),
         ("research", ""),
     ] {
-        let error = serde_json::from_value::<JobStartAnswer>(start_answer(kind, folder));
-        assert!(error.is_err(), "{kind} {folder:?} was admitted");
+        let answer: JobStartAnswer = serde_json::from_value(start_answer(kind, folder)).unwrap();
+        let root = root_of(answer.kind);
+        assert_eq!(
+            answer.check_folder(root),
+            Err(JobFolderError {
+                kind: answer.kind,
+                root: root.to_owned(),
+                folder: folder.to_owned(),
+            }),
+            "{kind} {folder:?} was admitted"
+        );
     }
+}
+
+#[test]
+fn job_record_closed_answer_folder_refusal_names_the_supplied_root() {
+    let answer: JobStartAnswer = serde_json::from_value(start_answer(
+        "spike",
+        ".ea/local/research/2026-12-19-parser/",
+    ))
+    .unwrap();
+    let error = answer.check_folder(root_of(JobKind::Spike)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "\".ea/local/research/2026-12-19-parser/\" is not a spike job folder: \
+         expected .ea/local/spikes/<DATE>-<SLUG>/"
+    );
 }
 
 #[test]

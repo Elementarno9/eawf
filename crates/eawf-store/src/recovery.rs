@@ -1,0 +1,224 @@
+//! Store recovery on open: the last-line check of every segment with the
+//! cut of a torn last line, and the ordered replay of the `state` stream.
+//!
+//! A torn line is one that is not a whole JSON document ending in LF. Only
+//! a stream's newest segment takes writes, and a line is acknowledged only
+//! after its write is synced, so a torn last line there was never
+//! acknowledged: it is cut and nothing is written in its place.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read as _, Seek as _, SeekFrom};
+use std::path::Path;
+
+use eawf_model::keys::Digest;
+use serde::de::IgnoredAny;
+
+use crate::error::{ChainDefect, StoreError};
+use crate::log::{STATE_FILE, SegmentFile, Tail, line_digest, run_files, sha256_hex};
+use crate::record::{Body, Payload, Record};
+
+/// Bytes read from a file's end per step while looking for its last
+/// lines; one step holds most `run` lines whole.
+const TAIL_STEP: u64 = 8_192;
+
+/// Whole lines a tail read holds at least: a last line that may be torn,
+/// the line checked after a cut, and the line its `prev` names.
+const TAIL_LINES: usize = 3;
+
+/// Checks the last line of every segment of both streams against the line
+/// before it, cutting a torn last line of a stream's newest segment, and
+/// returns where the `state` and the `run` stream go on.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Chain`] when a last line is unreadable, has a
+/// `prev` other than the digest of the line before it, or is torn in a
+/// segment that is not its stream's newest, and [`StoreError::Io`] when a
+/// segment file cannot be listed, read or cut.
+pub(crate) fn repair_ends(log_dir: &Path) -> Result<(Tail, Tail), StoreError> {
+    let state_file = SegmentFile {
+        name: STATE_FILE.to_owned(),
+        month: None,
+        path: log_dir.join(STATE_FILE),
+    };
+    let state = check_end(&state_file, None, true)?.unwrap_or_default();
+    let files = run_files(log_dir)?;
+    let mut run = Tail::default();
+    for (index, file) in files.iter().enumerate() {
+        let before = run.last.as_ref().map(Digest::as_str);
+        if let Some(end) = check_end(file, before, index + 1 == files.len())? {
+            run = end;
+        }
+    }
+    Ok((state, run))
+}
+
+/// Feeds every line of `state.jsonl` to `sink` in file order, refusing the
+/// first line whose `seq` is not one above the line before it, counting
+/// from 0. Nothing past a refused line reaches `sink`. An absent stream
+/// feeds nothing.
+///
+/// Runs after [`repair_ends`], so the file is empty or ends in LF.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Chain`] with [`ChainDefect::SeqGap`] for a gap or
+/// a repeat and [`ChainDefect::Unreadable`] for a line that fails its
+/// record shape, each naming the line's segment and `seq`, and
+/// [`StoreError::Io`] when the file cannot be read.
+pub(crate) fn replay_state(log_dir: &Path, mut sink: impl FnMut(Record)) -> Result<(), StoreError> {
+    let path = log_dir.join(STATE_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(StoreError::io(&path, &e)),
+    };
+    // The cut left the file empty or ending in LF.
+    let Some(body) = bytes.strip_suffix(b"\n") else {
+        return Ok(());
+    };
+    let mut segment: Option<String> = None;
+    for (expected, raw) in (0_u64..).zip(body.split(|byte| *byte == b'\n')) {
+        let fail = |segment: &Option<String>, seq: u64, defect| StoreError::Chain {
+            file: STATE_FILE.to_owned(),
+            segment: segment.clone(),
+            seq: Some(seq),
+            defect,
+        };
+        let (_, record) = parse(raw).map_err(|defect| fail(&segment, expected, defect))?;
+        if let Payload::Inline(Body::SegmentOpen(open)) = &record.payload {
+            segment = Some(open.segment.clone());
+        }
+        if record.seq != expected {
+            return Err(fail(&segment, record.seq, ChainDefect::SeqGap { expected }));
+        }
+        sink(record);
+    }
+    Ok(())
+}
+
+/// Checks the last line of the segment `file` against the line before it
+/// and returns the chain position after it, or `None` for an absent or
+/// empty file. `before` is the digest of the previous segment's last line,
+/// the line before a segment's first. In the stream's `newest` segment a
+/// torn last line is cut first; the line before it is then the last.
+fn check_end(
+    file: &SegmentFile,
+    before: Option<&str>,
+    newest: bool,
+) -> Result<Option<Tail>, StoreError> {
+    let path = &file.path;
+    let io = |e: io::Error| StoreError::io(path, &e);
+    let mut handle = match File::open(path) {
+        Ok(handle) => handle,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(e)),
+    };
+    let len = handle.metadata().map_err(io)?.len();
+    let window = tail_window(&mut handle, len).map_err(io)?;
+    let mut lines: Vec<&[u8]> = window.split_inclusive(|byte| *byte == b'\n').collect();
+    let Some(&last) = lines.last() else {
+        return Ok(None);
+    };
+    let chain = |seq, defect| StoreError::Chain {
+        file: file.name.clone(),
+        segment: last_segment(path),
+        seq,
+        defect,
+    };
+    let torn = match last.strip_suffix(b"\n") {
+        None => Some(ChainDefect::Unterminated),
+        Some(raw) => serde_json::from_slice::<IgnoredAny>(raw)
+            .err()
+            .map(|e| ChainDefect::Unreadable(e.to_string())),
+    };
+    if let Some(defect) = torn {
+        if !newest {
+            return Err(chain(None, defect));
+        }
+        lines.pop();
+        cut(path, len - last.len() as u64)?;
+    }
+    let Some(last) = lines.pop() else {
+        return Ok(None);
+    };
+    // Every line but a window's last ends in LF.
+    let raw = &last[..last.len() - 1];
+    let (text, record) = parse(raw).map_err(|defect| chain(None, defect))?;
+    let expected = match lines.last() {
+        Some(line) => Some(format!("sha256:{}", sha256_hex(&line[..line.len() - 1]))),
+        None => before.map(str::to_owned),
+    };
+    if record.prev.as_ref().map(Digest::as_str) != expected.as_deref() {
+        return Err(chain(Some(record.seq), ChainDefect::Prev));
+    }
+    let next_seq = record.seq.checked_add(1).ok_or_else(|| {
+        chain(
+            Some(record.seq),
+            ChainDefect::Unreadable("seq is at its maximum".to_owned()),
+        )
+    })?;
+    Ok(Some(Tail {
+        next_seq,
+        last: Some(line_digest(text, record.payload.kind())?),
+        month: file.month.clone(),
+    }))
+}
+
+/// Reads the end of a file of `len` bytes, starting at a line boundary and
+/// holding at least [`TAIL_LINES`] whole lines or the whole file. Reads
+/// backwards in growing steps, so a long log costs a few lines.
+fn tail_window(file: &mut File, len: u64) -> io::Result<Vec<u8>> {
+    let mut step = TAIL_STEP;
+    loop {
+        let start = len.saturating_sub(step);
+        file.seek(SeekFrom::Start(start))?;
+        let mut window = Vec::new();
+        (&*file).take(len - start).read_to_end(&mut window)?;
+        if start == 0 {
+            return Ok(window);
+        }
+        let mut newlines = window
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'\n');
+        if let Some((first, _)) = newlines.next()
+            && newlines.count() >= TAIL_LINES
+        {
+            // The bytes up to the first LF may be the end of a longer line.
+            window.drain(..=first);
+            return Ok(window);
+        }
+        step = step.saturating_mul(4);
+    }
+}
+
+/// Cuts the file at `path` to `keep` bytes and syncs it.
+fn cut(path: &Path, keep: u64) -> Result<(), StoreError> {
+    let io = |e: io::Error| StoreError::io(path, &e);
+    let file = OpenOptions::new().write(true).open(path).map_err(io)?;
+    file.set_len(keep).map_err(io)?;
+    file.sync_data().map_err(io)
+}
+
+/// Parses one line, its newline removed, and returns it as text with its
+/// record.
+fn parse(raw: &[u8]) -> Result<(&str, Record), ChainDefect> {
+    let text = std::str::from_utf8(raw).map_err(|e| ChainDefect::Unreadable(e.to_string()))?;
+    let record = Record::parse_line(text).map_err(|e| ChainDefect::Unreadable(e.to_string()))?;
+    Ok((text, record))
+}
+
+/// Returns the segment the last line of the file at `path` lies in: the
+/// one its last readable `segment.open` names. Reads the whole file, which
+/// only a refusal pays for; an unreadable file names no segment.
+fn last_segment(path: &Path) -> Option<String> {
+    fs::read(path)
+        .ok()?
+        .split(|byte| *byte == b'\n')
+        .rev()
+        .find_map(|raw| match parse(raw).ok()?.1.payload {
+            Payload::Inline(Body::SegmentOpen(open)) => Some(open.segment),
+            Payload::Inline(_) | Payload::Blob { .. } => None,
+        })
+}

@@ -34,17 +34,6 @@ impl JobKind {
             Self::Mockup => "mockup",
         }
     }
-
-    /// Returns the repository-relative root under which a job of this kind
-    /// writes its folder. A mockup shares the research root, so the
-    /// library lists both from one folder scan.
-    #[must_use]
-    pub const fn folder_root(self) -> &'static str {
-        match self {
-            Self::Research | Self::Mockup => ".ea/local/research/",
-            Self::Spike => ".ea/local/spikes/",
-        }
-    }
 }
 
 /// The closed set of job statuses.
@@ -258,7 +247,7 @@ impl JobStartParams {
 /// The answer of `job.start`. Its folder lies under the root of its kind,
 /// so a parsed answer whose folder is elsewhere is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(try_from = "JobStartAnswerWire", into = "JobStartAnswerWire")]
+#[serde(from = "JobStartAnswerWire", into = "JobStartAnswerWire")]
 pub struct JobStartAnswer {
     /// The job's key.
     pub job: JobKey,
@@ -266,8 +255,8 @@ pub struct JobStartAnswer {
     pub kind: JobKind,
     /// The job's status.
     pub status: JobStatus,
-    /// The job folder, `<root><DATE>-<SLUG>/` under the kind's
-    /// [`JobKind::folder_root`].
+    /// The job folder, `<root><DATE>-<SLUG>/` under the root of its kind;
+    /// [`JobStartAnswer::check_folder`] checks it.
     pub folder: String,
     /// The open-web question when `web` is `open`; the job stays queued
     /// until it seals.
@@ -290,37 +279,56 @@ struct JobStartAnswerWire {
 
 /// A job folder that is not `<DATE>-<SLUG>/` under the root of its kind.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{folder:?} is not a {} job folder: expected {}<DATE>-<SLUG>/", kind.as_str(), kind.folder_root())]
+#[error("{folder:?} is not a {} job folder: expected {root}<DATE>-<SLUG>/", kind.as_str())]
 pub struct JobFolderError {
     /// The job's kind.
     pub kind: JobKind,
+    /// The root the folder was checked against.
+    pub root: String,
     /// The refused folder.
     pub folder: String,
 }
 
-impl TryFrom<JobStartAnswerWire> for JobStartAnswer {
-    type Error = JobFolderError;
-
-    fn try_from(wire: JobStartAnswerWire) -> Result<Self, Self::Error> {
-        let valid = wire
+impl JobStartAnswer {
+    /// Checks that the folder is `<root><DATE>-<SLUG>/`.
+    ///
+    /// The root is a repository path, which this leaf crate does not spell,
+    /// so the code that parses an answer supplies it and calls this check.
+    /// `root` is the repository-relative root of the answer's kind, ending
+    /// in `/`; a mockup shares the research root, so the library lists both
+    /// from one folder scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobFolderError`] when the folder is not under `root` or its
+    /// name is not `YYYY-MM-DD-<slug>` followed by `/`.
+    pub fn check_folder(&self, root: &str) -> Result<(), JobFolderError> {
+        let valid = self
             .folder
-            .strip_prefix(wire.kind.folder_root())
+            .strip_prefix(root)
             .and_then(|name| name.strip_suffix('/'))
             .is_some_and(is_date_slug);
-        if !valid {
-            return Err(JobFolderError {
-                kind: wire.kind,
-                folder: wire.folder,
-            });
+        if valid {
+            return Ok(());
         }
-        Ok(Self {
+        Err(JobFolderError {
+            kind: self.kind,
+            root: root.to_owned(),
+            folder: self.folder.clone(),
+        })
+    }
+}
+
+impl From<JobStartAnswerWire> for JobStartAnswer {
+    fn from(wire: JobStartAnswerWire) -> Self {
+        Self {
             job: wire.job,
             kind: wire.kind,
             status: wire.status,
             folder: wire.folder,
             question: wire.question,
             replayed: wire.replayed,
-        })
+        }
     }
 }
 
