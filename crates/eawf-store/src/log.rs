@@ -111,6 +111,10 @@ pub struct Log<C = SystemClock> {
     state_segments: u64,
     /// The writes not synced yet; `None` between groups.
     group: Option<Group>,
+    /// The failed cut that left unsynced bytes no tail accounts for, so
+    /// a later line would chain on the wrong one; every later write is
+    /// refused with it. `None` while the files end where the tails say.
+    broken: Option<StoreError>,
 }
 
 /// The lines of one record, built by [`Log::prepare`] and not yet written.
@@ -246,6 +250,7 @@ impl<C: Clock> Log<C> {
             format: scan.found.map(|found| found.format),
             state_segments: scan.state_segments,
             group: None,
+            broken: None,
         })
     }
 
@@ -267,7 +272,9 @@ impl<C: Clock> Log<C> {
     /// [`RUN_RECORD_CAP`], [`StoreError::Clock`] when the clock reads a
     /// time out of range, [`StoreError::Encode`] when the record cannot be
     /// encoded, and [`StoreError::Io`] when a file cannot be written or
-    /// synced. On every error the stream is left as it was.
+    /// synced, or naming the file when an earlier failed write could not
+    /// be cut back. On every error the stream is left as it was, unless
+    /// the cut of this write fails too: then every later write is refused.
     pub fn append(&mut self, record: NewRecord) -> Result<Record, StoreError> {
         let prepared = self.prepare(record)?;
         let written = self
@@ -294,8 +301,12 @@ impl<C: Clock> Log<C> {
     /// line over [`RUN_RECORD_CAP`], [`StoreError::Clock`] when the clock
     /// reads a time out of range, [`StoreError::Encode`] when the record
     /// cannot be encoded, and [`StoreError::Io`] when its blob cannot be
-    /// written.
+    /// written, or naming the file when an earlier failed write could not
+    /// be cut back, before anything else.
     pub(crate) fn prepare(&self, record: NewRecord) -> Result<Prepared, StoreError> {
+        if let Some(broken) = &self.broken {
+            return Err(broken.clone());
+        }
         let kind = record.body.kind();
         let stream = kind.stream().ok_or(StoreError::ReservedKind { kind })?;
         if let Some(found) = self.format.filter(|found| *found < self.policy.write) {
@@ -451,15 +462,20 @@ impl<C: Clock> Log<C> {
 
     /// Undoes the open group: cuts every file it wrote back to its synced
     /// length and moves both streams back to where the group found them.
-    /// Does nothing while no group is open.
+    /// When a cut fails, every later write is refused with its failure,
+    /// as the file may hold lines past its stream's tail. Does nothing
+    /// while no group is open.
     pub(crate) fn rollback(&mut self) {
         let Some(group) = self.group.take() else {
             return;
         };
         for touched in &group.files {
-            // The cut is best effort: the failure that called for it is
-            // the one reported.
-            let _ = touched.file.set_len(touched.synced);
+            // The failure that called for the rollback is the one its
+            // caller reports; a failed cut surfaces on the next write.
+            if let Err(error) = recovery::cut(&touched.path, touched.synced) {
+                self.broken
+                    .get_or_insert_with(|| StoreError::io(&touched.path, &error));
+            }
         }
         self.state = group.state;
         self.run = group.run;
@@ -491,18 +507,24 @@ impl<C: Clock> Log<C> {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::UpgradeUnapproved`] when an upgrade is due
+    /// Returns [`StoreError::Io`] naming the file when an earlier failed
+    /// write could not be cut back, before anything else;
+    /// [`StoreError::UpgradeUnapproved`] when an upgrade is due
     /// and `approval` is `None`, before anything is written;
     /// [`StoreError::Clock`] when the clock reads a time out of range;
     /// [`StoreError::Encode`] when a header cannot be encoded; and
     /// [`StoreError::Io`] when a file cannot be written or synced; the
     /// `state` header is written first, so a failed `run` write leaves the
     /// store at the new format with the `run` segment still open in the
-    /// old one.
+    /// old one. A failed write whose cut fails too refuses every later
+    /// write.
     pub fn upgrade(
         &mut self,
         approval: Option<&UpgradeApproval>,
     ) -> Result<UpgradeOutcome, StoreError> {
+        if let Some(broken) = &self.broken {
+            return Err(broken.clone());
+        }
         let to = self.policy.write;
         let Some(from) = self.format.filter(|found| *found < to) else {
             return Ok(UpgradeOutcome::Current {
@@ -534,11 +556,11 @@ impl<C: Clock> Log<C> {
         let mut run_text = String::new();
         self.push_header(&mut run, &mut run_text, StreamName::Run, open.clone(), &at)?;
         run.month = Some(open.clone());
-        append_synced(&self.log_dir.join(STATE_FILE), state_text.as_bytes())?;
+        self.append_synced(&self.log_dir.join(STATE_FILE), state_text.as_bytes())?;
         self.state = state;
         self.state_segments += 1;
         self.format = Some(to);
-        append_synced(
+        self.append_synced(
             &self.log_dir.join(run_file_name(&open)),
             run_text.as_bytes(),
         )?;
@@ -548,6 +570,33 @@ impl<C: Clock> Log<C> {
             from,
             to,
         })
+    }
+
+    /// Appends `bytes` to the file at `path`, creating it private, and
+    /// syncs it. A failed write is cut back to the file's old length, so
+    /// no torn line is left for the next append to extend; when the cut
+    /// fails too, every later write is refused with its failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] naming `path` when the file cannot be
+    /// opened, written or synced.
+    fn append_synced(&mut self, path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+        let io = |e: std::io::Error| StoreError::io(path, &e);
+        let mut file = private_file_options()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(io)?;
+        let before = file.metadata().map_err(io)?.len();
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_data()) {
+            // The write's own error is the one to report.
+            if let Err(failed) = recovery::cut(path, before) {
+                self.broken.get_or_insert_with(|| io(failed));
+            }
+            return Err(io(error));
+        }
+        Ok(())
     }
 
     /// Adds the `segment.open` line of `segment` in `stream`, written in
@@ -767,25 +816,6 @@ pub(crate) fn line_digest(line: &str, kind: Kind) -> Result<Digest, StoreError> 
     })
 }
 
-/// Appends `bytes` to the file at `path`, creating it private, and syncs
-/// it. A failed write is cut back to the file's old length, so no torn
-/// line is left for the next append to extend.
-fn append_synced(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-    let io = |e: std::io::Error| StoreError::io(path, &e);
-    let mut file = private_file_options()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(io)?;
-    let before = file.metadata().map_err(io)?.len();
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_data()) {
-        // The cut is best effort: the write's own error is the one to report.
-        let _ = file.set_len(before);
-        return Err(io(error));
-    }
-    Ok(())
-}
-
 /// Syncs the folder `dir`, so the entry of a file created in it lasts.
 #[cfg(unix)]
 fn sync_folder(dir: &Path) -> std::io::Result<()> {
@@ -837,4 +867,61 @@ const fn civil_from_days(days: u64) -> (u64, u64, u64) {
     };
     let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 };
     (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use eawf_layout::{Class, Instance};
+    use eawf_model::status::TaskStatus;
+
+    use super::*;
+    use crate::record::TaskStatusSet;
+
+    fn task(number: u32, actor: &str) -> Result<NewRecord, Box<dyn Error>> {
+        Ok(NewRecord {
+            actor: actor.to_owned(),
+            body: Body::TaskStatus(TaskStatusSet {
+                task: format!("ABC-{number:04}").parse()?,
+                status: TaskStatus::Planned,
+            }),
+        })
+    }
+
+    #[test]
+    fn rollback_that_cannot_cut_a_file_refuses_every_later_write() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo {
+            main_root: dir.path().to_path_buf(),
+            class: Class::Managed,
+        };
+        let writer = WriterInfo {
+            version: "0.1.0-dev.1".parse()?,
+            instance: Instance::parse("default")?,
+        };
+        let mut log = Log::open(&repo, "ABC".parse()?, writer, |_| ())?;
+        log.append(task(1, "durable")?)?;
+        let prepared = log.prepare(task(2, "doomed")?)?;
+        let path = prepared.path.clone();
+        log.write(prepared)?;
+        // A folder in the file's place opens for writing on no platform,
+        // so the cut fails; the file comes back with the doomed line.
+        let moved = path.with_extension("moved");
+        fs::rename(&path, &moved)?;
+        fs::create_dir(&path)?;
+        log.rollback();
+        fs::remove_dir(&path)?;
+        fs::rename(&moved, &path)?;
+
+        let refused = log.append(task(3, "after")?);
+        assert!(
+            matches!(&refused, Err(StoreError::Io { path: failed, .. }) if *failed == path),
+            "{refused:?}"
+        );
+        let text = fs::read_to_string(&path)?;
+        assert!(text.contains("doomed"));
+        assert!(!text.contains("after"));
+        Ok(())
+    }
 }

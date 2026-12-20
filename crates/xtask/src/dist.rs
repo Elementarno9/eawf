@@ -135,11 +135,15 @@ fn tar_gz_bytes(folder: &str, files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
     Ok(tar.into_inner()?.finish()?)
 }
 
-/// A zip archive of the folder `folder` holding `files`, deflated.
+/// A zip archive of the folder `folder` holding `files`, deflated. Every
+/// entry is marked as made on Unix, because the zip crate marks entries
+/// written on Windows as DOS, and readers then derive the mode from DOS
+/// attributes instead of the 0o755 set here.
 fn zip_bytes(folder: &str, files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
+        .system(zip::System::Unix)
         .unix_permissions(0o755);
     zip.add_directory(format!("{folder}/"), options)?;
     for (name, bytes) in files {

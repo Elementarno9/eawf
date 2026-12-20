@@ -19,7 +19,7 @@ use eawf_model::seal::Seal;
 
 use crate::error::StoreError;
 use crate::record::Record;
-use crate::recovery::replay_state;
+use crate::recovery::{cut, replay_state};
 
 /// Why the guard refused a write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +165,9 @@ pub fn write_seal(
 /// Returns [`StoreError::Refused`] with the row's `ruling_too_long`,
 /// `ruling_empty` or `schema_validation_failed` refusal, and
 /// [`StoreError::Io`] when the folder or the file cannot be written; a
-/// failed write is cut back to the file's old length.
+/// failed write is cut back to the file's old length, and when that cut
+/// fails too the error's reason says so, as the file may then end in a
+/// partial row.
 pub fn append_decisions(
     repo: &Repo,
     rows: &[DecisionRow],
@@ -196,9 +198,13 @@ pub fn append_decisions(
         .write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
     {
-        // The cut is best effort: the write's own error is the one to report.
-        let _ = file.set_len(before);
-        return Err(io(error));
+        return Err(match cut(&path, before) {
+            Ok(()) => io(error),
+            Err(failed) => StoreError::Io {
+                reason: format!("{error}; cutting it back to {before} bytes failed: {failed}"),
+                path,
+            },
+        });
     }
     Ok(())
 }

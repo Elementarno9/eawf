@@ -3,10 +3,11 @@
 //!
 //! The workflows are parsed as YAML. The step scripts that decide what runs
 //! are extracted and run with bash, as the runner's `shell: bash` runs them,
-//! on fixture repositories with stand-ins for gh and just on PATH (unix
-//! only, because the stand-ins are bash scripts).
+//! on fixture repositories with stand-ins for gh and just on PATH. They run
+//! on Linux only: the jobs run on Ubuntu, and the scripts use GNU bash and
+//! tools that macOS and Windows lack.
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,11 +18,11 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use saphyr::{LoadableYamlNode, YamlOwned};
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use anyhow::ensure;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use common::TempRepo;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 /// The pull request events the fast lane runs on.
@@ -214,7 +215,7 @@ fn recipes() -> Result<BTreeMap<String, Recipe>> {
 /// A step script that ran: its exit code, its standard output, what it
 /// wrote to `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`, and the just calls
 /// the stand-in recorded.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct Ran {
     code: Option<i32>,
@@ -228,7 +229,7 @@ struct Ran {
 /// does, with only `env`, a scratch home and the gh and just stand-ins
 /// ahead of PATH. Every variable the step's `env` declares must be in
 /// `env`, so a renamed variable fails here instead of reading as empty.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn run_step(step: &YamlOwned, cwd: &Path, env: &[(&str, &str)]) -> Result<Ran> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -298,7 +299,7 @@ fn run_step(step: &YamlOwned, cwd: &Path, env: &[(&str, &str)]) -> Result<Ran> {
 }
 
 /// Writes `files` into `repo`, commits them and returns the new commit.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn commit(repo: &TempRepo, files: &[(&str, &str)], message: &str) -> Result<String> {
     for (path, content) in files {
         let full = repo.path().join(path);
@@ -426,7 +427,7 @@ fn workflow_fast_lane_cache_steps_are_keyed_on_the_cache_hit() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_fast_lane_cache_steps_write_their_own_name_to_the_summary() -> Result<()> {
     let ci = workflow("ci.yaml")?;
@@ -440,7 +441,7 @@ fn workflow_fast_lane_cache_steps_write_their_own_name_to_the_summary() -> Resul
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_fast_lane_test_step_passes_affected_crates_and_the_quarantine_filter() -> Result<()> {
     let ci = workflow("ci.yaml")?;
@@ -467,7 +468,7 @@ fn workflow_fast_lane_test_step_passes_affected_crates_and_the_quarantine_filter
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_fast_lane_test_step_skips_the_tests_when_no_crate_is_affected() -> Result<()> {
     let ci = workflow("ci.yaml")?;
@@ -529,7 +530,7 @@ fn workflow_fast_lane_no_run_script_invokes_cargo() -> Result<()> {
 
 // State-only pull requests: the changes, scan and ci-ok jobs of ci.yaml.
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_state_only_changes_step_skips_the_tests_of_a_state_only_range() -> Result<()> {
     let ci = workflow("ci.yaml")?;
@@ -569,7 +570,7 @@ fn workflow_state_only_changes_step_skips_the_tests_of_a_state_only_range() -> R
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_state_only_changes_step_skips_the_tests_without_a_workspace() -> Result<()> {
     let ci = workflow("ci.yaml")?;
@@ -588,7 +589,7 @@ fn workflow_state_only_changes_step_skips_the_tests_without_a_workspace() -> Res
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_state_only_ci_ok_passes_skipped_fast_jobs_and_fails_a_failed_scan() -> Result<()> {
     let ci = workflow("ci.yaml")?;
@@ -750,7 +751,7 @@ fn workflow_gate_lane_linux_reports_coverage_and_uploads_the_parity_report() -> 
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_gate_lane_coverage_summary_prints_one_row_per_crate() -> Result<()> {
     let gate = workflow("gate.yaml")?;
@@ -787,36 +788,28 @@ fn workflow_gate_lane_coverage_summary_prints_one_row_per_crate() -> Result<()> 
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_gate_lane_suite_fails_unless_all_three_succeeded() -> Result<()> {
     let gate = workflow("gate.yaml")?;
     let aggregate = step(job(&gate, "gate-suite")?, "aggregate")?;
     let scratch = tempfile::tempdir()?;
 
-    for (linux, macos, windows, jail, jail_due, code) in [
-        ("success", "success", "success", "skipped", "false", 0),
-        ("success", "success", "success", "success", "true", 0),
-        ("success", "success", "failure", "skipped", "false", 1),
-        ("success", "skipped", "success", "skipped", "false", 1),
-        ("cancelled", "success", "success", "skipped", "false", 1),
-        ("success", "success", "success", "skipped", "true", 1),
+    for (linux, macos, windows, code) in [
+        ("success", "success", "success", 0),
+        ("success", "success", "failure", 1),
+        ("success", "skipped", "success", 1),
+        ("cancelled", "success", "success", 1),
     ] {
         let ran = run_step(
             aggregate,
             scratch.path(),
-            &[
-                ("LINUX", linux),
-                ("MACOS", macos),
-                ("WINDOWS", windows),
-                ("JAIL", jail),
-                ("JAIL_DUE", jail_due),
-            ],
+            &[("LINUX", linux), ("MACOS", macos), ("WINDOWS", windows)],
         )?;
         assert_eq!(
             ran.code,
             Some(code),
-            "linux {linux}, macos {macos}, windows {windows}, jail {jail} due {jail_due}"
+            "linux {linux}, macos {macos}, windows {windows}"
         );
     }
     Ok(())
@@ -851,7 +844,7 @@ fn workflow_gate_lane_keeps_the_dist_build_and_dist_jobs() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_gate_lane_gate_ok_fails_without_a_dist_success() -> Result<()> {
     let gate = workflow("gate.yaml")?;
@@ -893,7 +886,7 @@ fn workflow_gate_lane_gate_ok_fails_without_a_dist_success() -> Result<()> {
 // release spec.
 
 /// One gate.yaml event as the plan step sees it.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct PlanEvent<'a> {
     event: &'a str,
     action: &'a str,
@@ -909,7 +902,7 @@ struct PlanEvent<'a> {
 /// # Returns
 ///
 /// The outputs the step wrote.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn plan(repo: &TempRepo, event: &PlanEvent<'_>) -> Result<BTreeMap<String, String>> {
     let gate = workflow("gate.yaml")?;
     let step = step(job(&gate, "plan")?, "plan")?;
@@ -936,7 +929,7 @@ fn plan(repo: &TempRepo, event: &PlanEvent<'_>) -> Result<BTreeMap<String, Strin
 
 /// A repository with a workspace and the committed jail path list: a root
 /// commit, a docs change, a state-only commit and a jail change, in order.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct PlanRepo {
     repo: TempRepo,
     root: String,
@@ -945,7 +938,7 @@ struct PlanRepo {
     jail: String,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl PlanRepo {
     fn new() -> Result<Self> {
         let jail_paths = fs::read_to_string(workspace_root()?.join(".github/jail-paths.txt"))?;
@@ -977,12 +970,12 @@ impl PlanRepo {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn output<'a>(outputs: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
     outputs.get(key).map(String::as_str)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_gate_plan_runs_the_gate_on_ready_for_review() -> Result<()> {
     let fixture = PlanRepo::new()?;
@@ -1004,7 +997,7 @@ fn workflow_gate_plan_runs_the_gate_on_ready_for_review() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_gate_plan_skips_synchronize_of_a_ready_code_head() -> Result<()> {
     let fixture = PlanRepo::new()?;
@@ -1025,7 +1018,7 @@ fn workflow_gate_plan_skips_synchronize_of_a_ready_code_head() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_gate_plan_reuses_the_gated_ancestor_of_a_state_only_head() -> Result<()> {
     let fixture = PlanRepo::new()?;
@@ -1046,7 +1039,7 @@ fn workflow_gate_plan_reuses_the_gated_ancestor_of_a_state_only_head() -> Result
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_gate_plan_reuses_a_pushed_gated_commit() -> Result<()> {
     let fixture = PlanRepo::new()?;
@@ -1067,7 +1060,7 @@ fn workflow_gate_plan_reuses_a_pushed_gated_commit() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_gate_plan_reports_no_workspace_without_a_root_cargo_toml() -> Result<()> {
     let repo = TempRepo::init()?;
@@ -1089,7 +1082,7 @@ fn workflow_gate_plan_reports_no_workspace_without_a_root_cargo_toml() -> Result
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn workflow_gate_plan_makes_the_jail_due_only_for_a_jail_path() -> Result<()> {
     let fixture = PlanRepo::new()?;

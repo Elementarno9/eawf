@@ -14,6 +14,14 @@ slow-timeout = { period = "5s", terminate-after = 4 }
 filter = "test(=nextest_slow_timeout_reports_slow_and_terminates_hung_tests)"
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# The log replay property writes and syncs segment files over 256 cases
+# and runs past 20 s on Windows, so it gets 120 s there only and keeps
+# every case.
+[[profile.default.overrides]]
+filter = "test(=log_append_replay_prop)"
+platform = "cfg(windows)"
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.ci]
 retries = 0
 

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eawf_layout::{Class, Instance, Repo, RuntimeKind};
+use eawf_layout::{Class, Instance, Repo, RuntimeFile, RuntimeKind};
 use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_model::format::{FORMAT_READ_MIN, FORMAT_WRITE};
 use eawf_model::keys::{ProjectCode, QuestionKey, RunKey, TaskKey};
@@ -169,10 +169,13 @@ impl Fixture {
         Ok(text.lines().map(str::to_owned).collect())
     }
 
-    /// The sha256 of every file under the repository's `.ea/` folder.
+    /// The sha256 of every file under the repository's `.ea/` folder but
+    /// the writer lock, which Windows locks against reads while a log
+    /// holds it.
     fn ea_digests(&self) -> Result<BTreeMap<PathBuf, String>, Box<dyn Error>> {
+        let lock = self.repo.runtime_file(RuntimeFile::WriterLock)?;
         let mut digests = BTreeMap::new();
-        digest_tree(parent(&self.repo.config())?, &mut digests)?;
+        digest_tree(parent(&self.repo.config())?, &lock, &mut digests)?;
         Ok(digests)
     }
 }
@@ -181,12 +184,12 @@ fn parent(path: &Path) -> Result<&Path, Box<dyn Error>> {
     path.parent().ok_or_else(|| "a path without parent".into())
 }
 
-fn digest_tree(folder: &Path, digests: &mut BTreeMap<PathBuf, String>) -> TestResult {
+fn digest_tree(folder: &Path, skip: &Path, digests: &mut BTreeMap<PathBuf, String>) -> TestResult {
     for entry in fs::read_dir(folder)? {
         let path = entry?.path();
         if path.is_dir() {
-            digest_tree(&path, digests)?;
-        } else {
+            digest_tree(&path, skip, digests)?;
+        } else if path != skip {
             let hex = Sha256::digest(fs::read(&path)?)
                 .iter()
                 .map(|byte| format!("{byte:02x}"))

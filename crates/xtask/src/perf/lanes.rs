@@ -20,7 +20,7 @@ const COLD_STEP: &str = "cache: cold";
 
 /// The jobs `gate-suite` aggregates; the earliest start among those that
 /// ran opens the gate-lane wall time.
-const GATE_JOBS: [&str; 4] = ["gate-linux", "gate-macos", "gate-windows", "windows-jail"];
+const GATE_JOBS: [&str; 3] = ["gate-linux", "gate-macos", "gate-windows"];
 
 /// The aggregate gate job, whose completion closes the gate-lane wall time.
 const GATE_SUITE: &str = "gate-suite";

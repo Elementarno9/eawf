@@ -137,7 +137,7 @@ fn check_end(
             return Err(chain(None, defect));
         }
         lines.pop();
-        cut(path, len - last.len() as u64)?;
+        cut(path, len - last.len() as u64).map_err(|e| StoreError::io(path, &e))?;
     }
     let Some(last) = lines.pop() else {
         return Ok(None);
@@ -193,12 +193,18 @@ fn tail_window(file: &mut File, len: u64) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Cuts the file at `path` to `keep` bytes and syncs it.
-fn cut(path: &Path, keep: u64) -> Result<(), StoreError> {
-    let io = |e: io::Error| StoreError::io(path, &e);
-    let file = OpenOptions::new().write(true).open(path).map_err(io)?;
-    file.set_len(keep).map_err(io)?;
-    file.sync_data().map_err(io)
+/// Cuts the file at `path` to `keep` bytes and syncs it, through a handle
+/// of its own: on Windows an append-only handle lacks the write access a
+/// cut needs.
+///
+/// # Errors
+///
+/// Returns the [`io::Error`] of a file that cannot be opened for writing,
+/// cut or synced.
+pub(crate) fn cut(path: &Path, keep: u64) -> io::Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.set_len(keep)?;
+    file.sync_data()
 }
 
 /// Parses one line, its newline removed, and returns it as text with its

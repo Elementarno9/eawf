@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use tempfile::TempDir;
 
-/// The fire proof of the slow-test timeout; the one override of
+/// The fire proof of the slow-test timeout; the first override of
 /// `.config/nextest.toml` names it.
 const SLOW_TIMEOUT_TEST: &str = "nextest_slow_timeout_reports_slow_and_terminates_hung_tests";
 
@@ -97,17 +97,36 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
             overrides.push((name.as_str(), entry));
         }
     }
-    assert_eq!(overrides.len(), 1, "one override in every profile");
-    let (profile, entry) = overrides[0];
-    assert_eq!(profile, "default");
-    let entry = entry.as_table().context("an override is a table")?;
+    assert_eq!(overrides.len(), 2, "two overrides in every profile");
+    assert!(overrides.iter().all(|(profile, _)| *profile == "default"));
+    let slow = overrides[0]
+        .1
+        .as_table()
+        .context("an override is a table")?;
     assert_eq!(
-        entry.keys().map(String::as_str).collect::<Vec<_>>(),
+        slow.keys().map(String::as_str).collect::<Vec<_>>(),
         ["filter", "slow-timeout"]
     );
     assert_eq!(
-        entry.get("filter").and_then(toml::Value::as_str),
+        slow.get("filter").and_then(toml::Value::as_str),
         Some(format!("test(={SLOW_TIMEOUT_TEST})").as_str())
+    );
+    // The log replay property alone gets a longer timeout, on Windows only.
+    let replay = overrides[1]
+        .1
+        .as_table()
+        .context("an override is a table")?;
+    assert_eq!(
+        replay.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["filter", "platform", "slow-timeout"]
+    );
+    assert_eq!(
+        replay.get("filter").and_then(toml::Value::as_str),
+        Some("test(=log_append_replay_prop)")
+    );
+    assert_eq!(
+        replay.get("platform").and_then(toml::Value::as_str),
+        Some("cfg(windows)")
     );
     Ok(())
 }

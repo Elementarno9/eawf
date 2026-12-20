@@ -312,7 +312,9 @@ fn node(args: &[&str]) -> Result<String> {
 
 /// A `node_modules` tree holding `@elementarno/eawf` with the launcher and,
 /// when `with_platform`, the platform package of the running Node, whose
-/// `eawf` binary is a copy of the Node executable.
+/// `eawf` binary runs Node: a copy of `node.exe` on Windows, and on Unix a
+/// shell script that execs Node, because a copied Node cannot find the
+/// shared libraries it links by a relative path (libnode on macOS).
 fn installed(with_platform: bool) -> Result<(TempDir, PathBuf, String)> {
     let dir = tempfile::tempdir()?;
     let scope = dir.path().join("node_modules/@elementarno");
@@ -332,20 +334,22 @@ fn installed(with_platform: bool) -> Result<(TempDir, PathBuf, String)> {
             root.join("package.json"),
             format!(r#"{{"name": "{package}"}}"#),
         )?;
-        let exe = if target.starts_with("win32-") {
-            "eawf.exe"
-        } else {
-            "eawf"
-        };
-        fs::copy(
-            node(&["-p", "process.execPath"])?,
-            root.join("bin").join(exe),
-        )?;
+        let node_path = node(&["-p", "process.execPath"])?;
+        #[cfg(windows)]
+        fs::copy(&node_path, root.join("bin/eawf.exe"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let wrapper = root.join("bin/eawf");
+            let quoted = node_path.replace('\'', r"'\''");
+            fs::write(&wrapper, format!("#!/bin/sh\nexec '{quoted}' \"$@\"\n"))?;
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+        }
     }
     Ok((dir, launcher, package))
 }
 
-/// Run by the copied Node as the platform binary: prints its arguments and
+/// Run by Node as the platform binary: prints its arguments and
 /// standard input as JSON, writes one line to standard error and exits 3.
 const STUB: &str = r#"let input = "";
 process.stdin.on("data", (chunk) => (input += chunk)).on("end", () => {

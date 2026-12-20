@@ -4,11 +4,12 @@
 //! The workflow is parsed as YAML. Its bash step scripts are run as the
 //! runner's `shell: bash` runs them, with stand-ins for gh, just, cargo,
 //! npm, rustup and sleep ahead of PATH, on fixture release files that the
-//! real `dist-manifest` verb lists (unix only, because the stand-ins are
-//! bash scripts). The Windows install check runs under PowerShell on the
-//! hosted image only, so its script is checked as text.
+//! real `dist-manifest` verb lists. They run on Linux only, where the
+//! prepare and publish-npm jobs run: their scripts use GNU bash and tools
+//! that macOS and Windows lack. The Windows install check runs under
+//! PowerShell on the hosted image only, so its script is checked as text.
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod common;
 
 use std::fs;
@@ -578,7 +579,7 @@ fn workflows_no_state_verbs_and_the_state_folder_only_in_two_path_tests() -> Res
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod scripts {
     //! The bash steps of the release workflow, run on fixtures.
 
@@ -1167,7 +1168,12 @@ chmod +x "$prefix/eawf"
             ],
         )?;
         ensure!(ran.code == Some(1), "no dist: exit {:?}", ran.code);
-        ensure!(ran.stdout.contains("no dist artifact"), "{}", ran.stdout);
+        ensure!(
+            ran.stdout.contains("no dist artifact"),
+            "{}{}",
+            ran.stdout,
+            ran.stderr
+        );
 
         // The head's artefact holds the gated commit's manifest.
         let runner = Runner::new()?;
@@ -1185,8 +1191,9 @@ chmod +x "$prefix/eawf"
         ensure!(ran.code == Some(1), "other commit: exit {:?}", ran.code);
         ensure!(
             ran.stdout.contains("is not the manifest of"),
-            "{}",
-            ran.stdout
+            "{}{}",
+            ran.stdout,
+            ran.stderr
         );
         Ok(())
     }
@@ -1263,8 +1270,9 @@ chmod +x "$prefix/eawf"
         let ran = assets.run(&Runner::new()?, "compare with manifest", &version)?;
         ensure!(
             ran.code == Some(0),
-            "intact release refused: {}",
-            ran.stdout
+            "intact release refused: {}{}",
+            ran.stdout,
+            ran.stderr
         );
         ensure!(
             ran.stdout
@@ -1299,7 +1307,12 @@ chmod +x "$prefix/eawf"
             sums(assets.served.path())?;
             let ran = assets.run(&Runner::new()?, "compare with manifest", &version)?;
             ensure!(ran.code == Some(1), "{what}: exit {:?}", ran.code);
-            ensure!(ran.stdout.contains("::error::"), "{what}: {}", ran.stdout);
+            ensure!(
+                ran.stdout.contains("::error::"),
+                "{what}: {}{}",
+                ran.stdout,
+                ran.stderr
+            );
         }
 
         let assets = Assets::new("0.1.0-dev.1")?;
@@ -1398,8 +1411,9 @@ chmod +x "$prefix/eawf"
         ensure!(
             ran.stdout
                 .contains("already published with equal integrity"),
-            "{}",
-            ran.stdout
+            "{}{}",
+            ran.stdout,
+            ran.stderr
         );
         let calls = publishes(&runner)?;
         ensure!(calls.len() == 4, "{calls:?}");
@@ -1412,7 +1426,12 @@ chmod +x "$prefix/eawf"
         let runner = Runner::new()?;
         let ran = assets.run(&runner, "publish", &env)?;
         ensure!(ran.code == Some(1), "a differing integrity was not refused");
-        ensure!(ran.stdout.contains("different integrity"), "{}", ran.stdout);
+        ensure!(
+            ran.stdout.contains("different integrity"),
+            "{}{}",
+            ran.stdout,
+            ran.stderr
+        );
         ensure!(
             !publishes(&runner)?
                 .iter()
@@ -1486,8 +1505,9 @@ chmod +x "$prefix/eawf"
             )?;
             ensure!(
                 ran.code == Some(code),
-                "installed {installed}: {}",
-                ran.stdout
+                "installed {installed}: {}{}",
+                ran.stdout,
+                ran.stderr
             );
         }
         Ok(())
@@ -1518,8 +1538,9 @@ chmod +x "$prefix/eawf"
             )?;
             ensure!(
                 ran.code == Some(code),
-                "{fails} failures, {installed}: {}",
-                ran.stdout
+                "{fails} failures, {installed}: {}{}",
+                ran.stdout,
+                ran.stderr
             );
             let slept = runner
                 .calls()?

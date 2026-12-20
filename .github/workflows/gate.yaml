@@ -262,25 +262,12 @@ jobs:
       - name: test
         run: just test-all
 
-  # Due only when the jail paths changed. No jail exists before S2 Batch 2, so
-  # the job fails loudly if the filter ever makes it due before its content
-  # lands.
-  windows-jail:
-    needs: plan
-    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.jail == 'true'
-    runs-on: windows-11-arm
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - name: jail rows J-1 and J-2
-        run: |
-          echo "::error::the windows-jail content (spec 26 J-1 and J-2) is not built yet"
-          exit 1
+  # The jail Batch adds the windows-jail job, due when the jail paths
+  # changed, together with its rows.
 
   gate-suite:
     if: always() && needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true'
-    needs: [plan, gate-linux, gate-macos, gate-windows, windows-jail]
+    needs: [plan, gate-linux, gate-macos, gate-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -290,17 +277,12 @@ jobs:
           LINUX: ${{ needs.gate-linux.result }}
           MACOS: ${{ needs.gate-macos.result }}
           WINDOWS: ${{ needs.gate-windows.result }}
-          JAIL: ${{ needs.windows-jail.result }}
-          JAIL_DUE: ${{ needs.plan.outputs.jail }}
         run: |
           set -euo pipefail
           fail=0
           for pair in "gate-linux:$LINUX" "gate-macos:$MACOS" "gate-windows:$WINDOWS"; do
             [ "${pair#*:}" = success ] || { echo "::error::${pair%%:*}: ${pair#*:}"; fail=1; }
           done
-          if [ "$JAIL_DUE" = true ] && [ "$JAIL" != success ]; then
-            echo "::error::windows-jail: $JAIL"; fail=1
-          fi
           exit "$fail"
 
   # Release build of one platform archive. dist below assembles, sums and

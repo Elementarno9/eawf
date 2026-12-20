@@ -1,3 +1,5 @@
+# Keep LF on every checkout, Windows core.autocrlf included.
+* text=auto eol=lf
 # BEGIN EAWF:gitattributes
 .ea/** -text
 .ea/state/*.jsonl merge=union

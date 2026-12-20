@@ -18,13 +18,14 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     /// Creates an empty folder unique to this test process and `name`; the
-    /// path is canonical so it compares equal to the paths git prints.
+    /// path is canonical and plain so git takes it and it compares equal to
+    /// the paths git prints.
     fn new(name: &str) -> io::Result<Self> {
         let dir =
             std::env::temp_dir().join(format!("eawf-layout-repo-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
-        Ok(Self(fs::canonicalize(&dir)?))
+        Ok(Self(Repo::without_verbatim_prefix(fs::canonicalize(&dir)?)))
     }
 
     fn path(&self, rel: &str) -> PathBuf {

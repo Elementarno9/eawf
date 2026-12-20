@@ -280,8 +280,8 @@ fn perf_budget_rows_are_the_six_pinned_budgets_with_faked_local_timings() -> Res
             row("cold_workspace_check", "4 min", "200.0 s", "pass"),
             row("cold_release_build", "10 min", "500.0 s", "pass"),
             row("fast_lane", "under 5 min warm", "280.0 s warm", "pass"),
-            // From gate-linux's start, not the earlier skipped windows-jail,
-            // to gate-suite's completion.
+            // From gate-linux's start, not the earlier start of a job outside
+            // the gate set, to gate-suite's completion.
             row("gate_lane", "20 min", "940.0 s", "pass"),
         ]
     );

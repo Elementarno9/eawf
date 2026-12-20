@@ -94,6 +94,33 @@ impl Repo {
             None => Err(DiscoverError::NotManaged { main_root }),
         }
     }
+
+    /// Returns `path` without the Windows verbatim prefix:
+    /// `\\?\C:\x` becomes `C:\x`, `\\?\UNC\server\share\x` becomes
+    /// `\\server\share\x`, and any other path, a non-UTF-8 one included,
+    /// is returned unchanged.
+    ///
+    /// `std::fs::canonicalize` gives the verbatim form on Windows, which git
+    /// refuses as an argument and never prints, and which compares unequal
+    /// to the plain form of the same folder. The text is matched on every
+    /// OS, so the mapping holds wherever it is built.
+    #[must_use]
+    pub fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+        let Some(text) = path.to_str() else {
+            return path;
+        };
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        let drive = text.strip_prefix(r"\\?\").filter(|rest| {
+            matches!(rest.as_bytes(), [letter, b':'] | [letter, b':', b'\\', ..]
+                if letter.is_ascii_alphabetic())
+        });
+        match drive {
+            Some(rest) => PathBuf::from(rest),
+            None => path,
+        }
+    }
 }
 
 /// Why no managed main checkout was found.
@@ -258,7 +285,7 @@ fn found_root(cwd: &Path) -> Result<PathBuf, DiscoverError> {
     // main root reads the same from every tree. A folder that no longer
     // exists stays as joined and is then refused as not managed.
     let joined = probe.common_dir.join(worktree);
-    Ok(fs::canonicalize(&joined).unwrap_or(joined))
+    Ok(fs::canonicalize(&joined).map_or(joined, Repo::without_verbatim_prefix))
 }
 
 /// The main checkout of a common directory named `.git` is its parent.
@@ -327,7 +354,36 @@ fn config_value(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::CoreConfig;
+    use std::path::PathBuf;
+
+    use super::{CoreConfig, Repo};
+
+    #[test]
+    fn without_verbatim_prefix_maps_drive_and_unc_and_keeps_every_other_path() {
+        let table = [
+            (r"\\?\C:\repo\main", r"C:\repo\main"),
+            (r"\\?\d:\", r"d:\"),
+            (r"\\?\C:", r"C:"),
+            (r"\\?\UNC\server\share\main", r"\\server\share\main"),
+            (r"C:\repo\main", r"C:\repo\main"),
+            (r"\\server\share\main", r"\\server\share\main"),
+            ("/tmp/eawf/main", "/tmp/eawf/main"),
+            ("relative/main", "relative/main"),
+            ("", ""),
+            (r"\\?\", r"\\?\"),
+            (r"\\?\C:main", r"\\?\C:main"),
+            (r"\\?\1:\main", r"\\?\1:\main"),
+            (r"\\?\Volume{0}\main", r"\\?\Volume{0}\main"),
+            (r"\\.\C:\main", r"\\.\C:\main"),
+        ];
+        for (input, expected) in table {
+            assert_eq!(
+                Repo::without_verbatim_prefix(PathBuf::from(input)).to_str(),
+                Some(expected),
+                "{input}"
+            );
+        }
+    }
 
     #[test]
     fn core_config_reads_bare_and_worktree_from_the_core_section_only() {

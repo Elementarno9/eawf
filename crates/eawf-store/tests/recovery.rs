@@ -129,8 +129,10 @@ impl Fixture {
         Ok(())
     }
 
-    /// Every file under the repository root and its bytes.
+    /// Every file under the repository root and its bytes, but the writer
+    /// lock, which Windows locks against reads while a log holds it.
     fn snapshot(&self) -> Result<BTreeMap<PathBuf, Vec<u8>>, Box<dyn Error>> {
+        let lock = self.lock_path()?;
         let mut files = BTreeMap::new();
         let mut folders = vec![self.repo.main_root.clone()];
         while let Some(folder) = folders.pop() {
@@ -138,7 +140,7 @@ impl Fixture {
                 let path = entry?.path();
                 if path.is_dir() {
                     folders.push(path);
-                } else {
+                } else if path != lock {
                     files.insert(path.clone(), fs::read(&path)?);
                 }
             }
