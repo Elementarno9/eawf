@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eawf_layout::{Class, CommittedWriter, GITIGNORE_BLOCK, Instance, Repo, RuntimeKind};
-use eawf_model::decision::RowOrigin;
 use eawf_model::keys::{ProjectCode, RunKey, TaskKey};
 use eawf_model::seal::Version;
 use eawf_model::status::{Lifecycle as _, RunStatus, TaskStatus};
@@ -106,7 +105,7 @@ fn local_split_untracked_status_only_writes_survive_stash_and_cherry_pick() -> T
     git(&root, &["init", "-q", "-b", "main"])?;
     fs::write(root.join(".gitignore"), GITIGNORE_BLOCK)?;
     fs::write(root.join("README.md"), "base\n")?;
-    append_decisions(&repo, &[], RowOrigin::Importer, &CommittedWriter::init())?;
+    append_decisions(&repo, &[], &CommittedWriter::init())?;
     git(&root, &["add", "-A"])?;
     git(&root, &["commit", "-q", "-m", "base"])?;
 

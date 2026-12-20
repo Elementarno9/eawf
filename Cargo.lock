@@ -608,6 +608,7 @@ dependencies = [
  "eawf-model",
  "eawf-platform",
  "proptest",
+ "schemars",
  "serde",
  "serde_json",
  "sha2",

@@ -598,9 +598,11 @@ impl<C: Clock> Log<C> {
 /// `prev_segment_head` is the digest of the line before it, `seq` runs
 /// from 0 without gaps, every `prev` is the digest of the line before it,
 /// and every line has its newline and its closed record shape. An absent
-/// stream passes with no lines.
+/// stream passes with no lines. The last line of a stream's newest
+/// segment may lack its newline while a write is in flight; it is skipped
+/// and nothing is written.
 ///
-/// Returns the count of lines read per stream.
+/// Returns the count of whole lines read per stream.
 ///
 /// # Errors
 ///
@@ -630,8 +632,18 @@ pub fn verify_chain(repo: &Repo) -> Result<ChainSummary, StoreError> {
 fn verify_stream(stream: StreamName, files: &[SegmentFile]) -> Result<u64, StoreError> {
     let mut expected = 0_u64;
     let mut last: Option<String> = None;
-    for file in files {
-        let bytes = fs::read(&file.path).map_err(|e| StoreError::io(&file.path, &e))?;
+    for (position, file) in files.iter().enumerate() {
+        let mut bytes = fs::read(&file.path).map_err(|e| StoreError::io(&file.path, &e))?;
+        // Only the newest segment takes writes, so only its last line can
+        // be one still being written; elsewhere a missing LF is a defect.
+        if position + 1 == files.len() {
+            bytes.truncate(
+                bytes
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |end| end + 1),
+            );
+        }
         let mut segment: Option<String> = None;
         for (index, piece) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
             let fail = |segment: &Option<String>, seq: u64, defect| StoreError::Chain {

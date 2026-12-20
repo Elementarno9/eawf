@@ -12,7 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
-use eawf_layout::{CommittedWriter, PathClass, Repo, RuntimeKind, classify};
+use eawf_layout::{CommittedWriter, PathClass, Repo, RuntimeKind, Verb, classify};
 use eawf_model::decision::{DecisionRow, RowOrigin};
 use eawf_model::keys::MilestoneKey;
 use eawf_model::seal::Seal;
@@ -33,6 +33,9 @@ pub enum CommittedRefusal {
     OwnWriter,
     /// The seal exists; a seal is never rewritten.
     SealExists,
+    /// The token's verb is not one that writes this file: only `ship open`
+    /// and `import` write a seal.
+    WrongVerb,
     /// The path names no fixed place in either tier: it is absolute, holds
     /// `..`, lies in a linked worktree, or is outside the committed files
     /// and the local folder. Such a path could reach a committed file the
@@ -46,6 +49,7 @@ impl fmt::Display for CommittedRefusal {
             Self::NoToken => "a committed path needs the committed-writer token",
             Self::OwnWriter => "a seal or the Decision file is written only by its own writer",
             Self::SealExists => "the seal exists and is never rewritten",
+            Self::WrongVerb => "the token's verb does not write this file",
             Self::Unclassified => "the path is in neither the committed nor the local tier",
         })
     }
@@ -106,22 +110,30 @@ pub fn write_file(
 /// pretty form, by temporary file and rename.
 ///
 /// The file name is the seal's own `milestone`, so the two never differ.
-/// `_writer` is the token of `ship open` or `import`.
+/// Only the token of `ship open` or `import` writes a seal.
 ///
 /// Returns the path written.
 ///
 /// # Errors
 ///
 /// Returns [`StoreError::CommittedWriteRefused`] with
-/// [`CommittedRefusal::SealExists`] when the file exists, which is left
-/// untouched; [`StoreError::Refused`] when the seal fails its model; and
-/// [`StoreError::Io`] when the folder or the file cannot be written.
+/// [`CommittedRefusal::WrongVerb`] when `writer` is the token of any other
+/// verb and [`CommittedRefusal::SealExists`] when the file exists, writing
+/// nothing in either case; [`StoreError::Refused`] when the seal fails its
+/// model; and [`StoreError::Io`] when the folder or the file cannot be
+/// written.
 pub fn write_seal(
     repo: &Repo,
     seal: &Seal,
-    _writer: &CommittedWriter,
+    writer: &CommittedWriter,
 ) -> Result<PathBuf, StoreError> {
     let path = repo.seal(seal.milestone.as_str());
+    if !matches!(writer.verb(), Verb::ShipOpen | Verb::Import) {
+        return Err(StoreError::CommittedWriteRefused {
+            path,
+            reason: CommittedRefusal::WrongVerb,
+        });
+    }
     let text = seal
         .to_pretty()
         .map_err(|e| StoreError::Refused(Box::new(e)))?;
@@ -139,15 +151,14 @@ pub fn write_seal(
     Ok(path)
 }
 
-/// Appends `rows` to the Decision file, one line each, under the rules of
-/// `origin`, creating the file when it is absent; an empty `rows` only
-/// creates it.
+/// Appends `rows` to the Decision file, one line each, creating the file
+/// when it is absent; an empty `rows` only creates it.
 ///
-/// Every row is checked before anything is written, so a refused row
-/// leaves the file as it was. Existing lines are never rewritten. The
-/// committed-writer token carries no verb, so the caller names the origin
-/// its verb writes as: [`RowOrigin::Importer`] for `import`,
-/// [`RowOrigin::Hub`] for `ship open`. `_writer` is that verb's token.
+/// The verb of `writer` decides the rules the rows meet: `import` writes
+/// [`RowOrigin::Importer`] rows, which may carry an empty ruling by a bare
+/// `operator`, and every other verb writes [`RowOrigin::Hub`] rows. Every
+/// row is checked before anything is written, so a refused row leaves the
+/// file as it was. Existing lines are never rewritten.
 ///
 /// # Errors
 ///
@@ -158,9 +169,12 @@ pub fn write_seal(
 pub fn append_decisions(
     repo: &Repo,
     rows: &[DecisionRow],
-    origin: RowOrigin,
-    _writer: &CommittedWriter,
+    writer: &CommittedWriter,
 ) -> Result<(), StoreError> {
+    let origin = match writer.verb() {
+        Verb::Import => RowOrigin::Importer,
+        Verb::Init | Verb::ConfigSet | Verb::Rules | Verb::ShipOpen => RowOrigin::Hub,
+    };
     let mut text = String::new();
     for row in rows {
         text.push_str(

@@ -19,5 +19,5 @@ pub use paths::{
     RuntimeKind, private_file_options,
 };
 pub use repo::{Class, DiscoverError, Repo};
-pub use token::CommittedWriter;
+pub use token::{CommittedWriter, Verb};
 pub use user::{Endpoint, HomeNotFound, Pipe, System, User, UserRoots};

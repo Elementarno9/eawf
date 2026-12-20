@@ -14,6 +14,7 @@ use eawf_model::keys::{CriterionKey, Digest, MilestoneKey, ProjectCode, RunKey, 
 use eawf_model::rows::BlobRef;
 use eawf_model::seal::{FormError, Version};
 use eawf_model::status::{RunStatus, TaskStatus};
+use schemars::JsonSchema;
 use serde::de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -24,7 +25,7 @@ use crate::relpath::RelPath;
 
 /// A write time, RFC 3339 in UTC to the millisecond:
 /// `2027-01-14T09:12:40.118Z`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 pub struct UtcMillis(String);
 
@@ -90,7 +91,7 @@ fn is_utc_millis(s: &str) -> bool {
 }
 
 /// The two log streams.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum StreamName {
     /// Entity mutations, `state.jsonl`.
@@ -100,13 +101,14 @@ pub enum StreamName {
 }
 
 /// The binary and instance that opened a segment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriterInfo {
     /// The eawf version.
     pub version: Version,
     /// The instance name, such as `default` or `dev`.
     #[serde(serialize_with = "write_instance", deserialize_with = "read_instance")]
+    #[schemars(with = "String")]
     pub instance: Instance,
 }
 
@@ -120,7 +122,7 @@ fn read_instance<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Instance,
 }
 
 /// `segment.open`: the first line of every segment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SegmentOpen {
     /// The stream the segment belongs to.
@@ -131,6 +133,7 @@ pub struct SegmentOpen {
     /// The digest of the last line of the previous segment; present and
     /// null on a stream's first segment.
     #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
     pub prev_segment_head: Option<Digest>,
     /// The store format the segment is written in.
     pub format: u32,
@@ -139,7 +142,7 @@ pub struct SegmentOpen {
 }
 
 /// `milestone.sealed`: ties the log to a committed seal file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MilestoneSealed {
     /// The sealed Milestone.
@@ -153,7 +156,7 @@ pub struct MilestoneSealed {
 /// `criterion.evidence`: a Task criterion cites an evidence file by path
 /// and digest. Its path refuses a NUL, which the committed row type does
 /// not, because a log line can carry one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CriterionEvidence {
     /// The Task whose criterion cites the file.
@@ -161,13 +164,14 @@ pub struct CriterionEvidence {
     /// The citing criterion.
     pub criterion: CriterionKey,
     /// The evidence file.
+    #[schemars(with = "eawf_model::rows::RepoPath")]
     pub path: RelPath,
     /// The digest of the evidence file.
     pub sha256: Digest,
 }
 
 /// `task.status`: a Task moved to a status; a `state` record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskStatusSet {
     /// The Task.
@@ -177,7 +181,7 @@ pub struct TaskStatusSet {
 }
 
 /// `run.status`: a Run moved to a status; a `run` record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunStatusSet {
     /// The Run.
@@ -191,7 +195,7 @@ pub struct RunStatusSet {
 macro_rules! kinds {
     ($($(#[$doc:meta])* $variant:ident($ty:ty) = $wire:literal, $stream:expr;)*) => {
         /// The closed set of record kinds.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
         pub enum Kind {
             $(
                 $(#[$doc])*
@@ -347,12 +351,13 @@ pub struct Record {
 
 /// The wire form of a line, in envelope field order. Read with `data` as
 /// JSON and written with `data` as the typed payload.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Envelope<D> {
     seq: u64,
     // Present and null on a stream's first line; never absent.
     #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
     prev: Option<Digest>,
     at: UtcMillis,
     kind: Kind,
@@ -630,5 +635,148 @@ impl<'de> Deserializer<'de> for Fields {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
         bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct
         map struct enum identifier ignored_any
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
+
+    use eawf_model::format::{FORMAT_WRITE, FormatLock};
+    use eawf_model::schema::render;
+    use schemars::transform::{RecursiveTransform, Transform};
+    use schemars::{Schema, SchemaGenerator};
+    use serde_json::json;
+
+    use super::*;
+    use crate::log::sha256_hex;
+
+    fn root<T: JsonSchema>() -> Schema {
+        SchemaGenerator::default().into_root_schema_for::<T>()
+    }
+
+    /// The root schema of the envelope, each kind's payload and the blob
+    /// reference a moved body leaves in `data`, keyed by type name. The
+    /// envelope's `data` is any JSON value here, because each kind's
+    /// payload is hashed under its own name.
+    fn payload_schemas() -> BTreeMap<&'static str, Schema> {
+        BTreeMap::from([
+            ("BlobRef", root::<BlobRef>()),
+            ("CriterionEvidence", root::<CriterionEvidence>()),
+            ("Envelope", root::<Envelope<Value>>()),
+            ("MilestoneSealed", root::<MilestoneSealed>()),
+            ("RunStatusSet", root::<RunStatusSet>()),
+            ("SegmentOpen", root::<SegmentOpen>()),
+            ("TaskStatusSet", root::<TaskStatusSet>()),
+        ])
+    }
+
+    /// The lowercase hex SHA-256 over `schemas` in name order: for each,
+    /// its name, a newline and its rendered schema with every
+    /// `description` removed, so editing a doc comment is no format
+    /// change.
+    fn payload_sha256(schemas: &BTreeMap<&str, Schema>) -> String {
+        let mut strip = RecursiveTransform(|schema: &mut Schema| {
+            schema.remove("description");
+        });
+        let mut text = String::new();
+        for (name, schema) in schemas {
+            let mut shape = schema.clone();
+            strip.transform(&mut shape);
+            text.push_str(name);
+            text.push('\n');
+            text.push_str(&render(&shape));
+        }
+        sha256_hex(text.as_bytes())
+    }
+
+    /// How `payload.lock` disagrees with the payload schemas.
+    #[derive(Debug, PartialEq, Eq)]
+    enum LockMismatch {
+        /// The lock names another format than the one this binary writes.
+        Format { locked: u32 },
+        /// The schemas hash to another digest than the lock records.
+        Schemas { locked: String, computed: String },
+    }
+
+    fn lock_mismatch(lock: &FormatLock, schemas: &BTreeMap<&str, Schema>) -> Option<LockMismatch> {
+        let computed = payload_sha256(schemas);
+        if lock.format != FORMAT_WRITE {
+            Some(LockMismatch::Format {
+                locked: lock.format,
+            })
+        } else if lock.schema_sha256 != computed {
+            Some(LockMismatch::Schemas {
+                locked: lock.schema_sha256.clone(),
+                computed,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Returns `schemas` with an optional `note` property added to the
+    /// schema named `name`, as one new optional field would add it.
+    fn with_note(name: &str) -> BTreeMap<&'static str, Schema> {
+        let mut changed = payload_schemas();
+        let properties = changed
+            .get_mut(name)
+            .and_then(|schema| schema.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+            .unwrap();
+        assert!(!properties.contains_key("note"));
+        properties.insert("note".to_owned(), json!({"type": ["string", "null"]}));
+        changed
+    }
+
+    #[test]
+    fn payload_lock_matches() {
+        assert_eq!(FORMAT_WRITE, 2);
+        let text =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("payload.lock")).unwrap();
+        let lock: FormatLock = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            lock_mismatch(&lock, &payload_schemas()),
+            None,
+            "a log record schema changed: bump FORMAT_WRITE and record the new format and digest in crates/eawf-store/payload.lock"
+        );
+
+        for name in ["SegmentOpen", "RunStatusSet"] {
+            assert!(matches!(
+                lock_mismatch(&lock, &with_note(name)),
+                Some(LockMismatch::Schemas { .. })
+            ));
+        }
+        assert_eq!(lock.format, 2);
+
+        let stale = FormatLock {
+            format: 1,
+            schema_sha256: lock.schema_sha256.clone(),
+        };
+        assert_eq!(
+            lock_mismatch(&stale, &payload_schemas()),
+            Some(LockMismatch::Format { locked: 1 })
+        );
+    }
+
+    #[test]
+    fn payload_lock_matches_ignores_descriptions() {
+        let schemas = payload_schemas();
+        let mut redocumented = schemas.clone();
+        let segment_open = redocumented.get_mut("SegmentOpen").unwrap();
+        segment_open.insert("description".to_owned(), json!("Another doc comment."));
+        let stream = segment_open
+            .get_mut("properties")
+            .and_then(|properties| properties.get_mut("stream"))
+            .and_then(Value::as_object_mut)
+            .unwrap();
+        stream.insert(
+            "description".to_owned(),
+            json!("Another field doc comment."),
+        );
+        assert_eq!(payload_sha256(&redocumented), payload_sha256(&schemas));
+        assert_ne!(payload_sha256(&BTreeMap::new()), payload_sha256(&schemas));
     }
 }

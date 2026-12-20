@@ -732,21 +732,11 @@ fn log_chain_verify_refuses_a_run_file_named_after_another_month() -> TestResult
 }
 
 #[test]
-fn log_chain_verify_refuses_an_unterminated_or_unreadable_line() -> TestResult {
+fn log_chain_verify_refuses_an_unreadable_line() -> TestResult {
     let fixture = Fixture::new(JAN_14_MS)?;
     state_log(&fixture, 2)?;
     let path = fixture.path(STATE_FILE)?;
     let clean = fs::read(&path)?;
-    let mut cut = clean.clone();
-    cut.pop();
-    fs::write(&path, &cut)?;
-    assert_chain_error(
-        verify_chain(&fixture.repo),
-        STATE_FILE,
-        Some("1"),
-        Some(2),
-        &ChainDefect::Unterminated,
-    );
     let mut garbled = clean;
     garbled.extend_from_slice(b"{\"seq\":3}\n");
     fs::write(&path, &garbled)?;

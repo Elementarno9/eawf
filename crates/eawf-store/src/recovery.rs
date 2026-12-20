@@ -53,12 +53,12 @@ pub(crate) fn repair_ends(log_dir: &Path) -> Result<(Tail, Tail), StoreError> {
     Ok((state, run))
 }
 
-/// Feeds every line of `state.jsonl` to `sink` in file order, refusing the
-/// first line whose `seq` is not one above the line before it, counting
-/// from 0. Nothing past a refused line reaches `sink`. An absent stream
-/// feeds nothing.
-///
-/// Runs after [`repair_ends`], so the file is empty or ends in LF.
+/// Feeds every whole line of `state.jsonl` to `sink` in file order,
+/// refusing the first line whose `seq` is not one above the line before
+/// it, counting from 0. Nothing past a refused line reaches `sink`. An
+/// absent stream feeds nothing. A last line without its LF is skipped and
+/// the file is left as it is: a reader meets it while a write is in
+/// flight, and only the writer's [`repair_ends`] cuts it.
 ///
 /// # Errors
 ///
@@ -73,10 +73,10 @@ pub(crate) fn replay_state(log_dir: &Path, mut sink: impl FnMut(Record)) -> Resu
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(StoreError::io(&path, &e)),
     };
-    // The cut left the file empty or ending in LF.
-    let Some(body) = bytes.strip_suffix(b"\n") else {
+    let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
         return Ok(());
     };
+    let body = &bytes[..end];
     let mut segment: Option<String> = None;
     for (expected, raw) in (0_u64..).zip(body.split(|byte| *byte == b'\n')) {
         let fail = |segment: &Option<String>, seq: u64, defect| StoreError::Chain {

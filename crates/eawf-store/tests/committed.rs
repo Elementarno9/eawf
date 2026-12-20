@@ -9,7 +9,7 @@ use std::fmt::Display;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use eawf_layout::{Class, CommittedWriter, Instance, Repo};
+use eawf_layout::{Class, CommittedWriter, Instance, Repo, Verb};
 use eawf_model::decision::{DecisionBy, DecisionRow, RowOrigin};
 use eawf_model::error::{DomainError, ErrorCode, ExitCode};
 use eawf_model::keys::{DecisionKey, MilestoneKey, ProjectCode, RunKey, TaskKey};
@@ -91,7 +91,6 @@ impl Fixture {
         append_decisions(
             repo,
             &[decision("D17", "Ruled.", None)?],
-            RowOrigin::Hub,
             &CommittedWriter::ship_open(),
         )?;
         Ok(fixture)
@@ -371,7 +370,7 @@ fn committed_seal_io_one_reader_returns_seals_decisions_and_state_records() -> T
         decision("D1", "", Some(DecisionBy::LegacyOperator))?,
         decision("D17", "Ruled.", None)?,
     ];
-    append_decisions(repo, &rows, RowOrigin::Importer, &token)?;
+    append_decisions(repo, &rows, &token)?;
 
     let project: ProjectCode = "ABC".parse().map_err(|e| encode(&e))?;
     let log = Log::open(repo, project, writer_info()?, |_| ())?;
@@ -456,12 +455,9 @@ fn committed_decision_rules_refuse_a_1001_character_ruling_with_exit_2() -> Test
     let fixture = Fixture::with_committed_files()?;
     let before = fixture.ea_files()?;
     let long = decision("D17", &"r".repeat(1_001), None)?;
-    for (origin, token) in [
-        (RowOrigin::Importer, CommittedWriter::import()),
-        (RowOrigin::Hub, CommittedWriter::ship_open()),
-    ] {
+    for token in [CommittedWriter::import(), CommittedWriter::ship_open()] {
         assert_model_refusal(
-            append_decisions(&fixture.repo, std::slice::from_ref(&long), origin, &token),
+            append_decisions(&fixture.repo, std::slice::from_ref(&long), &token),
             ErrorCode::RulingTooLong,
             "ruling_too_long: D17 1001 characters",
         )?;
@@ -471,7 +467,6 @@ fn committed_decision_rules_refuse_a_1001_character_ruling_with_exit_2() -> Test
     append_decisions(
         &fixture.repo,
         std::slice::from_ref(&longest),
-        RowOrigin::Hub,
         &CommittedWriter::ship_open(),
     )?;
     assert_eq!(read(&fixture.repo)?.decisions.last(), Some(&longest));
@@ -485,7 +480,6 @@ fn committed_decision_rules_admit_an_empty_imported_ruling_by_bare_operator() ->
     append_decisions(
         &fixture.repo,
         std::slice::from_ref(&row),
-        RowOrigin::Importer,
         &CommittedWriter::import(),
     )?;
     let text = fs::read_to_string(fixture.repo.decisions())?;
@@ -502,7 +496,6 @@ fn committed_decision_rules_refuse_an_empty_ruling_from_ship_open() -> TestResul
             append_decisions(
                 &fixture.repo,
                 &[decision("D17", "", by)?],
-                RowOrigin::Hub,
                 &CommittedWriter::ship_open(),
             ),
             ErrorCode::RulingEmpty,
@@ -517,21 +510,16 @@ fn committed_decision_rules_refuse_an_empty_ruling_from_ship_open() -> TestResul
 fn committed_decision_rules_append_without_rewriting_existing_lines() -> TestResult {
     let fixture = Fixture::new()?;
     let token = CommittedWriter::ship_open();
-    append_decisions(&fixture.repo, &[], RowOrigin::Hub, &token)?;
+    append_decisions(&fixture.repo, &[], &token)?;
     assert_eq!(fs::read(fixture.repo.decisions())?, b"");
 
-    append_decisions(
-        &fixture.repo,
-        &[decision("D1", "First.", None)?],
-        RowOrigin::Hub,
-        &token,
-    )?;
+    append_decisions(&fixture.repo, &[decision("D1", "First.", None)?], &token)?;
     let first = fs::read(fixture.repo.decisions())?;
     let more = [
         decision("D2", "Second.", None)?,
         decision("D3", "Third.", None)?,
     ];
-    append_decisions(&fixture.repo, &more, RowOrigin::Hub, &token)?;
+    append_decisions(&fixture.repo, &more, &token)?;
     let after = fs::read(fixture.repo.decisions())?;
     assert!(after.starts_with(&first), "an existing line was rewritten");
     let added = String::from_utf8(after[first.len()..].to_vec())?;
@@ -545,10 +533,88 @@ fn committed_decision_rules_append_without_rewriting_existing_lines() -> TestRes
     // A batch holding one refused row appends none of its rows.
     let batch = [decision("D4", "Fourth.", None)?, decision("D5", "", None)?];
     assert_model_refusal(
-        append_decisions(&fixture.repo, &batch, RowOrigin::Hub, &token),
+        append_decisions(&fixture.repo, &batch, &token),
         ErrorCode::RulingEmpty,
         "ruling_empty: D5",
     )?;
     assert_eq!(fs::read(fixture.repo.decisions())?, after);
+    Ok(())
+}
+
+/// Every token, each with the verb its constructor names.
+fn every_token() -> [(CommittedWriter, Verb); 5] {
+    [
+        (CommittedWriter::init(), Verb::Init),
+        (CommittedWriter::config_set(), Verb::ConfigSet),
+        (CommittedWriter::rules(), Verb::Rules),
+        (CommittedWriter::ship_open(), Verb::ShipOpen),
+        (CommittedWriter::import(), Verb::Import),
+    ]
+}
+
+#[test]
+fn committed_decision_origin_from_token() -> TestResult {
+    let fixture = Fixture::new()?;
+    append_decisions(
+        &fixture.repo,
+        &[decision("D16", "Ruled.", None)?],
+        &CommittedWriter::ship_open(),
+    )?;
+    let before = fixture.ea_files()?;
+    let empty = decision("D17", "", Some(DecisionBy::LegacyOperator))?;
+    for token in [
+        CommittedWriter::ship_open(),
+        CommittedWriter::init(),
+        CommittedWriter::config_set(),
+        CommittedWriter::rules(),
+    ] {
+        assert_model_refusal(
+            append_decisions(&fixture.repo, std::slice::from_ref(&empty), &token),
+            ErrorCode::RulingEmpty,
+            "ruling_empty: D17",
+        )?;
+        assert_eq!(fixture.ea_files()?, before, "{:?} wrote", token.verb());
+    }
+    let long = decision("D18", &"r".repeat(1_001), None)?;
+    for (token, _) in every_token() {
+        assert_model_refusal(
+            append_decisions(&fixture.repo, std::slice::from_ref(&long), &token),
+            ErrorCode::RulingTooLong,
+            "ruling_too_long: D18 1001 characters",
+        )?;
+        assert_eq!(fixture.ea_files()?, before, "{:?} wrote", token.verb());
+    }
+    append_decisions(
+        &fixture.repo,
+        std::slice::from_ref(&empty),
+        &CommittedWriter::import(),
+    )?;
+    assert_eq!(read(&fixture.repo)?.decisions.last(), Some(&empty));
+    Ok(())
+}
+
+#[test]
+fn committed_seal_token_verbs() -> TestResult {
+    for (token, verb) in every_token() {
+        assert_eq!(token.verb(), verb);
+        // No wildcard arm: a sixth verb fails to compile here.
+        let writes_seals = match verb {
+            Verb::ShipOpen | Verb::Import => true,
+            Verb::Init | Verb::ConfigSet | Verb::Rules => false,
+        };
+        let fixture = Fixture::with_committed_files()?;
+        let before = fixture.ea_files()?;
+        let result = write_seal(&fixture.repo, &seal("MLS-0013")?, &token);
+        if writes_seals {
+            assert_eq!(result?, fixture.repo.seal("MLS-0013"));
+            assert_eq!(
+                read(&fixture.repo)?.seals,
+                [seal("MLS-0012")?, seal("MLS-0013")?]
+            );
+        } else {
+            assert_refused(result, CommittedRefusal::WrongVerb)?;
+            assert_eq!(fixture.ea_files()?, before, "{verb:?} wrote");
+        }
+    }
     Ok(())
 }

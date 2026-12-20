@@ -115,7 +115,7 @@ fn crlf_checkout_keeps_every_committed_file_byte_identical() -> TestResult {
         .map(|line| DecisionRow::parse(line, RowOrigin::Importer))
         .collect::<Result<_, _>>()
         .map_err(model)?;
-    append_decisions(&repo, &rows, RowOrigin::Importer, &token)?;
+    append_decisions(&repo, &rows, &token)?;
     fs::write(source.join(".gitattributes"), GITATTRIBUTES_BLOCK)?;
     fs::write(source.join(".gitignore"), GITIGNORE_BLOCK)?;
     // A text file outside `.ea/`, which the clone must convert, proves the
