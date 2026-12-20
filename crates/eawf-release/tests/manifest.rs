@@ -17,7 +17,7 @@ fn manifest() -> Value {
         "gate": {"workflow": "gate.yaml", "run_id": 12_345_678_901_u64, "run_attempt": 1},
         "artefacts": [
             {
-                "name": "eawf-x86_64-unknown-linux-gnu.tar.gz",
+                "name": "elementarno-eawf-linux-x64-0.1.0-dev.1.tgz",
                 "target": "x86_64-unknown-linux-gnu",
                 "bytes": 1024,
                 "sha256": "b".repeat(64),

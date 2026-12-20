@@ -1,15 +1,14 @@
 //! `cargo xtask npm-stage`: stamps the five npm package folders of a release
-//! from its archives, ready for `npm pack`.
+//! from its release binaries, ready for `npm pack`.
 //!
 //! `@elementarno/eawf` carries only the launcher `bin/eawf.js` and pins one
 //! optional dependency per platform; npm installs the one whose `os` and
-//! `cpu` match the machine. Each platform package carries the binaries of
-//! its archive under `bin/`. The static fields come from the templates under
+//! `cpu` match the machine. Each platform package carries the three release
+//! binaries of its target triple under `bin/`. The static fields come from the templates under
 //! `npm/`; the names, `os`, `cpu` and every version come from the platform
 //! map and `--version`, so one release cannot publish mismatched packages.
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -17,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use eawf_release::{PLATFORMS, Platform, ReleaseVersion};
 use serde_json::{Map, Value, json};
 
-/// The binaries every platform archive and platform package carries.
+/// The binaries every platform package carries.
 const BINARIES: [&str; 3] = ["eawf", "eawfd", "eawf-hook"];
 
 /// Arguments of `cargo xtask npm-stage`.
@@ -26,9 +25,9 @@ pub struct Args {
     /// The release version every package gets, for example `0.1.0-dev.1`.
     #[arg(long)]
     pub version: ReleaseVersion,
-    /// The folder holding the four release archives under their platform map names.
+    /// The folder holding each platform's release binaries under `<triple>/`, with `.exe` on Windows.
     #[arg(long)]
-    pub archives: PathBuf,
+    pub binaries: PathBuf,
     /// The folder the package folders are written into; none of them may exist yet.
     #[arg(long)]
     pub out: PathBuf,
@@ -40,10 +39,10 @@ pub struct Args {
 ///
 /// # Returns
 ///
-/// Exit status 0 when all five folders are written, and 1 when an archive is
-/// missing, unreadable or lacks one of the binaries, or a folder cannot be
-/// written (the reason goes to standard error). Every archive is read before
-/// any folder is written, so a refused archive leaves nothing staged.
+/// Exit status 0 when all five folders are written, and 1 when a binary is
+/// missing or a file or folder cannot be written (the reason goes to
+/// standard error). Every binary is found before any folder is written, so
+/// a missing one leaves nothing staged.
 pub fn run(args: Args) -> ExitCode {
     match stage(&args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -58,7 +57,7 @@ fn stage(args: &Args) -> Result<()> {
     let templates = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../npm");
     let binaries = PLATFORMS
         .iter()
-        .map(|platform| Ok((platform, read_binaries(&args.archives, platform)?)))
+        .map(|platform| Ok((platform, find_binaries(&args.binaries, platform)?)))
         .collect::<Result<Vec<_>>>()?;
     fs::create_dir_all(&args.out)
         .with_context(|| format!("create the folder {}", args.out.display()))?;
@@ -101,9 +100,10 @@ fn stage(args: &Args) -> Result<()> {
         )?;
         let bin = dir.join("bin");
         fs::create_dir(&bin).with_context(|| format!("create the folder {}", bin.display()))?;
-        for (name, bytes) in files {
+        for (name, source) in files {
             let path = bin.join(name);
-            fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+            fs::copy(&source, &path)
+                .with_context(|| format!("copy {} to {}", source.display(), path.display()))?;
             if platform.os != "win32" {
                 make_executable(&path)?;
             }
@@ -112,72 +112,29 @@ fn stage(args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Reads the three binaries of `platform` from its archive in `archives`.
-///
-/// The archive holds them under the folder `eawf-<triple>`, with `.exe`
-/// on Windows.
+/// Finds the three binaries of `platform` in `<binaries>/<triple>/`, with
+/// `.exe` on Windows.
 ///
 /// # Returns
 ///
-/// Each binary's file name and bytes, in the order of [`BINARIES`].
+/// Each binary's file name and path, in the order of [`BINARIES`].
 ///
 /// # Errors
 ///
-/// Returns an error naming the archive when it cannot be read, and naming
-/// the archive and the binary when one of the three is missing.
-fn read_binaries(archives: &Path, platform: &Platform) -> Result<Vec<(String, Vec<u8>)>> {
-    let path = archives.join(platform.archive);
+/// Returns an error naming the path of the first binary that is not a file.
+fn find_binaries(binaries: &Path, platform: &Platform) -> Result<Vec<(String, PathBuf)>> {
     let suffix = if platform.os == "win32" { ".exe" } else { "" };
-    let prefix = format!("eawf-{}/", platform.triple);
-    let names: Vec<String> = BINARIES
+    let dir = binaries.join(platform.triple);
+    BINARIES
         .iter()
-        .map(|name| format!("{name}{suffix}"))
-        .collect();
-    let mut found: Vec<(String, Vec<u8>)> = Vec::new();
-    let file = File::open(&path).with_context(|| format!("open the archive {}", path.display()))?;
-    let unreadable = || format!("read the archive {}", platform.archive);
-
-    // Every other archive of the platform map is a gzip tarball.
-    if platform.archive.ends_with(".zip") {
-        let mut archive = zip::ZipArchive::new(file).with_context(unreadable)?;
-        for name in &names {
-            if let Some(index) = archive.index_for_name(&format!("{prefix}{name}")) {
-                let mut bytes = Vec::new();
-                archive
-                    .by_index(index)
-                    .with_context(unreadable)?
-                    .read_to_end(&mut bytes)
-                    .with_context(unreadable)?;
-                found.push((name.clone(), bytes));
+        .map(|binary| {
+            let name = format!("{binary}{suffix}");
+            let path = dir.join(&name);
+            if !path.is_file() {
+                bail!("the binary {} is missing", path.display());
             }
-        }
-    } else {
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
-        for entry in archive.entries().with_context(unreadable)? {
-            let mut entry = entry.with_context(unreadable)?;
-            let entry_path = entry.path().with_context(unreadable)?;
-            let Some(name) = entry_path
-                .to_str()
-                .and_then(|text| text.strip_prefix(&prefix))
-                .filter(|name| names.iter().any(|wanted| wanted == name))
-                .map(str::to_owned)
-            else {
-                continue;
-            };
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes).with_context(unreadable)?;
-            found.push((name, bytes));
-        }
-    }
-
-    names
-        .into_iter()
-        .map(
-            |name| match found.iter().position(|(have, _)| *have == name) {
-                Some(index) => Ok(found.swap_remove(index)),
-                None => bail!("the archive {} lacks {prefix}{name}", platform.archive),
-            },
-        )
+            Ok((name, path))
+        })
         .collect()
 }
 

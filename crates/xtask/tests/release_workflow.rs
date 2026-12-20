@@ -483,6 +483,7 @@ fn release_yaml_smoke_windows_runs_check_b2_with_install_ps1() -> Result<()> {
         "Get-PrefixEntries",
         "added $prefix to your user Path",
         "Microsoft.PowerShell.Utility\\Invoke-WebRequest",
+        "(Split-Path -Leaf $OutFile) -like '*-win32-x64-*.tgz'",
         "AppendAllText",
         "checksum mismatch",
         "$tampered.Code -ne 1",
@@ -490,6 +491,7 @@ fn release_yaml_smoke_windows_runs_check_b2_with_install_ps1() -> Result<()> {
     ] {
         ensure!(script.contains(needle), "B-2 lacks {needle:?}");
     }
+    ensure!(!script.contains(".zip"), "B-2 tampers with a plain archive");
     Ok(())
 }
 
@@ -655,6 +657,19 @@ exec "$XTASK_BIN" "$@"
     const FAKE_NPM: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 printf 'npm %s\n' "$*" >> "$FAKE_LOG"
+# npm reads a tarball path that starts with neither ./, ../ nor / as a
+# GitHub owner/repository shorthand and asks git for it over ssh.
+for arg in "$@"; do
+  case "$arg" in
+    ./*|../*|/*) ;;
+    *.tgz)
+      echo "npm error code 128" >&2
+      echo "npm error An unknown git error occurred" >&2
+      echo "npm error command git --no-replace-objects ls-remote ssh://git@github.com/$arg.git" >&2 # eawf: allow-leak
+      exit 128
+      ;;
+  esac
+done
 case "$1" in
   --version) echo 11.6.2 ;;
   view)
@@ -860,17 +875,11 @@ chmod +x "$prefix/eawf"
     }
 
     /// Writes the release files of `version` into `dir` as the gate's dist
-    /// job does: the archives, the installers and the five tarballs, then
+    /// job does: the installers and the five tarballs, then
     /// `release-manifest.json` by the real `dist-manifest` verb and
     /// `SHA256SUMS` over everything.
     fn release_files(dir: &Path, version: &str, sha: &str, tree: &str) -> Result<()> {
         fs::create_dir_all(dir)?;
-        for platform in PLATFORMS {
-            fs::write(
-                dir.join(platform.archive),
-                format!("archive {}\n", platform.triple),
-            )?;
-        }
         fs::write(dir.join("install.sh"), FAKE_INSTALL_SH)?;
         fs::write(dir.join("install.ps1"), "# installer\n")?;
         for (index, name) in package_names().into_iter().enumerate() {
@@ -1281,11 +1290,11 @@ chmod +x "$prefix/eawf"
 
         // Each defect keeps SHA256SUMS consistent, so only the manifest
         // comparison can catch it.
-        let archive = PLATFORMS[0].archive;
+        let platform_tarball = tarball_name(1);
         type Defect = fn(&Path) -> Result<()>;
         let defects: [(&str, Defect); 4] = [
-            ("altered archive", |dir| {
-                Ok(fs::write(dir.join(PLATFORMS[0].archive), "other bytes\n")?)
+            ("altered platform tarball", |dir| {
+                Ok(fs::write(dir.join(tarball_name(1)), "other bytes\n")?)
             }),
             ("extra asset", |dir| {
                 Ok(fs::write(dir.join("extra.txt"), "x\n")?)
@@ -1316,7 +1325,10 @@ chmod +x "$prefix/eawf"
         }
 
         let assets = Assets::new("0.1.0-dev.1")?;
-        fs::write(assets.served.path().join(archive), "other bytes\n")?;
+        fs::write(
+            assets.served.path().join(&platform_tarball),
+            "other bytes\n",
+        )?;
         let ran = assets.run(&Runner::new()?, "compare with manifest", &version)?;
         ensure!(ran.code == Some(1), "a file SHA256SUMS disowns passed");
 
@@ -1355,7 +1367,7 @@ chmod +x "$prefix/eawf"
         }
         ensure!(
             calls.last().is_some_and(
-                |call| call.starts_with(&format!("npm publish assets/{} ", tarball_name(0)))
+                |call| call.starts_with(&format!("npm publish ./assets/{} ", tarball_name(0)))
             ),
             "the main package is not published last: {calls:?}"
         );

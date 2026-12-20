@@ -36,6 +36,20 @@ const SAC_UNREAD: &str =
 /// system code page and would turn a literal `ä` into two other characters.
 const BRAND_DEFINITION: &str = "$Brand = \"E$([char]0x00E4)\"";
 
+/// Where the script finds the tar.exe Windows ships, by full path.
+const TAR_DEFINITION: &str = "$TarExe = Join-Path $env:SystemRoot 'System32\\tar.exe'";
+
+/// The unpack step and the refusal that must follow it at once, because a
+/// native command reports failure only through its exit code.
+const TAR_CALL: &str = "& $TarExe -xzf $tarballPath -C $stage";
+const TAR_EXIT_CHECK: &str = "if ($LASTEXITCODE -ne 0) {";
+const TAR_FAILED: &str =
+    "throw \"$TarExe exited $LASTEXITCODE unpacking $tarball; nothing installed\"";
+
+/// The refusal when Windows has no tar.exe.
+const TAR_MISSING: &str = "throw \"$TarExe not found; install.ps1 needs the tar.exe of Windows 10 \
+                           1803 or later; nothing installed\"";
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -150,28 +164,28 @@ fn check_checksum(text: &str) -> Result<()> {
     in_order(
         body,
         &[
-            "Save-Url \"$releaseUrl/$archive\" $archivePath",
+            "Save-Url \"$releaseUrl/$tarball\" $tarballPath",
             "Save-Url \"$releaseUrl/SHA256SUMS\" $sumsPath",
-            "$expected = Find-Checksum $sumsPath $archive",
-            "throw \"no checksum for $archive in SHA256SUMS; nothing installed\"",
-            "(Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash",
+            "$expected = Find-Checksum $sumsPath $tarball",
+            "throw \"no checksum for $tarball in SHA256SUMS; nothing installed\"",
+            "(Get-FileHash -LiteralPath $tarballPath -Algorithm SHA256).Hash",
             "if ($actual -ne $expected) {",
-            "throw \"checksum mismatch for $archive; nothing installed\"",
+            "throw \"checksum mismatch for $tarball; nothing installed\"",
             "New-Item -ItemType Directory -Force -Path $Prefix",
-            "Expand-Archive -LiteralPath $archivePath -DestinationPath $stage",
+            TAR_CALL,
         ],
     )?;
     // Before the check, the script may write only into its temporary folder.
     let checked = once(
         body,
-        "throw \"checksum mismatch for $archive; nothing installed\"",
+        "throw \"checksum mismatch for $tarball; nothing installed\"",
     )?;
     for line in body[..checked].lines() {
         let writes = [
             "New-Item",
             "Move-Item",
             "Remove-Item",
-            "Expand-Archive",
+            "& $TarExe",
             "Copy-Item",
         ]
         .iter()
@@ -190,7 +204,7 @@ fn check_notice(text: &str) -> Result<()> {
     in_order(
         body,
         &[
-            "throw \"checksum mismatch for $archive; nothing installed\"",
+            "throw \"checksum mismatch for $tarball; nothing installed\"",
             &format!("Write-Host \"{NOTICE}\""),
             "New-Item -ItemType Directory -Force -Path $Prefix",
         ],
@@ -205,38 +219,59 @@ fn check_ascii(raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// The triple and archive name of the Windows row of the release platform
-/// map, read from its source because xtask does not link the release crate.
-fn windows_platform() -> Result<(String, String)> {
+/// The npm package of the Windows row of the release platform map, read
+/// from its source because xtask does not link the release crate.
+fn windows_package() -> Result<String> {
     let path = repo_root().join("crates/eawf-release/src/platform.rs");
     let source = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let row = Regex::new(
-        r#"triple: "([^"]+)",\s*package: "[^"]+",\s*os: "win32",\s*cpu: "x64",\s*archive: "([^"]+)","#,
-    )?;
+    let row = Regex::new(r#"triple: "[^"]+",\s*package: "([^"]+)",\s*os: "win32",\s*cpu: "x64","#)?;
     let caps = row
         .captures(&source)
         .context("no win32 x64 row in the release platform map")?;
-    Ok((caps[1].to_owned(), caps[2].to_owned()))
+    Ok(caps[1].to_owned())
 }
 
-fn check_platform(text: &str, triple: &str, archive: &str) -> Result<()> {
-    once(text, &format!("$Triple = '{triple}'"))?;
-    let extension = archive
-        .rsplit_once('.')
-        .map(|(_, extension)| extension)
-        .context("archive name has no extension")?;
+fn check_platform(text: &str, package: &str) -> Result<()> {
+    once(text, &format!("$Package = '{package}'"))?;
+    let body = install_body(text)?;
+    in_order(
+        body,
+        &[
+            "foreach ($entry in $manifest.npm) {",
+            "if ($entry.name -ceq $Package) {",
+            "$tarball = [string]$entry.tarball",
+            "$tarball -notmatch '^[A-Za-z0-9_-][A-Za-z0-9._-]*\\.tgz$'",
+            TAR_CALL,
+            "$folder = Join-Path $stage 'package\\bin'",
+        ],
+    )
+}
+
+fn check_tar(text: &str) -> Result<()> {
+    once(text, TAR_DEFINITION)?;
+    let body = install_body(text)?;
+    in_order(
+        body,
+        &[
+            "if (-not (Test-Path -LiteralPath $TarExe -PathType Leaf)) {",
+            TAR_MISSING,
+            "Save-Url \"$releaseUrl/release-manifest.json\" $manifestPath",
+            "New-Item -ItemType Directory -Path $stage | Out-Null",
+            TAR_CALL,
+            TAR_FAILED,
+        ],
+    )?;
+    let call = once(body, TAR_CALL)?;
+    let failed = once(body, TAR_FAILED)?;
     ensure!(
-        archive == format!("eawf-{triple}.{extension}"),
-        "archive {archive} is not named after {triple}"
+        body[call + TAR_CALL.len()..failed].trim() == TAR_EXIT_CHECK,
+        "the unpack step is not followed at once by its exit code check"
     );
-    once(
-        text,
-        &format!("$archive -notmatch '^[A-Za-z0-9_-][A-Za-z0-9._-]*\\.{extension}$'"),
-    )?;
-    once(
-        text,
-        &format!("$folder = Join-Path $stage ($archive -replace '\\.{extension}$', '')"),
-    )?;
+    if let Some(line) = text.lines().map(str::trim).find(|line| {
+        line.starts_with("tar ") || line.starts_with("tar.exe ") || line.starts_with("& tar")
+    }) {
+        bail!("tar runs by name, not by its System32 path: {line}");
+    }
     Ok(())
 }
 
@@ -375,10 +410,11 @@ fn install_ps1_contract_check_refuses_an_empty_script() {
     assert!(check_parameters("").is_err());
     assert!(check_checksum("").is_err());
     assert!(check_smart_app_control("").is_err());
+    assert!(check_tar("").is_err());
 }
 
 #[test]
-fn install_ps1_contract_verifies_the_archive_with_get_filehash_before_writing() -> Result<()> {
+fn install_ps1_contract_verifies_the_tarball_with_get_filehash_before_writing() -> Result<()> {
     check_checksum(&script()?)
 }
 
@@ -386,14 +422,30 @@ fn install_ps1_contract_verifies_the_archive_with_get_filehash_before_writing() 
 fn install_ps1_contract_check_refuses_a_write_before_the_checksum() -> Result<()> {
     let result = on_defect(check_checksum, |text| {
         text.replacen(
-            "    $expected = Find-Checksum $sumsPath $archive",
-            "    New-Item -ItemType Directory -Force -Path $Prefix | Out-Null\n    $expected = Find-Checksum $sumsPath $archive",
+            "    $expected = Find-Checksum $sumsPath $tarball",
+            "    New-Item -ItemType Directory -Force -Path $Prefix | Out-Null\n    $expected = Find-Checksum $sumsPath $tarball",
             1,
         )
     })?;
     ensure!(
         result.is_err(),
         "a write into the prefix before the check passed"
+    );
+    Ok(())
+}
+
+#[test]
+fn install_ps1_contract_check_refuses_an_unpack_before_the_checksum() -> Result<()> {
+    let result = on_defect(check_checksum, |text| {
+        text.replacen(
+            "    $expected = Find-Checksum $sumsPath $tarball",
+            "    & $TarExe -xzf $tarballPath -C $Prefix\n    $expected = Find-Checksum $sumsPath $tarball",
+            1,
+        )
+    })?;
+    ensure!(
+        result.is_err(),
+        "an unpack into the prefix before the check passed"
     );
     Ok(())
 }
@@ -436,20 +488,80 @@ fn install_ps1_contract_check_refuses_a_literal_umlaut() -> Result<()> {
 }
 
 #[test]
-fn install_ps1_contract_installs_the_windows_row_of_the_platform_map() -> Result<()> {
-    let (triple, archive) = windows_platform()?;
-    check_platform(&script()?, &triple, &archive)
+fn install_ps1_contract_installs_the_npm_tarball_of_the_windows_row() -> Result<()> {
+    check_platform(&script()?, &windows_package()?)
 }
 
 #[test]
-fn install_ps1_contract_check_refuses_another_triple() -> Result<()> {
-    let (triple, archive) = windows_platform()?;
+fn install_ps1_contract_check_refuses_another_package() -> Result<()> {
+    let package = windows_package()?;
     let text = script()?;
-    let broken = text.replacen(&triple, "aarch64-pc-windows-msvc", 1);
+    let broken = text.replacen(&package, "@elementarno/eawf-win32-arm64", 1);
     ensure!(broken != text, "the defect changed nothing");
     ensure!(
-        check_platform(&broken, &triple, &archive).is_err(),
-        "another triple passed"
+        check_platform(&broken, &package).is_err(),
+        "another package passed"
+    );
+    Ok(())
+}
+
+#[test]
+fn install_ps1_contract_check_refuses_the_plain_archive() -> Result<()> {
+    let package = windows_package()?;
+    let text = script()?;
+    let broken = text.replacen(
+        "foreach ($entry in $manifest.npm) {",
+        "foreach ($entry in $manifest.artefacts) {",
+        1,
+    );
+    ensure!(broken != text, "the defect changed nothing");
+    ensure!(
+        check_platform(&broken, &package).is_err(),
+        "a pick from the artefacts passed"
+    );
+    Ok(())
+}
+
+#[test]
+fn install_ps1_contract_unpacks_with_the_system32_tar_and_checks_its_exit_code() -> Result<()> {
+    check_tar(&script()?)
+}
+
+#[test]
+fn install_ps1_contract_check_refuses_a_tar_found_on_path() -> Result<()> {
+    let result = on_defect(check_tar, |text| {
+        text.replacen(TAR_DEFINITION, "$TarExe = 'tar.exe'", 1)
+    })?;
+    ensure!(result.is_err(), "a tar.exe found on Path passed");
+    let result = on_defect(check_tar, |text| {
+        text.replacen(TAR_CALL, "tar -xzf $tarballPath -C $stage", 1)
+    })?;
+    ensure!(result.is_err(), "a tar called by name passed");
+    Ok(())
+}
+
+#[test]
+fn install_ps1_contract_check_refuses_an_unchecked_tar_exit_code() -> Result<()> {
+    let result = on_defect(check_tar, |text| {
+        text.replacen(
+            &format!("{TAR_CALL}\n        {TAR_EXIT_CHECK}"),
+            &format!("{TAR_CALL}\n        if ($false) {{"),
+            1,
+        )
+    })?;
+    ensure!(result.is_err(), "a tar exit code left unchecked passed");
+    Ok(())
+}
+
+#[test]
+fn install_ps1_contract_check_refuses_a_missing_tar_message_without_the_windows_release()
+-> Result<()> {
+    let result = on_defect(check_tar, |text| {
+        text.replacen("Windows 10 1803 or later", "a newer Windows", 1)
+    })?;
+    ensure!(
+        result.is_err(),
+        "a missing tar.exe message without its Windows release passed"
     );
     Ok(())
 }

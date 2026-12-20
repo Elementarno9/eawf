@@ -8,7 +8,7 @@ use eawf_release::preflight::{
     self, CheckId, CheckResult, Outcome, Subject, Tree, WorkspaceVersionError,
 };
 use eawf_release::repo_config::RepoConfig;
-use eawf_release::{PLATFORMS, ReleaseVersion};
+use eawf_release::{PLATFORMS, Platform, ReleaseVersion};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -146,7 +146,7 @@ impl Fake {
         Ok(Self {
             runs: vec![run("gate-suite", "success")],
             manifest: Some(GateManifest {
-                text: manifest_text(repo, sha, &all_triples())?,
+                text: manifest_text(repo, sha, &PLATFORMS)?,
                 attestation: Attestation::Verified,
             }),
             ..Self::default()
@@ -190,18 +190,17 @@ fn release(tag: &str, draft: bool) -> Release {
     }
 }
 
-fn all_triples() -> Vec<&'static str> {
-    PLATFORMS.iter().map(|platform| platform.triple).collect()
-}
-
-fn manifest_text(repo: &Repo, sha: &str, triples: &[&str]) -> TestResult<String> {
+/// The manifest text of `sha` whose artefacts are the npm platform tarballs
+/// of `platforms`, named as `npm pack` names them.
+fn manifest_text(repo: &Repo, sha: &str, platforms: &[Platform]) -> TestResult<String> {
     let tree = repo.git(&["rev-parse", &format!("{sha}^{{tree}}")])?;
-    let artefacts: Vec<_> = triples
+    let artefacts: Vec<_> = platforms
         .iter()
-        .map(|triple| {
+        .map(|platform| {
+            let package = platform.package.trim_start_matches('@').replace('/', "-");
             json!({
-                "name": format!("eawf-{triple}.tar.gz"),
-                "target": triple,
+                "name": format!("{package}-{VERSION}.tgz"),
+                "target": platform.triple,
                 "bytes": 1024,
                 "sha256": "b".repeat(64),
             })
@@ -582,7 +581,7 @@ fn preflight_remote_checks_p6_refuses_an_unverified_attestation() -> TestResult 
 fn preflight_remote_checks_p6_refuses_a_manifest_missing_a_platform() -> TestResult {
     let (repo, sha) = ready()?;
     let mut facts = Fake::green(&repo, &sha)?;
-    let three = &all_triples()[..3];
+    let three = &PLATFORMS[..3];
     facts.manifest = Some(GateManifest {
         text: manifest_text(&repo, &sha, three)?,
         attestation: Attestation::Verified,
@@ -602,7 +601,7 @@ fn preflight_remote_checks_p6_refuses_a_manifest_of_another_commit() -> TestResu
     repo.remote_branch("dev", &second)?;
     let mut facts = Fake::green(&repo, &second)?;
     facts.manifest = Some(GateManifest {
-        text: manifest_text(&repo, &first, &all_triples())?,
+        text: manifest_text(&repo, &first, &PLATFORMS)?,
         attestation: Attestation::Verified,
     });
     let checks = check_commit(&repo, &second, &facts)?;

@@ -252,9 +252,10 @@ jobs:
             fi
           }
           # Platform packages first, so the main package never names a
-          # missing optional dependency.
+          # missing optional dependency. npm reads a tarball path without
+          # a leading ./ as a GitHub owner/repository shorthand.
           last=""
-          for f in assets/*.tgz; do
+          for f in ./assets/*.tgz; do
             if [ "$(tar -xzOf "$f" package/package.json | jq -r .name)" = "$main" ]; then
               last=$f
             else
@@ -313,8 +314,8 @@ jobs:
           fi
       # Windows check B-2: install.ps1 prints the unsigned-binary notice,
       # installs the three binaries, adds the prefix to the user Path once
-      # over two installs, and refuses a tampered archive with exit 1 and
-      # the prefix untouched.
+      # over two installs, and refuses a tampered win32-x64 platform
+      # tarball with exit 1 and the prefix untouched.
       - name: B-2
         if: runner.os == 'Windows'
         shell: pwsh
@@ -386,21 +387,21 @@ jobs:
           param([string]$Installer, [string]$Version, [string]$Prefix)
           # A command name resolves to a function before a cmdlet, so every
           # download of the installer runs through this one, which alters
-          # each archive after it arrives.
+          # the win32-x64 platform tarball after it arrives.
           function Invoke-WebRequest {
               param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing)
               Microsoft.PowerShell.Utility\Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing
-              if ($OutFile.EndsWith('.zip')) { [System.IO.File]::AppendAllText($OutFile, 'tampered') }
+              if ((Split-Path -Leaf $OutFile) -like '*-win32-x64-*.tgz') { [System.IO.File]::AppendAllText($OutFile, 'tampered') }
           }
           & $Installer -Version $Version -Prefix $Prefix -NoSetup
           exit $LASTEXITCODE
           '@
           $snapshot = Get-Snapshot
           $tampered = Invoke-Native 'pwsh' @('-NoProfile', '-File', $tamperer, '-Installer', $installer, '-Version', $version, '-Prefix', $prefix)
-          if ($tampered.Code -ne 1) { Fail "the install of a tampered archive exited $($tampered.Code): $($tampered.Output)" }
-          if (-not $tampered.Output.Contains('checksum mismatch')) { Fail "the install of a tampered archive printed no checksum mismatch: $($tampered.Output)" }
-          if ((Get-Snapshot) -cne $snapshot) { Fail 'the install of a tampered archive changed the prefix' }
-          if ((Get-PrefixEntries).Value -cne $added.Value) { Fail 'the install of a tampered archive changed the user Path' }
+          if ($tampered.Code -ne 1) { Fail "the install of a tampered tarball exited $($tampered.Code): $($tampered.Output)" }
+          if (-not $tampered.Output.Contains('checksum mismatch')) { Fail "the install of a tampered tarball printed no checksum mismatch: $($tampered.Output)" }
+          if ((Get-Snapshot) -cne $snapshot) { Fail 'the install of a tampered tarball changed the prefix' }
+          if ((Get-PrefixEntries).Value -cne $added.Value) { Fail 'the install of a tampered tarball changed the user Path' }
           Write-Output 'B-2 passed'
           # The runner fails a pwsh step on the last native exit code, which
           # the refused install left at 1.

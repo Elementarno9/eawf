@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 const SUPPORTED: &str = "linux x86_64, linux arm64, macos arm64, windows x86_64";
-const LINUX_X64: &str = "x86_64-unknown-linux-gnu";
+const LINUX_X64: &str = "linux-x64";
 const BINARIES: [&str; 3] = ["eawf", "eawfd", "eawf-hook"];
 
 /// The tools the script calls; each is linked into the sandbox `PATH`.
@@ -32,20 +32,40 @@ const TOOLS: [&str; 12] = [
     "awk", "curl", "grep", "gzip", "head", "mkdir", "mktemp", "mv", "rm", "sed", "tar", "tr",
 ];
 
-/// The uname pairs the script accepts, with the triple each must map to.
+/// The uname pairs the script accepts, with the npm platform each must map to.
 const ACCEPTED: [(&str, &str, &str); 5] = [
-    ("Linux", "x86_64", "x86_64-unknown-linux-gnu"),
-    ("Linux", "amd64", "x86_64-unknown-linux-gnu"),
-    ("Linux", "aarch64", "aarch64-unknown-linux-gnu"),
-    ("Linux", "arm64", "aarch64-unknown-linux-gnu"),
-    ("Darwin", "arm64", "aarch64-apple-darwin"),
+    ("Linux", "x86_64", "linux-x64"),
+    ("Linux", "amd64", "linux-x64"),
+    ("Linux", "aarch64", "linux-arm64"),
+    ("Linux", "arm64", "linux-arm64"),
+    ("Darwin", "arm64", "darwin-arm64"),
 ];
+
+/// The npm package of the launcher, which carries no binaries.
+const MAIN_PACKAGE: &str = "@elementarno/eawf";
 
 /// One release platform as `crates/eawf-release` declares it.
 #[derive(Debug, Clone)]
 struct Platform {
-    triple: String,
-    archive: String,
+    /// The npm platform name, `<os>-<cpu>`.
+    name: String,
+    /// The npm package that carries the platform's binaries.
+    package: String,
+}
+
+impl Platform {
+    /// The file name `npm pack` gives the package's tarball at `version`.
+    fn tarball(&self, version: &str) -> String {
+        tarball_name(&self.package, version)
+    }
+}
+
+/// The file name `npm pack` gives the tarball of `package` at `version`.
+fn tarball_name(package: &str, version: &str) -> String {
+    format!(
+        "{}-{version}.tgz",
+        package.trim_start_matches('@').replace('/', "-")
+    )
 }
 
 /// Reads the release platform table from the `eawf-release` source, so the
@@ -53,16 +73,21 @@ struct Platform {
 fn release_platforms() -> Result<Vec<Platform>> {
     let path = workspace_root().join("crates/eawf-release/src/platform.rs");
     let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let row = Regex::new(
-        r#"triple: "([^"]+)",\s*package: "[^"]+",\s*os: "[^"]+",\s*cpu: "[^"]+",\s*archive: "([^"]+)""#,
-    )?;
-    let platforms: Vec<Platform> = row
-        .captures_iter(&text)
-        .map(|caps| Platform {
-            triple: caps[1].to_owned(),
-            archive: caps[2].to_owned(),
-        })
-        .collect();
+    let row =
+        Regex::new(r#"triple: "[^"]+",\s*package: "([^"]+)",\s*os: "([^"]+)",\s*cpu: "([^"]+)""#)?;
+    let mut platforms = Vec::new();
+    for caps in row.captures_iter(&text) {
+        let name = format!("{}-{}", &caps[2], &caps[3]);
+        ensure!(
+            caps[1] == format!("{MAIN_PACKAGE}-{name}"),
+            "package {} is not named after {name}",
+            &caps[1]
+        );
+        platforms.push(Platform {
+            name,
+            package: caps[1].to_owned(),
+        });
+    }
     ensure!(
         platforms.len() == 4,
         "PLATFORMS has four rows, read {platforms:?}"
@@ -70,11 +95,11 @@ fn release_platforms() -> Result<Vec<Platform>> {
     Ok(platforms)
 }
 
-fn platform(triple: &str) -> Result<Platform> {
+fn platform(name: &str) -> Result<Platform> {
     release_platforms()?
         .into_iter()
-        .find(|p| p.triple == triple)
-        .with_context(|| format!("PLATFORMS has no row {triple}"))
+        .find(|p| p.name == name)
+        .with_context(|| format!("PLATFORMS has no row {name}"))
 }
 
 fn workspace_root() -> PathBuf {
@@ -198,66 +223,93 @@ fn fake_binary(bin: &str, version: &str) -> String {
     )
 }
 
+/// An `npm pack` tarball of the platform package `package` at `version`
+/// holding `bins` under `package/bin`, each with mode 0755 as npm packs an
+/// executable file.
+fn npm_tarball(package: &str, version: &str, bins: &[&str]) -> Result<Vec<u8>> {
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gzip);
+    let manifest = serde_json::to_vec_pretty(&json!({"name": package, "version": version}))?;
+    let mut files = vec![("package/package.json".to_owned(), manifest, 0o644)];
+    for bin in bins {
+        files.push((
+            format!("package/bin/{bin}"),
+            fake_binary(bin, version).into_bytes(),
+            0o755,
+        ));
+    }
+    for (path, bytes, mode) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(u64::try_from(bytes.len())?);
+        header.set_mode(mode);
+        tar.append_data(&mut header, path, bytes.as_slice())?;
+    }
+    Ok(tar.into_inner()?.finish()?)
+}
+
 /// A set of fixture releases served under `/download/v<version>/` and a
 /// releases API under `/api/`.
 struct Fixture {
-    dir: TempDir,
     routes: HashMap<String, Vec<u8>>,
 }
 
 impl Fixture {
-    fn new() -> Result<Self> {
-        Ok(Self {
-            dir: tempfile::tempdir().context("create the temporary folder")?,
+    fn new() -> Self {
+        Self {
             routes: HashMap::new(),
-        })
+        }
     }
 
-    /// Adds release `version` with a real `.tar.gz` archive for each of
-    /// `triples`, laid out as the gate's package step builds it, its
-    /// `release-manifest.json` and its `SHA256SUMS`.
-    fn release(&mut self, version: &str, triples: &[&str]) -> Result<&mut Self> {
+    /// Adds release `version` with a real npm tarball of the platform
+    /// package of each of `platforms`, its `release-manifest.json` and its
+    /// `SHA256SUMS`.
+    fn release(&mut self, version: &str, platforms: &[&str]) -> Result<&mut Self> {
+        self.release_with(version, platforms, &BINARIES)
+    }
+
+    /// Adds release `version` as [`Fixture::release`] does, with only
+    /// `bins` in each platform tarball.
+    fn release_with(
+        &mut self,
+        version: &str,
+        platforms: &[&str],
+        bins: &[&str],
+    ) -> Result<&mut Self> {
+        // The launcher package and the Windows package are listed but not
+        // served, so the manifest has the shape the gate writes, with the
+        // launcher's entry first as its tarball name sorts first.
+        let mut tarballs = vec![
+            (MAIN_PACKAGE.to_owned(), b"launcher\n".to_vec(), false),
+            (platform("win32-x64")?.package, b"windows\n".to_vec(), false),
+        ];
+        for name in platforms {
+            let package = platform(name)?.package;
+            let bytes = npm_tarball(&package, version, bins)?;
+            tarballs.push((package, bytes, true));
+        }
         let mut artefacts = Vec::new();
+        let mut npm = Vec::new();
         let mut sums = String::new();
-        for triple in triples {
-            let platform = platform(triple)?;
-            let stage = self.dir.path().join(format!("stage-{version}-{triple}"));
-            let folder = stage.join(format!("eawf-{triple}"));
-            fs::create_dir_all(&folder)?;
-            for bin in BINARIES {
-                let path = folder.join(bin);
-                fs::write(&path, fake_binary(bin, version))?;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
-            }
-            let archive = self.dir.path().join(&platform.archive);
-            let status = Command::new("tar")
-                .arg("-C")
-                .arg(&stage)
-                .arg("-czf")
-                .arg(&archive)
-                .arg(format!("eawf-{triple}"))
-                .status()
-                .context("start tar")?;
-            ensure!(status.success(), "tar exited with {status}");
-            let bytes = fs::read(&archive)?;
+        for (package, bytes, served) in tarballs {
+            let tarball = tarball_name(&package, version);
             let digest = sha256_hex(&bytes);
-            sums.push_str(&format!("{digest}  {}\n", platform.archive));
+            sums.push_str(&format!("{digest}  {tarball}\n"));
             artefacts.push(json!({
-                "name": platform.archive,
-                "target": platform.triple,
+                "name": tarball,
+                "target": "npm",
                 "bytes": bytes.len(),
                 "sha256": digest,
             }));
-            self.routes.insert(asset(version, &platform.archive), bytes);
+            npm.push(json!({
+                "name": package,
+                "version": version,
+                "tarball": tarball,
+                "integrity": "sha512-AAAA",
+            }));
+            if served {
+                self.routes.insert(asset(version, &tarball), bytes);
+            }
         }
-        // A Windows archive and an npm tarball beside the real archives, so
-        // the manifest has the shape the gate writes.
-        artefacts.push(json!({
-            "name": "eawf-x86_64-pc-windows-msvc.zip",
-            "target": "x86_64-pc-windows-msvc",
-            "bytes": 4,
-            "sha256": sha256_hex(b"zip\n"),
-        }));
         let channel = if version.contains('-') {
             "prerelease"
         } else {
@@ -274,12 +326,7 @@ impl Fixture {
             "seal_sha256": null,
             "gate": {"workflow": "gate.yaml", "run_id": 1, "run_attempt": 1},
             "artefacts": artefacts,
-            "npm": [{
-                "name": "@elementarno/eawf",
-                "version": version,
-                "tarball": "elementarno-eawf.tgz",
-                "integrity": "sha512-AAAA",
-            }],
+            "npm": npm,
         });
         self.routes.insert(
             asset(version, "release-manifest.json"),
@@ -476,7 +523,7 @@ fn assert_installed(sandbox: &Sandbox, version: &str) -> Result<()> {
 #[test]
 fn install_sh_installs_the_three_binaries_from_a_fixture_release() -> Result<()> {
     let version = "0.1.0-dev.1";
-    let mut fixture = Fixture::new()?;
+    let mut fixture = Fixture::new();
     fixture.release(version, &[LINUX_X64])?;
     let server = fixture.serve()?;
     let sandbox = Sandbox::new("Linux", "x86_64")?;
@@ -495,12 +542,12 @@ fn install_sh_installs_the_three_binaries_from_a_fixture_release() -> Result<()>
     );
     assert_installed(&sandbox, version)?;
     assert!(!sandbox.calls().exists(), "--no-setup runs no eawf setup");
-    let archive = platform(LINUX_X64)?.archive;
+    let tarball = platform(LINUX_X64)?.tarball(version);
     assert_eq!(
         server.requests(),
         [
             asset(version, "release-manifest.json"),
-            asset(version, &archive),
+            asset(version, &tarball),
             asset(version, "SHA256SUMS"),
         ]
     );
@@ -515,7 +562,7 @@ fn install_sh_installs_the_three_binaries_from_a_fixture_release() -> Result<()>
 #[test]
 fn install_sh_installs_after_gh_verifies_the_build_attestation() -> Result<()> {
     let version = "0.1.0-dev.1";
-    let mut fixture = Fixture::new()?;
+    let mut fixture = Fixture::new();
     fixture.release(version, &[LINUX_X64])?;
     let server = fixture.serve()?;
     let sandbox = Sandbox::new("Linux", "x86_64")?;
@@ -530,11 +577,11 @@ fn install_sh_installs_after_gh_verifies_the_build_attestation() -> Result<()> {
     assert_exit(&output, 0);
     assert!(!text(&output.stdout)?.contains("build attestation not checked"));
     let args = fs::read_to_string(&gh_args)?;
-    let archive = platform(LINUX_X64)?.archive;
+    let tarball = platform(LINUX_X64)?.tarball(version);
     let fields: Vec<&str> = args.split_whitespace().collect();
     assert_eq!(fields.len(), 5, "{args:?}");
     assert_eq!(fields[..2], ["attestation", "verify"]);
-    assert!(fields[2].ends_with(&format!("/{archive}")), "{args:?}");
+    assert!(fields[2].ends_with(&format!("/{tarball}")), "{args:?}");
     assert_eq!(fields[3..], ["--repo", "Elementarno9/eawf"]);
     assert_installed(&sandbox, version)
 }
@@ -542,10 +589,10 @@ fn install_sh_installs_after_gh_verifies_the_build_attestation() -> Result<()> {
 #[test]
 fn install_sh_checksum_mismatch_exits_1_and_leaves_the_prefix_unchanged() -> Result<()> {
     let version = "0.1.0-dev.1";
-    let archive = platform(LINUX_X64)?.archive;
-    let mut fixture = Fixture::new()?;
+    let tarball = platform(LINUX_X64)?.tarball(version);
+    let mut fixture = Fixture::new();
     fixture.release(version, &[LINUX_X64])?;
-    let bytes = fixture.body_mut(version, &archive)?;
+    let bytes = fixture.body_mut(version, &tarball)?;
     let middle = bytes.len() / 2;
     bytes[middle] ^= 0x01;
     let server = fixture.serve()?;
@@ -564,7 +611,7 @@ fn install_sh_checksum_mismatch_exits_1_and_leaves_the_prefix_unchanged() -> Res
         assert_exit(&output, 1);
         assert_eq!(
             text(&output.stderr)?,
-            format!("checksum mismatch for {archive}; nothing installed\n")
+            format!("checksum mismatch for {tarball}; nothing installed\n")
         );
         assert_eq!(snapshot(&sandbox.prefix())?, before);
         assert!(!sandbox.calls().exists());
@@ -573,13 +620,13 @@ fn install_sh_checksum_mismatch_exits_1_and_leaves_the_prefix_unchanged() -> Res
 }
 
 #[test]
-fn install_sh_checksum_missing_for_the_archive_exits_1() -> Result<()> {
+fn install_sh_checksum_missing_for_the_tarball_exits_1() -> Result<()> {
     let version = "0.1.0-dev.1";
-    let archive = platform(LINUX_X64)?.archive;
-    let mut fixture = Fixture::new()?;
+    let tarball = platform(LINUX_X64)?.tarball(version);
+    let mut fixture = Fixture::new();
     fixture.release(version, &[LINUX_X64])?;
     *fixture.body_mut(version, "SHA256SUMS")? =
-        format!("{}  other.tar.gz\n", "0".repeat(64)).into_bytes();
+        format!("{}  other.tgz\n", "0".repeat(64)).into_bytes();
     let server = fixture.serve()?;
     let sandbox = Sandbox::new("Linux", "x86_64")?;
 
@@ -588,15 +635,58 @@ fn install_sh_checksum_missing_for_the_archive_exits_1() -> Result<()> {
     assert_exit(&output, 1);
     assert_eq!(
         text(&output.stderr)?,
-        format!("no checksum for {archive} in SHA256SUMS; nothing installed\n")
+        format!("no checksum for {tarball} in SHA256SUMS; nothing installed\n")
     );
     assert_eq!(snapshot(&sandbox.prefix())?, None);
     Ok(())
 }
 
 #[test]
+fn install_sh_refuses_a_release_without_the_platform_package() -> Result<()> {
+    let version = "0.1.0-dev.1";
+    let mut fixture = Fixture::new();
+    fixture.release(version, &[LINUX_X64])?;
+    let server = fixture.serve()?;
+    let sandbox = Sandbox::new("Linux", "aarch64")?;
+
+    let output = sandbox.install_version(&server, version)?;
+
+    assert_exit(&output, 1);
+    assert_eq!(
+        text(&output.stderr)?,
+        format!("release v{version} has no npm package @elementarno/eawf-linux-arm64\n")
+    );
+    assert_eq!(server.requests(), [asset(version, "release-manifest.json")]);
+    assert_eq!(snapshot(&sandbox.prefix())?, None);
+    Ok(())
+}
+
+#[test]
+fn install_sh_refuses_a_tarball_missing_a_binary_and_keeps_the_old_install() -> Result<()> {
+    let version = "0.1.0-dev.1";
+    let tarball = platform(LINUX_X64)?.tarball(version);
+    let mut fixture = Fixture::new();
+    fixture.release_with(version, &[LINUX_X64], &["eawf", "eawf-hook"])?;
+    let server = fixture.serve()?;
+    let sandbox = Sandbox::new("Linux", "x86_64")?;
+    fs::create_dir_all(sandbox.prefix())?;
+    fs::write(sandbox.prefix().join("eawf"), "old eawf\n")?;
+    let before = snapshot(&sandbox.prefix())?;
+
+    let output = sandbox.install_version(&server, version)?;
+
+    assert_exit(&output, 1);
+    assert_eq!(
+        text(&output.stderr)?,
+        format!("tarball {tarball} has no package/bin/eawfd; nothing installed\n")
+    );
+    assert_eq!(snapshot(&sandbox.prefix())?, before);
+    Ok(())
+}
+
+#[test]
 fn install_sh_unsupported_platform_exits_1_naming_the_supported_platforms() -> Result<()> {
-    let mut fixture = Fixture::new()?;
+    let mut fixture = Fixture::new();
     fixture.release("0.1.0-dev.1", &[LINUX_X64])?;
     let server = fixture.serve()?;
     for (os, arch) in [
@@ -626,26 +716,29 @@ fn install_sh_unsupported_platform_check_accepts_each_supported_uname_pair() -> 
     let platforms = release_platforms()?;
     let unix: BTreeSet<&str> = platforms
         .iter()
-        .map(|p| p.triple.as_str())
-        .filter(|triple| !triple.contains("windows"))
+        .map(|p| p.name.as_str())
+        .filter(|name| !name.starts_with("win32-"))
         .collect();
-    let mapped: BTreeSet<&str> = ACCEPTED.iter().map(|(_, _, triple)| *triple).collect();
-    assert_eq!(mapped, unix, "the script maps to every Unix release triple");
+    let mapped: BTreeSet<&str> = ACCEPTED.iter().map(|(_, _, name)| *name).collect();
+    assert_eq!(
+        mapped, unix,
+        "the script maps to every Unix release platform"
+    );
 
-    let mut fixture = Fixture::new()?;
+    let mut fixture = Fixture::new();
     fixture.release(version, &unix.iter().copied().collect::<Vec<_>>())?;
     let server = fixture.serve()?;
-    for (os, arch, triple) in ACCEPTED {
+    for (os, arch, name) in ACCEPTED {
         let sandbox = Sandbox::new(os, arch)?;
         let seen = server.requests().len();
         let output = sandbox.install_version(&server, version)?;
         assert_exit(&output, 0);
         assert_installed(&sandbox, version)?;
-        let archive = platform(triple)?.archive;
+        let tarball = platform(name)?.tarball(version);
         assert_eq!(
             server.requests()[seen + 1],
-            asset(version, &archive),
-            "{os} {arch} fetches the {triple} archive"
+            asset(version, &tarball),
+            "{os} {arch} fetches the {name} tarball"
         );
     }
     Ok(())
@@ -654,7 +747,7 @@ fn install_sh_unsupported_platform_check_accepts_each_supported_uname_pair() -> 
 /// Releases 0.1.0-dev.1, 0.2.0 (latest), 0.3.0-dev.9 and 0.3.0-dev.10, a
 /// draft 0.4.0 that `next` must skip, and the releases API over them.
 fn channel_fixture() -> Result<Fixture> {
-    let mut fixture = Fixture::new()?;
+    let mut fixture = Fixture::new();
     for version in [
         "0.1.0-dev.1",
         "0.2.0",
@@ -728,7 +821,7 @@ fn install_sh_channel_resolution_next_takes_the_highest_non_draft_release() -> R
 
 #[test]
 fn install_sh_channel_resolution_next_is_never_older_than_latest() -> Result<()> {
-    let mut fixture = Fixture::new()?;
+    let mut fixture = Fixture::new();
     for version in ["0.3.0-dev.10", "0.3.0"] {
         fixture.release(version, &[LINUX_X64])?;
     }

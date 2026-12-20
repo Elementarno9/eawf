@@ -3,7 +3,7 @@
 //! files and the launcher's pass-through are the contract under test.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -24,8 +24,8 @@ fn exe_suffix(platform: &Platform) -> &'static str {
     if platform.os == "win32" { ".exe" } else { "" }
 }
 
-/// The bytes the fixture archive of `platform` holds for `binary`; distinct
-/// per platform and binary, and not valid UTF-8, so a mix-up or a text
+/// The bytes the fixture binary `binary` of `platform` holds; distinct per
+/// platform and binary, and not valid UTF-8, so a mix-up or a text
 /// conversion shows.
 fn binary_bytes(platform: &Platform, binary: &str) -> Vec<u8> {
     let mut bytes = format!("{} {binary}\n", platform.triple).into_bytes();
@@ -40,63 +40,47 @@ fn binary_names(platform: &Platform) -> Vec<String> {
         .collect()
 }
 
-/// Writes the four release archives into `dir`, leaving out the binary
-/// `omit` names for its platform triple.
-fn write_archives(dir: &Path, omit: Option<(&str, &str)>) -> Result<()> {
+/// Writes each platform's release binaries into `dir/<triple>/`, as the
+/// gate's dist job downloads them, leaving out the binary `omit` names for
+/// its triple. Each folder also holds a file npm-stage must not pick up,
+/// and on Unix every binary lacks the executable bit, as artifact downloads
+/// leave it.
+fn write_binaries(dir: &Path, omit: Option<(&str, &str)>) -> Result<()> {
     for platform in &PLATFORMS {
-        let folder = format!("eawf-{}", platform.triple);
-        let mut entries: Vec<(String, Vec<u8>)> = binary_names(platform)
-            .into_iter()
-            .filter(|name| omit != Some((platform.triple, name.as_str())))
-            .map(|name| {
-                let bytes = binary_bytes(platform, &name);
-                (format!("{folder}/{name}"), bytes)
-            })
-            .collect();
-        entries.push((format!("{folder}/LICENSE"), b"MIT\n".to_vec()));
-        let path = dir.join(platform.archive);
-        let file = File::create(&path)?;
-        if platform.archive.ends_with(".zip") {
-            let mut zip = zip::ZipWriter::new(file);
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            for (name, bytes) in entries {
-                zip.start_file(name, options)?;
-                zip.write_all(&bytes)?;
+        let folder = dir.join(platform.triple);
+        fs::create_dir(&folder)?;
+        for name in binary_names(platform) {
+            if omit != Some((platform.triple, name.as_str())) {
+                let path = folder.join(&name);
+                fs::write(&path, binary_bytes(platform, &name))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+                }
             }
-            zip.finish()?;
-        } else {
-            let gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-            let mut tar = tar::Builder::new(gzip);
-            for (name, bytes) in entries {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(u64::try_from(bytes.len())?);
-                header.set_mode(0o644);
-                header.set_cksum();
-                tar.append_data(&mut header, name, bytes.as_slice())?;
-            }
-            tar.into_inner()?.finish()?;
         }
+        fs::write(folder.join("LICENSE"), b"MIT\n")?;
     }
     Ok(())
 }
 
 struct Staging {
     _dir: TempDir,
-    archives: PathBuf,
+    binaries: PathBuf,
     out: PathBuf,
 }
 
 impl Staging {
     fn new(omit: Option<(&str, &str)>) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let archives = dir.path().join("archives");
-        fs::create_dir(&archives)?;
-        write_archives(&archives, omit)?;
+        let binaries = dir.path().join("build");
+        fs::create_dir(&binaries)?;
+        write_binaries(&binaries, omit)?;
         let out = dir.path().join("out");
         Ok(Self {
             _dir: dir,
-            archives,
+            binaries,
             out,
         })
     }
@@ -104,8 +88,8 @@ impl Staging {
     fn stage(&self, version: &str) -> Result<Output> {
         Command::new(env!("CARGO_BIN_EXE_xtask"))
             .arg("npm-stage")
-            .args(["--version", version, "--archives"])
-            .arg(&self.archives)
+            .args(["--version", version, "--binaries"])
+            .arg(&self.binaries)
             .arg("--out")
             .arg(&self.out)
             .output()
@@ -242,7 +226,7 @@ fn npm_stage_packages_refuses_a_package_folder_that_exists() -> Result<()> {
 }
 
 #[test]
-fn npm_stage_binaries_are_byte_identical_to_the_archive_entries() -> Result<()> {
+fn npm_stage_binaries_are_byte_identical_to_the_built_binaries() -> Result<()> {
     let staging = Staging::new(None)?;
     assert_eq!(staging.stage(VERSION)?.status.code(), Some(0));
     for platform in &PLATFORMS {
@@ -269,7 +253,7 @@ fn npm_stage_binaries_are_byte_identical_to_the_archive_entries() -> Result<()> 
 }
 
 #[test]
-fn npm_stage_binaries_refuses_an_archive_missing_a_binary() -> Result<()> {
+fn npm_stage_binaries_refuses_a_missing_binary() -> Result<()> {
     for (triple, binary) in [
         ("aarch64-unknown-linux-gnu", "eawfd"),
         ("x86_64-pc-windows-msvc", "eawf-hook.exe"),
@@ -279,9 +263,9 @@ fn npm_stage_binaries_refuses_an_archive_missing_a_binary() -> Result<()> {
         let output = staging.stage(VERSION)?;
         assert_eq!(output.status.code(), Some(1), "{triple} without {binary}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let archive = Platform::for_triple(triple)?.archive;
+        let missing = staging.binaries.join(triple).join(binary);
         assert!(
-            stderr.contains(archive) && stderr.contains(&format!("eawf-{triple}/{binary}\n")),
+            stderr.contains(&format!("{} is missing", missing.display())),
             "{stderr}"
         );
         assert!(staging.folders()?.is_empty(), "nothing is staged");
@@ -290,13 +274,13 @@ fn npm_stage_binaries_refuses_an_archive_missing_a_binary() -> Result<()> {
 }
 
 #[test]
-fn npm_stage_binaries_refuses_a_missing_archive() -> Result<()> {
+fn npm_stage_binaries_refuses_a_missing_platform_folder() -> Result<()> {
     let staging = Staging::new(None)?;
-    let archive = PLATFORMS[2].archive;
-    fs::remove_file(staging.archives.join(archive))?;
+    let triple = PLATFORMS[2].triple;
+    fs::remove_dir_all(staging.binaries.join(triple))?;
     let output = staging.stage(VERSION)?;
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains(archive));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(triple));
     assert!(staging.folders()?.is_empty());
     Ok(())
 }

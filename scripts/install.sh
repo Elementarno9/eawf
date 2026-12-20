@@ -3,8 +3,10 @@
 #
 #   install.sh [--channel latest|next] [--version <semver>] [--prefix <dir>] [--no-setup]
 #
-# The archive is checked against the release's SHA256SUMS before anything
-# is written to the prefix, so a failed run leaves the prefix as it was.
+# It installs the npm platform tarball of the machine, the file npm
+# installs, which is checked against the release's SHA256SUMS before
+# anything is written to the prefix, so a failed run leaves the prefix as
+# it was.
 # Exit 0 on success; 1 on a usage, platform, download or checksum failure.
 #
 # EAWF_INSTALL_BASE_URL and EAWF_INSTALL_API_URL replace the release
@@ -108,12 +110,14 @@ fi
 
 os=$(uname -s)
 arch=$(uname -m)
+# The npm platform name, as npm spells os and cpu.
 case "$os $arch" in
-    "Linux x86_64" | "Linux amd64") triple=x86_64-unknown-linux-gnu ;;
-    "Linux aarch64" | "Linux arm64") triple=aarch64-unknown-linux-gnu ;;
-    "Darwin arm64") triple=aarch64-apple-darwin ;;
+    "Linux x86_64" | "Linux amd64") platform=linux-x64 ;;
+    "Linux aarch64" | "Linux arm64") platform=linux-arm64 ;;
+    "Darwin arm64") platform=darwin-arm64 ;;
     *) die "unsupported platform: $os $arch; supported: $SUPPORTED" ;;
 esac
+package=@elementarno/eawf-$platform
 
 command -v curl >/dev/null 2>&1 || die "curl not found; install curl and run the installer again"
 if command -v sha256sum >/dev/null 2>&1; then
@@ -161,31 +165,33 @@ fi
 release_url=$BASE_URL/v$version
 
 fetch "$release_url/release-manifest.json" "$work/release-manifest.json"
-# One artefact object per line; the archive is the artefact whose target
-# is this platform's triple. Both braces map to a newline.
+# One JSON object per line; the tarball is the one of the npm entry named
+# after this platform's package. Only npm entries hold an "@" in a name,
+# and the closing quote keeps the main package's name from matching. Both
+# braces map to a newline.
 # shellcheck disable=SC2020
-archive=$(tr -d '\n\r' <"$work/release-manifest.json" \
+tarball=$(tr -d '\n\r' <"$work/release-manifest.json" \
     | tr '{}' '\n\n' \
-    | grep "\"target\"[[:space:]]*:[[:space:]]*\"$triple\"" \
-    | grep -o '"name"[[:space:]]*:[[:space:]]*"[^"]*"' \
+    | grep "\"name\"[[:space:]]*:[[:space:]]*\"$package\"" \
+    | grep -o '"tarball"[[:space:]]*:[[:space:]]*"[^"]*"' \
     | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')
-[ -n "$archive" ] || die "release v$version has no archive for $triple"
-case $archive in
-    */* | .* | *[!A-Za-z0-9._-]*) die "release v$version names an invalid archive: $archive" ;;
-    *.tar.gz) ;;
-    *) die "release v$version names an archive that is not .tar.gz: $archive" ;;
+[ -n "$tarball" ] || die "release v$version has no npm package $package"
+case $tarball in
+    */* | .* | *[!A-Za-z0-9._-]*) die "release v$version names an invalid tarball: $tarball" ;;
+    *.tgz) ;;
+    *) die "release v$version names a tarball that is not .tgz: $tarball" ;;
 esac
 
-fetch "$release_url/$archive" "$work/$archive"
+fetch "$release_url/$tarball" "$work/$tarball"
 fetch "$release_url/SHA256SUMS" "$work/SHA256SUMS"
-awk -v name="$archive" '$2 == name || $2 == "*" name' "$work/SHA256SUMS" >"$work/archive.sum"
-[ -s "$work/archive.sum" ] || die "no checksum for $archive in SHA256SUMS; nothing installed"
-(cd "$work" && $sha256_check archive.sum) >/dev/null 2>&1 \
-    || die "checksum mismatch for $archive; nothing installed"
+awk -v name="$tarball" '$2 == name || $2 == "*" name' "$work/SHA256SUMS" >"$work/tarball.sum"
+[ -s "$work/tarball.sum" ] || die "no checksum for $tarball in SHA256SUMS; nothing installed"
+(cd "$work" && $sha256_check tarball.sum) >/dev/null 2>&1 \
+    || die "checksum mismatch for $tarball; nothing installed"
 
 if command -v gh >/dev/null 2>&1; then
-    gh attestation verify "$work/$archive" --repo "$REPO" >&2 \
-        || die "build attestation verification failed for $archive; nothing installed"
+    gh attestation verify "$work/$tarball" --repo "$REPO" >&2 \
+        || die "build attestation verification failed for $tarball; nothing installed"
 else
     echo "build attestation not checked: gh not found"
 fi
@@ -194,10 +200,10 @@ fi
 # system, so a binary is replaced whole or not at all.
 mkdir -p "$prefix"
 stage=$(mktemp -d "$prefix/.eawf-install.XXXXXX")
-tar -xzf "$work/$archive" -C "$stage"
-folder=$stage/${archive%.tar.gz}
+tar -xzf "$work/$tarball" -C "$stage"
+folder=$stage/package/bin
 for bin in eawf eawfd eawf-hook; do
-    [ -f "$folder/$bin" ] || die "archive $archive has no $bin; nothing installed"
+    [ -f "$folder/$bin" ] || die "tarball $tarball has no package/bin/$bin; nothing installed"
 done
 for bin in eawf eawfd eawf-hook; do
     mv -f "$folder/$bin" "$prefix/$bin"

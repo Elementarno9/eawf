@@ -1,5 +1,5 @@
-//! The release platforms: one target triple, one archive and one npm platform
-//! package each.
+//! The release platforms: one target triple and one npm platform package
+//! each.
 
 /// One release platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,40 +12,34 @@ pub struct Platform {
     pub os: &'static str,
     /// The npm `cpu` value of that package.
     pub cpu: &'static str,
-    /// The file name of the platform's archive on the GitHub Release.
-    pub archive: &'static str,
 }
 
-/// Every release platform. A triple not listed here is never built, archived
-/// or published.
+/// Every release platform. A triple not listed here is never built or
+/// published.
 pub const PLATFORMS: [Platform; 4] = [
     Platform {
         triple: "x86_64-unknown-linux-gnu",
         package: "@elementarno/eawf-linux-x64",
         os: "linux",
         cpu: "x64",
-        archive: "eawf-x86_64-unknown-linux-gnu.tar.gz",
     },
     Platform {
         triple: "aarch64-unknown-linux-gnu",
         package: "@elementarno/eawf-linux-arm64",
         os: "linux",
         cpu: "arm64",
-        archive: "eawf-aarch64-unknown-linux-gnu.tar.gz",
     },
     Platform {
         triple: "aarch64-apple-darwin",
         package: "@elementarno/eawf-darwin-arm64",
         os: "darwin",
         cpu: "arm64",
-        archive: "eawf-aarch64-apple-darwin.tar.gz",
     },
     Platform {
         triple: "x86_64-pc-windows-msvc",
         package: "@elementarno/eawf-win32-x64",
         os: "win32",
         cpu: "x64",
-        archive: "eawf-x86_64-pc-windows-msvc.zip",
     },
 ];
 
@@ -84,7 +78,7 @@ mod tests {
     fn release_platform_map_holds_exactly_the_four_pinned_rows() {
         let rows: Vec<_> = PLATFORMS
             .iter()
-            .map(|p| (p.triple, p.package, p.os, p.cpu, p.archive))
+            .map(|p| (p.triple, p.package, p.os, p.cpu))
             .collect();
         assert_eq!(
             rows,
@@ -94,28 +88,24 @@ mod tests {
                     "@elementarno/eawf-linux-x64",
                     "linux",
                     "x64",
-                    "eawf-x86_64-unknown-linux-gnu.tar.gz",
                 ),
                 (
                     "aarch64-unknown-linux-gnu",
                     "@elementarno/eawf-linux-arm64",
                     "linux",
                     "arm64",
-                    "eawf-aarch64-unknown-linux-gnu.tar.gz",
                 ),
                 (
                     "aarch64-apple-darwin",
                     "@elementarno/eawf-darwin-arm64",
                     "darwin",
                     "arm64",
-                    "eawf-aarch64-apple-darwin.tar.gz",
                 ),
                 (
                     "x86_64-pc-windows-msvc",
                     "@elementarno/eawf-win32-x64",
                     "win32",
                     "x64",
-                    "eawf-x86_64-pc-windows-msvc.zip",
                 ),
             ]
         );

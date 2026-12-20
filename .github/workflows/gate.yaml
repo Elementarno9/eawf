@@ -285,8 +285,8 @@ jobs:
           done
           exit "$fail"
 
-  # Release build of one platform archive. dist below assembles, sums and
-  # attests the set.
+  # Release build of one platform's binaries. dist below packs them into
+  # the npm platform packages, then sums and attests the set.
   dist-build:
     needs: plan
     if: >-
@@ -325,8 +325,8 @@ jobs:
           fallback: none
       - name: build
         run: just build-release "$TARGET"
-      - name: package
-        run: just dist-archive "$TARGET" out
+      - name: binaries
+        run: just dist-binaries "$TARGET" out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-build-${{ needs.plan.outputs.sha }}-${{ matrix.target }}
@@ -355,7 +355,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-build-${{ needs.plan.outputs.sha }}-*
-          path: dist
+          path: build
           merge-multiple: true
       - name: toolchain
         run: rustup toolchain install
@@ -378,12 +378,13 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          just npm-stage --version "$VERSION" --archives dist --out "$RUNNER_TEMP/npm"
+          mkdir dist
+          just npm-stage --version "$VERSION" --binaries build --out "$RUNNER_TEMP/npm"
           for package in "$RUNNER_TEMP"/npm/*/; do
             npm pack "$package" --ignore-scripts --pack-destination dist
           done
       # The installers are release assets, so a release's installer is the
-      # one of the gated commit and is attested with the archives.
+      # one of the gated commit and is attested with the npm tarballs.
       - name: installers
         run: cp scripts/install.sh scripts/install.ps1 dist/
       - name: manifest

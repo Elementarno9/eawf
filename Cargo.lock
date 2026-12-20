@@ -479,7 +479,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "eawf-cli"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-config"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "eawf-model",
  "insta",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-git"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "eawf-layout",
  "eawf-model",
@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-hook"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "eawf-layout",
  "serde_json",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-hub"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-jail"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "eawf-model",
  "eawf-platform",
@@ -542,11 +542,11 @@ dependencies = [
 
 [[package]]
 name = "eawf-layout"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 
 [[package]]
 name = "eawf-model"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "insta",
  "proptest",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-platform"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "thiserror",
  "windows-sys 0.61.2",
@@ -568,11 +568,11 @@ dependencies = [
 
 [[package]]
 name = "eawf-reflect"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 
 [[package]]
 name = "eawf-release"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "base64",
  "eawf-git",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-rules"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "eawf-layout",
  "eawf-model",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-store"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "eawf-config",
  "eawf-layout",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-testkit"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "eawf-hub",
  "tempfile",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-ui"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -2063,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "anyhow",
  "base64",
@@ -2078,7 +2078,6 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
- "zip",
 ]
 
 [[package]]

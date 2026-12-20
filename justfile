@@ -42,11 +42,12 @@ check *args:
 build-release target:
     cargo build --locked --release --bins --target "$1"
 
-# Pack the release binaries of one target triple into its archive, e.g. `just dist-archive x86_64-unknown-linux-gnu out`.
-dist-archive target out:
-    cargo xtask dist-archive --target "$1" --out "$2"
+# Copy the release binaries of one target triple into <out>/<triple>/, e.g. `just dist-binaries x86_64-unknown-linux-gnu out`.
+dist-binaries target out:
+    mkdir -p "$2/$1"
+    if [ "${1%-windows-msvc}" != "$1" ]; then s=.exe; else s=; fi; r="${CARGO_TARGET_DIR:-target}/$1/release"; cp "$r/eawf$s" "$r/eawfd$s" "$r/eawf-hook$s" "$2/$1/"
 
-# Stage the five npm package folders from the release archives.
+# Stage the five npm package folders from the release binaries, e.g. `just npm-stage --version 0.1.0-dev.2 --binaries build --out npm`.
 npm-stage *args:
     cargo xtask npm-stage "$@"
 

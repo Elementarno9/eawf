@@ -1,16 +1,18 @@
-//! Tests of `cargo xtask dist-archive`, `cargo xtask dist-manifest` and the
-//! gate's `dist-build` and `dist` jobs. The verbs run through the built
-//! binary on fixture folders; the jobs are read from the parsed workflow,
-//! and the sums step runs under bash as the runner runs it.
+//! Tests of the `dist-binaries` recipe, `cargo xtask dist-manifest` and the
+//! gate's `dist-build` and `dist` jobs. The recipe runs under sh as just
+//! runs it and the verbs through the built binary, on fixture folders; the
+//! jobs are read from the parsed workflow, and the sums step runs under
+//! bash as the runner runs it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result};
-use eawf_release::{Channel, PLATFORMS, Platform, ReleaseManifest};
+#[cfg(unix)]
+use eawf_release::Platform;
+use eawf_release::{Channel, PLATFORMS, ReleaseManifest};
 use regex::Regex;
 use saphyr::{LoadableYamlNode, YamlOwned};
 use serde_json::{Value, json};
@@ -40,10 +42,12 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+#[cfg(unix)]
 fn exe_suffix(platform: &Platform) -> &'static str {
     if platform.os == "win32" { ".exe" } else { "" }
 }
 
+#[cfg(unix)]
 fn binary_names(platform: &Platform) -> Vec<String> {
     ["eawf", "eawfd", "eawf-hook"]
         .iter()
@@ -53,6 +57,7 @@ fn binary_names(platform: &Platform) -> Vec<String> {
 
 /// Distinct per platform and binary, and not valid UTF-8, so a mix-up or a
 /// text conversion shows.
+#[cfg(unix)]
 fn binary_bytes(platform: &Platform, name: &str) -> Vec<u8> {
     let mut bytes = format!("{} {name}\n", platform.triple).into_bytes();
     bytes.extend([0x00, 0xff, 0x7f, 0x80, b'\r', b'\n']);
@@ -66,14 +71,29 @@ fn hex_sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-// dist-archive
+// The dist-binaries recipe
+
+/// The command lines of the justfile recipe whose header is `head`.
+fn recipe_lines(head: &str) -> Result<Vec<String>> {
+    let justfile = fs::read_to_string(workspace_root()?.join("justfile"))?;
+    let start = justfile
+        .find(&format!("\n{head}\n"))
+        .with_context(|| format!("the justfile has the recipe {head}"))?;
+    Ok(justfile[start + head.len() + 2..]
+        .lines()
+        .map_while(|line| line.strip_prefix("    "))
+        .map(str::to_owned)
+        .collect())
+}
 
 /// A cargo target folder holding the release binaries of every platform,
 /// leaving out the binary `omit` names for its triple.
+#[cfg(unix)]
 struct TargetDir {
     dir: TempDir,
 }
 
+#[cfg(unix)]
 impl TargetDir {
     fn new(omit: Option<(&str, &str)>) -> Result<Self> {
         let dir = tempfile::tempdir()?;
@@ -97,81 +117,65 @@ impl TargetDir {
         self.dir.path().join("out")
     }
 
-    fn archive(&self, triple: &str) -> Result<Output> {
-        xtask(&["dist-archive", "--target", triple, "--out"])
-            .arg(self.out())
-            .env("CARGO_TARGET_DIR", self.dir.path().join("target"))
-            .output()
-            .context("run xtask dist-archive")
+    /// Runs the `dist-binaries` recipe for `triple` as just runs it: each
+    /// line in its own `sh -cu` with the recipe arguments as positional
+    /// parameters, stopping at the first line that fails.
+    fn binaries(&self, triple: &str) -> Result<Output> {
+        let mut last = None;
+        for line in recipe_lines("dist-binaries target out:")? {
+            let output = Command::new("sh")
+                .args(["-cu", &line, "dist-binaries", triple])
+                .arg(self.out())
+                .env("CARGO_TARGET_DIR", self.dir.path().join("target"))
+                .output()
+                .context("run sh")?;
+            let failed = !output.status.success();
+            last = Some(output);
+            if failed {
+                break;
+            }
+        }
+        last.context("the recipe has a line")
     }
 }
 
-/// Every entry of the archive at `path`: its name, its Unix mode and its
-/// bytes (empty for a folder).
-fn archive_entries(path: &Path) -> Result<BTreeMap<String, (u32, Vec<u8>)>> {
-    let mut entries = BTreeMap::new();
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    if path.extension().is_some_and(|extension| extension == "zip") {
-        let mut archive = zip::ZipArchive::new(file)?;
-        for index in 0..archive.len() {
-            let mut entry = archive.by_index(index)?;
-            let mode = entry.unix_mode().context("the entry has a Unix mode")? & 0o777;
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes)?;
-            entries.insert(entry.name()?.into_owned(), (mode, bytes));
-        }
-    } else {
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let name = entry.path()?.to_string_lossy().into_owned();
-            let mode = entry.header().mode()?;
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes)?;
-            entries.insert(name, (mode, bytes));
-        }
-    }
-    Ok(entries)
-}
-
+#[cfg(unix)]
 #[test]
-fn dist_archive_three_binaries_packs_each_platform_under_its_folder() -> Result<()> {
+fn dist_binaries_recipe_copies_the_three_binaries_of_each_platform() -> Result<()> {
     let target = TargetDir::new(None)?;
     for platform in &PLATFORMS {
-        let output = target.archive(platform.triple)?;
+        let output = target.binaries(platform.triple)?;
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        let path = target.out().join(platform.archive);
-        assert_eq!(
-            String::from_utf8(output.stdout)?.trim_end(),
-            path.display().to_string()
-        );
-
-        let folder = format!("eawf-{}", platform.triple);
-        let mut expected = BTreeMap::from([(format!("{folder}/"), (0o755, Vec::new()))]);
+        let folder = target.out().join(platform.triple);
+        let copied: BTreeSet<String> = fs::read_dir(&folder)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_>>()?;
+        assert_eq!(copied, binary_names(platform).into_iter().collect());
         for name in binary_names(platform) {
-            let bytes = binary_bytes(platform, &name);
-            expected.insert(format!("{folder}/{name}"), (0o755, bytes));
+            let bytes = fs::read(folder.join(&name))?;
+            assert_eq!(bytes, binary_bytes(platform, &name), "{}", platform.triple);
         }
-        assert_eq!(archive_entries(&path)?, expected, "{}", platform.archive);
     }
-
-    let written: BTreeSet<String> = fs::read_dir(target.out())?
+    let triples: BTreeSet<String> = fs::read_dir(target.out())?
         .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_>>()?;
-    let mapped: BTreeSet<String> = PLATFORMS.iter().map(|p| p.archive.to_owned()).collect();
-    assert_eq!(written, mapped);
+    assert_eq!(
+        triples,
+        PLATFORMS.iter().map(|p| p.triple.to_owned()).collect()
+    );
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
-fn dist_archive_three_binaries_feed_npm_stage() -> Result<()> {
+fn dist_binaries_recipe_feeds_npm_stage() -> Result<()> {
     let target = TargetDir::new(None)?;
     for platform in &PLATFORMS {
-        let output = target.archive(platform.triple)?;
+        let output = target.binaries(platform.triple)?;
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     }
     let staged = target.dir.path().join("npm");
-    let output = xtask(&["npm-stage", "--version", VERSION, "--archives"])
+    let output = xtask(&["npm-stage", "--version", VERSION, "--binaries"])
         .arg(target.out())
         .arg("--out")
         .arg(&staged)
@@ -194,34 +198,17 @@ fn dist_archive_three_binaries_feed_npm_stage() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
-fn dist_archive_three_binaries_refuses_a_missing_binary() -> Result<()> {
+fn dist_binaries_recipe_fails_on_a_missing_binary() -> Result<()> {
     for platform in [&PLATFORMS[0], &PLATFORMS[3]] {
         for name in binary_names(platform) {
             let target = TargetDir::new(Some((platform.triple, &name)))?;
-            let output = target.archive(platform.triple)?;
-            assert_eq!(output.status.code(), Some(1), "{} {name}", platform.triple);
-            let message = stderr(&output);
-            let missing = Path::new(platform.triple).join("release").join(&name);
-            assert!(
-                message.contains(&missing.display().to_string()),
-                "{message}"
-            );
-            assert!(output.stdout.is_empty());
-            assert!(!target.out().join(platform.archive).exists());
+            let output = target.binaries(platform.triple)?;
+            assert_ne!(output.status.code(), Some(0), "{} {name}", platform.triple);
+            assert!(stderr(&output).contains(&name), "{}", stderr(&output));
         }
     }
-    Ok(())
-}
-
-#[test]
-fn dist_archive_three_binaries_refuses_a_triple_outside_the_platform_map() -> Result<()> {
-    let target = TargetDir::new(None)?;
-    for triple in ["x86_64-apple-darwin", "", "npm"] {
-        let output = target.archive(triple)?;
-        assert_eq!(output.status.code(), Some(2), "{triple:?}");
-    }
-    assert!(!target.out().exists());
     Ok(())
 }
 
@@ -271,10 +258,6 @@ struct DistDir {
 impl DistDir {
     fn new() -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        for platform in &PLATFORMS {
-            let bytes = format!("{} archive\n", platform.triple).into_bytes();
-            fs::write(dir.path().join(platform.archive), bytes)?;
-        }
         for package in packages() {
             let bytes = npm_tarball(package, VERSION)?;
             fs::write(dir.path().join(tarball_name(package, VERSION)), bytes)?;
@@ -356,16 +339,14 @@ fn dist_manifest_lists_assets_with_matching_bytes_digests_and_integrity() -> Res
             continue;
         }
         let bytes = fs::read(dist.path().join(&name))?;
-        let target = PLATFORMS.iter().find(|p| p.archive == name).map_or_else(
-            || {
-                if name.ends_with(".tgz") {
-                    "npm"
-                } else {
-                    "installer"
-                }
-            },
-            |p| p.triple,
-        );
+        let platform = PLATFORMS
+            .iter()
+            .find(|p| tarball_name(p.package, VERSION) == name);
+        let target = match platform {
+            Some(platform) => platform.triple,
+            None if name == tarball_name(MAIN_PACKAGE, VERSION) => "npm",
+            None => "installer",
+        };
         let row = (
             target.to_owned(),
             u64::try_from(bytes.len())?,
@@ -373,11 +354,7 @@ fn dist_manifest_lists_assets_with_matching_bytes_digests_and_integrity() -> Res
         );
         expected.insert(name, row);
     }
-    assert_eq!(
-        expected.len(),
-        11,
-        "four archives, five tarballs, two scripts"
-    );
+    assert_eq!(expected.len(), 7, "five tarballs, two scripts");
     let listed: BTreeMap<String, (String, u64, String)> = fields
         .artefacts
         .iter()
@@ -394,6 +371,16 @@ fn dist_manifest_lists_assets_with_matching_bytes_digests_and_integrity() -> Res
         "each file is listed once"
     );
     assert_eq!(listed, expected);
+
+    // Release preflight finds one artefact per Rust triple of the platform map.
+    for platform in &PLATFORMS {
+        let count = fields
+            .artefacts
+            .iter()
+            .filter(|artefact| artefact.target == platform.triple)
+            .count();
+        assert_eq!(count, 1, "{}", platform.triple);
+    }
 
     let tarballs: Vec<String> = packages()
         .into_iter()
@@ -425,9 +412,23 @@ fn dist_manifest_lists_assets_with_matching_bytes_digests_and_integrity() -> Res
 #[test]
 fn dist_manifest_lists_assets_only_from_a_complete_release_folder() -> Result<()> {
     type Change = fn(&Path) -> Result<()>;
-    let cases: [(&str, Change); 9] = [
-        ("an archive missing", |dir| {
-            Ok(fs::remove_file(dir.join(PLATFORMS[3].archive))?)
+    let cases: [(&str, Change); 11] = [
+        ("a platform tarball missing", |dir| {
+            Ok(fs::remove_file(
+                dir.join(tarball_name(PLATFORMS[3].package, VERSION)),
+            )?)
+        }),
+        ("a plain tar.gz archive", |dir| {
+            Ok(fs::write(
+                dir.join("eawf-x86_64-unknown-linux-gnu.tar.gz"),
+                "archive",
+            )?)
+        }),
+        ("a plain zip archive", |dir| {
+            Ok(fs::write(
+                dir.join("eawf-x86_64-pc-windows-msvc.zip"),
+                "archive",
+            )?)
         }),
         ("an installer missing", |dir| {
             Ok(fs::remove_file(dir.join("install.ps1"))?)
@@ -604,11 +605,16 @@ fn gate_dist_job_shape_builds_the_four_pinned_platforms() -> Result<()> {
     let built: Vec<&str> = rows.iter().map(|(target, _)| *target).collect();
     assert_eq!(built, triples, "the matrix is the platform map");
 
-    assert!(position(build, "build")? < position(build, "package")?);
+    assert!(position(build, "build")? < position(build, "binaries")?);
+    assert!(position(build, "binaries")? < position(build, "actions/upload-artifact")?);
     assert_eq!(
-        text(step(build, "package")?, "run"),
-        Some("just dist-archive \"$TARGET\" out")
+        text(step(build, "binaries")?, "run"),
+        Some("just dist-binaries \"$TARGET\" out")
     );
+    let upload = step(build, "actions/upload-artifact")?
+        .as_mapping_get("with")
+        .context("upload inputs")?;
+    assert_eq!(text(upload, "path"), Some("out/"));
     Ok(())
 }
 
@@ -654,10 +660,16 @@ fn gate_dist_job_shape_assembles_attests_and_uploads_the_release_files() -> Resu
     let download = step(dist, "actions/download-artifact")?
         .as_mapping_get("with")
         .context("download inputs")?;
-    assert_eq!(text(download, "path"), Some("dist"));
+    assert_eq!(text(download, "path"), Some("build"));
+    assert_eq!(
+        download
+            .as_mapping_get("merge-multiple")
+            .and_then(YamlOwned::as_bool),
+        Some(true)
+    );
     let npm = text(step(dist, "npm packages")?, "run").context("npm packages script")?;
     assert!(
-        npm.contains("just npm-stage --version \"$VERSION\" --archives dist"),
+        npm.contains("just npm-stage --version \"$VERSION\" --binaries build "),
         "{npm}"
     );
     assert!(npm.contains("--pack-destination dist"), "{npm}");
@@ -714,15 +726,20 @@ fn gate_dist_job_shape_pins_every_action_to_a_full_commit() -> Result<()> {
 fn gate_dist_job_shape_recipes_call_the_dist_verbs() -> Result<()> {
     let justfile = fs::read_to_string(workspace_root()?.join("justfile"))?;
     for (head, body) in [
-        (
-            "dist-archive target out:",
-            "cargo xtask dist-archive --target \"$1\" --out \"$2\"",
-        ),
         ("npm-stage *args:", "cargo xtask npm-stage \"$@\""),
         ("dist-manifest *args:", "cargo xtask dist-manifest \"$@\""),
     ] {
         let recipe = format!("\n{head}\n    {body}\n");
         assert!(justfile.contains(&recipe), "{recipe}");
+    }
+    assert!(!recipe_lines("dist-binaries target out:")?.is_empty());
+
+    // No plain archive is packed anywhere on the way to the dist folder.
+    let gate = fs::read_to_string(workspace_root()?.join(".github/workflows/gate.yaml"))?;
+    for (file, text) in [("justfile", &justfile), ("gate.yaml", &gate)] {
+        for needle in ["dist-archive", "--archives", ".tar.gz", ".zip"] {
+            assert!(!text.contains(needle), "{file} names {needle}");
+        }
     }
     Ok(())
 }
@@ -754,7 +771,7 @@ fn gate_dist_job_shape_sums_list_every_file_and_the_manifest() -> Result<()> {
     let dist = scratch.path().join("dist");
     fs::create_dir(&dist)?;
     let files = [
-        ("eawf-x86_64-unknown-linux-gnu.tar.gz", "archive"),
+        ("elementarno-eawf-linux-x64-0.1.0-dev.1.tgz", "binaries"),
         ("elementarno-eawf-0.1.0-dev.1.tgz", "tarball"),
         ("install.sh", "script"),
     ];

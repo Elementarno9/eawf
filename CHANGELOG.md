@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 The history of the earlier Python line of eawf is not repeated here; this repository's initial commit 4e78618 holds its last copy (`git show 4e78618:CHANGELOG.md`).
 
+## [0.1.0-dev.2]
+
+0.1.0-dev.1 was tagged but not published to npm.
+
+### Changed
+
+- Each platform ships one release file, its npm platform tarball, packed straight from the binaries the gate built; npm and both install scripts use it, and the plain `.tar.gz` and `.zip` archives are no longer built.
+- The gate pins taiki-e/install-action to v2.91.0.
+- The scan tests build their leak and token samples at runtime instead of decoding base64 fixtures.
+
+### Fixed
+
+- The npm publish step hands npm a file path instead of a bare relative name, which npm read as a GitHub repository.
+- Gate failures on macOS and Windows: text files check out with LF line endings, canonical Windows paths lose the verbatim prefix, and git-printed repository paths use the native separator.
+- eawf-store cuts a store file back after a failed write through a writable handle.
+
 ## [0.1.0-dev.1]
 
 ### Added

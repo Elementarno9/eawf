@@ -1,30 +1,25 @@
-//! `cargo xtask dist-archive` and `cargo xtask dist-manifest`: the release
-//! files the gate builds once for the commit it tested.
+//! `cargo xtask dist-manifest`: describes the release files the gate builds
+//! once for the commit it tested.
 //!
-//! `dist-archive` packs one platform's three binaries into the archive the
-//! platform map names, under the folder `eawf-<triple>/` that npm-stage and
-//! both install scripts read. `dist-manifest` describes the assembled dist
+//! Each platform ships one file, its npm platform tarball, which npm and
+//! both install scripts use. `dist-manifest` describes the assembled dist
 //! folder in `release-manifest.json`, against which the release later
 //! checks every downloaded asset.
 
-use std::env;
 use std::fs;
-use std::io::{self, Cursor, Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use eawf_release::{
-    Artefact, GateRun, ManifestFields, ManifestSchema, NpmPackage, PLATFORMS, Platform,
-    ReleaseManifest, ReleaseVersion,
+    Artefact, GateRun, ManifestFields, ManifestSchema, NpmPackage, PLATFORMS, ReleaseManifest,
+    ReleaseVersion,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
-
-/// The binaries every platform archive carries.
-const BINARIES: [&str; 3] = ["eawf", "eawfd", "eawf-hook"];
 
 /// The install scripts, copied into the dist folder from the gated commit.
 const INSTALLERS: [&str; 2] = ["install.sh", "install.ps1"];
@@ -36,127 +31,10 @@ const MAIN_PACKAGE: &str = "@elementarno/eawf";
 /// The file `dist-manifest` writes into the dist folder.
 const MANIFEST: &str = "release-manifest.json";
 
-/// Arguments of `cargo xtask dist-archive`.
-#[derive(Debug, clap::Args)]
-pub struct ArchiveArgs {
-    /// The target triple whose release binaries are packed; one of the platform map.
-    #[arg(long, value_parser = Platform::for_triple)]
-    pub target: &'static Platform,
-    /// The folder the archive is written into; created when missing.
-    #[arg(long)]
-    pub out: PathBuf,
-}
-
-/// Runs `cargo xtask dist-archive`.
-///
-/// Reads `<target dir>/<triple>/release/{eawf,eawfd,eawf-hook}` (with `.exe`
-/// on Windows), where the target dir is `CARGO_TARGET_DIR` when set, as
-/// cargo itself resolves it, and the workspace `target/` otherwise. Writes
-/// `<out>/<archive>` and prints its path.
-///
-/// # Returns
-///
-/// Exit status 0 when the archive is written, and 1 when a binary is
-/// missing or a file cannot be read or written (the reason goes to standard
-/// error). Every binary is read before the archive is written, so a missing
-/// one leaves no archive.
-pub fn run_archive(args: ArchiveArgs) -> ExitCode {
-    match archive(&args) {
-        Ok(path) => {
-            println!("{}", path.display());
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("dist-archive: {error:#}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn archive(args: &ArchiveArgs) -> Result<PathBuf> {
-    let platform = args.target;
-    let release = env::var_os("CARGO_TARGET_DIR")
-        .map_or_else(
-            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"),
-            PathBuf::from,
-        )
-        .join(platform.triple)
-        .join("release");
-    let suffix = if platform.os == "win32" { ".exe" } else { "" };
-    let folder = format!("eawf-{}", platform.triple);
-    let mut files = Vec::new();
-    for binary in BINARIES {
-        let name = format!("{binary}{suffix}");
-        let path = release.join(&name);
-        match fs::read(&path) {
-            Ok(bytes) => files.push((format!("{folder}/{name}"), bytes)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                bail!("the binary {} is missing", path.display())
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("read {}", path.display()));
-            }
-        }
-    }
-
-    // Every other archive of the platform map is a gzip tarball.
-    let bytes = if platform.archive.ends_with(".zip") {
-        zip_bytes(&folder, &files)?
-    } else {
-        tar_gz_bytes(&folder, &files)?
-    };
-    fs::create_dir_all(&args.out)
-        .with_context(|| format!("create the folder {}", args.out.display()))?;
-    let path = args.out.join(platform.archive);
-    fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
-    Ok(path)
-}
-
-/// A gzip tarball of the folder `folder` holding `files`, each executable.
-/// Owner, group and times are zero so the bytes depend only on the files.
-fn tar_gz_bytes(folder: &str, files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
-    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-        Vec::new(),
-        flate2::Compression::best(),
-    ));
-    let mut header = tar::Header::new_gnu();
-    header.set_entry_type(tar::EntryType::Directory);
-    header.set_mode(0o755);
-    header.set_size(0);
-    header.set_mtime(0);
-    tar.append_data(&mut header, format!("{folder}/"), io::empty())?;
-    for (name, bytes) in files {
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(0o755);
-        header.set_size(u64::try_from(bytes.len())?);
-        header.set_mtime(0);
-        tar.append_data(&mut header, name, bytes.as_slice())?;
-    }
-    Ok(tar.into_inner()?.finish()?)
-}
-
-/// A zip archive of the folder `folder` holding `files`, deflated. Every
-/// entry is marked as made on Unix, because the zip crate marks entries
-/// written on Windows as DOS, and readers then derive the mode from DOS
-/// attributes instead of the 0o755 set here.
-fn zip_bytes(folder: &str, files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .system(zip::System::Unix)
-        .unix_permissions(0o755);
-    zip.add_directory(format!("{folder}/"), options)?;
-    for (name, bytes) in files {
-        zip.start_file(name.as_str(), options)?;
-        zip.write_all(bytes)?;
-    }
-    Ok(zip.finish()?.into_inner())
-}
-
 /// Arguments of `cargo xtask dist-manifest`.
 #[derive(Debug, clap::Args)]
 pub struct ManifestArgs {
-    /// The dist folder: the four archives, the five npm tarballs and the two install scripts.
+    /// The dist folder: the five npm tarballs and the two install scripts.
     #[arg(long)]
     pub dir: PathBuf,
     /// The gated commit, 40 lowercase hex digits.
@@ -197,7 +75,8 @@ fn repository(text: &str) -> Result<String, String> {
 /// # Returns
 ///
 /// Exit status 0 when the manifest is written, and 1 when the folder holds
-/// a file that is not a release file, lacks one, holds an npm tarball of
+/// a file that is not a release file (a plain `.tar.gz` or `.zip` archive
+/// among them), lacks one, holds an npm tarball of
 /// another version, or a file cannot be read, or the commit or tree is not
 /// a full object id (the reason goes to standard error). Nothing is written
 /// then.
@@ -232,13 +111,18 @@ fn manifest(args: &ManifestArgs) -> Result<()> {
     for name in &names {
         let path = args.dir.join(name);
         let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        let target = if let Some(platform) = PLATFORMS.iter().find(|p| p.archive == name) {
-            platform.triple
-        } else if INSTALLERS.contains(&name.as_str()) {
+        // A platform tarball is the platform's one release file, so it
+        // carries the platform's triple; the main tarball is `npm`.
+        let target = if INSTALLERS.contains(&name.as_str()) {
             "installer"
         } else if name.ends_with(".tgz") {
-            npm.push(npm_package(name, &bytes, &args.version)?);
-            "npm"
+            let package = npm_package(name, &bytes, &args.version)?;
+            let target = PLATFORMS
+                .iter()
+                .find(|platform| platform.package == package.name)
+                .map_or("npm", |platform| platform.triple);
+            npm.push(package);
+            target
         } else {
             bail!("{name} is not a release file");
         };
@@ -250,11 +134,7 @@ fn manifest(args: &ManifestArgs) -> Result<()> {
         });
     }
 
-    let wanted = PLATFORMS
-        .iter()
-        .map(|platform| platform.archive)
-        .chain(INSTALLERS);
-    for file in wanted {
+    for file in INSTALLERS {
         if !names.iter().any(|name| name == file) {
             bail!("the folder lacks {file}");
         }

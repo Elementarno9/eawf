@@ -38,10 +38,8 @@ enum Command {
     Buildenv(buildenv::Args),
     /// Compute the release preflight facts of one commit.
     ReleaseFacts(release_facts::Args),
-    /// Stage the npm main package and the four platform packages from the release archives.
+    /// Stage the npm main package and the four platform packages from the release binaries.
     NpmStage(npm::Args),
-    /// Pack the release binaries of one target triple into its archive.
-    DistArchive(dist::ArchiveArgs),
     /// Write release-manifest.json over the assembled dist folder.
     DistManifest(dist::ManifestArgs),
     /// Print the release notes of one version from CHANGELOG.md and its release manifest.
@@ -60,7 +58,6 @@ fn main() -> ExitCode {
         Command::Buildenv(args) => buildenv::run(args),
         Command::ReleaseFacts(args) => release_facts::run(args),
         Command::NpmStage(args) => npm::run(args),
-        Command::DistArchive(args) => dist::run_archive(args),
         Command::DistManifest(args) => dist::run_manifest(args),
         Command::ReleaseNotes(args) => release_notes::run(args),
     }

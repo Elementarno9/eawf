@@ -6,8 +6,10 @@
 #
 #   & ([scriptblock]::Create((irm https://github.com/Elementarno9/eawf/releases/latest/download/install.ps1))) -Channel latest
 #
-# The archive is checked against the release's SHA256SUMS before anything
-# is written to the prefix, so a failed run leaves the prefix as it was.
+# It installs the npm platform tarball of Windows x86_64, the file npm
+# installs, which is checked against the release's SHA256SUMS before
+# anything is written to the prefix, so a failed run leaves the prefix as
+# it was.
 # Exit 1 on a usage, platform, download or checksum failure, or when Smart
 # App Control is on; 0 on success.
 #
@@ -36,7 +38,10 @@ $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Repository = 'Elementarno9/eawf'
-$Triple = 'x86_64-pc-windows-msvc'
+$Package = '@elementarno/eawf-win32-x64'
+# Called by full path: a GNU tar earlier on Path, such as Git's, reads the
+# C: of a Windows path as a remote host name.
+$TarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
 $Binaries = @('eawf', 'eawfd', 'eawf-hook')
 $Brand = "E$([char]0x00E4)"
 $SemVer = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
@@ -204,6 +209,10 @@ function Install-Eawf {
         'unknown' { Write-Host 'Smart App Control state not checked; if Windows blocks eawf.exe, see docs/install.md#windows' }
     }
 
+    if (-not (Test-Path -LiteralPath $TarExe -PathType Leaf)) {
+        throw "$TarExe not found; install.ps1 needs the tar.exe of Windows 10 1803 or later; nothing installed"
+    }
+
     $Prefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix)
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ('eawf-install.' + [guid]::NewGuid().ToString('N'))
     $stage = $null
@@ -227,36 +236,36 @@ function Install-Eawf {
         $manifestPath = Join-Path $work 'release-manifest.json'
         Save-Url "$releaseUrl/release-manifest.json" $manifestPath
         $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        $archive = $null
-        foreach ($artefact in $manifest.artefacts) {
-            if ($artefact.target -ceq $Triple) {
-                $archive = [string]$artefact.name
+        $tarball = $null
+        foreach ($entry in $manifest.npm) {
+            if ($entry.name -ceq $Package) {
+                $tarball = [string]$entry.tarball
                 break
             }
         }
-        if (-not $archive) { throw "release v$Version has no archive for $Triple" }
-        if ($archive -notmatch '^[A-Za-z0-9_-][A-Za-z0-9._-]*\.zip$') {
-            throw "release v$Version names an invalid archive: $archive"
+        if (-not $tarball) { throw "release v$Version has no npm package $Package" }
+        if ($tarball -notmatch '^[A-Za-z0-9_-][A-Za-z0-9._-]*\.tgz$') {
+            throw "release v$Version names an invalid tarball: $tarball"
         }
 
-        $archivePath = Join-Path $work $archive
+        $tarballPath = Join-Path $work $tarball
         $sumsPath = Join-Path $work 'SHA256SUMS'
-        Save-Url "$releaseUrl/$archive" $archivePath
+        Save-Url "$releaseUrl/$tarball" $tarballPath
         Save-Url "$releaseUrl/SHA256SUMS" $sumsPath
-        $expected = Find-Checksum $sumsPath $archive
+        $expected = Find-Checksum $sumsPath $tarball
         if (-not $expected) {
-            throw "no checksum for $archive in SHA256SUMS; nothing installed"
+            throw "no checksum for $tarball in SHA256SUMS; nothing installed"
         }
         # Get-FileHash gives upper-case hex and sums files hold lower case;
         # -ne compares without regard to case.
-        $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
+        $actual = (Get-FileHash -LiteralPath $tarballPath -Algorithm SHA256).Hash
         if ($actual -ne $expected) {
-            throw "checksum mismatch for $archive; nothing installed"
+            throw "checksum mismatch for $tarball; nothing installed"
         }
         if (Get-Command gh -ErrorAction SilentlyContinue) {
-            & gh attestation verify $archivePath --repo $Repository | Out-Host
+            & gh attestation verify $tarballPath --repo $Repository | Out-Host
             if ($LASTEXITCODE -ne 0) {
-                throw "build attestation verification failed for $archive; nothing installed"
+                throw "build attestation verification failed for $tarball; nothing installed"
             }
         } else {
             Write-Host 'build attestation not checked: gh not found'
@@ -267,11 +276,17 @@ function Install-Eawf {
         # so a binary is replaced whole or not at all.
         New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
         $stage = Join-Path $Prefix ('.eawf-install.' + [guid]::NewGuid().ToString('N'))
-        Expand-Archive -LiteralPath $archivePath -DestinationPath $stage
-        $folder = Join-Path $stage ($archive -replace '\.zip$', '')
+        New-Item -ItemType Directory -Path $stage | Out-Null
+        # A native command reports failure only through its exit code; it
+        # never throws.
+        & $TarExe -xzf $tarballPath -C $stage
+        if ($LASTEXITCODE -ne 0) {
+            throw "$TarExe exited $LASTEXITCODE unpacking $tarball; nothing installed"
+        }
+        $folder = Join-Path $stage 'package\bin'
         foreach ($name in $Binaries) {
             if (-not (Test-Path -LiteralPath (Join-Path $folder "$name.exe") -PathType Leaf)) {
-                throw "archive $archive has no $name.exe; nothing installed"
+                throw "tarball $tarball has no package\bin\$name.exe; nothing installed"
             }
         }
 

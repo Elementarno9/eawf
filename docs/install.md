@@ -4,18 +4,18 @@ Eä is an agent-driven development framework. You install three programs: `eawf`
 
 ## What 0.1.0-dev.1 does
 
-0.1.0-dev.1 is the first pre-release of the Rust implementation. It proves the release path: the archives, the checksums, the build attestations, the install scripts and the npm packages. The programs themselves do almost nothing yet: `eawf --version` prints the version and `eawf --help` prints the help; `eawfd` and `eawf-hook` exit at once. This build has no hub, no Runs (a Run is one agent working on one Task) and no `eawf setup`, and it writes no configuration or state. See [Known limitations](limitations.md) for what is missing.
+0.1.0-dev.1 is the first pre-release of the Rust implementation. It proves the release path: the platform tarballs, the checksums, the build attestations, the install scripts and the npm packages. The programs themselves do almost nothing yet: `eawf --version` prints the version and `eawf --help` prints the help; `eawfd` and `eawf-hook` exit at once. This build has no hub, no Runs (a Run is one agent working on one Task) and no `eawf setup`, and it writes no configuration or state. See [Known limitations](limitations.md) for what is missing.
 
 ## Supported platforms
 
-| Platform | Archive |
-| --- | --- |
-| Linux x86_64 | `eawf-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux arm64 | `eawf-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS arm64 (Apple silicon) | `eawf-aarch64-apple-darwin.tar.gz` |
-| Windows x86_64 | `eawf-x86_64-pc-windows-msvc.zip` |
+| Platform | npm platform package | Tarball |
+| --- | --- | --- |
+| Linux x86_64 | `@elementarno/eawf-linux-x64` | `elementarno-eawf-linux-x64-<version>.tgz` |
+| Linux arm64 | `@elementarno/eawf-linux-arm64` | `elementarno-eawf-linux-arm64-<version>.tgz` |
+| macOS arm64 (Apple silicon) | `@elementarno/eawf-darwin-arm64` | `elementarno-eawf-darwin-arm64-<version>.tgz` |
+| Windows x86_64 | `@elementarno/eawf-win32-x64` | `elementarno-eawf-win32-x64-<version>.tgz` |
 
-No other platform is supported, including macOS on Intel. Each GitHub Release carries these archives, a `SHA256SUMS` file, `release-manifest.json`, `install.sh` and `install.ps1`.
+No other platform is supported, including macOS on Intel. Each platform ships one release file, the tarball of its npm platform package, which holds the three binaries under `package/bin/` (with `.exe` on Windows). npm and both install scripts install that same file. Each GitHub Release carries these tarballs, the tarball of the `@elementarno/eawf` launcher package, a `SHA256SUMS` file, `release-manifest.json`, `install.sh` and `install.ps1`.
 
 ## Channels
 
@@ -36,7 +36,7 @@ curl -fsSL https://github.com/Elementarno9/eawf/releases/download/v<version>/ins
 
 From 0.1.0 on, the stable command is `curl -fsSL https://github.com/Elementarno9/eawf/releases/latest/download/install.sh | sh`.
 
-`install.sh` takes `--channel latest|next` (default `latest`), `--version <semver>` (overrides the channel), `--prefix <dir>` (default `~/.local/bin`) and `--no-setup`. It detects the platform, reads `release-manifest.json` to find the archive, downloads the archive and `SHA256SUMS`, and checks the archive's SHA-256 sum before it installs anything. A mismatch stops it with `checksum mismatch for <file>; nothing installed`. When the GitHub command line `gh` is on your `PATH`, it also verifies the build attestation; otherwise it prints `build attestation not checked: gh not found`. It then moves `eawf`, `eawfd` and `eawf-hook` into the prefix and prints `eawf --version`. When the prefix is not on your `PATH`, it prints the line to add to your shell. Pass `--no-setup` with 0.1.0-dev.1, because `eawf setup` is not part of this build.
+`install.sh` takes `--channel latest|next` (default `latest`), `--version <semver>` (overrides the channel), `--prefix <dir>` (default `~/.local/bin`) and `--no-setup`. It detects the platform, reads `release-manifest.json` to find the tarball of the platform's npm package, downloads the tarball and `SHA256SUMS`, and checks the tarball's SHA-256 sum before it installs anything. A mismatch stops it with `checksum mismatch for <file>; nothing installed`. When the GitHub command line `gh` is on your `PATH`, it also verifies the build attestation; otherwise it prints `build attestation not checked: gh not found`. It then unpacks the tarball with `tar`, moves `eawf`, `eawfd` and `eawf-hook` from its `package/bin/` into the prefix and prints `eawf --version`. When the prefix is not on your `PATH`, it prints the line to add to your shell. Pass `--no-setup` with 0.1.0-dev.1, because `eawf setup` is not part of this build.
 
 ### Install script on Windows
 
@@ -48,7 +48,7 @@ In PowerShell:
 
 From 0.1.0 on, the stable command is `& ([scriptblock]::Create((irm https://github.com/Elementarno9/eawf/releases/latest/download/install.ps1))) -Channel latest`.
 
-`install.ps1` takes `-Channel`, `-Version`, `-Prefix` (default `%LOCALAPPDATA%\Programs\eawf`) and `-NoSetup`, and follows the same steps as `install.sh`, checking the sum with `Get-FileHash`. Read the section [Windows](#windows) before you install.
+`install.ps1` takes `-Channel`, `-Version`, `-Prefix` (default `%LOCALAPPDATA%\Programs\eawf`) and `-NoSetup`, and follows the same steps as `install.sh`, checking the sum with `Get-FileHash` and unpacking the tarball with the `tar.exe` Windows ships in `System32`. Without that `tar.exe` it stops and says it needs Windows 10 1803 or later. Read the section [Windows](#windows) before you install.
 
 ### npm
 
@@ -72,15 +72,15 @@ A source build has no channel and no attestation.
 
 ## Checking a download by hand
 
-The install scripts check the sum for you. To check an archive you downloaded yourself, fetch it with `SHA256SUMS` from the same release and compare. Shown for Linux x86_64; use your platform's archive name:
+The install scripts check the sum for you. To check a tarball you downloaded yourself, fetch it with `SHA256SUMS` from the same release and compare. Shown for Linux x86_64; use your platform's tarball name:
 
 ```sh
-gh release download v<version> --repo Elementarno9/eawf --pattern eawf-x86_64-unknown-linux-gnu.tar.gz --pattern SHA256SUMS
-grep ' eawf-x86_64-unknown-linux-gnu.tar.gz$' SHA256SUMS | sha256sum -c
-gh attestation verify eawf-x86_64-unknown-linux-gnu.tar.gz --repo Elementarno9/eawf
+gh release download v<version> --repo Elementarno9/eawf --pattern elementarno-eawf-linux-x64-<version>.tgz --pattern SHA256SUMS
+grep ' elementarno-eawf-linux-x64-<version>.tgz$' SHA256SUMS | sha256sum -c
+gh attestation verify elementarno-eawf-linux-x64-<version>.tgz --repo Elementarno9/eawf
 ```
 
-On macOS use `shasum -a 256 -c` in place of `sha256sum -c`. On Windows compare the output of `Get-FileHash eawf-x86_64-pc-windows-msvc.zip -Algorithm SHA256` with the archive's line in `SHA256SUMS`. `gh attestation verify` confirms that the archive was built by this repository's release workflow.
+On macOS use `shasum -a 256 -c` in place of `sha256sum -c`. On Windows compare the output of `Get-FileHash elementarno-eawf-win32-x64-<version>.tgz -Algorithm SHA256` with the tarball's line in `SHA256SUMS`. `gh attestation verify` confirms that the tarball was built by this repository's release workflow.
 
 ## Upgrade
 
