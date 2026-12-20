@@ -51,6 +51,9 @@ struct Platform {
     name: String,
     /// The npm package that carries the platform's binaries.
     package: String,
+    /// The Rust target triple, which the release manifest names as the
+    /// target of the platform's tarball.
+    triple: String,
 }
 
 impl Platform {
@@ -73,19 +76,21 @@ fn tarball_name(package: &str, version: &str) -> String {
 fn release_platforms() -> Result<Vec<Platform>> {
     let path = workspace_root().join("crates/eawf-release/src/platform.rs");
     let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let row =
-        Regex::new(r#"triple: "[^"]+",\s*package: "([^"]+)",\s*os: "([^"]+)",\s*cpu: "([^"]+)""#)?;
+    let row = Regex::new(
+        r#"triple: "([^"]+)",\s*package: "([^"]+)",\s*os: "([^"]+)",\s*cpu: "([^"]+)""#,
+    )?;
     let mut platforms = Vec::new();
     for caps in row.captures_iter(&text) {
-        let name = format!("{}-{}", &caps[2], &caps[3]);
+        let name = format!("{}-{}", &caps[3], &caps[4]);
         ensure!(
-            caps[1] == format!("{MAIN_PACKAGE}-{name}"),
+            caps[2] == format!("{MAIN_PACKAGE}-{name}"),
             "package {} is not named after {name}",
-            &caps[1]
+            &caps[2]
         );
         platforms.push(Platform {
             name,
-            package: caps[1].to_owned(),
+            package: caps[2].to_owned(),
+            triple: caps[1].to_owned(),
         });
     }
     ensure!(
@@ -277,26 +282,40 @@ impl Fixture {
     ) -> Result<&mut Self> {
         // The launcher package and the Windows package are listed but not
         // served, so the manifest has the shape the gate writes, with the
-        // launcher's entry first as its tarball name sorts first.
+        // launcher's entry first as its tarball name sorts first. A
+        // platform tarball's target is its triple, the launcher's `npm`.
+        let windows = platform("win32-x64")?;
         let mut tarballs = vec![
-            (MAIN_PACKAGE.to_owned(), b"launcher\n".to_vec(), false),
-            (platform("win32-x64")?.package, b"windows\n".to_vec(), false),
+            (
+                MAIN_PACKAGE.to_owned(),
+                "npm".to_owned(),
+                b"launcher\n".to_vec(),
+                false,
+            ),
+            (
+                windows.package,
+                windows.triple,
+                b"windows\n".to_vec(),
+                false,
+            ),
         ];
         for name in platforms {
-            let package = platform(name)?.package;
+            let Platform {
+                package, triple, ..
+            } = platform(name)?;
             let bytes = npm_tarball(&package, version, bins)?;
-            tarballs.push((package, bytes, true));
+            tarballs.push((package, triple, bytes, true));
         }
         let mut artefacts = Vec::new();
         let mut npm = Vec::new();
         let mut sums = String::new();
-        for (package, bytes, served) in tarballs {
+        for (package, target, bytes, served) in tarballs {
             let tarball = tarball_name(&package, version);
             let digest = sha256_hex(&bytes);
             sums.push_str(&format!("{digest}  {tarball}\n"));
             artefacts.push(json!({
                 "name": tarball,
-                "target": "npm",
+                "target": target,
                 "bytes": bytes.len(),
                 "sha256": digest,
             }));
@@ -517,6 +536,37 @@ fn assert_installed(sandbox: &Sandbox, version: &str) -> Result<()> {
         assert_eq!(fs::read_to_string(&path)?, fake_binary(bin, version));
         assert_ne!(fs::metadata(&path)?.permissions().mode() & 0o111, 0);
     }
+    Ok(())
+}
+
+#[test]
+fn install_sh_fixture_manifest_names_each_platform_tarball_by_its_triple() -> Result<()> {
+    let version = "0.1.0-dev.1";
+    let mut fixture = Fixture::new();
+    fixture.release(version, &[LINUX_X64])?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(fixture.body_mut(version, "release-manifest.json")?)?;
+    let targets: Vec<(String, String)> = manifest["artefacts"]
+        .as_array()
+        .context("the manifest lists artefacts")?
+        .iter()
+        .map(|artefact| {
+            (
+                artefact["name"].as_str().unwrap_or_default().to_owned(),
+                artefact["target"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let mut wanted = vec![(tarball_name(MAIN_PACKAGE, version), "npm".to_owned())];
+    for package in [platform("win32-x64")?.package, platform(LINUX_X64)?.package] {
+        let triple = eawf_release::PLATFORMS
+            .iter()
+            .find(|row| row.package == package)
+            .context("a release platform")?
+            .triple;
+        wanted.push((tarball_name(&package, version), triple.to_owned()));
+    }
+    assert_eq!(targets, wanted);
     Ok(())
 }
 

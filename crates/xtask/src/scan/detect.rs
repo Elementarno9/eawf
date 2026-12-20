@@ -40,9 +40,12 @@ const WINDOWS_PATH: &str =
     r"(?:^|[^A-Za-z0-9])[A-Za-z]:(?:\\{1,2}|/)(?i:users)(?:\\{1,2}|/)[A-Za-z0-9._-]";
 
 /// A name under a private suffix: local, lan, internal, home.arpa or the
-/// Tailscale tailnet suffix. A following word character or `(` means a
-/// longer name or a method call, not a hostname.
-const PRIVATE_NAME: &str = r"(?i)(?:^|[^A-Za-z0-9-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:local|lan|internal|home\.arpa|ts\.net)(?:$|[^A-Za-z0-9_(-])";
+/// Tailscale tailnet suffix, captured as group 1. A following word
+/// character or `(` means a longer name or a method call, and a following
+/// dot and word character a further label or a file extension, as in
+/// `settings.local.json`; none of these is a hostname. A dot that ends a
+/// sentence still is.
+const PRIVATE_NAME: &str = r"(?i)(?:^|[^A-Za-z0-9-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:local|lan|internal|home\.arpa|ts\.net))(?:$|[^A-Za-z0-9_(.-]|\.(?:$|[^A-Za-z0-9_-]))";
 
 /// A maximal run of dot-separated numbers; only a run of four parts that
 /// each fit in a byte is an IPv4 address, so versions are not.
@@ -142,7 +145,10 @@ impl Detector {
 
     /// The leak kinds `line` holds, each at most once, in the order
     /// personal email, absolute path, hostname.
-    pub fn kinds_in(&self, line: &str) -> Vec<Kind> {
+    ///
+    /// `rust` tells that the line comes from a Rust source file, where a
+    /// dotted identifier in code is a field access, not a hostname.
+    pub fn kinds_in(&self, line: &str, rust: bool) -> Vec<Kind> {
         let mut kinds = Vec::new();
         if self.has_personal_email(line) {
             kinds.push(Kind::PersonalEmail);
@@ -150,7 +156,7 @@ impl Detector {
         if self.unix_path.is_match(line) || self.windows_path.is_match(line) {
             kinds.push(Kind::AbsolutePath);
         }
-        if self.has_hostname(line) {
+        if self.has_hostname(line, rust) {
             kinds.push(Kind::Hostname);
         }
         kinds
@@ -166,12 +172,15 @@ impl Detector {
         })
     }
 
-    fn has_hostname(&self, line: &str) -> bool {
-        self.private_name.is_match(line)
-            || self
-                .dotted_numbers
-                .find_iter(line)
-                .any(|run| is_private_ipv4(run.as_str()))
+    fn has_hostname(&self, line: &str, rust: bool) -> bool {
+        self.private_name.captures_iter(line).any(|captures| {
+            captures.get(1).is_some_and(|name| {
+                !(rust && is_rust_field_access(line, name.start(), name.as_str()))
+            })
+        }) || self
+            .dotted_numbers
+            .find_iter(line)
+            .any(|run| is_private_ipv4(run.as_str()))
             || (!self.deny.0.is_empty()
                 && self.label.find_iter(line).any(|token| {
                     let digest = Sha256::digest(token.as_str().to_ascii_lowercase().as_bytes());
@@ -190,6 +199,42 @@ fn is_reserved_domain(domain: &str) -> bool {
             .rsplit('.')
             .next()
             .is_some_and(|tld| RESERVED_TLDS.contains(&tld))
+}
+
+/// Whether `name`, a private-suffix match starting at byte `start` of a
+/// Rust source line, is a field access: every label is an identifier and
+/// the name lies in code.
+fn is_rust_field_access(line: &str, start: usize, name: &str) -> bool {
+    name.split('.')
+        .all(|label| !label.contains('-') && !label.starts_with(|c: char| c.is_ascii_digit()))
+        && in_rust_code(line, start)
+}
+
+/// Whether byte `at` of a Rust source line lies in code: outside a string
+/// literal and before a line comment. Quotes are counted on this line
+/// only, so a line inside a multi-line string, or after a `'"'` character
+/// literal, is misread; a hostname there is then taken for a field access
+/// only when every label is an identifier.
+fn in_rust_code(line: &str, at: usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, &byte) in bytes[..at].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            return false;
+        }
+    }
+    !in_string
 }
 
 /// Whether `run`, a run of dot-separated numbers, is an IPv4 address in the
@@ -228,7 +273,7 @@ mod tests {
     }
 
     fn kinds(line: &str) -> Vec<Kind> {
-        detector().kinds_in(line)
+        detector().kinds_in(line, false)
     }
 
     #[test]
@@ -356,6 +401,45 @@ mod tests {
     }
 
     #[test]
+    fn hostname_skips_a_further_extension_but_not_a_final_dot() {
+        for quiet in [
+            joined(&["CLAUDE.", "local.md"]),
+            joined(&["settings.", "local.json"]),
+            joined(&["box.", "lan.example"]),
+        ] {
+            assert!(kinds(&quiet).is_empty(), "{quiet}");
+        }
+        for loud in [
+            joined(&["ssh box.", "local."]),
+            joined(&["box.", "local. Then"]),
+        ] {
+            assert_eq!(kinds(&loud), [Kind::Hostname], "{loud}");
+        }
+    }
+
+    #[test]
+    fn hostname_in_rust_skips_field_access_in_code_only() {
+        let detector = detector();
+        let field = joined(&["let a = inputs.", "local;"]);
+        for quiet in [
+            field.clone(),
+            joined(&["f(&self.layers.", "local)"]),
+            joined(&["let q = \"\\\"\"; ea.", "local"]),
+        ] {
+            assert!(detector.kinds_in(&quiet, true).is_empty(), "{quiet}");
+        }
+        for loud in [
+            joined(&["\"nas.", "local\""]),
+            joined(&["// nas.", "local"]),
+            joined(&["\"a\\\" nas.", "local\""]),
+            joined(&["let h = box-1.", "local;"]),
+        ] {
+            assert_eq!(detector.kinds_in(&loud, true), [Kind::Hostname], "{loud}");
+        }
+        assert_eq!(detector.kinds_in(&field, false), [Kind::Hostname]);
+    }
+
+    #[test]
     fn hostname_matches_private_and_shared_ranges_at_their_edges() {
         for inside in [
             [10, 0, 0, 1],
@@ -393,11 +477,11 @@ mod tests {
         let deny = DenyList::parse(Some(&format!(" ,{},", digest.to_uppercase()))).unwrap();
         let detector = Detector::new(deny).unwrap();
         assert_eq!(
-            detector.kinds_in("{\"hostname\":\"Quillon-Box\"}"),
+            detector.kinds_in("{\"hostname\":\"Quillon-Box\"}", false),
             [Kind::Hostname]
         );
-        assert!(detector.kinds_in("quillon-boxes").is_empty());
-        assert!(detector.kinds_in("quillon").is_empty());
+        assert!(detector.kinds_in("quillon-boxes", false).is_empty());
+        assert!(detector.kinds_in("quillon", false).is_empty());
     }
 
     #[test]

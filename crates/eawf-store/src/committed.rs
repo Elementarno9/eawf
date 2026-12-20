@@ -8,18 +8,19 @@
 //! appended to, so a line once written is never rewritten.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write as _};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use eawf_layout::{CommittedWriter, PathClass, Repo, RuntimeKind, Verb, classify};
 use eawf_model::decision::{DecisionRow, RowOrigin};
 use eawf_model::keys::MilestoneKey;
 use eawf_model::seal::Seal;
+use serde::de::IgnoredAny;
 
 use crate::error::StoreError;
 use crate::record::Record;
-use crate::recovery::{cut, replay_state};
+use crate::recovery::{cut, replay_state, tail_window};
 
 /// Why the guard refused a write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,13 +159,17 @@ pub fn write_seal(
 /// [`RowOrigin::Importer`] rows, which may carry an empty ruling by a bare
 /// `operator`, and every other verb writes [`RowOrigin::Hub`] rows. Every
 /// row is checked before anything is written, so a refused row leaves the
-/// file as it was. Existing lines are never rewritten.
+/// file as it was. Existing whole lines are never rewritten: a file that
+/// ends in part of a row, as a failed write whose cut failed leaves it, is
+/// cut back to its last whole row first, and a whole last row without its
+/// newline gets one before the new rows.
 ///
 /// # Errors
 ///
 /// Returns [`StoreError::Refused`] with the row's `ruling_too_long`,
 /// `ruling_empty` or `schema_validation_failed` refusal, and
-/// [`StoreError::Io`] when the folder or the file cannot be written; a
+/// [`StoreError::Io`] when the folder or the file cannot be read, cut or
+/// written; while a partial last row cannot be cut nothing is appended. A
 /// failed write is cut back to the file's old length, and when that cut
 /// fails too the error's reason says so, as the file may then end in a
 /// partial row.
@@ -188,6 +193,7 @@ pub fn append_decisions(
     let path = repo.decisions();
     let io = |e: std::io::Error| StoreError::io(&path, &e);
     create_parent(&path)?;
+    let text = format!("{}{text}", ready_end(&path).map_err(io)?);
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -207,6 +213,38 @@ pub fn append_decisions(
         });
     }
     Ok(())
+}
+
+/// Readies the end of the Decision file at `path` for an append and
+/// returns what goes before the new rows: a newline after a whole last
+/// row that lacks one, else nothing. A last line that is not a whole JSON
+/// document is part of a row a failed cut left; it is cut, so no row is
+/// appended onto it. An absent or empty file needs nothing.
+///
+/// # Errors
+///
+/// Returns the [`io::Error`] of a file that cannot be read or cut.
+fn ready_end(path: &Path) -> io::Result<&'static str> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(""),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    let window = tail_window(&mut file, len)?;
+    let start = window
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |end| end + 1);
+    let last = &window[start..];
+    if last.is_empty() {
+        return Ok("");
+    }
+    if serde_json::from_slice::<IgnoredAny>(last).is_ok() {
+        return Ok("\n");
+    }
+    cut(path, len - last.len() as u64)?;
+    Ok("")
 }
 
 /// Reads every seal, every Decision row and every line of the local
@@ -341,4 +379,32 @@ fn sync_folder(dir: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn sync_folder(_dir: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use eawf_layout::Class;
+
+    use super::*;
+    use crate::recovery::CUT_SYNCS;
+
+    #[test]
+    fn cut_syncs_the_partial_row_cut_before_an_append() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo {
+            main_root: dir.path().to_path_buf(),
+            class: Class::Managed,
+        };
+        let path = repo.decisions();
+        create_parent(&path)?;
+        fs::write(&path, br#"{"key": "D1", "at": "#)?;
+
+        let before = CUT_SYNCS.with(std::cell::Cell::get);
+        append_decisions(&repo, &[], &CommittedWriter::ship_open())?;
+        assert_eq!(CUT_SYNCS.with(std::cell::Cell::get), before + 1);
+        assert_eq!(fs::read(&path)?, b"");
+        Ok(())
+    }
 }

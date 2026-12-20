@@ -684,11 +684,12 @@ fn workflow_gate_lane_runs_the_full_suite_on_three_hosted_images() -> Result<()>
         );
     }
 
-    let suite = job(&gate, "gate-suite")?;
-    let suite_needs = needs(suite);
-    for (name, _) in GATE_JOBS {
-        assert!(suite_needs.contains(&name), "gate-suite needs {name}");
-    }
+    // Compared as sets, so a need added beside the gate jobs fails too.
+    let suite_needs: BTreeSet<&str> = needs(job(&gate, "gate-suite")?).into_iter().collect();
+    let expected: BTreeSet<&str> = std::iter::once("plan")
+        .chain(GATE_JOBS.iter().map(|(name, _)| *name))
+        .collect();
+    assert_eq!(suite_needs, expected, "gate-suite needs");
 
     let cargo = cargo_call()?;
     for (name, job) in jobs(&gate)? {

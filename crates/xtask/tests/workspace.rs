@@ -50,7 +50,7 @@ const PLACEMENT: [(&str, &[&str]); 8] = [
     ("clap_complete", &["eawf-cli", "xtask"]),
     ("ratatui", &["eawf-ui"]),
     ("crossterm", &["eawf-ui"]),
-    ("serde-saphyr", &["eawf-model"]),
+    ("serde-saphyr", &["eawf-model", "eawf-store"]),
     ("serde_yaml", &[]),
 ];
 
@@ -134,7 +134,6 @@ const PLANNED: [(&str, &[&str], &[&str]); 16] = [
             "toml",
             "flate2",
             "tar",
-            "zip",
             "thiserror",
         ],
         &["tempfile"],
@@ -158,9 +157,8 @@ const PLANNED: [(&str, &[&str], &[&str]); 16] = [
             "toml",
             "regex",
             "sha2",
-            "saphyr",
         ],
-        &["tempfile"],
+        &["tempfile", "saphyr"],
     ),
 ];
 
@@ -463,12 +461,12 @@ fn crate_graph_keeps_the_spec_direction() -> Result<()> {
     assert_eq!(testkit_hub, vec![Kind::Dev]);
     assert!(!graph.normal_closure("eawf-testkit")?.contains("eawf-hub"));
 
-    // Kahn's algorithm over every dependency kind: a member left over sits
-    // on a cycle.
+    // Kahn's algorithm over the linked edges: a member left over sits on
+    // a cycle. Dev edges stay out, as Cargo builds a dev-only cycle.
     let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for member in &workspace {
-        let all = graph.declared_names(member, &[Kind::Normal, Kind::Dev, Kind::Build])?;
-        edges.insert(member.clone(), &all & &workspace);
+        let deps = graph.declared_names(member, &linked)?;
+        edges.insert(member.clone(), &deps & &workspace);
     }
     let mut remaining = edges.clone();
     loop {

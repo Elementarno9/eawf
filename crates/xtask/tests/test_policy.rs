@@ -128,6 +128,21 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
         replay.get("platform").and_then(toml::Value::as_str),
         Some("cfg(windows)")
     );
+    let replay_timeout = replay
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .context("the replay override's slow-timeout is a table")?;
+    assert_eq!(
+        replay_timeout.get("period").and_then(toml::Value::as_str),
+        Some("30s")
+    );
+    assert_eq!(
+        replay_timeout
+            .get("terminate-after")
+            .and_then(toml::Value::as_integer),
+        Some(4)
+    );
+    assert_eq!(replay_timeout.len(), 2, "period and terminate-after only");
     Ok(())
 }
 

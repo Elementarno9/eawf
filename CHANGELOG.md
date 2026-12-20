@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 The history of the earlier Python line of eawf is not repeated here; this repository's initial commit 4e78618 holds its last copy (`git show 4e78618:CHANGELOG.md`).
 
+## [0.1.0-dev.3]
+
+Planned for this pre-release: the importer for existing eawf trees, the hub daemon `eawfd` with instances, its Unix socket and Windows named pipe transports and read-only shadow registration, the `eawf` command line verbs and the `eawf-hook` binary.
+
 ## [0.1.0-dev.2]
 
 0.1.0-dev.1 was tagged but not published to npm.

@@ -32,9 +32,9 @@ fn new_repository_violations(text: &str) -> Result<Vec<String>> {
         violations.push("line 1: the file does not start with a `# ` title".to_owned());
     }
     let first_section = text.lines().find(|line| line.starts_with("## "));
-    if !first_section.is_some_and(|line| line == "## [Unreleased]" || line == "## [0.1.0-dev.2]") {
+    if !first_section.is_some_and(|line| line == "## [Unreleased]" || line == "## [0.1.0-dev.3]") {
         violations.push(format!(
-            "the first `## ` heading is {first_section:?}, not `## [Unreleased]` or `## [0.1.0-dev.2]`"
+            "the first `## ` heading is {first_section:?}, not `## [Unreleased]` or `## [0.1.0-dev.3]`"
         ));
     }
     for (index, line) in text.lines().enumerate() {
@@ -127,9 +127,11 @@ fn changelog_new_repository_only_accepts_the_0_1_line_and_reference_urls() -> Re
     let text = "# Changelog\n\nBased on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).\n\n\
                 ## [0.1.0-dev.3]\n\n- An entry.\n\n## [0.1.0-dev.2]\n\n- An entry.\n\n\
                 ## [0.1.0-dev.1]\n\n- An entry.\n";
-    let violations = new_repository_violations(text)?;
+    assert_eq!(new_repository_violations(text)?, Vec::<String>::new());
+    let stale = text.replacen("## [0.1.0-dev.3]\n\n- An entry.\n\n", "", 1);
+    let violations = new_repository_violations(&stale)?;
     assert_eq!(violations.len(), 1, "{violations:?}");
-    assert!(violations[0].contains("0.1.0-dev.3"), "{violations:?}");
+    assert!(violations[0].contains("0.1.0-dev.2"), "{violations:?}");
     Ok(())
 }
 

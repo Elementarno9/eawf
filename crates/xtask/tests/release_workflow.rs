@@ -4,10 +4,11 @@
 //! The workflow is parsed as YAML. Its bash step scripts are run as the
 //! runner's `shell: bash` runs them, with stand-ins for gh, just, cargo,
 //! npm, rustup and sleep ahead of PATH, on fixture release files that the
-//! real `dist-manifest` verb lists. They run on Linux only, where the
-//! prepare and publish-npm jobs run: their scripts use GNU bash and tools
-//! that macOS and Windows lack. The Windows install check runs under
-//! PowerShell on the hosted image only, so its script is checked as text.
+//! real `dist-manifest` verb lists. The prepare and publish-npm scripts run
+//! on Linux only, where those jobs run: they use GNU bash and tools that
+//! macOS and Windows lack. The smoke job's sh steps run on every Unix host,
+//! as the job does. The Windows install check runs under PowerShell on the
+//! hosted image only, so its script is checked as text.
 
 #[cfg(target_os = "linux")]
 mod common;
@@ -495,6 +496,85 @@ fn release_yaml_smoke_windows_runs_check_b2_with_install_ps1() -> Result<()> {
     Ok(())
 }
 
+/// A retry loop around an npm call that names the released version of the
+/// main package: its attempt count, the attempt it gives up after, and the
+/// pause in seconds between two attempts.
+fn registry_wait() -> Result<Regex> {
+    Ok(Regex::new(
+        r#"(?s)for attempt in \$\(seq 1 (?P<attempts>\d+)\); do\s+if npm (?:install|pack) [^\n]*"@elementarno/eawf@\$VERSION"[^\n]*; then.*?"\$attempt" -eq (?P<last>\d+) \].*?sleep (?P<pause>\d+)\s+done"#,
+    )?)
+}
+
+/// Checks that every step of the job `name` that asks npm for the released
+/// version of the main package retries 40 times 30 seconds apart, as the
+/// registry may take 20 minutes to serve a new version, and that the job's
+/// timeout outlasts that wait.
+fn check_registry_waits(workflow: &YamlOwned, name: &str) -> Result<()> {
+    let wait = registry_wait()?;
+    let job = job(workflow, name)?;
+    let mut waits = 0;
+    for step in steps(job)? {
+        let script = text(step, "run").unwrap_or_default();
+        if !script.contains(r#""@elementarno/eawf@$VERSION""#) {
+            continue;
+        }
+        let step_name = text(step, "name").unwrap_or_default();
+        let caps = wait
+            .captures(script)
+            .with_context(|| format!("{name} step {step_name} asks npm without a retry loop"))?;
+        ensure!(
+            (&caps["attempts"], &caps["last"], &caps["pause"]) == ("40", "40", "30"),
+            "{name} step {step_name} tries {} times, gives up after {}, {} s apart",
+            &caps["attempts"],
+            &caps["last"],
+            &caps["pause"]
+        );
+        waits += 1;
+    }
+    ensure!(waits > 0, "{name} has no step that waits for the registry");
+    let timeout = job
+        .as_mapping_get("timeout-minutes")
+        .and_then(YamlOwned::as_integer);
+    ensure!(
+        timeout.is_some_and(|minutes| minutes > 20),
+        "{name} times out after {timeout:?} minutes, within the registry wait"
+    );
+    Ok(())
+}
+
+#[test]
+fn release_yaml_smoke_npm_waits_20_minutes_for_the_registry() -> Result<()> {
+    check_registry_waits(&release()?, "smoke")
+}
+
+#[test]
+fn release_yaml_smoke_registry_wait_check_refuses_a_shorter_wait() -> Result<()> {
+    for (from, to) in [
+        (
+            "for attempt in $(seq 1 40); do\n            if npm install --global \"@elementarno/eawf@$VERSION\"; then\n              break\n            fi\n            if [ \"$attempt\" -eq 40 ]; then",
+            "for attempt in $(seq 1 10); do\n            if npm install --global \"@elementarno/eawf@$VERSION\"; then\n              break\n            fi\n            if [ \"$attempt\" -eq 10 ]; then",
+        ),
+        (
+            "for attempt in $(seq 1 40); do\n            if npm install",
+            "for attempt in $(seq 1 10); do\n            if npm install",
+        ),
+        (
+            "            sleep 30\n          done\n          printed=$(eawf --version)",
+            "            sleep 5\n          done\n          printed=$(eawf --version)",
+        ),
+        (
+            "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 40",
+            "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 20",
+        ),
+    ] {
+        ensure!(
+            check_registry_waits(&defect(from, to)?, "smoke").is_err(),
+            "the check passed {to:?}"
+        );
+    }
+    Ok(())
+}
+
 /// The state verbs no workflow may run.
 fn state_verb() -> Result<Regex> {
     Ok(Regex::new(r"eawf\s+(release|milestone|batch|ship)\b")?)
@@ -581,28 +661,22 @@ fn workflows_no_state_verbs_and_the_state_folder_only_in_two_path_tests() -> Res
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod scripts {
-    //! The bash steps of the release workflow, run on fixtures.
+    //! A runner for the step scripts of the release workflow, with
+    //! stand-ins for the tools they call.
 
     use std::collections::BTreeMap;
     use std::fs;
-    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use anyhow::{Context, Result, ensure};
-    use eawf_release::PLATFORMS;
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
     use saphyr::YamlOwned;
     use tempfile::TempDir;
 
-    use super::common::TempRepo;
-    use super::{job, release, step, text};
-
-    const MAIN_PACKAGE: &str = "@elementarno/eawf";
+    use super::{step, text};
 
     const FAKE_GH: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -704,7 +778,7 @@ printf '%s %s\n' "$(basename "$0")" "$*" >> "$FAKE_LOG"
 
     /// An install.sh that installs a stand-in eawf printing
     /// `eawf $FAKE_EAWF_VERSION`.
-    const FAKE_INSTALL_SH: &str = r#"#!/bin/sh
+    pub(super) const FAKE_INSTALL_SH: &str = r#"#!/bin/sh
 prefix=""
 while [ $# -gt 0 ]; do
   [ "$1" = --prefix ] && prefix=$2
@@ -717,22 +791,30 @@ chmod +x "$prefix/eawf"
 
     /// A step script that ran.
     #[derive(Debug)]
-    struct Ran {
-        code: Option<i32>,
-        stdout: String,
-        stderr: String,
-        outputs: BTreeMap<String, String>,
-        summary: String,
+    pub(super) struct Ran {
+        pub(super) code: Option<i32>,
+        pub(super) stdout: String,
+        pub(super) stderr: String,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only the Linux job tests read step outputs")
+        )]
+        pub(super) outputs: BTreeMap<String, String>,
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(dead_code, reason = "only the Linux job tests read the step summary")
+        )]
+        pub(super) summary: String,
     }
 
     /// A scratch runner: the stand-in tools, the runner's temporary folder
     /// and the log every stand-in appends its call to.
-    struct Runner {
+    pub(super) struct Runner {
         scratch: TempDir,
     }
 
     impl Runner {
-        fn new() -> Result<Self> {
+        pub(super) fn new() -> Result<Self> {
             let runner = Self {
                 scratch: tempfile::tempdir()?,
             };
@@ -759,7 +841,7 @@ chmod +x "$prefix/eawf"
         }
 
         /// The runner's `RUNNER_TEMP`.
-        fn temp(&self) -> PathBuf {
+        pub(super) fn temp(&self) -> PathBuf {
             self.scratch.path().join("runner-temp")
         }
 
@@ -768,7 +850,7 @@ chmod +x "$prefix/eawf"
         }
 
         /// The calls the stand-ins recorded, one per line.
-        fn calls(&self) -> Result<Vec<String>> {
+        pub(super) fn calls(&self) -> Result<Vec<String>> {
             Ok(fs::read_to_string(self.log())?
                 .lines()
                 .map(str::to_owned)
@@ -780,7 +862,7 @@ chmod +x "$prefix/eawf"
         /// variables and the stand-ins ahead of PATH. Every variable the
         /// step's or the job's `env` declares must be in `env`, so a renamed
         /// variable fails here instead of reading as empty.
-        fn run(
+        pub(super) fn run(
             &self,
             job: &YamlOwned,
             name: &str,
@@ -846,6 +928,28 @@ chmod +x "$prefix/eawf"
             })
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+mod jobs {
+    //! The bash steps of the prepare and publish-npm jobs, run on fixtures.
+
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::Command;
+
+    use anyhow::{Context, Result, ensure};
+    use eawf_release::PLATFORMS;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use tempfile::TempDir;
+
+    use super::common::TempRepo;
+    use super::scripts::{FAKE_INSTALL_SH, Ran, Runner};
+    use super::{job, release};
+
+    const MAIN_PACKAGE: &str = "@elementarno/eawf";
 
     /// Writes an `npm pack` style tarball of the package `name` at
     /// `version`.
@@ -1491,8 +1595,18 @@ chmod +x "$prefix/eawf"
         }
         Ok(())
     }
+}
 
-    // smoke
+#[cfg(unix)]
+mod smoke {
+    //! The sh steps of the smoke job, which run on every Unix host.
+
+    use std::fs;
+
+    use anyhow::{Context, Result, ensure};
+
+    use super::scripts::{FAKE_INSTALL_SH, Runner};
+    use super::{job, release};
 
     #[test]
     fn release_yaml_smoke_install_script_checks_the_printed_version() -> Result<()> {
@@ -1533,7 +1647,8 @@ chmod +x "$prefix/eawf"
             ("0", "0.1.0-dev.1", 0, 0),
             ("2", "0.1.0-dev.1", 0, 2),
             ("0", "0.1.0", 1, 0),
-            ("10", "0.1.0-dev.1", 1, 9),
+            ("39", "0.1.0-dev.1", 0, 39),
+            ("40", "0.1.0-dev.1", 1, 39),
         ] {
             let runner = Runner::new()?;
             let cwd = tempfile::tempdir()?;

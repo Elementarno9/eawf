@@ -293,7 +293,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     permissions:
       contents: read
       attestations: read # the installers run gh attestation verify
@@ -411,16 +411,16 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       # The smoke test installs the version just published, by design. The
-      # registry serves a new version some minutes after its publication.
+      # registry may take up to 20 minutes to serve a new version.
       - name: npm
         run: | # zizmor: ignore[adhoc-packages]
           set -euo pipefail
-          for attempt in $(seq 1 10); do
+          for attempt in $(seq 1 40); do
             if npm install --global "@elementarno/eawf@$VERSION"; then
               break
             fi
-            if [ "$attempt" -eq 10 ]; then
-              echo "::error::npm install of @elementarno/eawf@$VERSION failed 10 times"; exit 1
+            if [ "$attempt" -eq 40 ]; then
+              echo "::error::npm install of @elementarno/eawf@$VERSION failed 40 times"; exit 1
             fi
             sleep 30
           done
@@ -438,7 +438,7 @@ jobs:
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     needs: publish-npm
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: write # push the plugins-dist branch
     env:
@@ -448,18 +448,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The registry serves a new version some minutes after its
-      # publication. Packing a registry version runs none of its scripts.
+      # The registry may take up to 20 minutes to serve a new version.
+      # Packing a registry version runs none of its scripts.
       - name: package
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/npm"
-          for attempt in $(seq 1 10); do
+          for attempt in $(seq 1 40); do
             if npm pack "@elementarno/eawf@$VERSION" --ignore-scripts --pack-destination "$RUNNER_TEMP/npm"; then
               break
             fi
-            if [ "$attempt" -eq 10 ]; then
-              echo "::error::npm pack of @elementarno/eawf@$VERSION failed 10 times"; exit 1
+            if [ "$attempt" -eq 40 ]; then
+              echo "::error::npm pack of @elementarno/eawf@$VERSION failed 40 times"; exit 1
             fi
             sleep 30
           done

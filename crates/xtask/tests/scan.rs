@@ -1,6 +1,7 @@
 //! `cargo xtask scan` on fixture repositories: the identity gate over
 //! commit and tag addresses, the leak scan on stand-ins of the real
-//! defects, and the state-only range CI must still scan.
+//! defects, the state-only range CI must still scan, and the named files
+//! the pre-commit hooks pass.
 //!
 //! The stand-ins are joined at runtime by the `samples` module, so the tree
 //! holds no line that reads as a leak; leak-shaped literals in this file
@@ -365,7 +366,7 @@ fn scan_state_only_range_without_the_address_exits_0() -> Result<()> {
 }
 
 #[test]
-fn scan_state_only_range_leak_hooks_run_the_staged_scan() -> Result<()> {
+fn scan_files_leak_hooks_pass_filenames() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
@@ -387,11 +388,11 @@ fn scan_state_only_range_leak_hooks_run_the_staged_scan() -> Result<()> {
     for (id, entry) in [
         (
             "path-leak-lint",
-            "cargo xtask scan --staged --only absolute_path,hostname",
+            "cargo xtask scan --only absolute_path,hostname --files",
         ),
         (
             "email-leak-lint",
-            "cargo xtask scan --staged --only personal_email",
+            "cargo xtask scan --only personal_email --files",
         ),
     ] {
         let hook = local
@@ -405,11 +406,9 @@ fn scan_state_only_range_leak_hooks_run_the_staged_scan() -> Result<()> {
             Some("system"),
             "{id}"
         );
-        assert_eq!(
-            field("pass_filenames").and_then(Yaml::as_bool),
-            Some(false),
-            "{id}"
-        );
+        for key in ["pass_filenames", "require_serial"] {
+            assert_eq!(field(key).and_then(Yaml::as_bool), Some(true), "{id} {key}");
+        }
     }
     Ok(())
 }
@@ -450,5 +449,186 @@ fn scan_of_an_empty_scope_exits_0() -> Result<()> {
     let same = xtask(repo.path(), &range(&head, &head), None)?;
     assert_eq!(same.status.code(), Some(0));
     assert!(stdout(&same)?.is_empty());
+    Ok(())
+}
+
+/// Writes `text` to `name` under the working tree of `repo`, creating its
+/// folder; nothing is staged.
+fn write(repo: &TempRepo, name: &str, text: &str) -> Result<()> {
+    let path = repo.path().join(name);
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    fs::write(path, text)?;
+    Ok(())
+}
+
+#[test]
+fn scan_files_reports_a_planted_address_only_in_the_named_files() -> Result<()> {
+    let repo = TempRepo::init()?;
+    let leak = format!("title\nby {}\n", personal_address());
+    write(&repo, "clean.md", "fixture\n")?;
+    write(&repo, "docs/leak.md", &leak)?;
+    write(&repo, "unnamed.md", &leak)?;
+
+    let named = [
+        "scan",
+        "--only",
+        "personal_email",
+        "--files",
+        "clean.md",
+        "docs/leak.md",
+    ];
+    let output = xtask(repo.path(), &named, None)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output)?, ["docs/leak.md:2: personal_email"]);
+    assert!(output.stderr.is_empty());
+
+    let output = xtask(repo.path(), &["scan", "--files", "clean.md"], None)?;
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stdout(&output)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn scan_files_matches_the_staged_scan_on_the_real_defects() -> Result<()> {
+    let repo = TempRepo::init()?;
+    write_leak_fixtures(&repo)?;
+    let deny = sha256_hex(MACHINE);
+    let args = [
+        "scan",
+        "--files",
+        "allowed.txt",
+        "ledger.jsonl",
+        "pyproject.toml",
+    ];
+
+    let output = xtask(repo.path(), &args, Some(&deny))?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output)?, expected_leaks(true));
+    Ok(())
+}
+
+#[test]
+fn scan_files_skips_a_binary_file() -> Result<()> {
+    let repo = TempRepo::init()?;
+    write(&repo, "blob.bin", &format!("\0{}\n", personal_address()))?;
+
+    let output = xtask(repo.path(), &["scan", "--files", "blob.bin"], None)?;
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stdout(&output)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn scan_files_refuses_usage_errors_with_exit_2() -> Result<()> {
+    let repo = TempRepo::init()?;
+    write(&repo, "clean.md", "fixture\n")?;
+    for args in [
+        &["scan", "--files"][..],
+        &["scan", "--files", "missing.md"],
+        &["scan", "--files", "clean.md", "missing.md"],
+        &["scan", "--staged", "--files", "clean.md"],
+        &["scan", "--all", "--files", "clean.md"],
+    ] {
+        let output = xtask(repo.path(), args, None)?;
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    // Named files have no commits, so an explicit identity check would
+    // pass without running.
+    for only in ["identity", "personal_email,identity"] {
+        let args = ["scan", "--only", only, "--files", "clean.md"];
+        let output = xtask(repo.path(), &args, None)?;
+        assert_eq!(output.status.code(), Some(2), "{only}");
+        assert!(output.stdout.is_empty(), "{only}");
+        assert!(
+            String::from_utf8(output.stderr)?.contains("identity"),
+            "{only}"
+        );
+    }
+    Ok(())
+}
+
+/// A private suffix, kept apart from any label so this file holds no
+/// hostname.
+const LOCAL: &str = "local";
+/// Another private suffix, kept apart for the same reason.
+const LAN: &str = "lan";
+
+#[test]
+fn scan_local_suffix_field_access_and_local_file_names_pass() -> Result<()> {
+    let repo = TempRepo::init()?;
+    let rust = format!(
+        "fn merge(inputs: &Inputs, layers: &Layers, ea: &Ea) {{\n    \
+         let a = inputs.{LOCAL};\n    \
+         combine(&layers.{LOCAL}, ea.{LOCAL});\n    \
+         let b = layers.{LOCAL}.clone();\n    \
+         let c = [inputs.{LOCAL}, ea.{LOCAL}];\n}}\n"
+    );
+    write(&repo, "src/merge.rs", &rust)?;
+    let names = format!(
+        "Copy CLAUDE.{LOCAL}.md and .claude/settings.{LOCAL}.json, \
+         not settings.{LOCAL}.json.bak.\n"
+    );
+    write(&repo, "notes.md", &names)?;
+    write(
+        &repo,
+        "src/names.rs",
+        &format!("// See CLAUDE.{LOCAL}.md.\n"),
+    )?;
+
+    let args = [
+        "scan",
+        "--files",
+        "src/merge.rs",
+        "notes.md",
+        "src/names.rs",
+    ];
+    let output = xtask(repo.path(), &args, None)?;
+    assert_eq!(output.status.code(), Some(0), "{:?}", stdout(&output)?);
+    assert!(stdout(&output)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn scan_local_suffix_hostnames_still_report() -> Result<()> {
+    let repo = TempRepo::init()?;
+    let local_host = format!("nas.{LOCAL}");
+    let lan_host = format!("build-box.{LAN}");
+    write(
+        &repo,
+        "notes.md",
+        &format!("Intro.\nssh {local_host} now.\n"),
+    )?;
+    write(&repo, "config.toml", &format!("host = \"{lan_host}\"\n"))?;
+    let rust = format!(
+        "const HOST: &str = \"{local_host}\";\n\
+         // Connect to {local_host} first.\n\
+         let url = \"http://{local_host}/x\";\n"
+    );
+    write(&repo, "src/host.rs", &rust)?;
+
+    let args = [
+        "scan",
+        "--only",
+        "hostname",
+        "--files",
+        "notes.md",
+        "config.toml",
+        "src/host.rs",
+    ];
+    let output = xtask(repo.path(), &args, None)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout(&output)?,
+        [
+            "notes.md:2: hostname",
+            "config.toml:1: hostname",
+            "src/host.rs:1: hostname",
+            "src/host.rs:2: hostname",
+            "src/host.rs:3: hostname",
+        ]
+    );
     Ok(())
 }

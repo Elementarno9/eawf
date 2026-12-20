@@ -6,7 +6,7 @@ members = ["crates/*"]
 exclude = ["crates/xtask/tests/fixtures"]
 
 [workspace.package]
-version = "0.1.0-dev.2"
+version = "0.1.0-dev.3"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT"
@@ -36,6 +36,7 @@ eawf-model = { path = "crates/eawf-model" }
 eawf-platform = { path = "crates/eawf-platform" }
 eawf-release = { path = "crates/eawf-release" }
 eawf-store = { path = "crates/eawf-store" }
+eawf-testkit = { path = "crates/eawf-testkit" }
 
 # External crates; every member names them with `workspace = true`.
 anyhow = "1.0.105"
@@ -45,6 +46,7 @@ clap_complete = "4.6.12"
 crossterm = "0.29.0"
 flate2 = "1.1.11"
 insta = "1.49.0"
+libc = "0.2.191"
 proptest = "1.12.0"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 regex = "1.13.2"
@@ -64,4 +66,3 @@ toml_edit = "0.25.22"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["json"] }
 windows-sys = "0.61.2"
-zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }

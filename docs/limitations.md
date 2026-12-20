@@ -1,4 +1,4 @@
-Reviewed for 0.1.0-dev.2
+Reviewed for 0.1.0-dev.3
 
 # Known limitations
 

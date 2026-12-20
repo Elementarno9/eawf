@@ -22,18 +22,21 @@ repos:
         # platform's secret scanning and push protection cover them.
         args: [--baseline, .secrets.baseline, --disable-plugin, HexHighEntropyString, --disable-plugin, Base64HighEntropyString]
 
-  # The leak gates: the staged files must hold no absolute path, private
-  # hostname or personal email address outside a line marked
-  # `eawf: allow-leak`.
+  # The leak gates: the files pre-commit names must hold no absolute path,
+  # private hostname or personal email address outside a line marked
+  # `eawf: allow-leak`. Serial runs keep a long file list from starting
+  # one cargo process per CPU.
   - repo: local
     hooks:
       - id: path-leak-lint
         name: path-leak-lint
-        entry: cargo xtask scan --staged --only absolute_path,hostname
+        entry: cargo xtask scan --only absolute_path,hostname --files
         language: system
-        pass_filenames: false
+        pass_filenames: true
+        require_serial: true
       - id: email-leak-lint
         name: email-leak-lint
-        entry: cargo xtask scan --staged --only personal_email
+        entry: cargo xtask scan --only personal_email --files
         language: system
-        pass_filenames: false
+        pass_filenames: true
+        require_serial: true

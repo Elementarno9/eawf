@@ -111,10 +111,22 @@ pub struct Log<C = SystemClock> {
     state_segments: u64,
     /// The writes not synced yet; `None` between groups.
     group: Option<Group>,
-    /// The failed cut that left unsynced bytes no tail accounts for, so
-    /// a later line would chain on the wrong one; every later write is
-    /// refused with it. `None` while the files end where the tails say.
-    broken: Option<StoreError>,
+    /// The failed cuts that left bytes no tail accounts for, so a later
+    /// line would chain on the wrong one; every later write is refused.
+    /// `None` while the files end where the tails say.
+    broken: Option<Broken>,
+}
+
+/// The failed cuts of an open log. A whole line a failed cut leaves is
+/// one the next open would replay, though its writer was told it failed,
+/// so each cut is made again when the log is dropped, before the writer
+/// lock is released.
+#[derive(Debug)]
+struct Broken {
+    /// The first cut's failure, which every later write is refused with.
+    error: StoreError,
+    /// Each file whose cut failed, with the length it is cut back to.
+    uncut: Vec<(PathBuf, u64)>,
 }
 
 /// The lines of one record, built by [`Log::prepare`] and not yet written.
@@ -305,7 +317,7 @@ impl<C: Clock> Log<C> {
     /// be cut back, before anything else.
     pub(crate) fn prepare(&self, record: NewRecord) -> Result<Prepared, StoreError> {
         if let Some(broken) = &self.broken {
-            return Err(broken.clone());
+            return Err(broken.error.clone());
         }
         let kind = record.body.kind();
         let stream = kind.stream().ok_or(StoreError::ReservedKind { kind })?;
@@ -463,8 +475,9 @@ impl<C: Clock> Log<C> {
     /// Undoes the open group: cuts every file it wrote back to its synced
     /// length and moves both streams back to where the group found them.
     /// When a cut fails, every later write is refused with its failure,
-    /// as the file may hold lines past its stream's tail. Does nothing
-    /// while no group is open.
+    /// as the file may hold lines past its stream's tail, and the cut is
+    /// made again when the log is dropped. Does nothing while no group is
+    /// open.
     pub(crate) fn rollback(&mut self) {
         let Some(group) = self.group.take() else {
             return;
@@ -472,10 +485,7 @@ impl<C: Clock> Log<C> {
         for touched in &group.files {
             // The failure that called for the rollback is the one its
             // caller reports; a failed cut surfaces on the next write.
-            if let Err(error) = recovery::cut(&touched.path, touched.synced) {
-                self.broken
-                    .get_or_insert_with(|| StoreError::io(&touched.path, &error));
-            }
+            self.cut_back(&touched.path, touched.synced);
         }
         self.state = group.state;
         self.run = group.run;
@@ -523,7 +533,7 @@ impl<C: Clock> Log<C> {
         approval: Option<&UpgradeApproval>,
     ) -> Result<UpgradeOutcome, StoreError> {
         if let Some(broken) = &self.broken {
-            return Err(broken.clone());
+            return Err(broken.error.clone());
         }
         let to = self.policy.write;
         let Some(from) = self.format.filter(|found| *found < to) else {
@@ -575,7 +585,8 @@ impl<C: Clock> Log<C> {
     /// Appends `bytes` to the file at `path`, creating it private, and
     /// syncs it. A failed write is cut back to the file's old length, so
     /// no torn line is left for the next append to extend; when the cut
-    /// fails too, every later write is refused with its failure.
+    /// fails too, every later write is refused with its failure and the
+    /// cut is made again when the log is dropped.
     ///
     /// # Errors
     ///
@@ -591,12 +602,25 @@ impl<C: Clock> Log<C> {
         let before = file.metadata().map_err(io)?.len();
         if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_data()) {
             // The write's own error is the one to report.
-            if let Err(failed) = recovery::cut(path, before) {
-                self.broken.get_or_insert_with(|| io(failed));
-            }
+            self.cut_back(path, before);
             return Err(io(error));
         }
         Ok(())
+    }
+
+    /// Cuts the file at `path` back to `keep` bytes. When the cut fails,
+    /// every later write is refused with its failure and the cut is kept
+    /// for the drop to make again.
+    fn cut_back(&mut self, path: &Path, keep: u64) {
+        if let Err(error) = recovery::cut(path, keep) {
+            self.broken
+                .get_or_insert_with(|| Broken {
+                    error: StoreError::io(path, &error),
+                    uncut: Vec::new(),
+                })
+                .uncut
+                .push((path.to_path_buf(), keep));
+        }
     }
 
     /// Adds the `segment.open` line of `segment` in `stream`, written in
@@ -639,6 +663,21 @@ impl<C: Clock> Log<C> {
         }
         let blob = blob::write(&self.blob_dir, kind, &bytes)?;
         Ok(Payload::Blob { kind, blob })
+    }
+}
+
+impl<C> Drop for Log<C> {
+    /// Makes every cut that failed while the log was open again, before the
+    /// writer lock is released, so the next open replays no line of a
+    /// failed write. A cut that fails again is left as it is: a drop has
+    /// no caller to report it to.
+    fn drop(&mut self) {
+        let Some(broken) = self.broken.take() else {
+            return;
+        };
+        for (path, keep) in &broken.uncut {
+            let _ = recovery::cut(path, *keep);
+        }
     }
 }
 
@@ -874,10 +913,12 @@ mod tests {
     use std::error::Error;
 
     use eawf_layout::{Class, Instance};
-    use eawf_model::status::TaskStatus;
+    use eawf_model::keys::RunKey;
+    use eawf_model::status::{Lifecycle as _, RunStatus, TaskStatus};
 
     use super::*;
-    use crate::record::TaskStatusSet;
+    use crate::record::{RunStatusSet, TaskStatusSet};
+    use crate::recovery::CUT_SYNCS;
 
     fn task(number: u32, actor: &str) -> Result<NewRecord, Box<dyn Error>> {
         Ok(NewRecord {
@@ -887,6 +928,40 @@ mod tests {
                 status: TaskStatus::Planned,
             }),
         })
+    }
+
+    #[test]
+    fn cut_syncs_each_file_a_rolled_back_group_wrote() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo {
+            main_root: dir.path().to_path_buf(),
+            class: Class::Managed,
+        };
+        let writer = WriterInfo {
+            version: "0.1.0-dev.1".parse()?,
+            instance: Instance::parse("default")?,
+        };
+        let mut log = Log::open(&repo, "ABC".parse()?, writer, |_| ())?;
+        log.append(task(1, "durable")?)?;
+        let state = log.prepare(task(2, "doomed")?)?;
+        let state_path = state.path.clone();
+        log.write(state)?;
+        let run = log.prepare(NewRecord {
+            actor: "doomed".to_owned(),
+            body: Body::RunStatus(RunStatusSet {
+                run: "RUN-00000001".parse::<RunKey>()?,
+                status: RunStatus::ALL[0],
+            }),
+        })?;
+        let run_path = run.path.clone();
+        log.write(run)?;
+
+        let before = CUT_SYNCS.with(std::cell::Cell::get);
+        log.rollback();
+        assert_eq!(CUT_SYNCS.with(std::cell::Cell::get), before + 2);
+        assert!(!fs::read_to_string(&state_path)?.contains("doomed"));
+        assert_eq!(fs::read(&run_path)?, b"");
+        Ok(())
     }
 
     #[test]

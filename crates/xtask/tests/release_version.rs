@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use eawf_release::ReleaseVersion;
 use eawf_release::preflight::changelog_section;
 
-const VERSION: &str = "0.1.0-dev.2";
+const VERSION: &str = "0.1.0-dev.3";
 
 fn workspace_root() -> Result<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -100,7 +100,7 @@ fn member_manifests(root: &Path) -> Result<Vec<(String, String)>> {
 }
 
 #[test]
-fn workspace_version_is_dev2_in_the_root_and_every_member() -> Result<()> {
+fn workspace_version_is_dev3_in_the_root_and_every_member() -> Result<()> {
     let root = workspace_root()?;
     let members = member_manifests(root)?;
     ensure!(!members.is_empty(), "no member manifest under crates/");
@@ -112,7 +112,7 @@ fn workspace_version_is_dev2_in_the_root_and_every_member() -> Result<()> {
 }
 
 #[test]
-fn workspace_version_is_dev2_in_eawf_version_output() -> Result<()> {
+fn workspace_version_is_dev3_in_eawf_version_output() -> Result<()> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .args([
@@ -137,7 +137,7 @@ fn workspace_version_is_dev2_in_eawf_version_output() -> Result<()> {
 }
 
 #[test]
-fn workspace_version_is_dev2_refuses_another_version_and_a_pinned_member() -> Result<()> {
+fn workspace_version_is_dev3_refuses_another_version_and_a_pinned_member() -> Result<()> {
     let root = "[workspace.package]\nversion = \"0.1.0-dev.1\"\n";
     let members = [
         (
@@ -161,7 +161,7 @@ fn workspace_version_is_dev2_refuses_another_version_and_a_pinned_member() -> Re
 }
 
 #[test]
-fn release_text_dev2_holds_for_the_committed_files() -> Result<()> {
+fn release_text_dev3_holds_for_the_committed_files() -> Result<()> {
     let root = workspace_root()?;
     assert_eq!(
         release_text_violations(
@@ -174,7 +174,7 @@ fn release_text_dev2_holds_for_the_committed_files() -> Result<()> {
 }
 
 #[test]
-fn release_text_dev2_refuses_an_empty_section_and_a_stale_review_line() -> Result<()> {
+fn release_text_dev3_refuses_an_empty_section_and_a_stale_review_line() -> Result<()> {
     let empty = format!("# Changelog\n\n## [{VERSION}]\n\n  \n## [0.1.0-dev.0]\n\n- Older.\n");
     let violations = release_text_violations(&empty, "Reviewed for 0.1.0-dev.0\n")?;
     assert_eq!(violations.len(), 2, "{violations:?}");
@@ -184,7 +184,7 @@ fn release_text_dev2_refuses_an_empty_section_and_a_stale_review_line() -> Resul
 }
 
 #[test]
-fn release_text_dev2_refuses_a_missing_section_and_an_empty_limitations_page() -> Result<()> {
+fn release_text_dev3_refuses_a_missing_section_and_an_empty_limitations_page() -> Result<()> {
     let unreleased = "# Changelog\n\n## [Unreleased]\n\n- Work.\n";
     let violations = release_text_violations(unreleased, "")?;
     assert_eq!(violations.len(), 2, "{violations:?}");

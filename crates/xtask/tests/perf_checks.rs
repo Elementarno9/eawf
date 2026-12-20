@@ -1,6 +1,7 @@
 //! Tests of `cargo xtask perf`: the ten check rows, the probe contract and
 //! the digest of the `--out` file. In-process tests use a fake probe; the
-//! binary tests run against this workspace, which has no probe binary yet.
+//! binary tests run against this workspace and select every check but the
+//! probed ones, so they build and run no probe.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -118,9 +119,31 @@ fn parse_rows(text: &str) -> Result<Vec<Row>> {
         .collect()
 }
 
+/// The checks this workspace has a probe binary for; a binary test that
+/// selected one would build it and run its full measurement.
+const PROBED: [u8; 1] = [5];
+
+/// The `--check` arguments of every check without a probe binary.
+fn unprobed_check_args() -> Vec<String> {
+    PINNED
+        .iter()
+        .filter(|(check, _)| !PROBED.contains(check))
+        .flat_map(|(check, _)| ["--check".to_owned(), check.to_string()])
+        .collect()
+}
+
 fn assert_ten_unbuilt_rows(rows: &[Row]) {
+    assert_unbuilt_rows(rows, |_| true);
+}
+
+fn assert_unprobed_rows_unbuilt(rows: &[Row]) {
+    assert_unbuilt_rows(rows, |check| !PROBED.contains(&check));
+}
+
+fn assert_unbuilt_rows(rows: &[Row], selected: impl Fn(u8) -> bool) {
     let expected: Vec<Row> = PINNED
         .iter()
+        .filter(|(check, _)| selected(*check))
         .map(|(check, threshold)| Row {
             check: *check,
             threshold: (*threshold).to_owned(),
@@ -183,10 +206,12 @@ fn perf_ten_rows_carry_the_pinned_thresholds_and_fail_unbuilt_probes() -> Result
 }
 
 #[test]
-fn perf_ten_rows_from_the_workspace_report_every_probe_not_built() -> Result<()> {
-    let output = xtask_perf(&["--json"])?;
+fn perf_checks_workspace_reports_every_unprobed_check_not_built() -> Result<()> {
+    let mut args = vec!["--json".to_owned()];
+    args.extend(unprobed_check_args());
+    let output = xtask_perf(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
     assert_eq!(output.status.code(), Some(1), "an unbuilt probe fails");
-    assert_ten_unbuilt_rows(&parse_rows(&String::from_utf8(output.stdout)?)?);
+    assert_unprobed_rows_unbuilt(&parse_rows(&String::from_utf8(output.stdout)?)?);
     Ok(())
 }
 
@@ -367,14 +392,16 @@ fn perf_out_digest_from_the_binary_matches_the_written_file() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("perf.jsonl");
     let out_arg = out.to_str().context("the temporary path is UTF-8")?;
-    let output = xtask_perf(&["--json", "--out", out_arg])?;
+    let mut args = vec!["--json".to_owned(), "--out".to_owned(), out_arg.to_owned()];
+    args.extend(unprobed_check_args());
+    let output = xtask_perf(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout)?;
     let (rows, digest) = split_digest(&stdout)?;
     let written = fs::read(&out)?;
     assert_eq!(digest, hex_sha256(&written));
     assert_eq!(String::from_utf8(written)?, format!("{rows}\n"));
-    assert_ten_unbuilt_rows(&parse_rows(rows)?);
+    assert_unprobed_rows_unbuilt(&parse_rows(rows)?);
     Ok(())
 }
 

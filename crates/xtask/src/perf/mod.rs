@@ -1,8 +1,10 @@
 //! `cargo xtask perf`: measures the performance checks and the build-time budgets.
 //!
 //! Check N is measured by the workspace binary `perf-c<N>`: it is built
-//! with `cargo build --release --locked --bin perf-c<N>` and run with
-//! `--json` in a temporary home, and prints one [`Row`] on standard output.
+//! with `cargo build --release --locked --bin perf-c<N> --bin eawf --bin
+//! eawfd --bin eawf-hook`, so a probe can drive the shipped binaries from
+//! the release folder named by `EAWF_PERF_BIN_DIR`, and run with `--json`
+//! in a temporary home, and prints one [`Row`] on standard output.
 
 pub mod budgets;
 mod checks;
@@ -195,6 +197,14 @@ const XDG_ROOTS: [&str; 4] = [
     "XDG_RUNTIME_DIR",
 ];
 
+/// The shipped binaries built with every probe, so a probe runs the
+/// binaries users get rather than a copy of their code.
+const SHIPPED_BINS: [&str; 3] = ["eawf", "eawfd", "eawf-hook"];
+
+/// The variable that names the release folder holding the probe and the
+/// shipped binaries.
+const BIN_DIR_VAR: &str = "EAWF_PERF_BIN_DIR";
+
 /// The probe binaries of this workspace, built and run through cargo.
 struct CargoProbe {
     cargo: OsString,
@@ -256,12 +266,44 @@ impl CargoProbe {
         })
     }
 
+    /// The one `cargo build` of the probe `bin` and the shipped binaries;
+    /// its output goes to standard error, which keeps standard output for
+    /// the rows alone.
+    fn build_command(&self, bin: &str) -> Command {
+        let mut command = Command::new(&self.cargo);
+        command.args(["build", "--release", "--locked", "--bin", bin]);
+        for shipped in SHIPPED_BINS {
+            command.args(["--bin", shipped]);
+        }
+        command.current_dir(&self.root).stdout(io::stderr());
+        command
+    }
+
+    /// The run of the built probe `bin` in the temporary `home`, with every
+    /// per-user root inside it and the release folder in [`BIN_DIR_VAR`].
+    fn probe_command(&self, bin: &str, home: &Path) -> Command {
+        let release = self.target.join("release");
+        let mut command =
+            Command::new(release.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)));
+        command
+            .arg("--json")
+            .env("HOME", home)
+            .envs(XDG_ROOTS.map(|root| (root, home.join(root))))
+            .env(BIN_DIR_VAR, &release)
+            .current_dir(home)
+            .stderr(Stdio::inherit());
+        command
+    }
+
+    /// The probe binary of check `check`, `None` when the workspace has none.
+    fn probe_bin(&self, check: u8) -> Option<String> {
+        let bin = format!("perf-c{check}");
+        self.bins.contains(&bin).then_some(bin)
+    }
+
     fn build_and_run(&self, bin: &str) -> Result<String> {
-        let status = Command::new(&self.cargo)
-            .args(["build", "--release", "--locked", "--bin", bin])
-            .current_dir(&self.root)
-            // Keep standard output for the rows alone.
-            .stdout(io::stderr())
+        let status = self
+            .build_command(bin)
             .status()
             .context("start cargo build")?;
         ensure!(status.success(), "cargo build exited with {status}");
@@ -272,17 +314,7 @@ impl CargoProbe {
             let path = home.join(root);
             fs::create_dir(&path).with_context(|| format!("create {}", path.display()))?;
         }
-        let output = Command::new(
-            self.target
-                .join("release")
-                .join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)),
-        )
-        .arg("--json")
-        .env("HOME", &home)
-        .envs(XDG_ROOTS.map(|root| (root, home.join(root))))
-        .current_dir(&home)
-        .stderr(Stdio::inherit())
-        .output();
+        let output = self.probe_command(bin, &home).output();
         if let Err(error) = fs::remove_dir_all(&home) {
             eprintln!("perf: remove {}: {error}", home.display());
         }
@@ -293,10 +325,9 @@ impl CargoProbe {
 
 impl Probe for CargoProbe {
     fn measure(&self, check: u8) -> ProbeOutput {
-        let bin = format!("perf-c{check}");
-        if !self.bins.contains(&bin) {
+        let Some(bin) = self.probe_bin(check) else {
             return ProbeOutput::NotBuilt;
-        }
+        };
         match self.build_and_run(&bin) {
             Ok(stdout) => ProbeOutput::Printed(stdout),
             Err(error) => {
@@ -304,5 +335,85 @@ impl Probe for CargoProbe {
                 ProbeOutput::Failed
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{BIN_DIR_VAR, CargoProbe, XDG_ROOTS};
+
+    fn args(command: &Command) -> Vec<&OsStr> {
+        command.get_args().collect()
+    }
+
+    fn env<'a>(command: &'a Command, name: &str) -> Option<&'a OsStr> {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, value)| value)
+    }
+
+    #[test]
+    fn perf_checks_workspace_lists_perf_c5_and_the_shipped_binaries() -> anyhow::Result<()> {
+        let probe = CargoProbe::load()?;
+        for bin in ["perf-c5", "eawf", "eawfd", "eawf-hook"] {
+            assert!(probe.bins.contains(bin), "{bin} in {:?}", probe.bins);
+        }
+        assert_eq!(probe.probe_bin(5).as_deref(), Some("perf-c5"));
+        assert_eq!(probe.probe_bin(1), None);
+        Ok(())
+    }
+
+    #[test]
+    fn perf_checks_probe_build_is_one_cargo_build_of_the_probe_and_the_shipped_binaries()
+    -> anyhow::Result<()> {
+        let probe = CargoProbe::load()?;
+        let command = probe.build_command("perf-c5");
+        assert_eq!(command.get_program(), probe.cargo.as_os_str());
+        assert_eq!(
+            args(&command),
+            [
+                "build",
+                "--release",
+                "--locked",
+                "--bin",
+                "perf-c5",
+                "--bin",
+                "eawf",
+                "--bin",
+                "eawfd",
+                "--bin",
+                "eawf-hook"
+            ]
+        );
+        assert_eq!(command.get_current_dir(), Some(probe.root.as_path()));
+        Ok(())
+    }
+
+    #[test]
+    fn perf_checks_probe_runs_with_the_release_folder_as_bin_dir() -> anyhow::Result<()> {
+        let probe = CargoProbe::load()?;
+        let home = Path::new("perf-home");
+        let command = probe.probe_command("perf-c5", home);
+        let release = probe.target.join("release");
+        assert_eq!(
+            Path::new(command.get_program()),
+            release.join(format!("perf-c5{}", std::env::consts::EXE_SUFFIX))
+        );
+        assert_eq!(args(&command), ["--json"]);
+        assert_eq!(env(&command, BIN_DIR_VAR), Some(release.as_os_str()));
+        assert_eq!(env(&command, "HOME"), Some(home.as_os_str()));
+        for root in XDG_ROOTS {
+            assert_eq!(
+                env(&command, root).map(Path::new),
+                Some(home.join(root).as_path())
+            );
+        }
+        assert_eq!(command.get_current_dir(), Some(home));
+        Ok(())
     }
 }

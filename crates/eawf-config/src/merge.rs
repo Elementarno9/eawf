@@ -438,7 +438,7 @@ fn env_setter(setting: &Setting, key: &str, env: &BTreeMap<String, String>) -> O
     let ValueType::Choice(choices) = setting.value_type else {
         return None;
     };
-    choices.contains(&value.as_str()).then(|| Setter {
+    choices.contains(&value.as_str()).then_some(Setter {
         source: Source::Env(variable),
         value: Value::String(value),
     })

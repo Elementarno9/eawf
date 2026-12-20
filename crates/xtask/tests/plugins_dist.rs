@@ -14,6 +14,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use regex::Regex;
 use saphyr::{LoadableYamlNode, YamlOwned};
 use serde_json::{Value, json};
 
@@ -181,8 +182,8 @@ fn release_yaml_plugins_dist_check_refuses_another_job_shape() -> Result<()> {
             "      contents: read",
         ),
         (
-            "    needs: publish-npm\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15",
-            "    needs: prepare\n    runs-on: ubuntu-24.04\n    timeout-minutes: 15",
+            "    needs: publish-npm\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30",
+            "    needs: prepare\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30",
         ),
         (
             "    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'\n    needs: publish-npm",
@@ -200,6 +201,69 @@ fn release_yaml_plugins_dist_check_refuses_another_job_shape() -> Result<()> {
     ] {
         ensure!(
             check_job(&defect(from, to)?).is_err(),
+            "the check passed {to:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Checks that the package step retries its pack 40 times 30 seconds apart,
+/// as the registry may take 20 minutes to serve a new version, and that the
+/// job's timeout outlasts that wait.
+fn check_registry_wait(workflow: &YamlOwned) -> Result<()> {
+    let dist = job(workflow, "plugins-dist")?;
+    let pack = text(step(dist, "package")?, "run").unwrap_or_default();
+    let wait = Regex::new(&format!(
+        r#"(?s)for attempt in \$\(seq 1 (?P<attempts>\d+)\); do\s+if {}; then.*?"\$attempt" -eq (?P<last>\d+) \].*?sleep (?P<pause>\d+)\s+done"#,
+        regex::escape(PACK_CALL)
+    ))?;
+    let caps = wait
+        .captures(pack)
+        .context("the package step packs without a retry loop")?;
+    ensure!(
+        (&caps["attempts"], &caps["last"], &caps["pause"]) == ("40", "40", "30"),
+        "the package step tries {} times, gives up after {}, {} s apart",
+        &caps["attempts"],
+        &caps["last"],
+        &caps["pause"]
+    );
+    let timeout = dist
+        .as_mapping_get("timeout-minutes")
+        .and_then(YamlOwned::as_integer);
+    ensure!(
+        timeout.is_some_and(|minutes| minutes > 20),
+        "plugins-dist times out after {timeout:?} minutes, within the registry wait"
+    );
+    Ok(())
+}
+
+#[test]
+fn release_yaml_plugins_dist_package_waits_20_minutes_for_the_registry() -> Result<()> {
+    check_registry_wait(&parse(&release_text()?)?)
+}
+
+#[test]
+fn release_yaml_plugins_dist_registry_wait_check_refuses_a_shorter_wait() -> Result<()> {
+    for (from, to) in [
+        (
+            "for attempt in $(seq 1 40); do\n            if npm pack \"@elementarno/eawf@$VERSION\" --ignore-scripts --pack-destination \"$RUNNER_TEMP/npm\"; then\n              break\n            fi\n            if [ \"$attempt\" -eq 40 ]; then",
+            "for attempt in $(seq 1 10); do\n            if npm pack \"@elementarno/eawf@$VERSION\" --ignore-scripts --pack-destination \"$RUNNER_TEMP/npm\"; then\n              break\n            fi\n            if [ \"$attempt\" -eq 10 ]; then",
+        ),
+        (
+            "for attempt in $(seq 1 40); do\n            if npm pack",
+            "for attempt in $(seq 1 10); do\n            if npm pack",
+        ),
+        (
+            "            sleep 30\n          done\n          tar -xzf",
+            "            sleep 5\n          done\n          tar -xzf",
+        ),
+        (
+            "    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n    permissions:\n      contents: write # push",
+            "    runs-on: ubuntu-24.04\n    timeout-minutes: 15\n    permissions:\n      contents: write # push",
+        ),
+    ] {
+        ensure!(
+            check_registry_wait(&defect(from, to)?).is_err(),
             "the check passed {to:?}"
         );
     }

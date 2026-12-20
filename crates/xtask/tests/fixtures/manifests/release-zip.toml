@@ -1,0 +1,34 @@
+[package]
+name = "eawf-release"
+description = "Release preflight, tag, publish and observe, and the release facts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.cargo-shear]
+# Planned dependencies with no use yet, or used by tests only; each
+# name leaves this list with the change that first uses it in code.
+ignored = ["base64", "eawf-git", "eawf-model", "eawf-store", "flate2", "semver", "serde", "serde_json", "sha2", "tar", "tempfile", "thiserror", "toml", "zip"]
+
+[dependencies]
+base64 = { workspace = true }
+eawf-git = { workspace = true }
+eawf-model = { workspace = true }
+eawf-store = { workspace = true }
+flate2 = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

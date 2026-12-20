@@ -10,7 +10,7 @@ publish.workspace = true
 [package.metadata.cargo-shear]
 # Planned dependencies with no use yet, or used by tests only; each
 # name leaves this list with the change that first uses it in code.
-ignored = ["base64", "eawf-git", "eawf-model", "eawf-store", "flate2", "semver", "serde", "serde_json", "sha2", "tar", "tempfile", "thiserror", "toml", "zip"]
+ignored = ["base64", "eawf-git", "eawf-model", "flate2"]
 
 [dependencies]
 base64 = { workspace = true }
@@ -25,7 +25,6 @@ sha2 = { workspace = true }
 tar = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
-zip = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

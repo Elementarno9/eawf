@@ -10,13 +10,23 @@ publish.workspace = true
 [package.metadata.cargo-shear]
 # Planned dependencies with no use yet, or used by tests only; each
 # name leaves this list with the change that first uses it in code.
-ignored = ["thiserror", "windows-sys"]
+ignored = ["libc", "thiserror", "windows-sys"]
 
 [dependencies]
 thiserror = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true }
+windows-sys = { workspace = true, features = [
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
 
 # The workspace tables with unsafe_code lowered from forbid to deny, so a
 # single item can allow it; keep the clippy table equal to the workspace one.

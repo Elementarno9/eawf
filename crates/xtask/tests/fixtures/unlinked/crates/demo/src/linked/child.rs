@@ -1,0 +1,1 @@
+//! Declared by linked.rs.
