@@ -184,10 +184,14 @@ fn managed_repo(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The path of `path` relative to `root`, as git takes it.
+/// The path of `path` relative to `root`, as git takes it: joined with `/`
+/// on every OS, since git quotes a path holding `\` in what it prints.
 fn rel(root: &Path, path: &Path) -> Result<String, Box<dyn Error>> {
-    let rel = path.strip_prefix(root)?;
-    Ok(rel.to_str().ok_or("path is not UTF-8")?.to_owned())
+    let mut parts = Vec::new();
+    for part in path.strip_prefix(root)? {
+        parts.push(part.to_str().ok_or("path is not UTF-8")?);
+    }
+    Ok(parts.join("/"))
 }
 
 #[test]

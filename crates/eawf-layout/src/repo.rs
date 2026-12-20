@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::Env;
@@ -234,9 +234,19 @@ fn rev_parse(dir: &Path) -> Result<Option<RevParse>, DiscoverError> {
     };
     Ok(Some(RevParse {
         bare: *bare == "true",
-        common_dir: PathBuf::from(common_dir),
-        git_dir: PathBuf::from(git_dir),
+        common_dir: native_path(common_dir),
+        git_dir: native_path(git_dir),
     }))
+}
+
+/// Rebuilds a path git printed or stored with the platform separator.
+///
+/// Git for Windows writes `/` (`C:/repo/main`); the path compares equal to
+/// `C:\repo\main` but displays as printed, so a message would name the
+/// folder unlike every other path. `/` cannot occur in a Windows file name,
+/// so the replacement keeps the path; on Unix it changes nothing.
+fn native_path(text: &str) -> PathBuf {
+    PathBuf::from(text.replace('/', MAIN_SEPARATOR_STR))
 }
 
 /// Takes `EAWF_ROOT` as the main checkout unless it lies in a linked
@@ -284,7 +294,7 @@ fn found_root(cwd: &Path) -> Result<PathBuf, DiscoverError> {
     // core.worktree is relative to the git directory; resolve it so the
     // main root reads the same from every tree. A folder that no longer
     // exists stays as joined and is then refused as not managed.
-    let joined = probe.common_dir.join(worktree);
+    let joined = probe.common_dir.join(native_path(&worktree));
     Ok(fs::canonicalize(&joined).map_or(joined, Repo::without_verbatim_prefix))
 }
 
@@ -356,7 +366,7 @@ fn config_value(raw: &str) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{CoreConfig, Repo};
+    use super::{CoreConfig, Repo, native_path};
 
     #[test]
     fn without_verbatim_prefix_maps_drive_and_unc_and_keeps_every_other_path() {
@@ -382,6 +392,24 @@ mod tests {
                 Some(expected),
                 "{input}"
             );
+        }
+    }
+
+    #[test]
+    fn native_path_uses_the_platform_separator_and_keeps_unix_paths() {
+        // (git text, Unix result, Windows result)
+        let table = [
+            ("/tmp/main/.git", "/tmp/main/.git", r"\tmp\main\.git"),
+            ("C:/repo/.git", "C:/repo/.git", r"C:\repo\.git"),
+            ("//host/share/a", "//host/share/a", r"\\host\share\a"),
+            ("../../main", "../../main", r"..\..\main"),
+            (r"C:\repo\main", r"C:\repo\main", r"C:\repo\main"),
+            ("main", "main", "main"),
+            ("", "", ""),
+        ];
+        for (text, unix, windows) in table {
+            let expected = if cfg!(windows) { windows } else { unix };
+            assert_eq!(native_path(text).to_str(), Some(expected), "{text}");
         }
     }
 
