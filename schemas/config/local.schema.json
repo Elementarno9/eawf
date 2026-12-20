@@ -909,6 +909,11 @@
     },
     "ProfileId": {
       "description": "A rule profile id; the profiles that exist are those `eawf-rules`\nbuilds in.",
+      "enum": [
+        "core",
+        "python",
+        "plotting"
+      ],
       "type": "string"
     },
     "Provider": {

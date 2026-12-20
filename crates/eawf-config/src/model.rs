@@ -113,9 +113,11 @@ pub struct FormError {
 /// holds, so every checked string setting parses the same way.
 macro_rules! checked {
     ($(#[$doc:meta])* $name:ident($inner:ty), $expected:literal, $valid:expr) => {
-        $(#[$doc])*
+        // The caller's attributes follow the derive, so a schemars helper
+        // attribute among them comes after the derive that introduces it.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, JsonSchema)]
         #[serde(try_from = "String")]
+        $(#[$doc])*
         pub struct $name(String);
 
         impl $name {
@@ -179,16 +181,17 @@ checked!(
     "a host name or a *.<domain> pattern without scheme or port",
     is_host_pattern
 );
+/// The rule profiles this release builds in: `core` and the two packs
+/// outside it. `rules.profiles` admits no other id.
+pub const BUILT_IN_PROFILES: [&str; 3] = ["core", "python", "plotting"];
+
 checked!(
     /// A rule profile id; the profiles that exist are those `eawf-rules`
     /// builds in.
+    #[schemars(extend("enum" = BUILT_IN_PROFILES))]
     ProfileId(str),
-    "a profile id: a lowercase letter, then lowercase letters, digits or -",
-    |s| {
-        let mut bytes = s.bytes();
-        bytes.next().is_some_and(|b| b.is_ascii_lowercase())
-            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    }
+    "a built-in profile id: core, python or plotting",
+    |s| BUILT_IN_PROFILES.contains(&s)
 );
 checked!(
     /// A route selector in one of the six forms: `<activity>/<role>@<size>`,
@@ -1508,6 +1511,25 @@ mod tests {
             AtLeastOne::try_from(i64::MAX).map(Bounded::get),
             Ok(i64::MAX)
         );
+    }
+
+    #[test]
+    fn profile_id_admits_each_built_in_profile_and_names_them_on_refusal() {
+        for id in BUILT_IN_PROFILES {
+            assert_eq!(
+                ProfileId::try_from(id.to_owned()).map(|p| p.as_str().to_owned()),
+                Ok(id.to_owned())
+            );
+        }
+        let refused = ProfileId::try_from("agent-driven".to_owned()).err();
+        assert_eq!(
+            refused.as_ref().map(|error| error.value.as_str()),
+            Some("agent-driven")
+        );
+        let expected = refused.map_or("", |error| error.expected);
+        for id in BUILT_IN_PROFILES {
+            assert!(expected.contains(id), "{expected}");
+        }
     }
 
     #[test]

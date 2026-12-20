@@ -1,0 +1,7 @@
+# A synthetic 0.7.4 rule source, .ea/rules.yaml, copied unread.
+schema_version: 1
+rules:
+  - id: repo.example.one
+    level: should
+    text: Keep the example short.
+    reason: It is a fixture.

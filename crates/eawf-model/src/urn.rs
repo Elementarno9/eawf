@@ -325,3 +325,93 @@ impl fmt::Display for Urn {
 pub fn approves(answer_subject: &Urn, candidate: &Urn) -> bool {
     answer_subject == candidate
 }
+
+/// Returns whether `member`, a release membership reference of eawf 0.7.4,
+/// names Milestone `key` of the project `code`.
+///
+/// The reference is read in the 0.7.4 form, not parsed as a [`Urn`]: it
+/// starts with `eawf://`, anything from its first `#` on is ignored, and it
+/// ends in the segments `milestone/<key>`. It names the project when its
+/// first segment is `code` or one of its segments is `PRJ-<code>`; the
+/// other slots may hold anything, a `_` slot or a code too long for a
+/// [`ProjectCode`] included.
+#[must_use]
+pub fn legacy_member_names_milestone(member: &str, key: &str, code: &str) -> bool {
+    let Some(path) = member.strip_prefix(SCHEME) else {
+        return false;
+    };
+    let path = path.split('#').next().unwrap_or(path);
+    let segments: Vec<&str> = path.split('/').collect();
+    let project = segments.first() == Some(&code)
+        || segments
+            .iter()
+            .any(|segment| segment.strip_prefix("PRJ-") == Some(code));
+    project && segments.ends_with(&["milestone", key])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_member_names_milestone;
+
+    #[test]
+    fn legacy_member_names_milestone_by_first_segment_code() {
+        assert!(legacy_member_names_milestone(
+            "eawf://ABC/milestone/MLS-0001",
+            "MLS-0001",
+            "ABC"
+        ));
+    }
+
+    #[test]
+    fn legacy_member_names_milestone_by_prj_segment_with_any_other_slots() {
+        assert!(legacy_member_names_milestone(
+            "eawf://WSP-ABC/PRJ-ABC/REP-ABC/milestone/MLS-0001",
+            "MLS-0001",
+            "ABC"
+        ));
+        assert!(legacy_member_names_milestone(
+            "eawf://WSP-X/PRJ-ABC/_/milestone/MLS-0001",
+            "MLS-0001",
+            "ABC"
+        ));
+    }
+
+    #[test]
+    fn legacy_member_names_milestone_with_a_code_too_long_for_a_slot() {
+        assert!(legacy_member_names_milestone(
+            "eawf://WSP-LONGPROJECTCODE/PRJ-LONGPROJECTCODE/REP-LONGPROJECTCODE/milestone/MLS-0001",
+            "MLS-0001",
+            "LONGPROJECTCODE"
+        ));
+    }
+
+    #[test]
+    fn legacy_member_names_milestone_ignores_the_fragment() {
+        assert!(legacy_member_names_milestone(
+            "eawf://ABC/milestone/MLS-0001#delivered",
+            "MLS-0001",
+            "ABC"
+        ));
+    }
+
+    #[test]
+    fn legacy_member_names_milestone_refuses_another_key_project_or_scheme() {
+        for (member, key, code) in [
+            ("eawf://ABC/milestone/MLS-0002", "MLS-0001", "ABC"),
+            ("eawf://XYZ/milestone/MLS-0001", "MLS-0001", "ABC"),
+            (
+                "eawf://WSP-ABC/PRJ-XYZ/REP-ABC/milestone/MLS-0001",
+                "MLS-0001",
+                "ABC",
+            ),
+            ("eawf://ABC/batch/MLS-0001", "MLS-0001", "ABC"),
+            ("urn:eawf:job:ABC/milestone/MLS-0001", "MLS-0001", "ABC"),
+            ("", "MLS-0001", "ABC"),
+        ] {
+            assert!(
+                !legacy_member_names_milestone(member, key, code),
+                "{member}"
+            );
+        }
+    }
+}

@@ -190,6 +190,118 @@ pub struct RunStatusSet {
     pub status: RunStatus,
 }
 
+/// The key kinds the importer renumbers, named by an `import.alias` record.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum AliasKind {
+    /// `MLS-<NNNN>`.
+    Milestone,
+    /// `BAT-<NNNN>`.
+    Batch,
+    /// `<PROJECT>-<NNNN>`.
+    Task,
+    /// `PRV-<NNNN>`.
+    Plan,
+    /// `D<N>`.
+    Decision,
+}
+
+impl AliasKind {
+    /// Returns the name the wire carries, such as `milestone`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Milestone => "milestone",
+            Self::Batch => "batch",
+            Self::Task => "task",
+            Self::Plan => "plan",
+            Self::Decision => "decision",
+        }
+    }
+}
+
+impl fmt::Display for AliasKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `import.alias`: a legacy key the importer moved to a new key; the only
+/// link between the two, as commit trailers keep the old one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportAlias {
+    /// The kind of both keys.
+    pub kind: AliasKind,
+    /// The key in the legacy tree.
+    pub old_key: String,
+    /// The key every converted record uses instead.
+    pub new_key: String,
+}
+
+/// `legacy.entity`: the text of a legacy Milestone, Batch, Task,
+/// PlanRevision, Track, open question or pending action, which no seal
+/// holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyEntity {
+    /// The legacy collection, such as `task` or `pending_action`.
+    pub collection: String,
+    /// The entity's key, after any alias.
+    pub key: String,
+    /// The legacy fields as imported and scrubbed; legacy content, so its
+    /// shape stays open.
+    #[schemars(with = "Map<String, Value>")]
+    pub row: Value,
+}
+
+/// `legacy.decision`: a legacy Decision in full, the rationale included;
+/// the only record of an OBSOLETE or PROPOSED one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyDecisionRecord {
+    /// The Decision's key, after any alias.
+    pub key: String,
+    /// Its effective status in the legacy tree, such as `OBSOLETE`.
+    pub status: String,
+    /// The legacy fields as imported and scrubbed.
+    #[schemars(with = "Map<String, Value>")]
+    pub row: Value,
+}
+
+/// `legacy.ref`: a commit id or digest a legacy row held, kept local and
+/// never resolved against the new history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyRef {
+    /// The legacy collection of the row.
+    pub collection: String,
+    /// The row's key, after any alias.
+    pub key: String,
+    /// The dotted path of the field that held it.
+    pub field: String,
+    /// The commit id or digest as the row held it.
+    pub old: String,
+    /// The commit the rewrite map leads it to; `None` when the map does
+    /// not hold it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub new: Option<String>,
+}
+
+/// `memory.note`: a legacy memory entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryNoteRecord {
+    /// The entry's id.
+    pub key: String,
+    /// The legacy fields as imported and scrubbed.
+    #[schemars(with = "Map<String, Value>")]
+    pub row: Value,
+}
+
 /// Declares [`Kind`] and [`Body`] from one row per kind, so a kind's wire
 /// name, stream and payload type cannot drift apart.
 macro_rules! kinds {
@@ -269,6 +381,16 @@ kinds! {
     TaskStatus(TaskStatusSet) = "task.status", Some(StreamName::State);
     /// `run.status`.
     RunStatus(RunStatusSet) = "run.status", Some(StreamName::Run);
+    /// `import.alias`.
+    ImportAlias(ImportAlias) = "import.alias", Some(StreamName::State);
+    /// `legacy.entity`.
+    LegacyEntity(LegacyEntity) = "legacy.entity", Some(StreamName::State);
+    /// `legacy.decision`.
+    LegacyDecision(LegacyDecisionRecord) = "legacy.decision", Some(StreamName::State);
+    /// `legacy.ref`.
+    LegacyRef(LegacyRef) = "legacy.ref", Some(StreamName::State);
+    /// `memory.note`.
+    MemoryNote(MemoryNoteRecord) = "memory.note", Some(StreamName::State);
 }
 
 impl fmt::Display for Kind {
@@ -666,6 +788,11 @@ mod tests {
             ("BlobRef", root::<BlobRef>()),
             ("CriterionEvidence", root::<CriterionEvidence>()),
             ("Envelope", root::<Envelope<Value>>()),
+            ("ImportAlias", root::<ImportAlias>()),
+            ("LegacyDecisionRecord", root::<LegacyDecisionRecord>()),
+            ("LegacyEntity", root::<LegacyEntity>()),
+            ("LegacyRef", root::<LegacyRef>()),
+            ("MemoryNoteRecord", root::<MemoryNoteRecord>()),
             ("MilestoneSealed", root::<MilestoneSealed>()),
             ("RunStatusSet", root::<RunStatusSet>()),
             ("SegmentOpen", root::<SegmentOpen>()),

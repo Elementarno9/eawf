@@ -1,0 +1,59 @@
+# A synthetic 0.7.4 user file, config.yaml in the user's eawf folder.
+schema_version: '1.0'
+operator:
+  principal: OP-0001
+statusline:
+  ink: '97'
+  theme: catppuccin-mocha
+ui:
+  theme: light
+  glyphs: unicode
+economics:
+  governor:
+    max_concurrent_runs: 6
+    max_in_flight_tokens: 2000000
+    max_in_flight_cost_microusd: 5000000
+    admission: queue
+runtime:
+  auto_certify: false
+  preference:
+  - claude-code
+  models:
+    claude:
+    - claude-haiku-5-5
+    - claude-sonnet-5-5
+    - claude-opus-5-5
+  claude:
+    stall_interval_s: 30
+    permission_wait_s: 0
+  codex:
+    stall_interval_s: 900
+local:
+  scratch_root: ~/.eawf/scratch
+telemetry:
+  enabled: false
+preferences:
+  auto_choose: recommended
+research:
+  agent_count: 4
+reflect:
+  headline: tokens
+  pricing:
+    overrides:
+      gpt-6.1-sol:
+        rates:
+          input: 2.0
+          output: 8.0
+          cache_read: 0.5
+          cache_write:
+            5m: 2.5
+            1h: 4.0
+        effective_from: 2026-01-01
+        note: synthetic rates
+agents:
+  extra_tools:
+    '*':
+    - Bash
+vcs:
+  coauthor:
+    mode: runtime

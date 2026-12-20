@@ -4,7 +4,7 @@
 
 use eawf_config::catalogue::{CATALOGUE, Catalogue, Renamed, Retired, Scope};
 use eawf_config::load::{self, LayerInputs, LayerText, Layers, LoadError, LoadedFile, TomlFeature};
-use eawf_config::model::RepositoryFile;
+use eawf_config::model::{BUILT_IN_PROFILES, RepositoryFile};
 use eawf_model::error::{ErrorCode, ExitCode};
 
 const USER: &str = "config.toml";
@@ -466,6 +466,24 @@ mod config_schema_version_and_retired {
             file.origins
                 .iter()
                 .any(|origin| origin.key == "research.default_rounds" && origin.line == 7)
+        );
+    }
+}
+
+#[test]
+fn rules_profiles_admits_only_built_in_profiles() {
+    let file = |id: &str| {
+        format!("schema_version = \"2.0\"\nproject.code = \"ABC\"\nrules.profiles = [\"{id}\"]\n")
+    };
+    for id in BUILT_IN_PROFILES {
+        assert_eq!(refusal(repository(&file(id))), None, "{id}");
+    }
+    for id in ["agent_driven", "research", "docs", "Core", ""] {
+        let refused = refusal(repository(&file(id)));
+        assert!(
+            matches!(&refused, Some(LoadError::Invalid { message, .. })
+                if message.contains(&format!("{id:?}")) && message.contains("core, python or plotting")),
+            "{id}: {refused:?}"
         );
     }
 }

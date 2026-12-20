@@ -1,0 +1,13 @@
+# A synthetic 0.7.4 local file, .ea/local/config.yaml.
+schema_version: '1.0'
+statusline:
+  glyphs: ascii
+ui:
+  glyphs: ascii
+local:
+  scratch_root: ~/scratch
+runtime:
+  auto_certify: false
+vcs:
+  coauthor:
+    mode: disabled

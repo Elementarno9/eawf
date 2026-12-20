@@ -6,10 +6,12 @@ mod blob;
 pub mod committed;
 pub mod error;
 pub mod format;
+pub mod import;
 mod lock;
 pub mod log;
 pub mod record;
 mod recovery;
+pub mod registry;
 pub mod relpath;
 pub mod writer;
 

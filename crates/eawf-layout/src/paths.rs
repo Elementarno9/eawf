@@ -195,18 +195,80 @@ impl Repo {
     /// top of the tree.
     pub const SEAL_DIR_REL: &str = ".ea/state/";
 
+    /// `.ea/rules.yaml`, the committed rule source, relative to the top of
+    /// the tree; eawf 0.7.4 keeps its rule source at the same path.
+    pub const RULES_REL: &str = ".ea/rules.yaml";
+
+    /// `.ea/local/`, the local tier, relative to the top of the tree.
+    pub const LOCAL_DIR_REL: &str = ".ea/local/";
+
+    /// `.ea/local/config.toml`, the local repository settings, relative to
+    /// the top of the tree.
+    pub const LOCAL_CONFIG_REL: &str = ".ea/local/config.toml";
+
+    /// `.ea/local/release/`, the release cache, relative to the top of the
+    /// tree.
+    pub const LOCAL_RELEASE_DIR_REL: &str = ".ea/local/release/";
+
+    /// `.ea/local/runtime/`, the private tier written by eawf only, relative
+    /// to the top of the tree.
+    pub const RUNTIME_DIR_REL: &str = ".ea/local/runtime/";
+
+    /// `.ea/local/runtime/import/`, the importer's journal and reports,
+    /// relative to the top of the tree.
+    pub const IMPORT_DIR_REL: &str = ".ea/local/runtime/import/";
+
+    /// `.ea/worktrees/`, the folder of Task and scratch worktrees, relative
+    /// to the top of the tree.
+    pub const WORKTREES_DIR_REL: &str = ".ea/worktrees/";
+
+    // The eawf 0.7.4 tree, as the importer reads and removes it.
+
     /// `.ea/generations/`, the generations folder of eawf 0.7.4, relative to
     /// the top of the tree.
     pub const GENERATIONS_DIR_REL: &str = ".ea/generations/";
+
+    /// `.ea/config.yaml`, the repository settings of eawf 0.7.4, relative to
+    /// the top of the tree.
+    pub const LEGACY_CONFIG_REL: &str = ".ea/config.yaml";
+
+    /// `.ea/local/config.yaml`, the local settings of eawf 0.7.4, relative
+    /// to the top of the tree.
+    pub const LEGACY_LOCAL_CONFIG_REL: &str = ".ea/local/config.yaml";
+
+    /// `.ea/epoch2-opt-in.json`, the epoch 2 opt-in declaration of eawf
+    /// 0.7.4, relative to the top of the tree.
+    pub const LEGACY_OPT_IN_REL: &str = ".ea/epoch2-opt-in.json";
+
+    /// `.ea/branches/`, the branch overrides of eawf 0.7.4, which no v0.8
+    /// configuration layer reads, relative to the top of the tree.
+    pub const LEGACY_BRANCHES_DIR_REL: &str = ".ea/branches/";
+
+    /// `.ea/store/`, the event and release stores of eawf 0.7.4, relative to
+    /// the top of the tree.
+    pub const LEGACY_STORE_DIR_REL: &str = ".ea/store/";
+
+    /// The git pathspecs, relative to the top of the tree, of the committed
+    /// eawf 0.7.4 paths an import removes besides the opt-in declaration:
+    /// the generations, the release stores, the artifacts, the bench
+    /// thresholds, the triage file and a tracked `state.json`.
+    pub const LEGACY_REMOVED_PATHSPECS: [&str; 6] = [
+        Self::GENERATIONS_DIR_REL,
+        ".ea/store/*.jsonl",
+        ".ea/artifacts",
+        ".ea/bench",
+        ".ea/retyped-triage.yaml",
+        ".ea/state.json",
+    ];
 
     /// The paths of the eawf 0.7.4 state, relative to the top of the tree; a
     /// path ending in `/` is a folder.
     pub const LEGACY_STATE_PATHS: [&str; 7] = [
         "AGENTS.md",
-        ".ea/config.yaml",
-        ".ea/epoch2-opt-in.json",
+        Self::LEGACY_CONFIG_REL,
+        Self::LEGACY_OPT_IN_REL,
         Self::GENERATIONS_DIR_REL,
-        ".ea/store/",
+        Self::LEGACY_STORE_DIR_REL,
         ".ea/indexes/",
         ".ea/state.json",
     ];

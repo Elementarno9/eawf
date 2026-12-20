@@ -1,0 +1,50 @@
+# A synthetic 0.7.4 repository file, .ea/config.yaml.
+schema_version: '1.0'
+project:
+  code: LEGACY
+  title: Synthetic legacy title
+  domains:
+  - general
+profiles:
+  enabled:
+  - docs
+runtime:
+  preference:
+  - codex
+  - claude-code
+research:
+  agent_count: 6
+  default_depth: deep
+preferences:
+  auto_choose: off
+verify:
+  juror_wall_clock_seconds: 900
+  odr_blocking: true
+operator:
+  principal: OP-0002
+economics:
+  governor:
+    max_concurrent_runs: 3
+    max_in_flight_tokens: 1000000
+    admission: queue
+vcs:
+  auto_push: false
+  coauthor:
+    mode: project
+    require_trailer: true
+acceptance:
+  commands:
+    build: make
+estimation:
+  buckets:
+    XS: 1
+    S: 2
+mcp:
+  enabled: false
+flow:
+  auto_accept:
+    ship: false
+agents:
+  extra_tools:
+    executor:
+    - WebFetch
