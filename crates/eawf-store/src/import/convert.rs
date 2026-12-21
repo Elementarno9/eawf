@@ -37,7 +37,7 @@ use eawf_model::seal::{
 use eawf_model::urn::legacy_member_names_milestone;
 use serde_json::{Value, json};
 
-use super::journal::{days_from_civil, utc_from_unix};
+use super::journal::utc_from_unix;
 use super::legacy::{
     BatchPayload, BatchRecord, DecisionPayload, LegacyTree, MigratedRecord, MilestonePayload,
     MilestoneRecord, StateTask, TaskPayload, TaskRecord,
@@ -1724,7 +1724,7 @@ fn zone_offset(zone: &str) -> Option<i64> {
 fn shifted(at: &UtcTimestamp, delta: i64) -> Option<UtcTimestamp> {
     let text = at.as_str();
     let field = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
-    let days = days_from_civil(field(0, 4)?, field(5, 7)?, field(8, 10)?);
+    let days = eawf_layout::civil::days_from_civil(field(0, 4)?, field(5, 7)?, field(8, 10)?);
     let seconds = days * 86_400 + field(11, 13)? * 3_600 + field(14, 16)? * 60 + field(17, 19)?;
     utc_from_unix(u64::try_from(seconds + delta).ok()?).ok()
 }

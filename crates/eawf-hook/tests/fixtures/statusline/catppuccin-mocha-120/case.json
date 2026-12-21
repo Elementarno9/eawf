@@ -1,0 +1,29 @@
+{
+  "golden": "tests/golden/statusline/catppuccin-mocha-120.ansi",
+  "tag": "v0.7.2",
+  "exercises": "24-bit flavour with crust ink; marker contrast by luminance (white)",
+  "now": "2026-11-06T12:00:00+00:00",
+  "now_unix": 1793966400,
+  "fit_width": 120,
+  "padding": 0,
+  "columns": 122,
+  "columns_0_7_2": 120,
+  "theme": "catppuccin-mocha",
+  "glyphs": "nerd",
+  "bar_width": 20,
+  "ink": "auto",
+  "line1_stated": [
+    {
+      "module": "mcp_health",
+      "label": "mcp",
+      "value": "3/6",
+      "status": "warn"
+    },
+    {
+      "module": "hooks_plugins",
+      "label": "hooks",
+      "value": "4 plugins:2 hooks!12",
+      "status": "degraded"
+    }
+  ]
+}

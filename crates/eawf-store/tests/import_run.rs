@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-use eawf_layout::Repo;
+use eawf_layout::{Instance, Repo};
 use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_store::import::journal::{JournalRow, Status, Step};
 use eawf_store::import::receipt::{Destination, Mode, Receipt, ReceiptFile};
@@ -43,6 +43,7 @@ const F5_GENERATION: &str = "gen-ca819f3245bf71a8";
 struct Tree {
     root: PathBuf,
     hub: PathBuf,
+    instance: Instance,
     _dir: TempDir,
 }
 
@@ -58,6 +59,7 @@ impl Tree {
         Ok(Self {
             root,
             hub,
+            instance: Instance::parse("default")?,
             _dir: dir,
         })
     }
@@ -83,6 +85,7 @@ impl Tree {
             // user's own plugin cache out of the result.
             allow_old_clients: true,
             hub_home: self.hub.clone(),
+            instance: self.instance.clone(),
         }
     }
 

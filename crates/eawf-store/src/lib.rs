@@ -4,6 +4,7 @@
 pub mod bench;
 mod blob;
 pub mod committed;
+pub mod doctor;
 pub mod error;
 pub mod format;
 pub mod import;

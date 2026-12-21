@@ -96,6 +96,7 @@ impl Fixture {
             dry_run: false,
             allow_old_clients: true,
             hub_home: home.clone(),
+            instance: Instance::parse("test-shadow")?,
         })?;
         if !matches!(outcome, Outcome::Imported(_)) {
             return Err(format!("the shadow import did not run: {outcome:?}").into());

@@ -1,0 +1,82 @@
+operation	id	kind	mutating	idempotency	request	result	source
+config.propose	N3	added	yes	key required	ConfigProposal	ConfigProposeAnswer	tables:572
+conformance.certify	5	kept	yes	key required (0.7.4: no)	CertificationRequest	CertifyStageResult	tables:19
+daemon.ping	126	kept	no	no	PingParams	PingResult	tables:140
+daemon.shutdown	128	kept	yes	key required (0.7.4: no)	ShutdownParams	ShutdownResult	tables:142
+daemon.status	127	kept	no	no	StatusParams	StatusResult	tables:141
+dispatch.next	N2	added	no	no	DispatchNextParams	DispatchNext	tables:571
+doctor.apply_repair	15	kept	yes	key required (0.7.4: key optional)	DoctorApplyParams	RepairAnswer	tables:29
+domain.batch.create	189	kept	yes	key required + rev	CreateRequest	DomainEnvelope	tables:203
+domain.edit	M2	merge-target	yes	key required + rev	EditRequest	DomainEnvelope	tables:605
+domain.milestone.create	188	kept	yes	key required + rev	CreateRequest	DomainEnvelope	tables:202
+domain.milestone.purge	160	kept	yes	key required + rev	MilestonePurgeRequest	DomainEnvelope	tables:174
+domain.record.append	186	kept	yes	key required (0.7.4: no)	RecordAppendRequest	DomainEnvelope	tables:200
+domain.repository.create	192	kept	yes	key required + rev	CreateRequest	DomainEnvelope	tables:206
+domain.run.create	191	kept	yes	key required + rev	CreateRequest	DomainEnvelope	tables:205
+domain.task.create	190	kept	yes	key required + rev	CreateRequest	DomainEnvelope	tables:204
+domain.track.create	187	kept	yes	key required + rev	CreateRequest	DomainEnvelope	tables:201
+domain.transition.apply	1	kept	yes	key required + rev	TransitionRequest	DomainEnvelope	tables:15
+egress.request	N15	added	yes	natural key (run, host, port)	EgressRequestParams	GrantAnswer	tables:584
+entity.list	R1	added	no	no	EntityListParams	EntityListResult	ruling:2026-12-20
+entity.show	R2	added	no	no	EntityShowParams	EntityShowResult	ruling:2026-12-20
+event.list	197	kept	no	no	ListParams	ListResult	tables:211
+event.show	198	kept	no	no	ShowParams	ShowResult	tables:212
+guard.judge	N14	added	yes	natural key (run, input_digest)	GuardJudgeParams	GuardVerdict	tables:583
+host.event	M3	merge-target	yes	exempt: host event	HostEvent	HostEventAnswer	tables:606
+host.spawn.join	N13	added	yes	natural key (session_id, tool_use_id)	SpawnJoinParams	SpawnJoinAnswer	tables:582
+host.spawn.prepare	N12	added	yes	natural key (session_id, tool_use_id)	SpawnPrepareParams	SpawnPrepareAnswer	tables:581
+host.subagent.start	39	renamed	yes	exempt: host event (0.7.4: no)	HostSubagentStart	HostSubagentAnswer	tables:53
+host.subagent.stop	40	renamed	yes	exempt: host event (0.7.4: no)	HostSubagentStop	HostSubagentAnswer	tables:54
+hub.drain	N11	added	yes	exempt: local setup	HubDrainParams	HubDrainAnswer	tables:580
+job.control	N25	added	yes	key required	JobControlParams	JobControlAnswer	tables:594
+job.start	N24	added	yes	key required	JobStartParams	JobStartAnswer	tables:593
+memory.apply	N18	added	yes	key required	MemoryChangeSet	MemoryApplyAnswer	tables:587
+memory.put	N17	added	yes	key required	MemoryPut	MemoryNoteAnswer	tables:586
+memory.review	N19	added	yes	key required	MemoryReviewParams	MemoryReviewAnswer	tables:588
+milestone.request	N23	added	yes	key required	MilestoneRequestParams	MilestoneRequestAnswer	tables:592
+operation.submit	219	kept	yes	key required	OperationSubmitParams	OperationReply	tables:233
+path.request	N16	added	yes	natural key (run, path, access)	PathRequestParams	GrantAnswer	tables:585
+planning.plan_revision.apply	225	kept	yes	key required + rev	ApplyPlanParams	DomainEnvelope	tables:239
+planning.plan_revision.approve	224	kept	yes	key required + rev	ApprovePlanParams	DomainEnvelope	tables:238
+planning.plan_revision.submit	223	kept	yes	key required	SubmitPlanParams	DomainEnvelope	tables:237
+projection.read	M1	merge-target	no	no	RouteReadParams	RouteProjection	tables:604
+projection.subscribe	218	kept	no	no	SubscribeParams	SubscribeAck	tables:232
+question.answer	228	renamed	yes	key required (0.7.4: no + rev)	QuestionAnswerParams	QuestionAnswer	tables:242
+question.open	N1	added	yes	key required	QuestionSet	QuestionOpenAnswer	tables:570
+question.read	227	renamed	no	no	QuestionReadParams	QuestionView	tables:241
+reflect.start	N26	added	yes	key required	ReflectStartParams	ReflectStartAnswer	tables:595
+release.compute_readiness	240	kept	no	no	ComputeReadinessParams	Readiness	tables:254
+release.observe_target	246	kept	yes	key required + rev	ObserveTargetParams	ReleaseObserveReply	tables:260
+release.publish	242	kept	yes	key required + rev	PublishParams	ReleaseStepReply	tables:256
+release.run	M4	merge-target	yes	key required + rev	ReleaseRunParams	ReleaseRunAnswer	tables:607
+release.show	239	kept	no	no	ReleaseShowParams	ReleaseView	tables:253
+repo.add	N5	added	yes	key required	RepoAddParams	RepoEntry	tables:574
+repo.handover	N9	added	yes	key required	RepoHandoverParams	RepoHandoverAnswer	tables:578
+repo.init	N4	added	yes	key required	RepoInitParams	RepoInitAnswer	tables:573
+repo.move	N6	added	yes	key required	RepoMoveParams	RepoEntry	tables:575
+repo.prune	N8	added	yes	key required	RepoPruneParams	RepoPruneAnswer	tables:577
+repo.remove	N7	added	yes	key required	RepoCodeParams	RepoRemoveAnswer	tables:576
+rules.check	N22	added	no	no	RuleCheckParams	RuleCheckReport	tables:591
+rules.delete	N21	added	yes	key required + rev	RuleDeleteParams	RuleDeleteAnswer	tables:590
+rules.put	N20	added	yes	key required + rev	RulePut	RuleSaveAnswer	tables:589
+runtime.delivery.assemble	147	kept	yes	key required (0.7.4: no)	DeliveryAssembleParams	DeliveryIntegrateParams	tables:161
+runtime.delivery.close_landed	148	kept	yes	key required (0.7.4: no)	CloseLandedParams	CloseLandedAnswer	tables:162
+runtime.delivery.integrate	10	kept	yes	key required + rev	DeliveryIntegrateParams	DeliveryIntegrateAnswer	tables:24
+runtime.delivery.prove_task	13	kept	yes	key required + rev	TaskProveParams	TaskProveAnswer	tables:27
+runtime.delivery.rebind_rewritten	17	kept	yes	key required	RebindRewrittenParams	RebindRewrittenAnswer	tables:31
+runtime.delivery.rebind_squashed	16	kept	yes	key required	RebindSquashedParams	RebindSquashedAnswer	tables:30
+runtime.delivery.record_evidence	19	kept	yes	key required + rev	RecordEvidenceParams	RecordEvidenceAnswer	tables:33
+runtime.delivery.verify_batch	11	kept	yes	key required	BatchVerifyParams	BatchVerifyAnswer	tables:25
+runtime.dispatch.control.request	158	kept	yes	key required (0.7.4: no)	DispatchControlParams	DispatchControlReply	tables:172
+runtime.dispatch.queue.read	157	kept	no	no	DispatchQueueRead	DispatchQueueView	tables:171
+runtime.run.control.request	24	kept	yes	key required (0.7.4: no)	RunControlParams	RunControlAnswer	tables:38
+runtime.run.retry	33	kept	yes	key required	RetryParams	RetryAnswer	tables:47
+runtime.run.stalls.read	56	kept	no	no	RunStallsRead	RunStallsAnswer	tables:70
+runtime.run.usage.read	257	kept	no	no	RunUsageReadParams	RunUsageView	tables:271
+runtime.spend.ceiling.read	256	kept	no	no	CeilingReadParams	CostCeilingView	tables:270
+runtime.store.redact_content	259	kept	yes	key required	RedactContentParams	RedactContentAnswer	tables:273
+runtime.task.dispatch	252	kept	yes	key required (0.7.4: no)	TaskDispatchParams	TaskDispatchAnswer	tables:266
+ship.open	N27	added	yes	key required + rev	ShipOpenParams	ShipOpenAnswer	tables:596
+store.upgrade	N10	added	yes	key required	RepoCodeParams	StoreUpgradeAnswer	tables:579
+workspace.add	233	renamed	yes	key required (0.7.4: no)	WorkspaceCreateParams	WorkspaceResult	tables:247
+workspace.member	234	renamed	yes	key required (0.7.4: no + rev)	WorkspaceMembershipParams	WorkspaceResult	tables:248

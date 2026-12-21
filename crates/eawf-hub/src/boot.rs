@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use eawf_layout::{Endpoint, HomeNotFound, Instance, InstanceError, User, UserRoots};
+use eawf_layout::{
+    BUILD_INSTANCE, Endpoint, HomeNotFound, Instance, InstanceError, Selection, TEST_INSTANCE,
+    User, UserRoots,
+};
 use eawf_model::error::ExitCode;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::Writer;
@@ -23,12 +26,6 @@ use crate::runtime;
 
 /// The command line `eawfd` accepts.
 pub const USAGE: &str = "usage: eawfd [--instance <name>] [--background]\n       eawfd [--instance <name>] hub run --foreground";
-
-/// The instance a build compiles in when the release workflow names none.
-const DEV_INSTANCE: &str = "dev";
-
-/// The instance of a test home whose `instance.json` names none.
-const TEST_INSTANCE: &str = "test";
 
 /// The hub drains and exits after this long with no open connection:
 /// every session, Run, job and question reaches the hub over one, and so
@@ -285,35 +282,23 @@ fn select_instance(
     args: &Args,
     user: &User,
 ) -> Result<(Instance, Option<InstanceRecord>), BootError> {
-    let named = args
-        .instance
-        .clone()
-        .or_else(|| non_empty_var("EAWF_INSTANCE"))
-        .or_else(|| {
-            args.program
-                .as_deref()
-                .and_then(|stem| stem.strip_prefix("eawfd-"))
-                .map(str::to_owned)
-        });
-    let (name, record) = match (
-        named,
-        std::env::var_os("EAWF_HOME").filter(|home| !home.is_empty()),
-    ) {
-        (Some(name), _) => (name, None),
-        (None, Some(home)) => {
-            let record = InstanceRecord::read(Path::new(&home))?;
+    let selection = eawf_layout::select(
+        args.instance.as_deref(),
+        args.program.as_deref(),
+        "eawfd-",
+        &user.env,
+    );
+    let (name, record) = match selection {
+        Selection::Named(name) => (name, None),
+        Selection::Home(home) => {
+            let record = InstanceRecord::read(&home)?;
             let name = record.as_ref().map_or_else(
                 || TEST_INSTANCE.to_owned(),
                 |record| record.instance.clone(),
             );
             (name, record)
         }
-        (None, None) => (
-            option_env!("EAWF_BUILD_INSTANCE")
-                .unwrap_or(DEV_INSTANCE)
-                .to_owned(),
-            None,
-        ),
+        Selection::Compiled => (BUILD_INSTANCE.to_owned(), None),
     };
     let instance = Instance::parse(&name).map_err(|source| BootError::Instance { name, source })?;
     let record = match record {
@@ -321,11 +306,6 @@ fn select_instance(
         None => InstanceRecord::read(&user.roots(&instance).hub_home)?,
     };
     Ok((instance, record))
-}
-
-/// Returns an environment variable that is set to a non-empty UTF-8 value.
-fn non_empty_var(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
 /// Creates `folder` and its missing parents, owner-only on Unix so that

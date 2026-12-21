@@ -22,6 +22,15 @@ filter = "test(=log_append_replay_prop)"
 platform = "cfg(windows)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
+# The first end-to-end test of a run that needs eawfd builds it with
+# Cargo: 17 s cold on two cores here, against the 20 s kill above, and
+# Windows runners compile and link slower. 30 s still reports a test slow
+# past its build, and 120 s gives that build about seven times its time
+# while a hung end-to-end test still ends within two minutes.
+[[profile.default.overrides]]
+filter = "binary(e2e)"
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.ci]
 retries = 0
 

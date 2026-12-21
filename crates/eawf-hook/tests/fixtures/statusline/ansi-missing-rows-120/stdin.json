@@ -1,0 +1,29 @@
+{
+  "session_id": "ses-goldens",
+  "model": {
+    "id": "claude-opus-4-7",
+    "display_name": "Opus 4.7"
+  },
+  "workspace": {
+    "project_dir": "/work/abc"
+  },
+  "cost": {
+    "total_cost_usd": 0.52,
+    "total_api_duration_ms": 1482000,
+    "total_duration_ms": 3900000
+  },
+  "context_window": {
+    "context_window_size": 1000000,
+    "current_usage": {
+      "input_tokens": 1000,
+      "cache_creation_input_tokens": 4440,
+      "cache_read_input_tokens": 62560
+    }
+  },
+  "rate_limits": {
+    "seven_day": {
+      "used_percentage": 62,
+      "resets_at": "soon"
+    }
+  }
+}

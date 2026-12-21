@@ -15,11 +15,13 @@ use std::sync::Arc;
 use eawf_layout::{Class, DiscoverError, Env, Repo};
 use eawf_model::error::{DomainError, ErrorCode};
 use eawf_model::keys::ProjectCode;
+use eawf_store::format;
+use eawf_store::record::WriterInfo;
 use eawf_store::registry::{self, Registry};
 
 use crate::ops::repo::{adopt, claim, claimable};
 use crate::ownership::{self, Owner};
-use crate::registry::{Refusal, RegistryTask};
+use crate::registry::{Identity, Refusal, RegistryTask};
 use crate::repo_state::RepoState;
 use crate::server::Hub;
 
@@ -77,8 +79,8 @@ pub async fn repo_for(hub: &Arc<Hub>, cwd: &Path) -> Result<Arc<RepoState>, Refu
 }
 
 /// Selects the registry entry `dir` lies in and claims its repository for
-/// this instance when nobody owns it, under the registry task so no
-/// removal interleaves. A tree with no entry whose `owner.json` names
+/// this instance when nobody owns it and its store format is one this
+/// build reads, under the registry task so no removal interleaves. A tree with no entry whose `owner.json` names
 /// this instance is registered first. A repository in `loaded` has its writer running
 /// in this hub, which holds its writer lock, so a deleted `owner.json` is
 /// written again without taking the lock.
@@ -112,12 +114,44 @@ fn select(
         let owner = ownership::read(&repo).map_err(|error| {
             Refusal::internal("cannot read the owner of", &repo.main_root, error)
         })?;
-        if loaded.contains(&code) && owner == Owner::Unclaimed {
+        let running = loaded.contains(&code);
+        if !running && owner == Owner::Unclaimed {
+            // The claim writes into `.ea/`, which a store this build cannot
+            // read must keep as it is.
+            readable(task.identity(), &repo, &code)?;
+        }
+        if running && owner == Owner::Unclaimed {
             claim(task.identity(), &repo)?;
         } else if let Some(_lock) = claimable(task.identity(), &repo, &code)? {
             claim(task.identity(), &repo)?;
         }
         Ok((code, repo))
+    })
+}
+
+/// Refuses the store of `repo`, registered as `code`, when its format lies
+/// outside what this build reads; only reads the store.
+///
+/// # Errors
+///
+/// Refuses a format outside the policy with `store_format_newer`, and a
+/// store whose format scan fails with that failure's code; answers
+/// [`Refusal::Internal`] when the running version does not parse.
+fn readable(identity: &Identity, repo: &Repo, code: &ProjectCode) -> Result<(), Refusal> {
+    let this = WriterInfo {
+        version: identity.version.parse().map_err(|error| {
+            Refusal::internal("cannot name the binary serving", &repo.main_root, error)
+        })?,
+        instance: identity.instance.clone(),
+    };
+    format::check_store(repo, code, &this).map_err(|error| {
+        Refusal::Domain(DomainError {
+            code: error.code(),
+            message: error.to_string(),
+            entity_ref: Some(code.as_str().to_owned()),
+            guard: None,
+            remediation: String::new(),
+        })
     })
 }
 
@@ -166,6 +200,7 @@ fn not_registered(dir: &Path) -> Refusal {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::error::Error;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -173,11 +208,18 @@ mod tests {
     use std::sync::Arc;
 
     use eawf_layout::{Class, Instance, Repo};
-    use eawf_model::error::ErrorCode;
-    use eawf_store::record::WriterInfo;
+    use eawf_model::error::{ErrorCode, ExitCode};
+    use eawf_model::format::FORMAT_WRITE;
+    use eawf_model::keys::{ProjectCode, RunKey};
+    use eawf_model::status::RunStatus;
+    use eawf_model::urn::{EntityKey, Urn, UrnTarget};
+    use eawf_store::format::FormatPolicy;
+    use eawf_store::log::{Log, NewRecord, SystemClock};
+    use eawf_store::record::{Body, RunStatusSet, WriterInfo};
     use eawf_store::registry::{Registry, RepoEntry, repo_id};
 
     use super::repo_for;
+    use crate::index::EntityKind;
     use crate::ops::{Dispatch, TABLES};
     use crate::ownership::{self, Owner};
     use crate::registry::{Identity, REGISTRY_FILE, Refusal, RegistryTask};
@@ -417,13 +459,12 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn repo_handover_stops_the_open_writer_before_it_takes_the_writer_lock() -> TestResult {
-        let root = tempfile::tempdir()?;
-        let root_path = fs::canonicalize(root.path())?;
-        let main = managed(&root_path.join("main"), "ABC", true)?;
-        let home = root_path.join("test-resolve");
-        let target = root_path.join("test-dst");
+    /// Installs the instances `test-resolve` and `test-dst` side by side
+    /// in `root`, as `instances.json` lists them, and returns the hub home
+    /// of `test-resolve`.
+    fn installed_pair(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
+        let home = root.join("test-resolve");
+        let target = root.join("test-dst");
         fs::create_dir_all(&home)?;
         fs::create_dir_all(&target)?;
         fs::write(
@@ -431,7 +472,7 @@ mod tests {
             serde_json::json!({
                 "instance": "test-dst",
                 "version": env!("CARGO_PKG_VERSION"),
-                "bin_dir": root_path,
+                "bin_dir": root,
                 "store_format": { "read_min": eawf_model::format::FORMAT_READ_MIN, "write": eawf_model::format::FORMAT_WRITE },
                 "protocol": 1,
                 "installed_at": "2026-01-01T00:00:00Z",
@@ -439,9 +480,253 @@ mod tests {
             .to_string(),
         )?;
         fs::write(
-            root_path.join("instances.json"),
+            root.join("instances.json"),
             serde_json::json!([{ "name": "test-dst", "hub_home": target }]).to_string(),
         )?;
+        Ok(home)
+    }
+
+    /// The Run every Run test moves.
+    const RUN: &str = "RUN-00000001";
+
+    /// Creates [`RUN`] in the repository at `main` through
+    /// `domain.run.create`; it starts QUEUED, which is not terminal.
+    async fn live_run(hub: &Arc<Hub>, main: &Path) -> TestResult {
+        let project: ProjectCode = "ABC".parse()?;
+        let urn = Urn::new(UrnTarget::Entity {
+            workspace: project.clone(),
+            project: project.clone(),
+            repository: project,
+            key: EntityKey::Run(RUN.parse::<RunKey>()?),
+        })?;
+        let created = call(
+            hub,
+            "domain.run.create",
+            serde_json::json!({
+                "cwd": main,
+                "urn": urn.to_string(),
+                "expected_revision": 0,
+                "idempotency_key": "create-run",
+                "actor": "operator:OP-0001",
+                "spec": { "key": RUN },
+            }),
+        )
+        .await?;
+        assert_eq!(created["status"], "ok", "{created}");
+        Ok(())
+    }
+
+    /// Moves [`RUN`] of the repository at `main` along `path` as a session,
+    /// each step at the Run's current revision.
+    async fn move_run(hub: &Arc<Hub>, main: &Path, path: &[&str]) -> TestResult {
+        for to in path {
+            let state = repo_for(hub, main)
+                .await
+                .map_err(|refusal| format!("{refusal:?}"))?;
+            let runs = state.load_runs().await?;
+            let revision = state
+                .read(|index| index.revision(EntityKind::Run, RUN, runs))
+                .unwrap_or(0);
+            drop(state);
+            let moved = call(
+                hub,
+                "domain.transition.apply",
+                serde_json::json!({
+                    "cwd": main,
+                    "entity": { "kind": "run", "key": RUN },
+                    "to": to,
+                    "expected_revision": revision,
+                    "idempotency_key": format!("move-{to}"),
+                }),
+            )
+            .await?;
+            assert_eq!(moved["status"], "ok", "{moved}");
+        }
+        Ok(())
+    }
+
+    /// Returns the code, message and exit status of the first refusal of
+    /// `answer`.
+    fn refused(answer: &serde_json::Value) -> Option<(ErrorCode, String, Option<u8>)> {
+        let error = answer.get("errors")?.get(0)?;
+        let code: ErrorCode = serde_json::from_value(error["code"].clone()).ok()?;
+        let message = error["message"].as_str()?.to_owned();
+        Some((code, message, code.exit().map(ExitCode::code)))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repo_remove_refuses_child_scope_active_while_a_run_is_live_then_removes() -> TestResult
+    {
+        let root = tempfile::tempdir()?;
+        let main = managed(&root.path().join("main"), "ABC", true)?;
+        let home = fs::canonicalize(root.path())?;
+        let hub = hub(&home, vec![entry(&main, "ABC", true)?])?;
+        live_run(&hub, &main).await?;
+        let remove = serde_json::json!({ "idempotency_key": "remove", "code": "ABC" });
+
+        let blocked = call(&hub, "repo.remove", remove.clone()).await?;
+        let (code, message, exit) = refused(&blocked).ok_or(format!("not refused: {blocked}"))?;
+        assert_eq!((code, exit), (ErrorCode::ChildScopeActive, Some(3)));
+        assert!(message.contains(&format!("{RUN} (QUEUED)")), "{message}");
+        assert!(
+            Registry::read(&home.join(REGISTRY_FILE))?
+                .repos
+                .contains_key("ABC")
+        );
+        assert!(matches!(
+            ownership::read(&repo_at(&main))?,
+            Owner::Claimed(record) if record.instance == "test-resolve"
+        ));
+
+        // A Run left live on disk blocks too once no writer runs: the
+        // stream is read when the repository is recovered for the check.
+        hub.repos.drain().await;
+        let hub = self::hub(&home, vec![entry(&main, "ABC", true)?])?;
+        let blocked = call(&hub, "repo.remove", remove.clone()).await?;
+        assert_eq!(
+            refused(&blocked).map(|(code, ..)| code),
+            Some(ErrorCode::ChildScopeActive),
+            "{blocked}"
+        );
+
+        move_run(&hub, &main, &["RUNNING", "COMPLETED"]).await?;
+        let removed = call(&hub, "repo.remove", remove).await?;
+        assert_eq!(removed["removed"], true, "{removed}");
+        assert!(matches!(
+            ownership::read(&repo_at(&main))?,
+            Owner::Unclaimed
+        ));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repo_handover_refuses_child_scope_active_while_a_run_is_live_then_hands_over()
+    -> TestResult {
+        let root = tempfile::tempdir()?;
+        let root_path = fs::canonicalize(root.path())?;
+        let main = managed(&root_path.join("main"), "ABC", true)?;
+        let home = installed_pair(&root_path)?;
+        let hub = hub(&home, vec![entry(&main, "ABC", true)?])?;
+        live_run(&hub, &main).await?;
+        let handover = |to: &str| {
+            serde_json::json!({
+                "idempotency_key": format!("handover-{to}"),
+                "code": "ABC",
+                "to_instance": to,
+            })
+        };
+
+        let blocked = call(&hub, "repo.handover", handover("test-dst")).await?;
+        let (code, message, exit) = refused(&blocked).ok_or(format!("not refused: {blocked}"))?;
+        assert_eq!((code, exit), (ErrorCode::ChildScopeActive, Some(3)));
+        assert!(message.contains(RUN), "{message}");
+        assert!(matches!(
+            ownership::read(&repo_at(&main))?,
+            Owner::Claimed(record) if record.instance == "test-resolve"
+        ));
+        let same = call(&hub, "repo.handover", handover("test-resolve")).await?;
+        assert_eq!(
+            same["done"], true,
+            "a hand-over to the owner waits on no Run: {same}"
+        );
+
+        move_run(&hub, &main, &["RUNNING", "FAILED"]).await?;
+        let done = call(&hub, "repo.handover", handover("test-dst")).await?;
+        assert_eq!(done["done"], true, "{done}");
+        assert!(matches!(
+            ownership::read(&repo_at(&main))?,
+            Owner::Claimed(record) if record.instance == "test-dst"
+        ));
+        assert!(
+            !Registry::read(&home.join(REGISTRY_FILE))?
+                .repos
+                .contains_key("ABC")
+        );
+        Ok(())
+    }
+
+    /// The bytes of every file in the eawf folder of `root`, by path.
+    fn ea_files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, Box<dyn Error>> {
+        fn walk(dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) -> TestResult {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    walk(&path, files)?;
+                } else {
+                    files.insert(path.clone(), fs::read(&path)?);
+                }
+            }
+            Ok(())
+        }
+        let mut files = BTreeMap::new();
+        walk(&root.join(Repo::EA_DIR_REL), &mut files)?;
+        Ok(files)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repo_for_refuses_an_unclaimed_tree_of_a_newer_store_format_leaving_ea_untouched()
+    -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("main");
+        fs::create_dir_all(&dir)?;
+        // The store is written before the tree is managed, so its writer
+        // finds no older format to upgrade from.
+        let newer = FORMAT_WRITE + 1;
+        let mut log = Log::with_policy(
+            &repo_at(&dir),
+            "ABC".parse()?,
+            WriterInfo {
+                version: "0.2.0".parse()?,
+                instance: Instance::parse("dev")?,
+            },
+            SystemClock,
+            FormatPolicy {
+                read_min: newer,
+                write: newer,
+            },
+            |_| {},
+        )?;
+        log.append(NewRecord {
+            actor: "hub".to_owned(),
+            body: Body::RunStatus(RunStatusSet {
+                run: RUN.parse::<RunKey>()?,
+                status: RunStatus::Running,
+                request: None,
+            }),
+        })?;
+        drop(log);
+        let main = managed(&dir, "ABC", true)?;
+        let home = fs::canonicalize(root.path())?;
+        let hub = hub(&home, vec![entry(&main, "ABC", true)?])?;
+        let before = ea_files(&main)?;
+
+        assert_eq!(
+            refused_with(repo_for(&hub, &main).await),
+            Some(ErrorCode::StoreFormatNewer)
+        );
+        assert_eq!(
+            ErrorCode::StoreFormatNewer.exit().map(ExitCode::code),
+            Some(6)
+        );
+        assert_eq!(
+            ea_files(&main)?,
+            before,
+            "every file of the eawf folder is unchanged"
+        );
+        assert!(matches!(
+            ownership::read(&repo_at(&main))?,
+            Owner::Unclaimed
+        ));
+        assert!(hub.repos.loaded().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repo_handover_stops_the_open_writer_before_it_takes_the_writer_lock() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let root_path = fs::canonicalize(root.path())?;
+        let main = managed(&root_path.join("main"), "ABC", true)?;
+        let home = installed_pair(&root_path)?;
         let hub = hub(&home, vec![entry(&main, "ABC", true)?])?;
         repo_for(&hub, &main)
             .await

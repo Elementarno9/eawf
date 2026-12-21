@@ -261,26 +261,52 @@ mod linux {
         }
     }
 
-    /// Reads `observer` until `seen` holds, for at most one second, and
+    /// The longest a test waits for a snapshot it expects; a loaded host
+    /// may take seconds where an idle one takes milliseconds.
+    const WAIT: Duration = Duration::from_secs(20);
+
+    /// Returns a snapshot checked after this call began. A read re-checks
+    /// only a snapshot older than [`MAX_AGE`], so a change seen within
+    /// that age of the returned snapshot came from the watch; starting
+    /// from a snapshot taken when the repository opened would leave less.
+    async fn checked_now(observer: &GitObserver) -> Result<Arc<RefSnapshot>, Box<dyn Error>> {
+        let asked = Instant::now();
+        let checked = timeout(WAIT, async {
+            loop {
+                let read = observer.fresh().await?;
+                if read.checked_at >= asked {
+                    return Ok::<_, CheckError>(read);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await??;
+        Ok(checked)
+    }
+
+    /// Reads `observer` until `seen` holds, for at most [`WAIT`], and
     /// returns that snapshot, refusing one a read's re-check took: a read
     /// re-checks only a snapshot older than [`MAX_AGE`], so a snapshot
-    /// taken within it of `before` came from the watch.
+    /// taken within it of the last one read before came from the watch.
     async fn watched(
         observer: &GitObserver,
         before: &RefSnapshot,
         seen: impl Fn(&RefSnapshot) -> bool,
     ) -> Result<Arc<RefSnapshot>, Box<dyn Error>> {
-        let found = timeout(Duration::from_secs(1), async {
+        let mut last = before.checked_at;
+        let found = timeout(WAIT, async {
             loop {
                 let read = observer.fresh().await?;
                 if seen(&read) {
-                    return Ok::<_, CheckError>(read);
+                    return Ok::<_, CheckError>((read, last));
                 }
+                last = read.checked_at;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await??;
-        if found.checked_at >= before.checked_at + MAX_AGE {
+        let (found, last) = found;
+        if found.checked_at >= last + MAX_AGE {
             return Err("a read's re-check saw the change, not the watch".into());
         }
         Ok(found)
@@ -361,7 +387,7 @@ mod linux {
         let fixture = Arc::new(Fixture::new()?);
         let state = repos.open(&"ABC".parse()?, &managed(&fixture)?).await?;
         let observer = state.git().ok_or("the opened repository has no observer")?;
-        let before = observer.fresh().await?;
+        let before = checked_now(observer).await?;
 
         // `feature/x` creates refs/heads/feature/, which the watch adds
         // once it appears; a later move of the branch is seen through it.
@@ -372,19 +398,49 @@ mod linux {
                 .map_err(|error| error.to_string())
         })
         .await?;
-        let created = watched(observer, &before, |snapshot| {
+        watched(observer, &before, |snapshot| {
             branch(snapshot, "feature/x").is_some()
         })
         .await?;
         let watches = inotify_instances()?;
         assert_eq!(watches, [5], "refs/heads/feature is watched");
 
-        let mover = Arc::clone(&fixture);
+        // The commit is made without moving a ref, and the move rewrites
+        // refs/heads/feature/x only, so the folder's own watch is what
+        // can see it and the window below spans one git call.
+        let maker = Arc::clone(&fixture);
         let commit = blocking(move || {
-            let main = mover.main();
+            let main = maker.main();
+            maker
+                .git(
+                    &main,
+                    &[
+                        "-c",
+                        "user.name=eawf fixture",
+                        "-c",
+                        "user.email=",
+                        "commit-tree",
+                        "HEAD^{tree}",
+                        "-p",
+                        "HEAD",
+                        "-m",
+                        "on feature",
+                    ],
+                )
+                .map(|id| id.trim().to_owned())
+                .map_err(|error| error.to_string())
+        })
+        .await?;
+        let created = checked_now(observer).await?;
+        assert!(branch(&created, "feature/x").is_some());
+        let mover = Arc::clone(&fixture);
+        let target = commit.clone();
+        blocking(move || {
             mover
-                .git(&main, &["switch", "--quiet", "feature/x"])
-                .and_then(|_| mover.commit(&main, "on feature"))
+                .git(
+                    &mover.main(),
+                    &["update-ref", "refs/heads/feature/x", &target],
+                )
                 .map_err(|error| error.to_string())
         })
         .await?;

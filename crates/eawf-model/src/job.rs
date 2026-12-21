@@ -34,6 +34,20 @@ impl JobKind {
             Self::Mockup => "mockup",
         }
     }
+
+    /// Returns the root this kind's job folders lie under, picked from the
+    /// two roots the caller supplies: a mockup shares the research root.
+    ///
+    /// The roots are repository paths, which this leaf crate does not
+    /// spell, so the code that decodes a [`JobStartAnswer`] passes them in
+    /// and checks the folder with [`JobStartAnswer::check_folder`].
+    #[must_use]
+    pub const fn root<'a>(self, research: &'a str, spikes: &'a str) -> &'a str {
+        match self {
+            Self::Research | Self::Mockup => research,
+            Self::Spike => spikes,
+        }
+    }
 }
 
 /// The closed set of job statuses.
@@ -295,8 +309,8 @@ impl JobStartAnswer {
     /// The root is a repository path, which this leaf crate does not spell,
     /// so the code that parses an answer supplies it and calls this check.
     /// `root` is the repository-relative root of the answer's kind, ending
-    /// in `/`; a mockup shares the research root, so the library lists both
-    /// from one folder scan.
+    /// in `/`, as [`JobKind::root`] picks it; a mockup shares the research
+    /// root, so the library lists both from one folder scan.
     ///
     /// # Errors
     ///

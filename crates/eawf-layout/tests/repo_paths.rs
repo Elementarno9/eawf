@@ -391,6 +391,28 @@ fn paths_local_from_worktree_is_the_main_checkout_research_folder() -> TestResul
 }
 
 #[test]
+fn paths_runtime_path_names_the_runtime_folder_and_creates_nothing() -> TestResult {
+    let scratch = Scratch::new("runtime-path")?;
+    let main = scratch.path("main");
+    fs::create_dir_all(&main)?;
+    let repo = Repo {
+        main_root: main.clone(),
+        class: Class::Managed,
+    };
+    for kind in RUNTIME_KINDS {
+        assert_eq!(
+            repo.runtime_path(kind),
+            main.join(".ea/local/runtime").join(runtime_dir(kind))
+        );
+    }
+    assert_eq!(fs::read_dir(&main)?.count(), 0);
+    for kind in RUNTIME_KINDS {
+        assert_eq!(repo.runtime_path(kind), repo.runtime(kind)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn paths_local_kinds_are_exactly_the_five_agent_folders() -> TestResult {
     let scratch = Scratch::new("kinds")?;
     let repo = Repo {

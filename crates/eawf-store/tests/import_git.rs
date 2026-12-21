@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eawf_layout::{Class, Env, GITATTRIBUTES_BLOCK, GITIGNORE_BLOCK, Repo};
+use eawf_layout::{Class, Env, GITATTRIBUTES_BLOCK, GITIGNORE_BLOCK, Instance, Repo};
 use eawf_model::error::ExitCode;
 use eawf_store::committed;
 use eawf_store::import::config::{Action as ConfigAction, ReportRow};
@@ -48,6 +48,7 @@ const F5_RULED_DECISIONS: usize = 41;
 struct Tree {
     root: PathBuf,
     hub: PathBuf,
+    instance: Instance,
     _dir: TempDir,
 }
 
@@ -66,6 +67,7 @@ impl Tree {
         Ok(Self {
             root,
             hub,
+            instance: Instance::parse("default")?,
             _dir: dir,
         })
     }
@@ -107,6 +109,7 @@ impl Tree {
             dry_run: false,
             allow_old_clients: true,
             hub_home: self.hub.clone(),
+            instance: self.instance.clone(),
         }
     }
 

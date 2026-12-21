@@ -64,9 +64,6 @@ const CLOSED_TASK_STATUSES: [TaskStatus; 4] = [
     TaskStatus::Dropped,
 ];
 
-/// Seconds in a day.
-const DAY: u64 = 86_400;
-
 /// Returns the name of the collection the rows of `group` sit in, as
 /// 0.7.4 spelled it and the index keeps it.
 #[must_use]
@@ -707,25 +704,9 @@ fn timestamp(time: SystemTime) -> Result<UtcTimestamp, RpcError> {
         .duration_since(UNIX_EPOCH)
         .map_err(|error| clock(&error))?
         .as_secs();
-    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
-    let z = seconds / DAY + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    let time = seconds % DAY;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        time / 3_600,
-        time % 3_600 / 60,
-        time % 60
-    )
-    .parse()
-    .map_err(|error| clock(&error))
+    eawf_layout::civil::rfc3339_seconds(seconds)
+        .parse()
+        .map_err(|error| clock(&error))
 }
 
 /// Answers the hub's counters and, for a `cwd`, the active Milestone and
@@ -822,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_spells_epoch_leap_day_and_year_end() {
+    fn timestamp_spells_1970_01_01_leap_day_and_year_end() {
         let at = |seconds: u64| {
             timestamp(UNIX_EPOCH + Duration::from_secs(seconds))
                 .map(|stamp| stamp.as_str().to_owned())

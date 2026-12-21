@@ -9,6 +9,7 @@ use std::fs;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use eawf_config::catalogue::CATALOGUE;
 use eawf_config::load::{self, LayerInputs, LayerText};
@@ -17,23 +18,26 @@ use eawf_layout::{
     Class, CommittedWriter, DiscoverError, Env, GITATTRIBUTES_BLOCK, GITIGNORE_BLOCK, Instance,
     Repo,
 };
-use eawf_model::error::ErrorCode;
+use eawf_model::error::{DomainError, ErrorCode};
 use eawf_model::keys::ProjectCode;
 use eawf_model::repo_ops::{
     Classified, InitQuestion, InitWorkspace, RepoAddParams, RepoCodeParams, RepoEntry,
     RepoHandoverAnswer, RepoHandoverParams, RepoInitAnswer, RepoInitParams, RepoMoveParams,
     RepoPruneAnswer, RepoPruneParams, RepoRemoveAnswer, RepoState,
 };
+use eawf_model::status::Lifecycle as _;
 use eawf_store::committed;
 use eawf_store::registry::{self as store, Registry, RepoId};
 use serde::Deserialize;
 
 use super::workspace::{detach, join, not_elsewhere, workspace_key};
 use super::{Call, Method, Reply, params};
+use crate::index::is_terminal;
 use crate::instance::InstanceRecord;
 use crate::ownership::{self, Owner, WriterLock};
 use crate::registry::{Identity, Refusal, RegistryTask, answer, now};
 use crate::repo_state::RepoError;
+use crate::server::Hub;
 
 /// The methods this module serves.
 pub const METHODS: &[Method] = &[
@@ -168,6 +172,9 @@ fn move_method(call: Call) -> Reply {
 fn remove(call: Call) -> Reply {
     Box::pin(async move {
         let request: RepoCodeParams = params(call.params)?;
+        if let Err(refusal) = refuse_live_runs(&call.hub, &request.code).await {
+            return answer(call.hub, "repo.remove", move |_| Err::<(), _>(refusal)).await;
+        }
         let closed = match call.hub.repos.close(&request.code).await {
             Ok(closed) => closed,
             Err(error) => {
@@ -217,6 +224,13 @@ fn prune(call: Call) -> Reply {
 fn handover_method(call: Call) -> Reply {
     Box::pin(async move {
         let request: RepoHandoverParams = params(call.params)?;
+        // A hand-over to this instance changes nothing, and an orphan
+        // claim is refused by its own check, so neither waits on a Run.
+        let moves = !request.force_orphan
+            && request.to_instance != call.hub.registry.identity().instance.as_str();
+        if moves && let Err(refusal) = refuse_live_runs(&call.hub, &request.code).await {
+            return answer(call.hub, "repo.handover", move |_| Err::<(), _>(refusal)).await;
+        }
         let closed = match call.hub.repos.close(&request.code).await {
             Ok(closed) => closed,
             Err(error) => {
@@ -233,6 +247,68 @@ fn handover_method(call: Call) -> Reply {
         })
         .await
     })
+}
+
+/// Refuses to let the registered repository `code` go while one of its
+/// Runs is not terminal. The Runs are read under the repository's
+/// mutation guard, so a Run move in flight is counted; the repository is
+/// recovered first when no request has loaded it, as a Run left live by
+/// an earlier hub still blocks. A code this registry does not hold, or
+/// whose main checkout is gone, passes: the operation that follows
+/// refuses or drops it.
+///
+/// # Errors
+///
+/// Refuses with `child_scope_active` naming each live Run with its
+/// status, with the recovery's own code when the repository cannot be
+/// opened (such as `store_format_newer`), and answers
+/// [`Refusal::Internal`] when the registry or the `run` stream cannot be
+/// read.
+async fn refuse_live_runs(hub: &Arc<Hub>, code: &ProjectCode) -> Result<(), Refusal> {
+    let owned = Arc::clone(hub);
+    let registry = tokio::task::spawn_blocking(move || owned.registry.read())
+        .await
+        .map_err(|error| Refusal::Internal(error.to_string()))??;
+    let Some(entry) = registry
+        .repos
+        .get(code.as_str())
+        .filter(|entry| entry.main_root.is_dir())
+    else {
+        return Ok(());
+    };
+    let repo = Repo {
+        main_root: entry.main_root.clone(),
+        class: Class::Managed,
+    };
+    let state = hub.repos.open(code, &repo).await.map_err(|error| {
+        Refusal::Domain(DomainError {
+            code: error.code(),
+            message: error.to_string(),
+            entity_ref: Some(code.as_str().to_owned()),
+            guard: None,
+            remediation: String::new(),
+        })
+    })?;
+    let alone = state.mutating().await;
+    let runs = state
+        .load_runs_locked(&alone)
+        .await
+        .map_err(|error| Refusal::Internal(error.to_string()))?;
+    let live: Vec<String> = state.read(|index| {
+        index
+            .runs(runs)
+            .filter(|(_, status)| !is_terminal(*status))
+            .map(|(key, status)| format!("{key} ({})", status.as_str()))
+            .collect()
+    });
+    if live.is_empty() {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        ErrorCode::ChildScopeActive,
+        format!("{code} has live Runs: {}", live.join(", ")),
+        "wait until each Run ends or cancel it, then run the command again",
+    ))
 }
 
 /// The refusal of a repository whose writer could not be stopped.
@@ -605,13 +681,15 @@ fn register(
 /// write, leaves it: the sealed hand-over was the explicit act, so no
 /// question is asked.
 ///
-/// Returns the registered code, or `None` when `owner.json` names no
-/// such claim.
+/// Returns the registered code, or `None` when the tree has no
+/// `owner.json` or an unreadable one.
 ///
 /// # Errors
 ///
-/// Returns the refusals of [`register`], among them `project_code_taken`
-/// when this registry holds the code at another path.
+/// Refuses a tree whose `owner.json` names another instance with
+/// `repo_owned_by_instance`, and returns the refusals of [`register`],
+/// among them `project_code_taken` when this registry holds the code at
+/// another path.
 pub(crate) fn adopt(task: &RegistryTask, dir: &Path) -> Result<Option<ProjectCode>, Refusal> {
     let tree = Tree::of(dir)?;
     let Ok(repo) = tree.managed(dir) else {
@@ -623,7 +701,13 @@ pub(crate) fn adopt(task: &RegistryTask, dir: &Path) -> Result<Option<ProjectCod
         Owner::Claimed(record) if record.instance == task.identity().instance.as_str() => {
             register(task, &tree, &repo, None).map(|entry| Some(entry.code))
         }
-        Owner::Claimed(_) | Owner::Unclaimed | Owner::Unreadable(_) => Ok(None),
+        Owner::Claimed(record) => Err(owned_by(
+            &project_code(&repo)?,
+            &record.instance,
+            &record.version,
+            task.identity(),
+        )),
+        Owner::Unclaimed | Owner::Unreadable(_) => Ok(None),
     }
 }
 

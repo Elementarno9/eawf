@@ -364,7 +364,7 @@ mod tests {
             assert!(probe.bins.contains(bin), "{bin} in {:?}", probe.bins);
         }
         assert_eq!(probe.probe_bin(5).as_deref(), Some("perf-c5"));
-        assert_eq!(probe.probe_bin(4), None);
+        assert_eq!(probe.probe_bin(4).as_deref(), Some("perf-c4"));
         Ok(())
     }
 

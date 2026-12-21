@@ -578,6 +578,10 @@ async fn workspace(hub: &Arc<Hub>, key: String) -> Result<RouteProjection, Refus
 /// Returns the member codes of the workspace `key`: the declared members,
 /// or the repository itself when `key` is a project code registered with
 /// no workspace.
+///
+/// # Errors
+///
+/// Refuses any other key with `workspace_not_registered`.
 fn members(registry: &Registry, key: &str) -> Result<Vec<String>, Refusal> {
     if let Some(workspace) = registry.workspaces.get(key) {
         return Ok(workspace
@@ -594,7 +598,7 @@ fn members(registry: &Registry, key: &str) -> Result<Vec<String>, Refusal> {
         return Ok(vec![key.to_owned()]);
     }
     Err(Refusal::Domain(DomainError {
-        code: ErrorCode::IdentityNotFound,
+        code: ErrorCode::WorkspaceNotRegistered,
         message: format!("no workspace has the key {key}"),
         entity_ref: Some(key.to_owned()),
         guard: None,
@@ -947,19 +951,12 @@ fn days_now() -> Result<i64, Refusal> {
 }
 
 /// Returns the day since 1970-01-01 of an RFC 3339 time such as
-/// `2026-12-20T10:00:00.000Z`, by Howard Hinnant's `days_from_civil`;
-/// `None` when it does not start with a date.
+/// `2026-12-20T10:00:00.000Z`; `None` when it does not start with a date.
 fn days_of(time: &str) -> Option<i64> {
     let year: i64 = time.get(0..4)?.parse().ok()?;
     let month: i64 = time.get(5..7)?.parse().ok()?;
     let day: i64 = time.get(8..10)?.parse().ok()?;
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let shifted_month = if month > 2 { month - 3 } else { month + 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    Some(era * 146_097 + day_of_era - 719_468)
+    Some(eawf_layout::civil::days_from_civil(year, month, day))
 }
 
 #[cfg(test)]
@@ -967,7 +964,7 @@ mod tests {
     use super::days_of;
 
     #[test]
-    fn days_of_counts_days_from_the_epoch_across_leap_days() {
+    fn days_of_counts_days_from_1970_01_01_across_leap_days() {
         assert_eq!(days_of("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(days_of("2000-02-29T12:00:00.000Z"), Some(11_016));
         assert_eq!(days_of("2026-12-31T23:59:59Z"), Some(20_818));

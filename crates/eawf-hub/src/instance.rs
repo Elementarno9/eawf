@@ -5,11 +5,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use eawf_layout::INSTANCE_FILE;
 use eawf_model::seal::UtcTimestamp;
 use serde::Deserialize;
-
-/// The file name of the install record in the hub home.
-pub const INSTANCE_FILE: &str = "instance.json";
 
 /// The install record of one instance.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

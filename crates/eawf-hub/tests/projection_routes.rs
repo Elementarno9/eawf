@@ -409,7 +409,7 @@ async fn projection_routes_refuse_a_route_outside_the_closed_set() -> TestResult
             json!({"route": "workspace", "cwd": cwd, "key": "NOPE"}),
         )
         .await?;
-    assert_eq!(refused(stranger), Some(json!("identity_not_found")));
+    assert_eq!(refused(stranger), Some(json!("workspace_not_registered")));
     Ok(())
 }
 

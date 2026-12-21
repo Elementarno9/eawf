@@ -1,0 +1,420 @@
+family	id	verb	group	section	disposition	replacement	remediation	operation	operations	mutating	effect	payload	args	flags	source
+legacy	1	track retire	track		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:291
+legacy	2	track create	track		keep	track create									tables:292
+legacy	3	track rename	track		merge	track edit	replaced by eawf track edit								tables:293
+legacy	4	track set-policy	track		merge	track edit	replaced by eawf track edit								tables:294
+legacy	5	milestone activate	milestone		merge	milestone edit	replaced by eawf milestone edit								tables:295
+legacy	6	milestone open-review	milestone		replace	ship open	replaced by eawf ship open								tables:296
+legacy	7	milestone reopen-review	milestone		drop		dropped in 0.1.0: replaced by the "request changes" answer of the acceptance question (spec 28 section 7.1 step 17); census 4 calls								tables:297
+legacy	8	milestone accept	milestone		replace	ship accept	replaced by eawf ship accept								tables:298
+legacy	9	milestone cancel	milestone		merge	milestone edit	replaced by eawf milestone edit								tables:299
+legacy	10	milestone reopen	milestone		drop		dropped in 0.1.0: nothing is reopened (spec 18; slice 01 T23); census 3 calls								tables:300
+legacy	11	milestone create	milestone		keep	milestone create									tables:301
+legacy	12	milestone edit	milestone		keep	milestone edit									tables:302
+legacy	13	milestone purge	milestone		keep	milestone purge									tables:303
+legacy	14	milestone set-target	milestone		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:304
+legacy	15	milestone open-approval	milestone		replace	ship accept	replaced by eawf ship accept								tables:305
+legacy	16	milestone seal-approval	milestone		drop		dropped in 0.1.0: the answer seals on the surface that received it (slice 01 D4, X1); census 3 calls								tables:306
+legacy	17	milestone list	milestone		keep	milestone list									tables:307
+legacy	18	milestone show	milestone		keep	milestone show									tables:308
+legacy	19	batch activate	batch		merge	batch edit	replaced by eawf batch edit								tables:309
+legacy	20	batch ready	batch		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:310
+legacy	21	batch create	batch		keep	batch create									tables:311
+legacy	22	batch squash	batch		keep	batch squash									tables:312
+legacy	23	batch rebind	batch		keep	batch rebind									tables:313
+legacy	24	batch rebind-rewritten	batch		keep	batch rebind-rewritten									tables:314
+legacy	25	batch merge	batch		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:315
+legacy	26	batch observe-merge	batch		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:316
+legacy	27	batch complete	batch		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:317
+legacy	28	batch set-title	batch		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:318
+legacy	29	batch integrate	batch		keep	batch integrate									tables:319
+legacy	30	batch adopt-landed	batch		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:320
+legacy	31	batch label	batch		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:321
+legacy	32	batch reconcile	batch		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:322
+legacy	33	batch close-landed	batch		keep	batch close-landed									tables:323
+legacy	34	task promote	task		merge	task edit	replaced by eawf task edit								tables:324
+legacy	35	task demote	task		merge	task edit	replaced by eawf task edit								tables:325
+legacy	36	task start	task		merge	task edit	replaced by eawf task edit								tables:326
+legacy	37	task claim	task		merge	task edit	replaced by eawf task edit								tables:327
+legacy	38	task release	task		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:328
+legacy	39	task drop	task		merge	task edit	replaced by eawf task edit								tables:329
+legacy	40	task ready	task		merge	task edit	replaced by eawf task edit								tables:330
+legacy	41	task complete	task		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:331
+legacy	42	task create	task		keep	task create									tables:332
+legacy	43	task submit	task		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:333
+legacy	44	task seal	task		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:334
+legacy	45	task prove	task		keep	task prove									tables:335
+legacy	46	task assess	task		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:336
+legacy	47	task waive-criterion	task		drop		dropped in 0.1.0: "accept with follow-ups" option of the acceptance question (slice 01 T16, X18); census 6 calls								tables:337
+legacy	48	task list	task		keep	task list									tables:338
+legacy	49	task show	task		keep	task show									tables:339
+legacy	50	run create	run		keep	run create									tables:340
+legacy	51	run start	run		merge	run edit	replaced by eawf run edit								tables:341
+legacy	52	run finish	run		merge	run edit	replaced by eawf run edit								tables:342
+legacy	53	run fail	run		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:343
+legacy	54	run report	run		keep	run report									tables:344
+legacy	55	run transcript	run		merge	run show	replaced by eawf run show								tables:345
+legacy	56	run interrupt	run		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:346
+legacy	57	run cancel	run		keep	run cancel									tables:347
+legacy	58	run reconcile	run		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:348
+legacy	59	run pause-dispatch	run		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls; the console key Space sends the operation								tables:349
+legacy	60	run drain-dispatch	run		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:350
+legacy	61	run resume-dispatch	run		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls; the console key Space sends the operation								tables:351
+legacy	62	run dispatch	run		keep	run dispatch									tables:352
+legacy	63	release changelog	release		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:353
+legacy	64	release notes	release		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls; CI writes the notes into the draft (spec 18)								tables:354
+legacy	65	release observe	release		replace	release	replaced by eawf release								tables:355
+legacy	66	release show	release		keep	release show									tables:356
+legacy	67	release readiness	release		replace	release	replaced by eawf release								tables:357
+legacy	68	release create	release		drop		dropped in 0.1.0: spec 08 release row (train verbs)								tables:358
+legacy	69	release approve	release		drop		dropped in 0.1.0: the sealed release question (slice 01 X9; slice 03 D4)								tables:359
+legacy	70	release publish	release		replace	release	replaced by eawf release								tables:360
+legacy	71	release retry	release		drop		dropped in 0.1.0: spec 08 release row (train verbs)								tables:361
+legacy	72	release reconcile	release		drop		dropped in 0.1.0: spec 08 release row (train verbs)								tables:362
+legacy	73	release burn	release		drop		dropped in 0.1.0: spec 08 release row (train verbs); census 1 call								tables:363
+legacy	74	release adopt	release		drop		dropped in 0.1.0: spec 08 release row (train verbs); census 2 calls								tables:364
+legacy	75	release cancel	release		drop		dropped in 0.1.0: spec 08 release row (train verbs)								tables:365
+legacy	76	release candidate	release		drop		dropped in 0.1.0: spec 08 release row (train verbs)								tables:366
+legacy	77	release canary-export	release		drop		dropped in 0.1.0: spec 08 release row (train verbs); census 4 calls								tables:367
+legacy	78	release packet-run	release		drop		dropped in 0.1.0: spec 08 release row (train verbs); census 1 call								tables:368
+legacy	79	release pipeline	release		merge	release	replaced by eawf release								tables:369
+legacy	80	release bind-regime	release		drop		dropped in 0.1.0: spec 08 release row (train verbs)								tables:370
+legacy	81	release discharge-debt	release		drop		dropped in 0.1.0: spec 08 release row (train verbs)								tables:371
+legacy	82	release tag	release		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls; publishing the draft creates the tag (spec 18)								tables:372
+legacy	83	release preflight	release		merge	release	replaced by eawf release								tables:373
+legacy	84	release receipts	release		drop		dropped in 0.1.0: spec 08 release row (train verbs)								tables:374
+legacy	85	release advance	release		drop		dropped in 0.1.0: spec 08 release row (train verbs)								tables:375
+legacy	86	release train show	release		drop		dropped in 0.1.0: spec 08 release row (train verbs); census 1 call								tables:376
+legacy	87	campaign new	campaign		drop		dropped in 0.1.0: D100								tables:377
+legacy	88	campaign run	campaign		drop		dropped in 0.1.0: D100								tables:378
+legacy	89	campaign budget	campaign		drop		dropped in 0.1.0: D100								tables:379
+legacy	90	campaign cancel	campaign		drop		dropped in 0.1.0: D100								tables:380
+legacy	91	question open-decision	question		merge	ask	replaced by eawf ask								tables:381
+legacy	92	question answer	question		merge	question reply	replaced by eawf question reply								tables:382
+legacy	93	question reply	question		keep	question reply									tables:383
+legacy	94	action snooze	action		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:384
+legacy	95	action assign	action		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:385
+legacy	96	action decide-permission	action		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:386
+legacy	97	action notice	action		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:387
+legacy	98	action list	action		keep	action list									tables:388
+legacy	99	action show	action		keep	action show									tables:389
+legacy	100	decision list	decision		keep	decision list									tables:390
+legacy	101	decision show	decision		keep	decision show									tables:391
+legacy	102	workspace registry-list	workspace		merge	repo list	replaced by eawf repo list								tables:392
+legacy	103	workspace registry-status	workspace		merge	workspace status	replaced by eawf workspace status								tables:393
+legacy	104	workspace add	workspace		keep	workspace add									tables:394
+legacy	105	workspace remove	workspace		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls; spec 24 removes a workspace by removing its last member								tables:395
+legacy	106	workspace rekey-repo	workspace		drop		dropped in 0.1.0: not ported (spec 24 decision "Not ported"); census 1 call								tables:396
+legacy	107	workspace show	workspace		keep	workspace show									tables:397
+legacy	108	workspace list	workspace		keep	workspace list									tables:398
+legacy	109	workspace select	workspace		drop		dropped in 0.1.0: a repository's workspace is its registry field (spec 24 "Replaces")								tables:399
+legacy	110	workspace member add	workspace		keep	workspace member add									tables:400
+legacy	111	workspace member remove	workspace		keep	workspace member remove									tables:401
+legacy	112	config get	config		keep	config get									tables:402
+legacy	113	config set	config		keep	config set									tables:403
+legacy	114	config unset	config		keep	config unset									tables:404
+legacy	115	config validate	config		merge	config check	replaced by eawf config check								tables:405
+legacy	116	config menu	config		replace	config edit	replaced by eawf config edit								tables:406
+legacy	117	config profile enable	config		replace	config set	replaced by eawf config set								tables:407
+legacy	118	daemon run	daemon		rename	hub run	replaced by eawf hub run								tables:408
+legacy	119	daemon start	daemon		merge	hub install	replaced by eawf hub install								tables:409
+legacy	120	daemon restart	daemon		rename	hub restart	replaced by eawf hub restart								tables:410
+legacy	121	daemon ping	daemon		rename	hub ping	replaced by eawf hub ping								tables:411
+legacy	122	daemon status	daemon		rename	hub status	replaced by eawf hub status								tables:412
+legacy	123	daemon stop	daemon		rename	hub stop	replaced by eawf hub stop								tables:413
+legacy	124	daemon replay-wal	daemon		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:414
+legacy	125	daemon reclaim	daemon		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:415
+legacy	126	daemon logs	daemon		rename	hub logs	replaced by eawf hub logs								tables:416
+legacy	127	daemon service-enable	daemon		replace	hub install	replaced by eawf hub install								tables:417
+legacy	128	daemon service-disable	daemon		replace	setup	replaced by eawf setup								tables:418
+legacy	129	daemon service-status	daemon		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls; doctor check hub.supervision reports it								tables:419
+legacy	130	memory list	memory		drop		dropped in 0.1.0: not ported; slice 08 M6 verbs replace it (RECONCILE C8)								tables:420
+legacy	131	memory render-context	memory		drop		dropped in 0.1.0: not ported; memory reaches a session through hooks (RECONCILE C8; slice 08 M6)								tables:421
+legacy	132	memory view	memory		replace	memory show	replaced by eawf memory show								tables:422
+legacy	133	memory digest	memory		drop		dropped in 0.1.0: not ported (RECONCILE C8; slice 08 M6); census 1 call								tables:423
+legacy	134	memory stale	memory		drop		dropped in 0.1.0: not ported; staleness is a review trigger (RECONCILE C8; slice 08 M4)								tables:424
+legacy	135	memory add	memory		replace	memory add	replaced by eawf memory add								tables:425
+legacy	136	memory promote	memory		replace	memory review	replaced by eawf memory review								tables:426
+legacy	137	memory prune	memory		replace	memory retire	replaced by eawf memory retire								tables:427
+legacy	138	memory gc	memory		drop		dropped in 0.1.0: not ported (RECONCILE C8; slice 08 M4)								tables:428
+legacy	139	memory tier	memory		drop		dropped in 0.1.0: not ported; the note record has no tier (RECONCILE C8; slice 08 M1)								tables:429
+legacy	140	ui	ui		keep	ui									tables:430
+legacy	141	reflect run	reflect		keep	reflect run									tables:431
+legacy	142	reflect show	reflect		keep	reflect show									tables:432
+legacy	143	reflect export	reflect		keep	reflect export									tables:433
+legacy	144	reflect serve	reflect		drop		dropped in 0.1.0: eawf runs no HTTP listener (spec 16 "Reflect job"; spec 08 "Static pages"); census 0 calls								tables:434
+legacy	145	reflect prune	reflect		keep	reflect prune									tables:435
+legacy	146	reflect prices check	reflect		keep	reflect prices check									tables:436
+legacy	147	follow	follow		replace	wait	replaced by eawf wait								tables:437
+legacy	148	verbs	verbs		keep	verbs									tables:438
+legacy	149	plan submit	plan		keep	plan submit									tables:439
+legacy	150	plan approve	plan		keep	plan approve									tables:440
+legacy	151	plan apply	plan		keep	plan apply									tables:441
+legacy	152	plan list	plan		keep	plan list									tables:442
+legacy	153	plan show	plan		keep	plan show									tables:443
+legacy	154	record append	record		keep	record append									tables:444
+legacy	155	record evidence	record		keep	record evidence									tables:445
+legacy	156	claim file	claim		drop		dropped in 0.1.0: spec 08 tooling row; spec 09 claim ladder								tables:446
+legacy	157	claim check	claim		drop		dropped in 0.1.0: spec 08 tooling row; spec 09 claim ladder								tables:447
+legacy	158	claim attest	claim		drop		dropped in 0.1.0: spec 08 tooling row; spec 09 claim ladder								tables:448
+legacy	159	repository create	repository		keep	repository create									tables:449
+legacy	160	hook run	hook		keep	hook run									tables:450
+legacy	161	hook dispatch	hook		keep	hook dispatch									tables:451
+legacy	162	hook agent-output	hook		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:452
+legacy	163	hook path-leak-lint	hook		merge	lint	replaced by eawf lint								tables:453
+legacy	164	hook email-leak-lint	hook		merge	lint	replaced by eawf lint								tables:454
+legacy	165	hook log-format-lint	hook		merge	lint	replaced by eawf lint								tables:455
+legacy	166	hook eawf012-design-provenance	hook		merge	lint	replaced by eawf lint								tables:456
+legacy	167	hook eawf013-bracket-position	hook		merge	lint	replaced by eawf lint								tables:457
+legacy	168	hook eawf014-no-manual-wrap	hook		merge	lint	replaced by eawf lint								tables:458
+legacy	169	hook eawf015-ears-advisory	hook		merge	lint	replaced by eawf lint								tables:459
+legacy	170	hook eawf018-structure-smell	hook		merge	lint	replaced by eawf lint								tables:460
+legacy	171	hook sigil-totality	hook		merge	lint	replaced by eawf lint								tables:461
+legacy	172	hook eawf023-artifact-placement	hook		merge	lint	replaced by eawf lint								tables:462
+legacy	173	hook eawf026-settings-categories	hook		merge	lint	replaced by eawf lint								tables:463
+legacy	174	hook eawf027-citation-scope	hook		merge	lint	replaced by eawf lint								tables:464
+legacy	175	hook eawf028-brief-immutable	hook		merge	lint	replaced by eawf lint								tables:465
+legacy	176	hook eawf024-test-tier-contract	hook		merge	lint	replaced by eawf lint								tables:466
+legacy	177	hook eawf025-test-placement	hook		merge	lint	replaced by eawf lint								tables:467
+legacy	178	hook eawf016-title-clarity	hook		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:468
+legacy	179	hook eawf017-inline-refs	hook		merge	lint	replaced by eawf lint								tables:469
+legacy	180	hook validate-prose	hook		merge	lint	replaced by eawf lint								tables:470
+legacy	181	hook eawf002-log-key	hook		merge	lint	replaced by eawf lint								tables:471
+legacy	182	hook eawf003-logger-acquire	hook		merge	lint	replaced by eawf lint								tables:472
+legacy	183	hook eawf019-math-facets	hook		merge	lint	replaced by eawf lint								tables:473
+legacy	184	hook eawf010-module-length	hook		merge	lint	replaced by eawf lint								tables:474
+legacy	185	hook eawf011-cognitive-complexity	hook		merge	lint	replaced by eawf lint								tables:475
+legacy	186	hook ledger-history	hook		merge	lint	replaced by eawf lint								tables:476
+legacy	187	hook plugin-doctor-drift	hook		merge	doctor	replaced by eawf doctor								tables:477
+legacy	188	hook health ack	hook		keep	hook health ack									tables:478
+legacy	189	plugin install	plugin		keep	plugin install									tables:479
+legacy	190	plugin update	plugin		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls; the host's plugin update covers it (spec 27)								tables:480
+legacy	191	plugin doctor	plugin		keep	plugin doctor									tables:481
+legacy	192	plugin package	plugin		keep	plugin package									tables:482
+legacy	193	plugin sync	plugin		keep	plugin sync									tables:483
+legacy	194	cc statusline	cc		keep	cc statusline									tables:484
+legacy	195	cc statusline prewarm	cc		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:485
+legacy	196	statusline install	statusline		keep	statusline install									tables:486
+legacy	197	statusline doctor	statusline		keep	statusline doctor									tables:487
+legacy	198	runtime certify	runtime		keep	runtime certify									tables:488
+legacy	199	skill list	skill		keep	skill list									tables:489
+legacy	200	skill render	skill		replace	plugin package	replaced by eawf plugin package								tables:490
+legacy	201	skill run	skill		drop		dropped in 0.1.0: spec 09 skill-engine row								tables:491
+legacy	202	skill check-report	skill		keep	skill check-report									tables:492
+legacy	203	skill reconcile	skill		drop		dropped in 0.1.0: spec 09 skill-engine row								tables:493
+legacy	204	mcp add	mcp		drop		dropped in 0.1.0: spec 09 MCP row								tables:494
+legacy	205	mcp install	mcp		drop		dropped in 0.1.0: spec 09 MCP row								tables:495
+legacy	206	mcp update	mcp		drop		dropped in 0.1.0: spec 09 MCP row								tables:496
+legacy	207	mcp remove	mcp		drop		dropped in 0.1.0: spec 09 MCP row								tables:497
+legacy	208	mcp list	mcp		drop		dropped in 0.1.0: spec 09 MCP row								tables:498
+legacy	209	mcp grant	mcp		drop		dropped in 0.1.0: spec 09 MCP row								tables:499
+legacy	210	mcp revoke	mcp		drop		dropped in 0.1.0: spec 09 MCP row								tables:500
+legacy	211	mcp serve	mcp		drop		dropped in 0.1.0: spec 09 MCP row								tables:501
+legacy	212	mcp run-config	mcp		drop		dropped in 0.1.0: spec 09 MCP row								tables:502
+legacy	213	completion show	completion		drop		dropped in 0.1.0: spec 08 tooling row (generated)								tables:503
+legacy	214	completion install	completion		drop		dropped in 0.1.0: spec 08 tooling row (generated)								tables:504
+legacy	215	session bind	session		keep	session bind									tables:505
+legacy	216	wal status	wal		drop		dropped in 0.1.0: spec 08 tooling row; census 2 calls								tables:506
+legacy	217	wal list	wal		drop		dropped in 0.1.0: spec 08 tooling row								tables:507
+legacy	218	wal show	wal		drop		dropped in 0.1.0: spec 08 tooling row								tables:508
+legacy	219	store compact	store		drop		dropped in 0.1.0: spec 09 store row (one append log)								tables:509
+legacy	220	store redact-content	store		keep	store redact-content									tables:510
+legacy	221	store drop-unpublished-row	store		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:511
+legacy	222	init	init		keep	init									tables:512
+legacy	223	clone-repo	clone-repo		drop		dropped in 0.1.0: spec 08 tooling row								tables:513
+legacy	224	publish	publish		drop		dropped in 0.1.0: spec 08 tooling row								tables:514
+legacy	225	repo init	repo		merge	init	replaced by eawf init								tables:515
+legacy	226	repo add	repo		keep	repo add									tables:516
+legacy	227	repo register	repo		merge	repo add	replaced by eawf repo add								tables:517
+legacy	228	repo remove	repo		keep	repo remove									tables:518
+legacy	229	repo prune	repo		keep	repo prune									tables:519
+legacy	230	status	status		keep	status									tables:520
+legacy	231	validate	validate		keep	validate									tables:521
+legacy	232	doctor	doctor		keep	doctor									tables:522
+legacy	233	doctor hooks	doctor		keep	doctor hooks									tables:523
+legacy	234	doc verify	doc		merge	lint	replaced by eawf lint								tables:524
+legacy	235	schema dump	schema		keep	schema dump									tables:525
+legacy	236	sync	sync		keep	sync									tables:526
+legacy	237	rules view	rules		replace	rules show	replaced by eawf rules show								tables:527
+legacy	238	rules migrate	rules		drop		dropped in 0.1.0: spec 09 migration row								tables:528
+legacy	239	rules rollback	rules		drop		dropped in 0.1.0: not ported; the rule source is in git (RECONCILE C8; slice 08 R6)								tables:529
+legacy	240	research check	research		keep	research check									tables:530
+legacy	241	profile new	profile		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:531
+legacy	242	profile validate	profile		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:532
+legacy	243	coauthor resolve	coauthor		drop		dropped in 0.1.0: spec 08 tooling row								tables:533
+legacy	244	render-output	render-output		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:534
+legacy	245	metrics	metrics		drop		dropped in 0.1.0: spec 08 tooling row								tables:535
+legacy	246	why	why		drop		dropped in 0.1.0: spec 08 tooling row; census 2 calls								tables:536
+legacy	247	bench list	bench		drop		dropped in 0.1.0: spec 08 tooling row; D102								tables:537
+legacy	248	bench run	bench		drop		dropped in 0.1.0: spec 08 tooling row; D102								tables:538
+legacy	249	bench compare	bench		drop		dropped in 0.1.0: spec 08 tooling row; D102								tables:539
+legacy	250	bench turn-cost	bench		drop		dropped in 0.1.0: spec 08 tooling row; D102; census 8 calls								tables:540
+legacy	251	bench dispatch	bench		drop		dropped in 0.1.0: spec 08 tooling row; D102								tables:541
+legacy	252	bench fixture seed	bench		drop		dropped in 0.1.0: spec 08 tooling row; D102								tables:542
+legacy	253	telemetry pricing-currency-check	telemetry		replace	reflect prices check	replaced by eawf reflect prices check								tables:543
+legacy	254	snapshot list	snapshot		drop		dropped in 0.1.0: spec 08 tooling row; census 2 calls								tables:544
+legacy	255	snapshot update	snapshot		drop		dropped in 0.1.0: spec 08 tooling row; census 5 calls								tables:545
+legacy	256	vfl approve	vfl		drop		dropped in 0.1.0: spec 08 tooling row								tables:546
+legacy	257	backup create	backup		replace	export	replaced by eawf export								tables:547
+legacy	258	backup list	backup		merge	doctor	replaced by eawf doctor								tables:548
+legacy	259	backup restore	backup		replace	import	replaced by eawf import								tables:549
+legacy	260	backup prune	backup		drop		dropped in 0.1.0: not in use (ruling 2026-11-21), census 0 calls								tables:550
+legacy	261	local gc	local		keep	local gc									tables:551
+legacy	262	local tidy	local		keep	local tidy									tables:552
+legacy	263	paths local	paths		keep	paths local									tables:553
+legacy	264	worktree gc	worktree		keep	worktree gc									tables:554
+legacy	265	git commit	git		keep	git commit									tables:555
+legacy	266	git cherry-pick	git		keep	git cherry-pick									tables:556
+legacy	267	git push	git		keep	git push									tables:557
+legacy	268	help	help		keep	help									tables:558
+legacy	269	version	version		keep	version									tables:559
+legacy	270	scope-debug	scope-debug		drop		dropped in 0.1.0: spec 09 long-tail row								tables:560
+current	2	track create	track	lifecycle	keep			domain.track.create	domain.track.create	yes	mutating (create)				tables:292
+current	11	milestone create	milestone	lifecycle	keep			domain.milestone.create	domain.milestone.create	yes	mutating (create)				tables:301
+current	12	milestone edit	milestone	lifecycle	keep			domain.edit	domain.edit,domain.transition.apply	yes	mutating (mutate)			--to=<STATUS>?	tables:302
+current	13	milestone purge	milestone	lifecycle	keep			domain.milestone.purge	domain.milestone.purge	yes	mutating (mutate)				tables:303
+current	17	milestone list	milestone	lifecycle	keep			entity.list	entity.list	no	read-only				tables:307
+current	18	milestone show	milestone	lifecycle	keep			entity.show	entity.show	no	read-only				tables:308
+current	21	batch create	batch	lifecycle	keep			domain.batch.create	domain.batch.create	yes	mutating (create)				tables:311
+current	22	batch squash	batch	lifecycle	keep			local	local	no	read-only				tables:312
+current	23	batch rebind	batch	lifecycle	keep			runtime.delivery.rebind_squashed	runtime.delivery.rebind_squashed	yes	mutating (mutate)				tables:313
+current	24	batch rebind-rewritten	batch	lifecycle	keep			runtime.delivery.rebind_rewritten	runtime.delivery.rebind_rewritten	yes	mutating (mutate)				tables:314
+current	29	batch integrate	batch	lifecycle	keep			runtime.delivery.integrate	runtime.delivery.assemble,operation.submit,runtime.delivery.integrate	yes	mutating (mutate)				tables:319
+current	33	batch close-landed	batch	lifecycle	keep			runtime.delivery.close_landed	runtime.delivery.close_landed	yes	mutating (mutate)				tables:323
+current	42	task create	task	lifecycle	keep			domain.task.create	domain.task.create	yes	mutating (create)				tables:332
+current	45	task prove	task	lifecycle	keep			runtime.delivery.prove_task	operation.submit,runtime.delivery.prove_task	yes	mutating (mutate)				tables:335
+current	48	task list	task	lifecycle	keep			entity.list	entity.list	no	read-only				tables:338
+current	49	task show	task	lifecycle	keep			entity.show	entity.show	no	read-only				tables:339
+current	50	run create	run	runs	keep			domain.run.create	domain.run.create	yes	mutating (create)				tables:340
+current	54	run report	run	runs	keep			local	local	no	read-only				tables:344
+current	57	run cancel	run	runs	keep			runtime.run.control.request	runtime.run.control.request	yes	mutating (create)				tables:347
+current	62	run dispatch	run	runs	keep			runtime.task.dispatch	runtime.task.dispatch	yes	mutating (create)				tables:352
+current	66	release show	release	ship and release	keep			release.show	release.show	no	read-only				tables:356
+current	93	question reply	question	questions	keep			question.answer	question.answer	yes	mutating (mutate)		QSET or ACT!	--pick=<...>?;--add=<...>?;--note=<...>?;--all-recommended?;--except=<...>?;--rev=<N>?	tables:383
+current	98	action list	action	lifecycle	keep			entity.list	entity.list	no	read-only				tables:388
+current	99	action show	action	lifecycle	keep			entity.show	entity.show	no	read-only				tables:389
+current	100	decision list	decision	lifecycle	keep			entity.list	entity.list	no	read-only				tables:390
+current	101	decision show	decision	lifecycle	keep			entity.show	entity.show	no	read-only				tables:391
+current	104	workspace add	workspace	repository	keep			workspace.add	workspace.add	yes	mutating (create)				tables:394
+current	107	workspace show	workspace	repository	keep			local	local	no	read-only				tables:397
+current	108	workspace list	workspace	repository	keep			local	local	no	read-only				tables:398
+current	110	workspace member add	workspace	repository	keep			workspace.member	workspace.member	yes	mutating (mutate)				tables:400
+current	111	workspace member remove	workspace	repository	keep			workspace.member	workspace.member	yes	mutating (mutate)				tables:401
+current	112	config get	config	configuration	keep			local	local	no	read-only				tables:402
+current	113	config set	config	configuration	keep			config.propose	config.propose	yes	mutating (mutate)				tables:403
+current	114	config unset	config	configuration	keep			config.propose	config.propose	yes	mutating (mutate)				tables:404
+current	118	hub run	hub	hub	rename			local	local	yes	mutating (mutate)				tables:408
+current	120	hub restart	hub	hub	rename			daemon.shutdown	daemon.shutdown	yes	mutating (mutate)				tables:410
+current	121	hub ping	hub	hub	rename			daemon.ping	daemon.ping	no	read-only				tables:411
+current	122	hub status	hub	hub	rename			daemon.status	daemon.status	no	read-only				tables:412
+current	123	hub stop	hub	hub	rename			daemon.shutdown	daemon.shutdown	yes	mutating (mutate)				tables:413
+current	126	hub logs	hub	hub	rename			local	local	no	read-only				tables:416
+current	140	ui	ui	tooling	keep			local	local	no	read-only				tables:430
+current	141	reflect run	reflect	tooling	keep			reflect.start	reflect.start	yes	mutating (local files)*				tables:431
+current	142	reflect show	reflect	tooling	keep			local	local	no	read-only				tables:432
+current	143	reflect export	reflect	tooling	keep			local	local	yes	mutating (local files)*				tables:433
+current	145	reflect prune	reflect	tooling	keep			local	local	yes	mutating (local files)*				tables:435
+current	146	reflect prices check	reflect	tooling	keep			local	local	no	read-only				tables:436
+current	148	verbs	verbs	tooling	keep			local	local	no	read-only		group?;verb?		tables:438
+current	149	plan submit	plan	lifecycle	keep			planning.plan_revision.submit	planning.plan_revision.submit	yes	mutating (create)	SubmitPlanParams		--from-spec=<file>?;--example?;--check?	tables:439
+current	150	plan approve	plan	lifecycle	keep			planning.plan_revision.approve	planning.plan_revision.approve	yes	mutating (mutate)				tables:440
+current	151	plan apply	plan	lifecycle	keep			planning.plan_revision.apply	planning.plan_revision.apply	yes	mutating (mutate)				tables:441
+current	152	plan list	plan	lifecycle	keep			entity.list	entity.list	no	read-only				tables:442
+current	153	plan show	plan	lifecycle	keep			entity.show	entity.show	no	read-only				tables:443
+current	154	record append	record	lifecycle	keep			domain.record.append	domain.record.append	yes	mutating (create)				tables:444
+current	155	record evidence	record	lifecycle	keep			runtime.delivery.record_evidence	runtime.delivery.record_evidence	yes	mutating (create)				tables:445
+current	159	repository create	repository	lifecycle	keep			domain.repository.create	domain.repository.create	yes	mutating (create)				tables:449
+current	160	hook run	hook	status line and hooks	keep			local	local	yes	mutating (mutate)				tables:450
+current	161	hook dispatch	hook	status line and hooks	keep			local	local	yes	mutating (mutate)				tables:451
+current	188	hook health ack	hook	status line and hooks	keep			local	local	yes	mutating (local files)*				tables:478
+current	189	plugin install	plugin	tooling	keep			local	local	yes	mutating (create)				tables:479
+current	191	plugin doctor	plugin	tooling	keep			local	local	no	read-only				tables:481
+current	192	plugin package	plugin	tooling	keep			local	local	no	read-only				tables:482
+current	193	plugin sync	plugin	tooling	keep			local	local	yes	mutating (mutate)				tables:483
+current	194	cc statusline	cc	status line and hooks	keep			local	local	no	read-only				tables:484
+current	196	statusline install	statusline	status line and hooks	keep			local	local	yes	mutating (mutate)				tables:486
+current	197	statusline doctor	statusline	status line and hooks	keep			local	local	no	read-only				tables:487
+current	198	runtime certify	runtime	tooling	keep			conformance.certify	conformance.certify	yes	mutating (create)				tables:488
+current	199	skill list	skill	tooling	keep			local	local	no	read-only				tables:489
+current	202	skill check-report	skill	tooling	keep			local	local	no	read-only				tables:492
+current	215	session bind	session	repository	keep			local	local	yes	mutating (mutate)				tables:505
+current	220	store redact-content	store	repository	keep			runtime.store.redact_content	runtime.store.redact_content	yes	mutating (mutate)				tables:510
+current	222	init	init	repository	keep			repo.init	repo.init	yes	mutating (create)				tables:512
+current	226	repo add	repo	repository	keep			repo.add	repo.add	yes	mutating (mutate)				tables:516
+current	228	repo remove	repo	repository	keep			repo.remove	repo.remove	yes	mutating (mutate)				tables:518
+current	229	repo prune	repo	repository	keep			repo.prune	repo.prune	yes	mutating (mutate)				tables:519
+current	230	status	status	lifecycle	keep			daemon.status	daemon.status	no	read-only				tables:520
+current	231	validate	validate	lifecycle	keep			local	local	no	read-only				tables:521
+current	232	doctor	doctor	tooling	keep			local	local	yes	mutating (mutate)			--check=<name>?	tables:522
+current	233	doctor hooks	doctor	tooling	keep			local	local	no	read-only				tables:523
+current	235	schema dump	schema	tooling	keep			local	local	no	mutating (mutate)		Type?		tables:525
+current	236	sync	sync	tooling	keep			local	local	yes	mutating (mutate)				tables:526
+current	240	research check	research	tooling	keep			local	local	no	read-only				tables:530
+current	261	local gc	local	repository	keep			local	local	yes	mutating (local files)*				tables:551
+current	262	local tidy	local	repository	keep			local	local	yes	mutating (local files)*				tables:552
+current	263	paths local	paths	repository	keep			local	local	no	read-only				tables:553
+current	264	worktree gc	worktree	repository	keep			domain.record.append	domain.record.append	yes	read-only			--dry-run?	tables:554
+current	265	git commit	git	repository	keep			local	local	yes	mutating (local files)*				tables:555
+current	266	git cherry-pick	git	repository	keep			local	local	yes	mutating (local files)*				tables:556
+current	267	git push	git	repository	keep			local	local	yes	mutating (local files)*				tables:557
+current	268	help	help	tooling	keep			local	local	no	read-only				tables:558
+current	269	version	version	tooling	keep			local	local	no	read-only				tables:559
+current	V1	setup	setup	repository	new			config.propose	config.propose,daemon.ping	yes	mutating (local files)*			--uninstall?	tables:645
+current	V2	config list	config	configuration	new			projection.read	projection.read	no	read-only				tables:646
+current	V3	config edit	config	configuration	new			config.propose	config.propose	yes	mutating (mutate)				tables:647
+current	V4	config explain	config	configuration	new			projection.read	projection.read	no	read-only				tables:648
+current	V5	config check	config	configuration	new			config.propose	config.propose	no	read-only, mutating (local files)* with --fix			--fix?	tables:649
+current	V6	config schema	config	configuration	new			local	local	no	read-only				tables:650
+current	V7	rules list	rules	rules and memory	new			projection.read	projection.read	no	read-only				tables:651
+current	V8	rules show	rules	rules and memory	new			projection.read	projection.read	no	read-only				tables:652
+current	V9	rules add	rules	rules and memory	new			rules.put	rules.put	yes	mutating (create)				tables:653
+current	V10	rules edit	rules	rules and memory	new			rules.put	rules.put	yes	mutating (mutate)				tables:654
+current	V11	rules disable	rules	rules and memory	new			rules.put	rules.put	yes	mutating (mutate)				tables:655
+current	V12	rules remove	rules	rules and memory	new			rules.delete	rules.delete	yes	mutating (mutate)				tables:656
+current	V13	rules check	rules	rules and memory	new			rules.check	rules.check	no	read-only				tables:657
+current	V14	rules diff	rules	rules and memory	new			local	local	no	read-only				tables:658
+current	V15	memory list	memory	rules and memory	new			projection.read	projection.read	no	read-only				tables:659
+current	V16	memory show	memory	rules and memory	new			projection.read	projection.read	no	read-only				tables:660
+current	V17	memory add	memory	rules and memory	new			memory.put	memory.put	yes	mutating (create)				tables:661
+current	V18	memory edit	memory	rules and memory	new			memory.put	memory.put	yes	mutating (create)				tables:662
+current	V19	memory retire	memory	rules and memory	new			memory.apply	memory.apply	yes	mutating (mutate)				tables:663
+current	V20	memory review	memory	rules and memory	new			memory.review	memory.review	yes	mutating (create)				tables:664
+current	V21	memory import	memory	rules and memory	new			memory.put	memory.put,memory.review	yes	mutating (create)				tables:665
+current	V22	question show	question	questions	new			question.read	question.read	no	read-only		QSET or ACT!	--render=text|json|md|html|claude-ask|mcp-form?;--explain?;--out=<path>?	tables:666
+current	V23	question list	question	questions	new			question.read	question.read	no	read-only				tables:667
+current	V24	ask	ask	questions	new			question.open	question.open	yes	mutating (create)	QuestionSet		--from-spec=<file>?;--example?;--check?	tables:668
+current	V25	dispatch next	dispatch	runs	new			dispatch.next	dispatch.next	no	read-only				tables:669
+current	V26	store upgrade	store	repository	new			store.upgrade	store.upgrade	yes	mutating (mutate)				tables:670
+current	V27	repo handover	repo	repository	new			repo.handover	repo.handover	yes	mutating (mutate)				tables:671
+current	V28	repo move	repo	repository	new			repo.move	repo.move	yes	mutating (mutate)				tables:672
+current	V29	repo list	repo	repository	new			projection.read	projection.read	no	read-only				tables:673
+current	V30	workspace status	workspace	repository	new			projection.read	projection.read	no	read-only				tables:674
+current	V31	ship accept	ship	ship and release	new			question.open	question.open	yes	mutating (mutate)				tables:675
+current	V32	run show	run	runs	new			projection.read	projection.read	no	read-only; writes a file with --html		RUN!	--transcript?;--html?;--out=<path>?;--full?;--follow?;--open?	tables:676
+current	V33	statusline legend	statusline	status line and hooks	new			local	local	no	read-only				tables:677
+current	V34	mcp	mcp	questions	new			question.read	question.read,question.answer	yes	mutating (mutate)				tables:678
+current	V35	rules enable	rules	rules and memory	new			rules.put	rules.put	yes	mutating (mutate)		id!	--user?	tables:679
+current	V36	wait	wait	runs	new			projection.subscribe	projection.subscribe	no	read-only		JOB, QSET or RUN?	--until=done|attention?;--timeout=<seconds>?	tables:680
+current	V37	hub install	hub	hub	new			local	local	yes	mutating (local files)*				tables:681
+current	V38	ship open	ship	ship and release	new			ship.open	ship.open	yes	mutating (mutate)		MLS!		tables:682
+current	V39	ship check	ship	ship and release	new			local	local	no	read-only			--base=origin/<integration branch>?	tables:683
+current	V40	import	import	repository	new			local	local	yes	mutating (local files)*			--from=<legacy clone>?;--shadow?;--bundle=<file>?;--repo=<path>?;--registry?;--dry-run?	tables:684
+current	V41	export	export	repository	new			domain.record.append	domain.record.append	yes	mutating (local files)*			--all?;--out=<file>!	tables:685
+current	V42	worktree create	worktree	repository	new			domain.record.append	domain.record.append	yes	mutating (local files)*		TASK?	--from=<ref>?;--scratch=<name>?;--ttl=<N>h or <N>d?	tables:686
+current	V43	worktree list	worktree	repository	new			projection.read	projection.read	no	read-only			--all?	tables:687
+current	V44	worktree land	worktree	repository	new			runtime.delivery.integrate	runtime.delivery.integrate	yes	mutating (mutate)		TASK!		tables:688
+current	V45	worktree adopt	worktree	repository	new			domain.record.append	domain.record.append	yes	mutating (local files)*		path!	--task=<KEY>?;--scratch?	tables:689
+current	V46	worktree resolve	worktree	repository	new			domain.record.append	domain.record.append	yes	mutating (local files)*		name!	--archive?;--keep?;--until=<date>?	tables:690
+current	V47	lint	lint	tooling	new			local	local	no	read-only		check...?	--check?;--accept-new?;--baseline=<file>?	tables:691
+current	V48	release	release	ship and release	new			release.run	release.run,release.publish,release.observe_target,release.compute_readiness	yes	mutating (mutate)		version!		tables:692
+current	V49	release list	release	ship and release	new			entity.list	entity.list	no	read-only				tables:693
+current	V50	reflect prices refresh	reflect	tooling	new			local	local	yes	mutating (local files)*				tables:694
+current	V51	batch show	batch	lifecycle	new			projection.read	projection.read	no	read-only		BAT!		tables:695
+current	V52	batch list	batch	lifecycle	new			projection.read	projection.read	no	read-only				tables:696
+current	V53	run list	run	runs	new			projection.read	projection.read	no	read-only				tables:697
+current	V54	track show	track	lifecycle	new			projection.read	projection.read	no	read-only		KEY!		tables:698
+current	V55	track list	track	lifecycle	new			projection.read	projection.read	no	read-only				tables:699
+current	V56	track edit	track	lifecycle	new			domain.edit	domain.edit,domain.transition.apply	yes	mutating (mutate)		KEY!	--name=<text>?;--policy=<value>?;--to=RETIRED?	tables:700
+current	V57	batch edit	batch	lifecycle	new			domain.transition.apply	domain.transition.apply	yes	mutating (mutate)		BAT!	--to=<STATUS>!	tables:701
+current	V58	task edit	task	lifecycle	new			domain.transition.apply	domain.transition.apply	yes	mutating (mutate)		TASK!	--to=<STATUS>!	tables:702
+current	V59	run edit	run	runs	new			domain.transition.apply	domain.transition.apply	yes	mutating (mutate)		RUN!	--to=<STATUS>!	tables:703

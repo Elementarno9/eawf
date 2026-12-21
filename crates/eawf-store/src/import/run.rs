@@ -97,6 +97,9 @@ pub struct Options {
     /// The selected instance's hub home, which holds the shadow and scratch
     /// folders.
     pub hub_home: PathBuf,
+    /// The selected instance, which the log's segment headers name as the
+    /// writer.
+    pub instance: Instance,
 }
 
 /// What an import did.
@@ -300,8 +303,7 @@ impl ImportError {
 /// The machine-wide inputs are read once, here: the Claude plugin cache
 /// under `CLAUDE_CONFIG_DIR`, else `~/.claude`; the runtime folder of 0.7
 /// daemons under `XDG_RUNTIME_DIR/eawfd` on Linux, else `~/.eawfd`, as
-/// 0.7.4 places it; and the instance `EAWF_INSTANCE` names, `default`
-/// when unset, which the log's segment headers carry.
+/// 0.7.4 places it.
 ///
 /// # Errors
 ///
@@ -318,7 +320,7 @@ impl ImportError {
 /// [`ImportError::Leak`] stops step 11, and a shadow import then leaves the
 /// previous shadow folder as it was.
 pub fn run(options: &Options) -> Result<Outcome, ImportError> {
-    execute(options, &Host::from_process()?)
+    execute(options, &Host::from_process(options.instance.clone())?)
 }
 
 /// The machine-wide inputs of an import.
@@ -333,7 +335,9 @@ struct Host {
 }
 
 impl Host {
-    fn from_process() -> Result<Self, ImportError> {
+    /// Reads the machine-wide inputs; `instance` is the writer the log's
+    /// segment headers name.
+    fn from_process(instance: Instance) -> Result<Self, ImportError> {
         let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
         let home = std::env::home_dir();
         let claude_dir = var("CLAUDE_CONFIG_DIR")
@@ -345,12 +349,6 @@ impl Host {
             None
         };
         let daemon_base = runtime.or_else(|| home.as_ref().map(|home| home.join(".eawfd")));
-        let instance = var("EAWF_INSTANCE").map_or_else(
-            || "default".to_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        let instance = Instance::parse(&instance)
-            .map_err(|error| ImportError::Usage(format!("EAWF_INSTANCE: {error}")))?;
         let version = env!("CARGO_PKG_VERSION")
             .parse::<Version>()
             .map_err(|error| ImportError::Internal {

@@ -210,6 +210,14 @@ impl Repo {
     /// tree.
     pub const LOCAL_RELEASE_DIR_REL: &str = ".ea/local/release/";
 
+    /// `.ea/local/research/`, the root of research and mockup job folders,
+    /// relative to the top of the tree.
+    pub const RESEARCH_DIR_REL: &str = ".ea/local/research/";
+
+    /// `.ea/local/spikes/`, the root of spike job folders, relative to the
+    /// top of the tree.
+    pub const SPIKES_DIR_REL: &str = ".ea/local/spikes/";
+
     /// `.ea/local/runtime/`, the private tier written by eawf only, relative
     /// to the top of the tree.
     pub const RUNTIME_DIR_REL: &str = ".ea/local/runtime/";
@@ -340,6 +348,14 @@ impl Repo {
         let dir = self.private_root("runtime")?.join(kind.dir());
         create_private_dirs(&dir)?;
         Ok(dir)
+    }
+
+    /// Returns `<main_root>/.ea/local/runtime/<kind>`, the folder
+    /// [`Repo::runtime`] names, creating nothing, for a reader that must
+    /// leave a tree without the folder unchanged.
+    #[must_use]
+    pub fn runtime_path(&self, kind: RuntimeKind) -> PathBuf {
+        self.local_root().join("runtime").join(kind.dir())
     }
 
     /// Returns the path of `file` in `<main_root>/.ea/local/runtime/`,

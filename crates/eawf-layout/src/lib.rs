@@ -2,6 +2,7 @@
 //! instance they belong to. Standard library only, so the hook binary can
 //! link it.
 
+pub mod civil;
 mod classify;
 mod env;
 mod instance;
@@ -9,6 +10,7 @@ pub mod lint;
 mod paths;
 pub mod process;
 mod repo;
+mod route;
 mod token;
 mod user;
 
@@ -20,5 +22,9 @@ pub use paths::{
     RuntimeKind, private_file_options,
 };
 pub use repo::{Class, DiscoverError, Repo};
+pub use route::{
+    BUILD_INSTANCE, Hop, INSTANCE_FILE, Installed, Owner, ROUTED_VAR, Route, Selection,
+    TEST_INSTANCE, read_owner, route, select,
+};
 pub use token::{CommittedWriter, Verb};
 pub use user::{Endpoint, HomeNotFound, Pipe, System, User, UserRoots};

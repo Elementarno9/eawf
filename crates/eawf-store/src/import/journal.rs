@@ -279,48 +279,5 @@ pub(crate) fn now() -> Result<UtcTimestamp, JournalError> {
 ///
 /// [`FormError`] when the time is past 9999.
 pub(crate) fn utc_from_unix(seconds: u64) -> Result<UtcTimestamp, FormError> {
-    let (year, month, day) = civil_from_days(seconds / 86_400);
-    let of_day = seconds % 86_400;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        of_day / 3_600,
-        of_day % 3_600 / 60,
-        of_day % 60,
-    )
-    .parse()
-}
-
-/// Returns the days from 1970-01-01 to the proleptic Gregorian date
-/// `year-month-day`, negative before it; the inverse of
-/// [`civil_from_days`], by the same era arithmetic.
-pub(crate) const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    // Count from 0000-03-01, so a leap day ends its 400-year era.
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let shifted_month = if month > 2 { month - 3 } else { month + 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-/// Returns the proleptic Gregorian `(year, month, day)` of `days` after
-/// 1970-01-01, by the era arithmetic of Howard Hinnant's `civil_from_days`.
-const fn civil_from_days(days: u64) -> (u64, u64, u64) {
-    // Shift the start to 0000-03-01, so a leap day ends its 400-year era.
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 };
-    (year, month, day)
+    eawf_layout::civil::rfc3339_seconds(seconds).parse()
 }

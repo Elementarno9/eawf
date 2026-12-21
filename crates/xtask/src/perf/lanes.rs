@@ -118,20 +118,12 @@ fn parse_timestamp(text: &str) -> Option<i64> {
         && hour < 24
         && minute < 60
         && second < 60;
-    in_range
-        .then(|| days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
-}
-
-/// Days from 1970-01-01 to a proleptic Gregorian date, by the era
-/// decomposition of Howard Hinnant's `days_from_civil`.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let month_from_march = (month + 9) % 12;
-    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
+    in_range.then(|| {
+        eawf_layout::civil::days_from_civil(year, month, day) * 86_400
+            + hour * 3_600
+            + minute * 60
+            + second
+    })
 }
 
 impl Job {

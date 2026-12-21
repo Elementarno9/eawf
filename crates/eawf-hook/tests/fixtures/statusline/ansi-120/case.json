@@ -1,0 +1,29 @@
+{
+  "golden": "tests/golden/statusline/ansi-120.ansi",
+  "tag": "v0.7.2",
+  "exercises": "default ansi theme, nerd separators, full line 1 (model, project, session with active share, long cost label, MCP warn fill, hooks!12 alert fill), ctx/5h/7d rows with cache share, pace, marker and countdown; spacer row is a lone ESC[0m",
+  "now": "2026-11-06T12:00:00+00:00",
+  "now_unix": 1793966400,
+  "fit_width": 120,
+  "padding": 0,
+  "columns": 122,
+  "columns_0_7_2": 120,
+  "theme": "ansi",
+  "glyphs": "nerd",
+  "bar_width": 20,
+  "ink": "auto",
+  "line1_stated": [
+    {
+      "module": "mcp_health",
+      "label": "mcp",
+      "value": "3/6",
+      "status": "warn"
+    },
+    {
+      "module": "hooks_plugins",
+      "label": "hooks",
+      "value": "4 plugins:2 hooks!12",
+      "status": "degraded"
+    }
+  ]
+}

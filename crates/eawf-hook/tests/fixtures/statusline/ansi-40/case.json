@@ -1,0 +1,29 @@
+{
+  "golden": "tests/golden/statusline/ansi-40.ansi",
+  "tag": "v0.7.2",
+  "exercises": "fit: narrow cost, then drop mcp, session, project; bar shrinks to 16 cells (W = min(20, 40 - 16 - 8)); 5h has no partial cell (40 eighths = 5 full cells)",
+  "now": "2026-11-06T12:00:00+00:00",
+  "now_unix": 1793966400,
+  "fit_width": 40,
+  "padding": 0,
+  "columns": 42,
+  "columns_0_7_2": 40,
+  "theme": "ansi",
+  "glyphs": "nerd",
+  "bar_width": 20,
+  "ink": "auto",
+  "line1_stated": [
+    {
+      "module": "mcp_health",
+      "label": "mcp",
+      "value": "3/6",
+      "status": "warn"
+    },
+    {
+      "module": "hooks_plugins",
+      "label": "hooks",
+      "value": "4 plugins:2 hooks!12",
+      "status": "degraded"
+    }
+  ]
+}

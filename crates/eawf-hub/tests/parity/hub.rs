@@ -295,6 +295,7 @@ fn shadow_import(
         dry_run: false,
         allow_old_clients: true,
         hub_home: home.to_path_buf(),
+        instance: Instance::parse(INSTANCE).map_err(io::Error::other)?,
     })
     .map_err(|error| failed(error.to_string()))?;
     if !matches!(outcome, Outcome::Imported(_)) {

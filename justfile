@@ -19,9 +19,9 @@ test-all:
 fmt-check:
     cargo fmt --all --check
 
-# Run clippy over every target of the workspace.
+# Run clippy over every target of the workspace; any warning fails it.
 clippy:
-    cargo clippy --workspace --all-targets --locked
+    cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Check advisories, licences, duplicate versions and sources.
 deny:

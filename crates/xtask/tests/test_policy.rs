@@ -97,7 +97,7 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
             overrides.push((name.as_str(), entry));
         }
     }
-    assert_eq!(overrides.len(), 2, "two overrides in every profile");
+    assert_eq!(overrides.len(), 3, "three overrides in every profile");
     assert!(overrides.iter().all(|(profile, _)| *profile == "default"));
     let slow = overrides[0]
         .1
@@ -143,6 +143,35 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
         Some(4)
     );
     assert_eq!(replay_timeout.len(), 2, "period and terminate-after only");
+    // The end-to-end binaries, whose first test may build eawfd, get 30 s
+    // before slow and 120 s before the kill, on every platform.
+    let e2e = overrides[2]
+        .1
+        .as_table()
+        .context("an override is a table")?;
+    assert_eq!(
+        e2e.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["filter", "slow-timeout"]
+    );
+    assert_eq!(
+        e2e.get("filter").and_then(toml::Value::as_str),
+        Some("binary(e2e)")
+    );
+    let e2e_timeout = e2e
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .context("the end-to-end override's slow-timeout is a table")?;
+    assert_eq!(
+        e2e_timeout.get("period").and_then(toml::Value::as_str),
+        Some("30s")
+    );
+    assert_eq!(
+        e2e_timeout
+            .get("terminate-after")
+            .and_then(toml::Value::as_integer),
+        Some(4)
+    );
+    assert_eq!(e2e_timeout.len(), 2, "period and terminate-after only");
     Ok(())
 }
 
@@ -155,6 +184,12 @@ fn nextest_slow_timeout_reports_slow_and_terminates_hung_tests() -> Result<()> {
         &root.join("crates/xtask/tests/fixtures/nextest"),
         fixture.path(),
     )?;
+    // nextest refuses a configuration whose binary() filter matches no
+    // binary of the workspace it runs in, so the fixture gets an empty
+    // end-to-end binary, as every crate with spawning tests has.
+    let e2e = fixture.path().join("tests/e2e");
+    fs::create_dir_all(&e2e)?;
+    fs::write(e2e.join("main.rs"), "//! No end-to-end test.\n")?;
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let mut command = Command::new(cargo);

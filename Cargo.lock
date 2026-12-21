@@ -508,6 +508,7 @@ name = "eawf-hook"
 version = "0.1.0-dev.3"
 dependencies = [
  "eawf-layout",
+ "eawf-testkit",
  "serde_json",
 ]
 
@@ -2003,6 +2004,7 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
+ "eawf-layout",
  "eawf-release",
  "flate2",
  "regex",

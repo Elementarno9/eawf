@@ -5,6 +5,8 @@ pub mod binary;
 mod hub;
 #[cfg(target_os = "linux")]
 pub mod perf;
+pub mod shipped;
+#[cfg(unix)]
 pub mod supervisor;
 
 pub use hub::TestHome;

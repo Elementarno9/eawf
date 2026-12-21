@@ -1,13 +1,16 @@
 //! `eawf`, the command line interface. It reaches the hub only over its
 //! socket.
 
-use clap::Parser;
+mod catalogue;
+mod cli;
+mod hub_call;
+mod payload;
+mod route;
+mod usage;
+mod verbs;
 
-/// The `eawf` command line.
-#[derive(Debug, Parser)]
-#[command(name = "eawf", version, about)]
-struct Cli {}
+use std::process::ExitCode;
 
-fn main() {
-    let Cli {} = Cli::parse();
+fn main() -> ExitCode {
+    cli::run(std::env::args_os().collect())
 }

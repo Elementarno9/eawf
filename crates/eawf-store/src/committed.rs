@@ -249,6 +249,7 @@ fn ready_end(path: &Path) -> io::Result<&'static str> {
 
 /// Reads every seal, every Decision row and every line of the local
 /// `state` stream of `repo`.
+/// A missing log folder reads as an empty stream and is not created.
 ///
 /// Decision rows are read under the importer's rules, the wider of the
 /// two, as a reader cannot tell who wrote a row; the hub's stricter rules
@@ -263,11 +264,10 @@ fn ready_end(path: &Path) -> io::Result<&'static str> {
 /// line that breaks the chain, and [`StoreError::Io`] when a file or
 /// folder cannot be read.
 pub fn read(repo: &Repo) -> Result<Tiers, StoreError> {
-    let log_dir = repo
-        .runtime(RuntimeKind::Log)
-        .map_err(|e| StoreError::io(&repo.main_root, &e))?;
     let mut state = Vec::new();
-    replay_state(&log_dir, |record| state.push(record))?;
+    replay_state(&repo.runtime_path(RuntimeKind::Log), |record| {
+        state.push(record);
+    })?;
     Ok(Tiers {
         seals: read_seals(repo)?,
         decisions: read_decisions(repo)?,
