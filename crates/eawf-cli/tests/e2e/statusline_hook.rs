@@ -50,12 +50,35 @@ fn text(bytes: &[u8]) -> String {
 
 /// The `eawf-hook` binary in the folder of [`EAWF`], built once per
 /// process with the Cargo that runs the tests.
+///
+/// [`EAWF`] is `<target-dir>/<profile-folder>/eawf`, so the build takes
+/// its target folder and profile from that path: a run with its own target
+/// folder (`--target-dir`, cargo llvm-cov) then gets `eawf-hook` beside
+/// `eawf` instead of in Cargo's default folder.
+///
+/// # Errors
+///
+/// The build failing or yielding no `eawf-hook`, or the built `eawf-hook`
+/// landing outside the folder of [`EAWF`].
 fn build_hook() -> Result<(), Box<dyn Error>> {
     static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     let built = BUILT.get_or_init(|| {
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+        let profile_dir = Path::new(EAWF)
+            .parent()
+            .ok_or_else(|| format!("{EAWF} has no folder"))?;
+        let target_dir = profile_dir
+            .parent()
+            .ok_or_else(|| format!("{EAWF} has no target folder"))?;
+        let profile = match profile_dir.file_name().and_then(|name| name.to_str()) {
+            Some("debug") | None => "dev",
+            Some(name) => name,
+        };
         let output = Command::new(cargo)
             .args(["build", "--locked", "-p", "eawf-hook", "--bin", "eawf-hook"])
+            .args(["--profile", profile])
+            .arg("--target-dir")
+            .arg(target_dir)
             .arg("--message-format=json")
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .stdin(Stdio::null())
