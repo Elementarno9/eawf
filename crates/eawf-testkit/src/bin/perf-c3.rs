@@ -5,12 +5,17 @@
 //! `EAWF_PERF_BIN_DIR` naming the folder that holds `eawfd`. It prints
 //! exactly one JSON row; the exit status is that of
 //! [`eawf_testkit::perf::main`].
+//!
+//! With `EAWF_PERF_TREE` naming a shadow import, a converted tree whose
+//! folder is named after its project code, the hub serves that tree too
+//! and the row names it.
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     use eawf_testkit::perf::{self, c3};
     perf::main(c3::CHECK, c3::THRESHOLD, || {
-        c3::measure(c3::WINDOW, c3::PINGS).map(|measured| c3::row(&measured))
+        let shadow = perf::Shadow::from_env()?;
+        c3::measure(c3::WINDOW, c3::PINGS, shadow.as_ref()).map(|measured| c3::row(&measured))
     })
 }
 

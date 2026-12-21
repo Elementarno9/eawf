@@ -14,11 +14,11 @@
 fn main() -> std::process::ExitCode {
     use eawf_testkit::perf::{self, c2};
     perf::main(c2::CHECK, c2::THRESHOLD, || {
-        let tree = std::env::var_os(c2::TREE_VAR).map_or(
+        let tree = perf::Shadow::from_env()?.map_or(
             c2::Tree::Generated {
                 records: c2::RECORDS,
             },
-            |folder| c2::Tree::Shadow(folder.into()),
+            c2::Tree::Shadow,
         );
         c2::measure(&tree).map(|measured| c2::row(&measured))
     })

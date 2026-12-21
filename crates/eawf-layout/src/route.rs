@@ -28,7 +28,7 @@ pub const INSTANCE_FILE: &str = "instance.json";
 pub const TEST_INSTANCE: &str = "test";
 
 /// The instance this build compiles in: `EAWF_BUILD_INSTANCE` at build
-/// time, which the release workflow sets to `default`, else `dev`.
+/// time, which the `build-release` recipe sets to `default`, else `dev`.
 pub const BUILD_INSTANCE: &str = match option_env!("EAWF_BUILD_INSTANCE") {
     Some(name) => name,
     None => "dev",

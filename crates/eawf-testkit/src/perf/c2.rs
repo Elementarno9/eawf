@@ -4,13 +4,11 @@
 //! answers ready.
 
 use std::io;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eawf_platform::evict::evict_tree;
-use eawf_store::import::shadow::ShadowFolders;
 
-use super::{Daemon, Row, append, fixtures, init_repos, millis, ping, read};
+use super::{Daemon, Row, Shadow, append, fixtures, init_repos, millis, ping, read};
 use crate::TestHome;
 
 /// The check number.
@@ -23,20 +21,15 @@ pub const THRESHOLD: &str = "ready under 1 s with the page cache evicted";
 /// shadow import is given.
 pub const RECORDS: usize = 500;
 
-/// The variable that names a shadow import to measure instead of the
-/// generated fixture.
-pub const TREE_VAR: &str = "EAWF_PERF_TREE";
-
 /// The ready time the check must stay under.
 const LIMIT: Duration = Duration::from_secs(1);
 
 /// The tree a run measures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tree {
-    /// A shadow import: a converted tree whose folder is named after its
-    /// project code, served read-only from the test home's shadow folder,
-    /// which links to it.
-    Shadow(PathBuf),
+    /// A shadow import, served read-only from the test home's shadow
+    /// folder, which links to it.
+    Shadow(Shadow),
     /// A repository created through `repo.init` and given this many
     /// records through `domain.record.append`.
     Generated {
@@ -67,18 +60,11 @@ pub fn measure(tree: &Tree) -> io::Result<Ready> {
     let home = TestHome::new()?;
     let parent = fixtures()?;
     let (described, served, evicted) = match tree {
-        Tree::Shadow(folder) => {
-            let code = folder
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| io::Error::other("a shadow import is named after its code"))?;
-            let live = ShadowFolders::new(&home.roots().hub_home, code).live;
-            if let Some(shadows) = live.parent() {
-                std::fs::create_dir_all(shadows)?;
-            }
-            std::os::unix::fs::symlink(folder, &live)?;
-            (format!("shadow import {code}"), live, evict_tree(folder)?)
-        }
+        Tree::Shadow(shadow) => (
+            shadow.describe(),
+            shadow.link(&home)?,
+            evict_tree(shadow.folder())?,
+        ),
         Tree::Generated { records } => {
             let mut setup = Daemon::start(&home)?;
             let mut client = setup.ready()?;

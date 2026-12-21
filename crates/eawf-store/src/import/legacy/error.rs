@@ -85,8 +85,9 @@ pub enum LegacyError {
         /// The snapshot files, relative to the main checkout.
         files: Vec<PathBuf>,
     },
-    /// The generation document holds no project row or more than one.
-    #[error("{}: {found} project rows, expected 1", file.display())]
+    /// The generation document holds more than one project row, or none
+    /// and not exactly one repository row to name the project by.
+    #[error("{}: {found} project rows, expected 1 or a single repository row", file.display())]
     ProjectRows {
         /// The generation document, relative to the main checkout.
         file: PathBuf,

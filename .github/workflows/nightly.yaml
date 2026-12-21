@@ -128,6 +128,55 @@ jobs:
       - name: test
         run: just test-all
 
+  # Doubles every collection of the committed scrubbed 0.7.4 seed tree,
+  # imports the doubled tree as a shadow, which refuses on any row it cannot
+  # read, and measures hub checks 1, 2, 3, 6 and 7, each serving that
+  # shadow: check 2 times it, the others open it beside their generated
+  # repositories. The trees live under the runner's temporary folder,
+  # outside the checkout; the perf rows report only.
+  nightly-scale:
+    needs: nightly-plan
+    if: needs.nightly-plan.outputs.has_workspace == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      SEED: crates/eawf-store/tests/fixtures/legacy/F5.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: "false"
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: just
+          fallback: none
+      - name: seed
+        run: |
+          mkdir -p "$RUNNER_TEMP/scale/seed"
+          tar -xzf "$SEED" -C "$RUNNER_TEMP/scale/seed"
+      - name: fixture
+        run: just scale-fixture --from "$RUNNER_TEMP/scale/seed" --out "$RUNNER_TEMP/scale/doubled"
+      - name: import
+        env:
+          EAWF_HOME: ${{ runner.temp }}/scale/home
+        run: just import-shadow "$RUNNER_TEMP/scale/doubled"
+      - name: perf
+        continue-on-error: true
+        env:
+          EAWF_PERF_TREE: ${{ runner.temp }}/scale/home/shadow/EAWF
+        run: |
+          set -euo pipefail
+          just perf --check 1 --check 2 --check 3 --check 6 --check 7 --out "$RUNNER_TEMP/scale/perf.jsonl" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
   # Mutation report over the last day's commits on dev for the model and the
   # store; skipped until both crates exist.
   nightly-mutants:

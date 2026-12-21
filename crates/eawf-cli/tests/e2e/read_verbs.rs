@@ -21,6 +21,7 @@ use eawf_model::urn::{EntityKey, Urn, UrnTarget};
 use eawf_store::format::FormatPolicy;
 use eawf_store::import::convert::{Counterpart, prepare};
 use eawf_store::import::legacy::read_tree;
+use eawf_store::import::{self, Options, Outcome};
 use eawf_store::log::{Log, NewRecord, SystemClock};
 use eawf_store::record::{Body, RunStatusSet, TaskStatusSet, WriterInfo};
 use eawf_store::registry::{Registry, RepoEntry, repo_id};
@@ -632,6 +633,192 @@ fn status_identity_refuses_a_configuration_key_outside_its_layer_with_exit_2() -
             refused["correlation_id"],
             Value::Null,
             "{file}: no hub call"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn read_verbs_refuse_an_unbuilt_flag_or_argument_as_not_built() -> TestResult {
+    let home = TempDir::new()?;
+    let cwd = TempDir::new()?;
+    for (args, word) in [
+        (&["hub", "logs", "--tail", "5"][..], "--tail"),
+        (&["task", "list", "--status", "PLANNED"], "--status"),
+        (&["validate", "state.json"], "<path>"),
+        (&["schema", "dump", "--schema-only"], "--schema-only"),
+        (&["help", "exit-codes"], "<topic>"),
+        (&["config", "check", "--composed"], "--composed"),
+    ] {
+        let mut argv = vec!["--json"];
+        argv.extend_from_slice(args);
+        let output = eawf(home.path(), cwd.path(), &argv, &[])?;
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        let refused = document(&output)?;
+        let error = &refused["errors"][0];
+        assert_eq!(error["code"], "usage_error", "{args:?}");
+        assert_eq!(error["entity_ref"], word, "{args:?}");
+        assert_eq!(
+            error["remediation"],
+            format!(
+                "not built in {}; planned for 0.1.0-dev.4",
+                env!("CARGO_PKG_VERSION")
+            ),
+            "{args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn read_verbs_help_prints_one_json_document_with_json() -> TestResult {
+    let home = TempDir::new()?;
+    let cwd = TempDir::new()?;
+    let output = eawf(home.path(), cwd.path(), &["--json", "help"], &[])?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let envelope = document(&output)?;
+    assert_eq!(envelope["status"], "ok");
+    assert_eq!(envelope["operation"], "help");
+    let text = envelope["result"]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("eawf verbs --json"), "{text}");
+    let plain = eawf(home.path(), cwd.path(), &["help"], &[])?;
+    assert_eq!(String::from_utf8_lossy(&plain.stdout), text);
+    Ok(())
+}
+
+#[test]
+fn workspace_status_on_a_shadow_import_answers_no_member_rows() -> TestResult {
+    let home = TestHome::new()?;
+    let dir = TempDir::new()?;
+    let source = fs::canonicalize(dir.path())?.join("source");
+    fs::create_dir_all(&source)?;
+    let archive = File::open(Path::new(FIXTURES).join(format!("{FIXTURE}.tar.gz")))?;
+    let status = command("tar")
+        .args(["-xzf", "-"])
+        .current_dir(&source)
+        .stdin(Stdio::from(archive))
+        .status()?;
+    assert!(status.success(), "tar could not unpack {FIXTURE}: {status}");
+    commit_all(&source)?;
+    let hub_home = home.roots().hub_home.clone();
+    let outcome = import::run(&Options {
+        repo: source,
+        from: None,
+        shadow: true,
+        dry_run: false,
+        allow_old_clients: true,
+        hub_home: hub_home.clone(),
+        instance: Instance::parse(home.instance())?,
+    })?;
+    assert!(matches!(outcome, Outcome::Imported(_)), "{outcome:?}");
+    let shadow = fs::read_dir(hub_home.join("shadow"))?
+        .next()
+        .ok_or("the shadow import published no folder")??
+        .path();
+    let instance = home.instance().to_owned();
+    let hub = home.spawn()?;
+    let vars: Vars<'_> = &[
+        ("EAWF_INSTANCE", OsStr::new(&instance)),
+        ("EAWF_ROOT", shadow.as_os_str()),
+    ];
+
+    // Spec 06 shadow rule 4: repo_not_registered does not apply to the
+    // reads of a shadow, which belongs to no workspace.
+    let output = eawf(
+        hub.home().path(),
+        &shadow,
+        &["--json", "workspace", "status"],
+        vars,
+    )?;
+    let envelope = document(&output)?;
+    assert_eq!(output.status.code(), Some(0), "{envelope}");
+    assert_eq!(envelope["status"], "ok", "{envelope}");
+    assert_eq!(
+        envelope["result"],
+        json!({"route": "workspace", "cursor": "0", "rows": []})
+    );
+    let text = eawf(hub.home().path(), &shadow, &["workspace", "status"], vars)?;
+    assert_eq!(text.status.code(), Some(0), "{}", stderr(&text));
+    assert!(String::from_utf8_lossy(&text.stdout).starts_with("CODE "));
+    Ok(())
+}
+
+#[test]
+fn task_edit_takes_the_revision_entity_show_answers_on_each_transition() -> TestResult {
+    let home = TestHome::new()?;
+    let dir = TempDir::new()?;
+    let root = fs::canonicalize(dir.path())?.join("abc");
+    fs::create_dir_all(&root)?;
+    let repo = Repo {
+        main_root: root.clone(),
+        class: Class::Managed,
+    };
+    if let Some(folder) = repo.decisions().parent() {
+        fs::create_dir_all(folder)?;
+    }
+    fs::write(repo.decisions(), "")?;
+    fs::write(
+        repo.config(),
+        "schema_version = \"2.0\"\n\n[project]\ncode = \"ABC\"\n",
+    )?;
+    commit_all(&root)?;
+    register(&home, vec![entry(&root, "ABC")?])?;
+    let hub = home.spawn()?;
+    let home = hub.home().path();
+    let actor = "operator:OP-0001";
+
+    for args in [
+        &[
+            "track", "create", "TRK-CORE", "--name", "Core", "--actor", actor,
+        ][..],
+        &[
+            "milestone",
+            "create",
+            "MLS-0001",
+            "--track",
+            "TRK-CORE",
+            "--title",
+            "M",
+            "--actor",
+            actor,
+        ],
+        &[
+            "task", "create", "ABC-0001", "--title", "Ship", "--intent", "Ship it.", "--actor",
+            actor,
+        ],
+    ] {
+        let output = eawf(home, &root, args, &[])?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    // A Track and a Milestone the hub created are listed and shown.
+    for (group, key) in [("track", "TRK-CORE"), ("milestone", "MLS-0001")] {
+        let listed = read_ok(home, &root, &[group, "list"])?;
+        assert_eq!(first_key(&listed, None).as_deref(), Some(key), "{listed}");
+        read_ok(home, &root, &[group, "show", key])?;
+    }
+    // Each edit reads the Task's revision through entity.show.
+    for to in ["PLANNED", "DRAFT", "PLANNED"] {
+        let output = eawf(
+            home,
+            &root,
+            &["--json", "task", "edit", "ABC-0001", "--to", to],
+            &[],
+        )?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "edit to {to}: {}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
     Ok(())

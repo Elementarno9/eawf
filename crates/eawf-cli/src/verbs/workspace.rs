@@ -2,19 +2,25 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::path::Path;
 
 use clap::{Args, Subcommand};
 use eawf_cli::decode::Answer;
 use eawf_model::error::ErrorCode;
-use eawf_model::projection::ProjectionRow;
+use eawf_model::projection::{ProjectionRow, RouteProjection};
 use eawf_model::repo_ops::{
     WorkspaceCreateParams, WorkspaceMembershipParams, WorkspaceRecord, WorkspaceResult,
 };
+use eawf_store::import::shadow::ShadowFolders;
 
 use super::Invocation;
 use super::repo::{fact, fallback, route_read};
+use crate::cli::{print_envelope, print_text};
 use crate::hub_call::{self, Hub, Retry, idempotency_key, refusal, refuse};
 use crate::usage::Failure;
+
+/// The cursor of an answer that reads no repository.
+const NO_CURSOR: &str = "0";
 
 /// The verbs of `eawf workspace`.
 #[derive(Debug, Subcommand)]
@@ -165,7 +171,8 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
 
 /// Runs `eawf workspace status`: the member rows of the named workspace,
 /// or of the workspace the current repository belongs to, the repository
-/// itself when it belongs to none.
+/// itself when it belongs to none; none for a shadow import, which has no
+/// registry row.
 fn status(args: Status, invocation: &Invocation) -> Result<(), Failure> {
     let mut hub = Hub::connect(invocation)?;
     let key = match args.key {
@@ -187,6 +194,9 @@ fn status(args: Status, invocation: &Invocation) -> Result<(), Failure> {
                 .iter()
                 .find(|row| row.facts.get("main_root").map(String::as_str) == Some(&main_root))
             else {
+                if is_shadow(invocation, &repo.main_root)? {
+                    return print_no_workspace(invocation);
+                }
                 return Err(refuse(
                     invocation,
                     vec![refusal(
@@ -210,6 +220,43 @@ fn status(args: Status, invocation: &Invocation) -> Result<(), Failure> {
         };
         print_member_rows(&projection.rows, out)
     })
+}
+
+/// Whether `main_root` is a shadow import of the instance's hub home,
+/// which is no registration and so belongs to no workspace.
+///
+/// # Errors
+///
+/// Returns the failure of an instance name that does not parse.
+fn is_shadow(invocation: &Invocation, main_root: &Path) -> Result<bool, Failure> {
+    let (_, roots) = hub_call::instance(invocation)?;
+    Ok(main_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|code| ShadowFolders::new(&roots.hub_home, code).live == main_root))
+}
+
+/// Prints the status of a repository that belongs to no workspace and
+/// has no registry row: no member rows.
+///
+/// # Errors
+///
+/// Returns the defect of an envelope that does not serialize.
+fn print_no_workspace(invocation: &Invocation) -> Result<(), Failure> {
+    if invocation.json {
+        return print_envelope(
+            &invocation.verb,
+            RouteProjection {
+                route: "workspace".to_owned(),
+                cursor: NO_CURSOR.to_owned(),
+                rows: Vec::new(),
+            },
+        );
+    }
+    let mut text = Vec::new();
+    print_member_rows(&[], &mut text).map_err(|error| Failure::Defect(error.to_string()))?;
+    print_text(&String::from_utf8_lossy(&text));
+    Ok(())
 }
 
 /// Prints a workspace as written, or as deleted once its last member

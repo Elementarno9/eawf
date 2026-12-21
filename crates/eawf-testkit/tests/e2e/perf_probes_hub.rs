@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use eawf_layout::{Class, Repo};
-use eawf_testkit::perf::{Row, c1, c2, c3, c6, c7};
+use eawf_testkit::perf::{Row, Shadow, c1, c2, c3, c6, c7};
 use serde_json::Value;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -108,8 +108,8 @@ fn perf_probes_hub_thresholds_equal_the_perf_check_table() -> TestResult {
 
 #[test]
 fn perf_probes_hub_c1_short_run_prints_one_measured_row() -> TestResult {
-    let measured = c1::measure(2)?;
-    assert_eq!(measured.repos, 2);
+    let measured = c1::measure(2, None)?;
+    assert_eq!(measured.registered, ["PERF0", "PERF1"]);
     assert!(measured.bind > Duration::ZERO);
     let row = assert_row(&c1::row(&measured).line(), 1, c1::THRESHOLD)?;
     assert_eq!(
@@ -121,9 +121,11 @@ fn perf_probes_hub_c1_short_run_prints_one_measured_row() -> TestResult {
 
 #[test]
 fn perf_probes_hub_c1_bind_at_100_ms_fails_and_just_under_passes() -> TestResult {
+    let registered = |count: usize| (0..count).map(|n| format!("PERF{n}")).collect();
     let at = |bind| c1::ColdBind {
-        repos: c1::REPOS,
+        registered: registered(c1::REPOS),
         bind,
+        shadow: None,
     };
     assert_eq!(outcome(&c1::row(&at(Duration::from_millis(100))))?, "fail");
     assert_eq!(
@@ -131,8 +133,9 @@ fn perf_probes_hub_c1_bind_at_100_ms_fails_and_just_under_passes() -> TestResult
         "pass"
     );
     let fewer = c1::ColdBind {
-        repos: c1::REPOS - 1,
+        registered: registered(c1::REPOS - 1),
         bind: Duration::from_millis(1),
+        shadow: None,
     };
     assert_eq!(outcome(&c1::row(&fewer))?, "fail");
     Ok(())
@@ -165,7 +168,7 @@ fn perf_probes_hub_c2_short_run_on_a_shadow_import_evicts_and_serves_it() -> Tes
         repo.config(),
         "schema_version = \"2.0\"\n\n[project]\ncode = \"ABC\"\n",
     )?;
-    let measured = c2::measure(&c2::Tree::Shadow(tree))?;
+    let measured = c2::measure(&c2::Tree::Shadow(Shadow::new(tree)?))?;
     assert_eq!(measured.evicted, 2, "{measured:?}");
     assert_eq!(measured.tree, "shadow import ABC");
     assert_row(&c2::row(&measured).line(), 2, c2::THRESHOLD)?;
@@ -192,7 +195,7 @@ fn perf_probes_hub_c2_ready_at_1_s_fails_and_just_under_passes() -> TestResult {
 
 #[test]
 fn perf_probes_hub_c3_short_flood_prints_one_measured_row() -> TestResult {
-    let measured = c3::measure(Duration::from_millis(400), 40)?;
+    let measured = c3::measure(Duration::from_millis(400), 40, None)?;
     assert_eq!(measured.latencies.len(), 40);
     assert!(measured.appends > 0, "{measured:?}");
     assert!(measured.window >= Duration::from_millis(400));
@@ -215,6 +218,7 @@ fn perf_probes_hub_c3_p99_at_10_ms_fails_and_just_under_passes() -> TestResult {
             window: c3::WINDOW,
             latencies,
             appends: 100,
+            shadow: None,
         }
     };
     assert_eq!(
@@ -243,6 +247,7 @@ fn perf_probes_hub_c3_p99_ranks_the_slowest_one_percent_out() {
         window: c3::WINDOW,
         latencies,
         appends: 1,
+        shadow: None,
     };
     assert_eq!(flood.p99(), Some(Duration::from_millis(1)));
 }
@@ -253,6 +258,7 @@ fn perf_probes_hub_c3_p99_of_no_ping_is_none_and_fails() -> TestResult {
         window: c3::WINDOW,
         latencies: Vec::new(),
         appends: 1,
+        shadow: None,
     };
     assert_eq!(silent.p99(), None);
     assert_eq!(outcome(&c3::row(&silent))?, "fail");
@@ -263,7 +269,7 @@ fn perf_probes_hub_c3_p99_of_no_ping_is_none_and_fails() -> TestResult {
 
 #[test]
 fn perf_probes_hub_c6_short_idle_prints_one_measured_row() -> TestResult {
-    let measured = c6::measure(2, Duration::from_millis(300))?;
+    let measured = c6::measure(2, Duration::from_millis(300), None)?;
     assert!(measured.unloaded_rss > 0, "{measured:?}");
     assert!(measured.loaded_rss > 0, "{measured:?}");
     let row = assert_row(&c6::row(&measured).line(), 6, c6::THRESHOLD)?;
@@ -284,20 +290,21 @@ fn perf_probes_hub_c6_each_limit_reached_fails_and_just_under_passes() -> TestRe
         idle: c6::IDLE,
         // 2.99 s of 600 s is 0.498%.
         cpu: Duration::from_millis(2_990),
+        shadow: None,
     };
     assert_eq!(outcome(&c6::row(&under))?, "pass");
     let planted = [
         c6::Idle {
             unloaded_rss: 30 * MB,
-            ..under
+            ..under.clone()
         },
         c6::Idle {
             loaded_rss: 256 * MB,
-            ..under
+            ..under.clone()
         },
         c6::Idle {
             cpu: Duration::from_secs(3),
-            ..under
+            ..under.clone()
         },
     ];
     for idle in planted {
@@ -306,7 +313,7 @@ fn perf_probes_hub_c6_each_limit_reached_fails_and_just_under_passes() -> TestRe
     assert!(
         (c6::Idle {
             cpu: Duration::from_secs(3),
-            ..under
+            ..under.clone()
         }
         .cpu_percent()
             - 0.5)
@@ -320,7 +327,7 @@ fn perf_probes_hub_c6_each_limit_reached_fails_and_just_under_passes() -> TestRe
 
 #[test]
 fn perf_probes_hub_c7_short_load_prints_one_measured_row() -> TestResult {
-    let measured = c7::measure(2, Duration::from_millis(400))?;
+    let measured = c7::measure(2, Duration::from_millis(400), None)?;
     assert!(measured.workers > 0, "{measured:?}");
     assert_row(&c7::row(&measured).line(), 7, c7::THRESHOLD)?;
     Ok(())
@@ -333,25 +340,26 @@ fn perf_probes_hub_c7_one_thread_or_watch_too_many_fails() -> TestResult {
         blocking_peak: 16,
         inotify_peak: 1,
         inotify_last: 1,
+        shadow: None,
     };
     assert_eq!(outcome(&c7::row(&within))?, "pass");
     let planted = [
         c7::Threads {
             workers: 3,
-            ..within
+            ..within.clone()
         },
         c7::Threads {
             blocking_peak: 17,
-            ..within
+            ..within.clone()
         },
         c7::Threads {
             inotify_peak: 2,
-            ..within
+            ..within.clone()
         },
         c7::Threads {
             inotify_peak: 0,
             inotify_last: 0,
-            ..within
+            ..within.clone()
         },
     ];
     for threads in planted {
@@ -408,5 +416,132 @@ fn perf_probes_hub_binaries_refuse_a_bad_command_line_with_exit_2() -> TestResul
         );
         assert!(no_bin_dir.stdout.is_empty(), "perf-c{check} prints no row");
     }
+    Ok(())
+}
+
+// ------------------------------------------------------- shadow import
+
+/// The committed, scrubbed 0.7.4 seed tree.
+const SEED: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../eawf-store/tests/fixtures/legacy/F5.tar.gz"
+);
+
+/// A shadow import of the seed tree in a hub home of its own: the folder
+/// (named after its project code, `EAWF`) and the temporary folder that
+/// holds it, removed on drop.
+fn seed_shadow() -> Result<(std::path::PathBuf, tempfile::TempDir), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let seed = dir.path().join("seed");
+    fs::create_dir(&seed)?;
+    let status = eawf_layout::process::command("tar")
+        .arg("-xzf")
+        .arg(SEED)
+        .arg("-C")
+        .arg(&seed)
+        .stdin(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(format!("tar exited with {status}").into());
+    }
+    let hub = dir.path().join("hub");
+    eawf_store::import::run(&eawf_store::import::Options {
+        repo: seed,
+        from: None,
+        shadow: true,
+        dry_run: false,
+        allow_old_clients: true,
+        hub_home: hub.clone(),
+        instance: eawf_layout::Instance::parse("default")?,
+    })?;
+    Ok((hub.join("shadow").join("EAWF"), dir))
+}
+
+#[test]
+fn perf_probes_hub_binaries_serve_the_tree_eawf_perf_tree_names() -> TestResult {
+    let (shadow, _dir) = seed_shadow()?;
+    let eawfd = eawf_testkit::binary::eawfd()?;
+    for (probe, check, threshold) in [
+        (PROBES[0].0, 1, c1::THRESHOLD),
+        (PROBES[2].0, 3, c3::THRESHOLD),
+        (PROBES[4].0, 7, c7::THRESHOLD),
+    ] {
+        let output = Command::new(probe)
+            .arg("--json")
+            .env(
+                "EAWF_PERF_BIN_DIR",
+                eawfd.parent().ok_or("eawfd sits in a folder")?,
+            )
+            .env("EAWF_PERF_TREE", &shadow)
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()?;
+        let stdout = String::from_utf8(output.stdout)?;
+        let row = assert_row(stdout.trim_end(), check, threshold)?;
+        let measured = row["measured"].as_str().unwrap_or_default();
+        assert!(
+            measured.contains("shadow import EAWF open"),
+            "perf-c{check}: {measured}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn perf_probes_hub_c1_c3_c6_c7_open_the_shadow_import_they_are_given() -> TestResult {
+    let (folder, _dir) = seed_shadow()?;
+    let shadow = Shadow::new(folder)?;
+    let opened = |found: Option<&eawf_testkit::perf::Opened>, check: u8| {
+        let found = found.ok_or(format!("check {check} opened no shadow import"))?;
+        assert_eq!(found.tree, "shadow import EAWF", "check {check}");
+        // The hub lists the seed's Milestones only once it serves the
+        // tree; a hub that did not would answer no row or refuse.
+        assert!(found.milestones > 0, "check {check}: {found:?}");
+        Ok::<_, String>(())
+    };
+    let named = |row: &Row, check: u8| {
+        assert!(
+            row.measured.contains("shadow import EAWF open with"),
+            "check {check}: {}",
+            row.measured
+        );
+    };
+
+    let bind = c1::measure(3, Some(&shadow))?;
+    assert_eq!(
+        bind.registered,
+        ["PERF0", "PERF1", "PERF2"],
+        "3 registered repositories; the tree is served beside them, never registered"
+    );
+    opened(bind.shadow.as_ref(), 1)?;
+    named(&c1::row(&bind), 1);
+
+    let flood = c3::measure(Duration::from_millis(300), 20, Some(&shadow))?;
+    assert!(flood.appends > 0, "{flood:?}");
+    opened(flood.shadow.as_ref(), 3)?;
+    named(&c3::row(&flood), 3);
+
+    let idle = c6::measure(2, Duration::from_millis(200), Some(&shadow))?;
+    assert_eq!(idle.repos, 2, "the tree is one of the 2 repositories");
+    opened(idle.shadow.as_ref(), 6)?;
+    named(&c6::row(&idle), 6);
+
+    let threads = c7::measure(2, Duration::from_millis(300), Some(&shadow))?;
+    opened(threads.shadow.as_ref(), 7)?;
+    named(&c7::row(&threads), 7);
+
+    let without = c1::measure(2, None)?;
+    assert_eq!(without.shadow, None);
+    assert!(!c1::row(&without).measured.contains("shadow import"));
+    Ok(())
+}
+
+#[test]
+fn perf_probes_hub_shadow_is_named_after_its_folder_and_needs_one() -> TestResult {
+    let shadow = Shadow::new("trees/EAWF".into())?;
+    assert_eq!(shadow.describe(), "shadow import EAWF");
+    assert_eq!(shadow.folder(), Path::new("trees/EAWF"));
+    assert!(Shadow::new("/".into()).is_err(), "the root names no code");
+    assert!(Shadow::new("..".into()).is_err(), "a parent names no code");
     Ok(())
 }

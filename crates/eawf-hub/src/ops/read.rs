@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use eawf_layout::{Class, Repo};
 use eawf_model::entity_read::{
     ActionDetail, BatchDetail, CriterionText, EntityDetail, EntityGroup, EntityListParams,
     EntityListResult, EntityRecord, EntityShowParams, EntityShowResult, EntitySummary,
@@ -25,13 +26,15 @@ use eawf_model::urn::{EntityKey, Urn, UrnTarget};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{Call, Method, Reply, params, result};
-use crate::index::{Index, RunsLoaded};
+use super::{Call, Method, Reply, params, result, validated};
+use crate::index::{EntityKind, Index, RunsLoaded};
 use crate::jsonrpc::RpcError;
 use crate::registry::{Refusal, Refused};
-use crate::repo_state::RepoState;
+use crate::repo_state::{Phase, RepoState};
 use crate::resolve::repo_for;
 use crate::routes::{self, Owner};
+use crate::server::Hub;
+use eawf_store::record::EntityRow;
 
 /// The methods this module serves.
 pub const METHODS: &[Method] = &[
@@ -133,7 +136,8 @@ pub struct Record {
     pub status: Option<String>,
     /// The title the record states.
     pub title: Option<String>,
-    /// The record's address: built from its key, else the stored one.
+    /// The record's address: the stored one, which an imported record
+    /// keeps as minted, else built from its key.
     pub urn: Option<String>,
     /// The key of the record it is filed under.
     pub parent_key: Option<String>,
@@ -156,12 +160,14 @@ pub fn records(
         Record::new(project, group, key, row, status, detail)
     };
     let stored = |detail: fn(&Value) -> EntityDetail| stored_records(index, project, group, detail);
-    match group {
+    let created = created_rows(index, group);
+    let mut found: Vec<Record> = match group {
         EntityGroup::Task => index
             .tasks()
             .map(|(key, status)| {
                 let row = index
                     .entity(collection(group), key)
+                    .or_else(|| created.get(key))
                     .cloned()
                     .unwrap_or_else(|| json!({ "key": key }));
                 let detail = task_detail(&row);
@@ -170,11 +176,13 @@ pub fn records(
             .collect(),
         EntityGroup::Milestone => index
             .entities(collection(group))
+            .chain(created.iter().map(|(key, row)| (key.as_str(), row)))
             .map(|(key, row)| {
                 let seal = index.seal(key);
                 let status = seal
                     .and_then(display_status)
                     .map(|status| status.as_str().to_owned())
+                    .or_else(|| moved_status(index, group, key))
                     .or_else(|| stored_status(row));
                 build(key, row.clone(), status, milestone_detail(row, seal))
             })
@@ -226,10 +234,30 @@ pub fn records(
                         .push(seal.milestone.as_str().to_owned());
                 }
             }
+            // An imported repository keeps its last 0.7.4 release as a
+            // legacy record, which states no release cache.
+            for (version, _) in index.entities(collection(group)) {
+                releases.entry(version.to_owned()).or_default();
+            }
             releases
                 .into_iter()
                 .map(|(version, milestones)| {
-                    let row = json!({ "key": version, "milestones": milestones });
+                    let mut row = json!({ "key": version, "milestones": milestones });
+                    if let (Some(legacy), Value::Object(map)) =
+                        (index.entity(collection(group), &version), &mut row)
+                    {
+                        let legacy = fields(legacy);
+                        for (name, field) in
+                            [("tag", "tag"), ("sha", "sha"), ("channel", "channel")]
+                        {
+                            if let Some(value) = text(legacy.get(field)) {
+                                map.insert(name.to_owned(), Value::String(value));
+                            }
+                        }
+                        if let Some(key) = text(legacy.get("key")) {
+                            map.insert("release_record_id".to_owned(), Value::String(key));
+                        }
+                    }
                     let status = Some(MilestoneStatus::Released.as_str().to_owned());
                     build(
                         &version,
@@ -255,7 +283,79 @@ pub fn records(
         EntityGroup::Track => stored(|_| EntityDetail::Track(TrackDetail {})),
         EntityGroup::Action => stored(action_detail),
         EntityGroup::Question => stored(question_detail),
+    };
+    // The index counts every create, edit and move, so its revision is the
+    // one a mutation's expected_revision is checked against.
+    if let Some(kind) = kind_of(group) {
+        for record in &mut found {
+            if let Some(revision) = index.revision(kind, &record.key, runs) {
+                record.revision = revision;
+            }
+        }
     }
+    found.sort_by(|left, right| left.key.cmp(&right.key));
+    found
+}
+
+/// Returns the index kind of `group`; `None` for a group the index keeps
+/// no revision of.
+const fn kind_of(group: EntityGroup) -> Option<EntityKind> {
+    match group {
+        EntityGroup::Track => Some(EntityKind::Track),
+        EntityGroup::Milestone => Some(EntityKind::Milestone),
+        EntityGroup::Batch => Some(EntityKind::Batch),
+        EntityGroup::Task => Some(EntityKind::Task),
+        EntityGroup::Run => Some(EntityKind::Run),
+        EntityGroup::Plan => Some(EntityKind::PlanRevision),
+        EntityGroup::Decision
+        | EntityGroup::Action
+        | EntityGroup::Release
+        | EntityGroup::Question => None,
+    }
+}
+
+/// Returns the status the last create or move set on `key` of `group`.
+fn moved_status(index: &Index, group: EntityGroup, key: &str) -> Option<String> {
+    index.moved_status(kind_of(group)?, key).map(str::to_owned)
+}
+
+/// Returns the rows of `group` created through the hub, by key, spelled
+/// as the reads take a stored row: a Track's name as its title, and the
+/// record it is filed under as a converted reference.
+fn created_rows(index: &Index, group: EntityGroup) -> BTreeMap<String, Value> {
+    index
+        .created_rows()
+        .filter_map(|row| {
+            let (key, value) = match (group, row) {
+                (EntityGroup::Track, EntityRow::Track(row)) => (
+                    row.key.to_string(),
+                    json!({"key": row.key, "title": row.name, "status": row.status.as_str()}),
+                ),
+                (EntityGroup::Milestone, EntityRow::Milestone(row)) => (
+                    row.key.to_string(),
+                    json!({
+                        "key": row.key,
+                        "title": row.title,
+                        "description": row.description,
+                        "converted": {"track": row.track},
+                    }),
+                ),
+                (EntityGroup::Batch, EntityRow::Batch(row)) => (
+                    row.key.to_string(),
+                    json!({
+                        "key": row.key,
+                        "status": row.status.as_str(),
+                        "converted": {"milestone": row.milestone},
+                    }),
+                ),
+                (EntityGroup::Task, EntityRow::Task(row)) => {
+                    (row.key.to_string(), serde_json::to_value(row).ok()?)
+                }
+                _ => return None,
+            };
+            Some((key, value))
+        })
+        .collect()
 }
 
 /// Returns every record of the action and question groups of `project`,
@@ -281,17 +381,13 @@ fn stored_records(
     group: EntityGroup,
     detail: fn(&Value) -> EntityDetail,
 ) -> Vec<Record> {
+    let created = created_rows(index, group);
     index
         .entities(collection(group))
+        .chain(created.iter().map(|(key, row)| (key.as_str(), row)))
         .map(|(key, row)| {
-            Record::new(
-                project,
-                group,
-                key,
-                row.clone(),
-                stored_status(row),
-                detail(row),
-            )
+            let status = moved_status(index, group, key).or_else(|| stored_status(row));
+            Record::new(project, group, key, row.clone(), status, detail(row))
         })
         .collect()
 }
@@ -387,9 +483,8 @@ impl Record {
         });
         let parent_key = parent_key_of(group, &row, fields);
         let revision = revision_of(&row, fields);
-        let urn = urn_of(project, group, key)
-            .map(|urn| urn.to_string())
-            .or_else(|| text(fields.get("urn")));
+        let urn = text(fields.get("urn"))
+            .or_else(|| urn_of(project, group, key).map(|urn| urn.to_string()));
         if let (Value::Object(map), Some(status)) = (&mut row, &status) {
             map.insert("status".to_owned(), Value::String(status.clone()));
         }
@@ -433,7 +528,7 @@ impl Record {
 
 /// Returns the fields a stored row states: a native row states them
 /// itself, an imported legacy row inside its `record`.
-fn fields(row: &Value) -> &Value {
+pub(crate) fn fields(row: &Value) -> &Value {
     match row.get("record") {
         Some(record @ Value::Object(_)) if row.get("urn").is_none() => record,
         _ => row,
@@ -463,14 +558,15 @@ fn stored_status(row: &Value) -> Option<String> {
 }
 
 /// Returns the title a record states: a Task's title, else the label of
-/// its intent; an open question's or pending action's question; any other
-/// record's title.
+/// its intent; an open question's question; any other record's title, so
+/// a pending action, whose question is a fact of its row, has none.
 fn title_of(group: EntityGroup, fields: &Value) -> Option<String> {
     match group {
         EntityGroup::Task => text(fields.get("title"))
             .or_else(|| text(fields.get("intent")).map(|intent| derived_title(&intent))),
-        EntityGroup::Question | EntityGroup::Action => text(fields.get("question")),
-        EntityGroup::Milestone
+        EntityGroup::Question => text(fields.get("question")),
+        EntityGroup::Action
+        | EntityGroup::Milestone
         | EntityGroup::Plan
         | EntityGroup::Batch
         | EntityGroup::Run
@@ -504,7 +600,7 @@ fn derived_title(intent: &str) -> String {
 /// Returns the key of the record a row is filed under: the key the
 /// importer resolved, which follows a moved key, else the last segment of
 /// the stored reference.
-fn parent_key_of(group: EntityGroup, row: &Value, fields: &Value) -> Option<String> {
+pub(crate) fn parent_key_of(group: EntityGroup, row: &Value, fields: &Value) -> Option<String> {
     let (converted, stored) = match group {
         EntityGroup::Milestone => ("track", "primary_track_ref"),
         EntityGroup::Plan | EntityGroup::Batch => ("milestone", "milestone_ref"),
@@ -710,12 +806,16 @@ fn timestamp(time: SystemTime) -> Result<UtcTimestamp, RpcError> {
 }
 
 /// Answers the hub's counters and, for a `cwd`, the active Milestone and
-/// the open Tasks of the repository it lies in.
+/// the open Tasks of the repository it lies in; without one, the event
+/// cursor is the newest of the open repositories.
 fn status(call: Call) -> Reply {
     Box::pin(async move {
         let StatusParams { cwd } = params(call.params)?;
         let (last_event_id, native) = match cwd {
-            None => (String::new(), None),
+            None => match newest_cursor(&call.hub).await {
+                Ok(cursor) => (cursor, None),
+                Err(refusal) => return answer("daemon.status", Outcome::<()>::Err(refusal)),
+            },
             Some(cwd) => {
                 let state = match repo_for(&call.hub, &cwd).await {
                     Ok(state) => state,
@@ -740,11 +840,46 @@ fn status(call: Call) -> Reply {
     })
 }
 
+/// The newest event cursor of the registered repositories the hub has
+/// open and ready, `0` when none is: the hub keeps one event log per
+/// repository, so a status that names none reports the furthest one.
+///
+/// # Errors
+///
+/// Refuses as the registry read does, and with the reason an open
+/// repository cannot be reached, such as a drain in progress.
+async fn newest_cursor(hub: &Arc<Hub>) -> Result<String, Refusal> {
+    let ready: Vec<ProjectCode> = hub
+        .repos
+        .loaded()
+        .into_iter()
+        .filter(|(_, phase)| *phase == Phase::Ready)
+        .map(|(code, _)| code)
+        .collect();
+    let mut newest = 0;
+    for entry in hub.registry.list()? {
+        if !ready.contains(&entry.code) {
+            continue;
+        }
+        let repo = Repo {
+            main_root: entry.main_root,
+            class: Class::Managed,
+        };
+        let state = hub
+            .repos
+            .open(&entry.code, &repo)
+            .await
+            .map_err(|error| Refusal::Internal(error.to_string()))?;
+        newest = newest.max(state.read(|index| index.last_seq().unwrap_or(0)));
+    }
+    Ok(newest.to_string())
+}
+
 /// Answers one route of the closed set: an entity route here, any other
 /// by the aggregate routes.
 fn projection(call: Call) -> Reply {
     Box::pin(async move {
-        let read: RouteReadParams = params(call.params)?;
+        let read: RouteReadParams = validated(call.params)?;
         let owner = routes::ROUTES
             .iter()
             .find(|(route, _)| *route == read.route)

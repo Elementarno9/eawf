@@ -487,3 +487,22 @@ fn rules_profiles_admits_only_built_in_profiles() {
         );
     }
 }
+
+mod repository_own_file {
+    use super::*;
+
+    /// This repository's committed configuration file, which every hub that
+    /// manages the repository loads.
+    const OWN: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.ea/config.toml"
+    ));
+
+    #[test]
+    fn loads_this_repositorys_committed_config_toml() {
+        let loaded = repository(OWN);
+        assert!(loaded.is_ok(), "{loaded:?}");
+        let file = loaded_repository(loaded).expect("the repository file loads");
+        assert_eq!(file.model.project.code.as_str(), "EAWF");
+    }
+}

@@ -236,9 +236,16 @@ fn held(index: &Index, group: Group, runs: RunsLoaded) -> usize {
         Group::Task => index.tasks().count(),
         Group::Run => index.runs(runs).count(),
         Group::Decision => index.decisions().count(),
+        // A release is a version an imported seal names or the last
+        // 0.7.4 release the import kept as a legacy record.
         Group::Release => index
             .seals()
             .filter_map(|seal| Some(seal.imported.as_ref()?.version.as_ref()?.as_str()))
+            .chain(
+                index
+                    .entities(collection(group))
+                    .map(|(version, _)| version),
+            )
             .collect::<BTreeSet<_>>()
             .len(),
         Group::Milestone
@@ -410,6 +417,10 @@ async fn entity_reads_status_answers_the_active_milestone_and_open_task_count() 
         telemetry.into_iter().collect(),
         "the hub fields alone"
     );
+    assert_eq!(
+        bare["result"]["last_event_id"], after["last_event_id"],
+        "the newest cursor of the open repositories"
+    );
     assert!(
         bare["result"]["uptime_seconds"]
             .as_f64()
@@ -475,10 +486,21 @@ async fn entity_routes_answer_the_ten_routes_with_rows_and_a_cursor() -> TestRes
             json!({"route": "milestone", "key": parent}),
         )
         .await?;
+    // milestone is a list route: a key does not narrow it.
+    assert_eq!(narrowed["rows"], milestone["rows"]);
+    let key = batch["key"].as_str().ok_or("a Batch key")?;
+    let every = fixture
+        .call("projection.read", json!({"route": "batch.detail"}))
+        .await?;
+    let narrowed = fixture
+        .call(
+            "projection.read",
+            json!({"route": "batch.detail", "key": key}),
+        )
+        .await?;
     let rows = narrowed["rows"].as_array().ok_or("rows")?;
-    assert_eq!(rows[0]["key"], parent);
-    assert!(rows.iter().any(|row| row["key"] == batch["key"]));
-    assert!(rows.len() < milestone["rows"].as_array().map_or(0, Vec::len));
+    assert_eq!(rows[0]["key"], key);
+    assert!(rows.len() < every["rows"].as_array().map_or(0, Vec::len));
 
     let task = fixture
         .call("projection.read", json!({"route": "search", "filter": RUN}))
@@ -564,7 +586,11 @@ async fn entity_routes_imported_seals_read_released_or_accepted_whatever_the_tag
         let read = fixture
             .call("projection.read", json!({"route": "milestone", "key": key}))
             .await?;
-        assert_eq!(read["rows"][0]["status"]["value"], status, "{key}");
+        let row = read["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["key"] == json!(key)))
+            .ok_or_else(|| format!("no row {key} in {read}"))?;
+        assert_eq!(row["status"]["value"], status, "{key}");
     }
     Ok(())
 }

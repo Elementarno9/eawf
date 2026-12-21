@@ -158,6 +158,27 @@
      "hub",
      "ping"
     ]
+   },
+   {
+    "path": "cli.stdout.operation",
+    "rule": "equivalent"
+   }
+  ]
+ },
+ {
+  "operation_074": "eawf status",
+  "rust_operation": "eawf status",
+  "ref": "ruling Z7 of 2026-12-20 (no 0.7.4 schema carried forward); spec 23 tables RPC row 127 (daemon.status, StatusResult)",
+  "fields": [
+   {
+    "path": "cli.stdout.native",
+    "rule": "rename",
+    "to": "result.native"
+   },
+   {
+    "path": "cli.stdout.result.native.milestone_key",
+    "rule": "rename",
+    "to": "active_milestone"
    }
   ]
  }

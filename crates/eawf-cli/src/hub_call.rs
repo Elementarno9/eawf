@@ -23,6 +23,7 @@ use eawf_model::entity_read::{EntityGroup, EntityListParams, EntityShowParams};
 use eawf_model::error::{DomainError, ErrorCode, ExitCode, RefusalEnvelope, render_json};
 use eawf_model::keys::ProjectCode;
 use eawf_model::projection::RouteReadParams;
+use eawf_model::protocol::HubExecutable;
 use eawf_model::question_read::QuestionView;
 use eawf_model::status::{EntityRef, Status, TransitionRequest};
 use eawf_model::urn::{EntityKey, Urn, UrnTarget};
@@ -507,16 +508,54 @@ pub fn instance(invocation: &Invocation) -> Result<(String, UserRoots), Failure>
 /// Returns the failures of [`instance`].
 pub fn try_connect(invocation: &Invocation) -> Result<Result<Hub<'_>, ClientError>, Failure> {
     let (_, roots) = instance(invocation)?;
-    Ok(Client::connect(&roots.endpoint).map(|client| Hub { client, invocation }))
+    Ok(Client::connect(&roots.endpoint).map(|client| {
+        let older_build = older_build(&client);
+        if let Some(path) = &older_build {
+            // A hint only: the verb's answer and exit stay its own.
+            let _ = writeln!(
+                io::stderr(),
+                "eawf: the hub runs an older build of {}; {OLDER_BUILD_FIX}",
+                path.display()
+            );
+        }
+        Hub {
+            client,
+            invocation,
+            older_build,
+        }
+    }))
+}
+
+/// The fix of a hub that runs an older build than the file installed.
+pub const OLDER_BUILD_FIX: &str = "run eawf hub restart";
+
+/// Returns the path of the hub's executable when the file there is no
+/// longer the one the hub started from, as the connect ping named it:
+/// another length or modification time, or no file. Returns `None` when
+/// it is the same file or the hub named none.
+fn older_build(client: &Client) -> Option<PathBuf> {
+    let started = client.hub_executable()?;
+    let on_disk = fs::metadata(&started.path)
+        .ok()
+        .and_then(|metadata| HubExecutable::from_metadata(started.path.clone(), &metadata));
+    (on_disk.as_ref() != Some(started)).then(|| started.path.clone())
 }
 
 /// One connection to the hub, held for the verb's calls.
 pub struct Hub<'a> {
     client: Client,
     invocation: &'a Invocation,
+    older_build: Option<PathBuf>,
 }
 
 impl<'a> Hub<'a> {
+    /// Returns the path of the hub's executable when the hub runs an older
+    /// build than the file now there.
+    #[must_use]
+    pub fn older_build(&self) -> Option<&Path> {
+        self.older_build.as_deref()
+    }
+
     /// Connects to the hub of the selected instance; on Linux and macOS
     /// nothing is started.
     ///

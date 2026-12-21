@@ -115,12 +115,30 @@ impl Dispatch {
 /// Returns [`RpcError::InvalidParams`] with the parser's message when the
 /// parameters fail the type.
 pub fn params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    decode(params).map_err(RpcError::InvalidParams)
+}
+
+/// Reads a request's parameters as [`params`] does, for the projection and
+/// question reads, which keep 0.7.4's code for parameters that fail the
+/// type.
+///
+/// # Errors
+///
+/// Returns [`RpcError::ValidationFailed`] with the parser's message when
+/// the parameters fail the type.
+pub fn validated<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    decode(params).map_err(RpcError::ValidationFailed)
+}
+
+/// Reads `params` as `T`, absent parameters as an empty object; the error
+/// is the parser's message.
+fn decode<T: DeserializeOwned>(params: Value) -> Result<T, String> {
     let params = if params.is_null() {
         Value::Object(Map::new())
     } else {
         params
     };
-    serde_json::from_value(params).map_err(|error| RpcError::InvalidParams(error.to_string()))
+    serde_json::from_value(params).map_err(|error| error.to_string())
 }
 
 /// Renders an operation's typed result as JSON.

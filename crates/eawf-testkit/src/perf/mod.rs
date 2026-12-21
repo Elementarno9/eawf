@@ -4,7 +4,9 @@
 //! test short ones) and turns the measurement into the one row the probe
 //! prints. A row passes only when the measurement meets the threshold at
 //! the spec's full window, so a short run never reports a pass it did not
-//! earn.
+//! earn. Given a [`Shadow`], the hub of every probe serves that tree, as
+//! one of its repositories where the check counts them, and the row names
+//! it.
 //!
 //! Linux only: the probes read the hub's memory, CPU time, threads and
 //! descriptors from `/proc` and evict the page cache with
@@ -28,6 +30,7 @@ use eawf_model::domain::{AppendKind, RecordAppendRequest};
 use eawf_model::entity_read::{EntityGroup, EntityListParams};
 use eawf_model::hub_control::ShutdownParams;
 use eawf_model::repo_ops::{InitWorkspace, RepoInitParams};
+use eawf_store::import::shadow::ShadowFolders;
 use serde_json::{Map, Value, json};
 
 use crate::{Client, TestHome};
@@ -42,6 +45,10 @@ const POLL: Duration = Duration::from_micros(200);
 /// The variable naming the release folder `cargo xtask perf` gives every
 /// probe; the probe runs the `eawfd` in it.
 const BIN_DIR_VAR: &str = "EAWF_PERF_BIN_DIR";
+
+/// The variable that names a shadow import for every hub probe to serve:
+/// a converted tree whose folder is named after its project code.
+pub const TREE_VAR: &str = "EAWF_PERF_TREE";
 
 /// One printed line of a probe: the check, its pinned threshold, what was
 /// measured and whether it met the threshold.
@@ -315,9 +322,9 @@ fn append(client: &mut Client, repo: &Path, key: String) -> io::Result<()> {
 }
 
 /// Lists the Milestones of the repository at `cwd`, which loads it on the
-/// hub when it is not loaded yet.
-fn read(client: &mut Client, cwd: &Path) -> io::Result<()> {
-    call(
+/// hub when it is not loaded yet, and returns how many it listed.
+fn read(client: &mut Client, cwd: &Path) -> io::Result<usize> {
+    let result = call(
         client,
         "entity.list",
         serde_json::to_value(&EntityListParams {
@@ -325,8 +332,154 @@ fn read(client: &mut Client, cwd: &Path) -> io::Result<()> {
             group: EntityGroup::Milestone,
         })
         .map_err(io::Error::other)?,
-    )
-    .map(drop)
+    )?;
+    result["rows"]
+        .as_array()
+        .map(Vec::len)
+        .ok_or_else(|| io::Error::other(format!("entity.list answered {result}")))
+}
+
+/// A shadow import a probe's hub serves: a converted tree whose folder is
+/// named after its project code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shadow {
+    folder: PathBuf,
+    code: String,
+}
+
+impl Shadow {
+    /// The shadow import [`TREE_VAR`] names; `None` when it is unset.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Shadow::new`].
+    pub fn from_env() -> io::Result<Option<Self>> {
+        std::env::var_os(TREE_VAR)
+            .map(|folder| Self::new(folder.into()))
+            .transpose()
+    }
+
+    /// The shadow import in `folder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder's name is no project code in
+    /// UTF-8.
+    pub fn new(folder: PathBuf) -> io::Result<Self> {
+        let code = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("a shadow import is named after its code"))?
+            .to_owned();
+        Ok(Self { folder, code })
+    }
+
+    /// The folder of the shadow import.
+    #[must_use]
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// The tree in words, as a row names it: `shadow import <CODE>`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!("shadow import {}", self.code)
+    }
+
+    /// Links the tree into the shadow folder of `home`, where its hub
+    /// serves it read-only, and returns the path it serves it at.
+    fn link(&self, home: &TestHome) -> io::Result<PathBuf> {
+        let live = ShadowFolders::new(&home.roots().hub_home, &self.code).live;
+        if let Some(shadows) = live.parent() {
+            std::fs::create_dir_all(shadows)?;
+        }
+        std::os::unix::fs::symlink(&self.folder, &live)?;
+        Ok(live)
+    }
+}
+
+/// The shadow import a probe's hub served, as its row names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    /// The tree in words, such as `shadow import EAWF`.
+    pub tree: String,
+    /// The Milestones the hub listed from it.
+    pub milestones: usize,
+}
+
+impl std::fmt::Display for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} open with {} Milestones listed",
+            self.tree, self.milestones
+        )
+    }
+}
+
+/// The repositories a probe's hub serves: generated ones registered
+/// through `repo.init`, and the shadow import, when one is given, linked
+/// into the home as one more.
+#[derive(Debug)]
+struct Repos {
+    /// The main checkouts of the generated repositories.
+    generated: Vec<PathBuf>,
+    /// Where the hub serves the shadow import, and the tree in words.
+    shadow: Option<(PathBuf, String)>,
+}
+
+impl Repos {
+    /// Serves `count` repositories on the hub `client` talks to in `home`:
+    /// the shadow import, when given, is one of them and the rest are
+    /// generated below `parent`.
+    fn create(
+        client: &mut Client,
+        home: &TestHome,
+        parent: &Path,
+        count: usize,
+        shadow: Option<&Shadow>,
+    ) -> io::Result<Self> {
+        let shadow = shadow
+            .map(|shadow| Ok::<_, io::Error>((shadow.link(home)?, shadow.describe())))
+            .transpose()?;
+        let generated = init_repos(
+            client,
+            parent,
+            count.saturating_sub(usize::from(shadow.is_some())),
+        )?;
+        Ok(Self { generated, shadow })
+    }
+
+    /// How many repositories the hub serves.
+    fn count(&self) -> usize {
+        self.generated.len() + usize::from(self.shadow.is_some())
+    }
+
+    /// Every repository the hub serves, the shadow import last.
+    fn all(&self) -> Vec<PathBuf> {
+        let mut all = self.generated.clone();
+        all.extend(self.shadow.iter().map(|(served, _)| served.clone()));
+        all
+    }
+
+    /// Opens the shadow import on the hub `client` talks to by listing
+    /// its Milestones; `None` without one.
+    fn open_shadow(&self, client: &mut Client) -> io::Result<Option<Opened>> {
+        self.shadow
+            .as_ref()
+            .map(|(served, tree)| {
+                Ok(Opened {
+                    tree: tree.clone(),
+                    milestones: read(client, served)?,
+                })
+            })
+            .transpose()
+    }
+}
+
+/// `, <opened>` for a row whose hub served a shadow import, else nothing.
+fn served(opened: Option<&Opened>) -> String {
+    opened.map_or_else(String::new, |opened| format!(", {opened}"))
 }
 
 /// A fresh folder for fixture repositories, in the temporary folder of

@@ -1,8 +1,9 @@
 //! The hub transport. One conformance suite runs over the host's endpoint,
 //! the Unix socket or the Windows named pipe, through the one listener
 //! trait. The named pipe's own checks (bind and ping, a single instance,
-//! the peer SID, a name another user took first) are Windows-only and run
-//! on the gate's Windows leg.
+//! the peer SID, a name another user took first, the readiness wait, a
+//! subscription that ends with its pipe) are Windows-only and run on the
+//! gate's Windows leg.
 
 use std::error::Error;
 use std::io;
@@ -271,16 +272,31 @@ async fn transport_conformance_over_the_host_endpoint() -> TestResult {
 
 #[cfg(windows)]
 mod windows_pipe {
+    use std::error::Error;
+    use std::fs;
+    use std::io;
     use std::os::windows::io::AsHandle as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use eawf_hub::server::serve;
+    use eawf_hub::ops::{Dispatch, TABLES};
+    use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
+    use eawf_hub::repo_state::{Repos, Settings};
+    use eawf_hub::resolve::repo_for;
+    use eawf_hub::server::{Hub, serve};
     use eawf_hub::transport::pipe::{self, BindError, ConnectError};
     use eawf_hub::transport::{Listener, PeerIdentity};
+    use eawf_layout::{Class, Instance, Repo};
+    use eawf_store::record::WriterInfo;
+    use eawf_store::registry::{Registry, RepoEntry, repo_id};
     use serde_json::json;
     use tokio::net::windows::named_pipe::ServerOptions;
 
     use super::{Client, TestResult, host, hub, ping};
+
+    /// How long a closed connection may take to release its subscription.
+    const RELEASE_WAIT: Duration = Duration::from_secs(20);
 
     /// The longest the pipe may take from bind to answering ping ready in
     /// these tests; the spec's budget is 100 ms, the margin absorbs a
@@ -383,6 +399,116 @@ mod windows_pipe {
             other => return Err(format!("the client used a squatted pipe: {other:?}").into()),
         }
         drop((squatter, spares));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pipe_wait_reports_a_bound_pipe_ready_and_no_pipe_before_the_bind() -> TestResult {
+        let endpoint = host::Endpoint::new()?;
+        let before = eawf_platform::pipe::wait(&endpoint.name, Duration::from_millis(50));
+        assert!(
+            matches!(&before, Err(error) if error.kind() == io::ErrorKind::NotFound),
+            "a name no hub bound: {before:?}"
+        );
+
+        let _listener = endpoint.bind().await?;
+        let name = endpoint.name.clone();
+        let started = Instant::now();
+        let waited =
+            tokio::task::spawn_blocking(move || eawf_platform::pipe::wait(&name, BIND_BUDGET))
+                .await?;
+        assert!(waited.is_ok(), "a bound, healthy pipe: {waited:?}");
+        assert!(
+            started.elapsed() < BIND_BUDGET,
+            "ready only after {:?}",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
+    /// A managed tree of project `ABC` outside git under `home`, and the
+    /// registry there that holds it.
+    fn registered(home: &Path) -> Result<PathBuf, Box<dyn Error>> {
+        let dir = home.join("main");
+        fs::create_dir_all(&dir)?;
+        let dir = fs::canonicalize(dir)?;
+        let repo = Repo {
+            main_root: dir.clone(),
+            class: Class::Managed,
+        };
+        if let Some(folder) = repo.decisions().parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(repo.decisions(), "")?;
+        fs::write(
+            repo.config(),
+            "schema_version = \"2.0\"\n\n[project]\ncode = \"ABC\"\n",
+        )?;
+        let entry = RepoEntry {
+            code: "ABC".parse()?,
+            repo_id: repo_id(&dir)?,
+            main_root: dir.clone(),
+            common_dir: None,
+            workspace: None,
+            registered_at: "2026-01-01T00:00:00Z".parse()?,
+        };
+        Registry {
+            repos: [("ABC".to_owned(), entry)].into(),
+            ..Registry::default()
+        }
+        .write(&home.join(REGISTRY_FILE))?;
+        Ok(dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pipe_subscription_ends_its_bus_feed_when_the_pipe_closes() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home = fs::canonicalize(dir.path())?;
+        let cwd = registered(&home)?;
+        let instance = Instance::parse("test")?;
+        let hub = Arc::new(Hub {
+            owner: host::owner()?,
+            dispatch: Dispatch::new(&TABLES),
+            repos: Repos::new(Settings::new(WriterInfo {
+                version: env!("CARGO_PKG_VERSION").parse()?,
+                instance: instance.clone(),
+            })),
+            registry: RegistryTask::load(Identity::running(instance, home)),
+            started_at: std::time::SystemTime::now(),
+        });
+        let endpoint = host::Endpoint::new()?;
+        let listener = endpoint.bind().await?;
+        let served = tokio::spawn(serve(listener, Arc::clone(&hub)));
+
+        let mut client = Client::new(endpoint.connect().await?);
+        let subscribe = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "projection.subscribe",
+            "params": {"cwd": cwd, "kinds": ["task.status"]},
+        });
+        let ack = client.call(&subscribe.to_string()).await?;
+        assert_eq!(
+            ack["result"],
+            json!({"ok": true, "backlog_count": 0}),
+            "{ack}"
+        );
+        let state = repo_for(&hub, &cwd)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        // Each live subscription holds the one weak handle on the bus.
+        assert_eq!(Arc::weak_count(state.bus()), 1);
+
+        drop(client);
+        let deadline = Instant::now() + RELEASE_WAIT;
+        while Arc::weak_count(state.bus()) != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the closed pipe still holds its subscription"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        served.abort();
         Ok(())
     }
 }

@@ -2,11 +2,12 @@
 //! and the history, home and search views over the same records.
 //!
 //! Each route renders whole collections of the index, in render order and
-//! then by key, as 0.7.4 built them. A `key` narrows a route to that
-//! record and every record filed under it, directly or through another
-//! row of the route.
+//! then by key, as 0.7.4 built them. A `key` narrows a detail route to
+//! that record and every record filed under it, directly or through
+//! another row of the route; a list route lists every record whatever the
+//! key, and leaves out the DROPPED Tasks, as 0.7.4 did.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use eawf_model::error::{DomainError, ErrorCode};
 use eawf_model::keys::ProjectCode;
@@ -17,6 +18,7 @@ use eawf_model::entity_read::EntityGroup;
 use eawf_model::projection::{ProjectionRow, RouteProjection, RouteReadParams, TruthField};
 
 use crate::ops::read::{Record, collection, cursor, records};
+use crate::routes::facts::row_facts;
 
 /// The collections every diagnostics route reads across.
 const CORPUS: &[EntityGroup] = &[
@@ -26,6 +28,10 @@ const CORPUS: &[EntityGroup] = &[
     EntityGroup::Task,
     EntityGroup::Run,
 ];
+
+/// The routes that list every record of their collections, as 0.7.4
+/// listed them: a `key` does not narrow them.
+const LIST_ROUTES: [&str; 4] = ["milestone", "history", "history.diff", "search"];
 
 /// The Task statuses home leaves out: a Task that never entered delivery.
 const HOME_HIDDEN: [TaskStatus; 3] = [TaskStatus::Draft, TaskStatus::Deferred, TaskStatus::Dropped];
@@ -104,7 +110,11 @@ pub fn read(
                     .is_some_and(|title| title.to_lowercase().contains(&needle))
         });
     }
-    if let Some(key) = read.key.as_deref() {
+    if let Some(key) = read
+        .key
+        .as_deref()
+        .filter(|_| !LIST_ROUTES.contains(&route))
+    {
         rows = narrowed(rows, key).ok_or_else(|| DomainError {
             code: ErrorCode::IdentityNotFound,
             message: format!("no record {key} in route {route}"),
@@ -135,18 +145,21 @@ fn invalid(route: &str, field: &str, remediation: &str) -> DomainError {
 }
 
 /// Whether `route` renders `record` of `group`: home leaves out the Tasks
-/// that never entered delivery.
+/// that never entered delivery, and a list route the DROPPED ones.
 fn shown(route: &str, group: EntityGroup, record: &Record) -> bool {
-    route != "scope.home"
-        || group != EntityGroup::Task
-        || !HOME_HIDDEN
-            .iter()
-            .any(|hidden| record.status.as_deref() == Some(hidden.as_str()))
+    let is = |status: TaskStatus| record.status.as_deref() == Some(status.as_str());
+    if group != EntityGroup::Task {
+        return true;
+    }
+    if route == "scope.home" {
+        return !HOME_HIDDEN.iter().any(|hidden| is(*hidden));
+    }
+    !(LIST_ROUTES.contains(&route) && is(TaskStatus::Dropped))
 }
 
 /// Returns `record` as a row of `route`.
 fn row(index: &Index, route: &str, group: EntityGroup, record: Record) -> ProjectionRow {
-    let mut facts = BTreeMap::new();
+    let mut facts = row_facts(index, group, &record);
     if route == "milestone.acceptance"
         && let Some(seal) = index.seal(&record.key)
     {

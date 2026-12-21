@@ -15,7 +15,7 @@ use std::time::Duration;
 use eawf_layout::Endpoint;
 use eawf_model::error::DomainError;
 use eawf_model::operations::{OPERATIONS, Operation};
-use eawf_model::protocol::{PROTOCOL, PingParams};
+use eawf_model::protocol::{HubExecutable, PROTOCOL, PingParams};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -49,6 +49,7 @@ pub fn operation(name: &str) -> Option<&'static Operation> {
 pub struct Client {
     stream: BufReader<Stream>,
     next_id: u64,
+    hub_executable: Option<HubExecutable>,
 }
 
 /// A successful answer to one operation.
@@ -234,12 +235,14 @@ impl Client {
         let mut client = Self {
             stream: BufReader::new(stream),
             next_id: 1,
+            hub_executable: None,
         };
         let (id, result) = client.exchange(PING, &PingParams {})?;
         match decode::decode_ping(result).map_err(|source| ClientError::Decode { id, source })? {
             Reply::Ok(ping)
                 if decode::protocol_major(&ping.protocol) == decode::protocol_major(PROTOCOL) =>
             {
+                client.hub_executable = ping.executable;
                 Ok(client)
             }
             Reply::Ok(ping) => Err(ClientError::ProtocolMismatch {
@@ -252,6 +255,13 @@ impl Client {
                 errors,
             }),
         }
+    }
+
+    /// Returns the executable the hub was started from, as its connect
+    /// ping named it; `None` when the hub named none.
+    #[must_use]
+    pub const fn hub_executable(&self) -> Option<&HubExecutable> {
+        self.hub_executable.as_ref()
     }
 
     /// Sends one operation of the compiled index and decodes its result.

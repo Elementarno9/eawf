@@ -5,13 +5,16 @@
 
 use serde_json::Value;
 
-use crate::corpus::Exchange;
-use crate::mapping::{self, Mapped, Rules};
-use crate::normalise::{normalise, untemplate};
-use crate::report::{Change, Difference, DifferenceClass, ExchangeClass, ExchangeReport, Report};
+use super::corpus::Exchange;
+use super::mapping::{self, Mapped, Rules};
+use super::normalise::{normalise, untemplate};
+use super::report::{Change, Difference, DifferenceClass, ExchangeClass, ExchangeReport, Report};
 
 /// The JSON-RPC code of a method the answering side does not know.
 const METHOD_NOT_FOUND: i64 = -32_601;
+
+/// The path of a JSON-RPC error answer.
+const ERROR: &str = "rpc.response.error";
 
 /// The 0.7.4 record as the Rust side is expected to answer it: N8 applied,
 /// then the exchange's mapping entry.
@@ -28,10 +31,10 @@ pub fn expect(baseline: &Value, rules: &Rules, kind: Option<&str>) -> Mapped {
 ///
 /// # Returns
 ///
-/// The exchange's report: `not_served` when `other` answers -32601 and
-/// the baseline did not, otherwise its differences, each `intended` when
-/// a rule or row covers it and `unexplained` when none does, and the
-/// class they give the exchange.
+/// The exchange's report: `not_served` when `other` answers -32601, the
+/// baseline did not and no rule or row covers the added error, otherwise
+/// its differences, each `intended` when a rule or row covers it and
+/// `unexplained` when none does, and the class they give the exchange.
 pub fn exchange(exchange: &Exchange, other: &Value, rules: &Rules) -> ExchangeReport {
     let row = &exchange.row;
     let expected = expect(&exchange.record, rules, row.kind.as_deref());
@@ -48,7 +51,19 @@ pub fn exchange(exchange: &Exchange, other: &Value, rules: &Rules) -> ExchangeRe
         mapped: Vec::new(),
         differences: Vec::new(),
     };
-    if code(other) == Some(METHOD_NOT_FOUND) && code(&exchange.record) != Some(METHOD_NOT_FOUND) {
+    let ruled_unbuilt = rules
+        .cover(
+            &expected.declared,
+            &row.exchange,
+            &row.operation,
+            ERROR,
+            Change::Added,
+        )
+        .is_some();
+    if code(other) == Some(METHOD_NOT_FOUND)
+        && code(&exchange.record) != Some(METHOD_NOT_FOUND)
+        && !ruled_unbuilt
+    {
         return report;
     }
     let mut differences = Vec::new();
@@ -64,6 +79,7 @@ pub fn exchange(exchange: &Exchange, other: &Value, rules: &Rules) -> ExchangeRe
             &row.exchange,
             &row.operation,
             &difference.path,
+            difference.change,
         );
         difference.class = if cover.is_some() {
             DifferenceClass::Intended

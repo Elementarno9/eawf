@@ -19,6 +19,7 @@ use eawf_model::keys::ProjectCode;
 use eawf_store::committed;
 use eawf_store::import::convert::{Collision, Conversion, ConvertError, Counterpart, prepare};
 use eawf_store::import::legacy::{LegacyTree, read_tree};
+use eawf_store::import::receipt::Transform;
 use eawf_store::import::scrub::{REDACTED, scrub_text};
 use eawf_store::log::Log;
 use eawf_store::record::{AliasKind, Body, ImportAlias, Payload, Record, WriterInfo};
@@ -729,5 +730,195 @@ fn convert_reads_a_fresh_tree_whose_state_holds_no_unused_kind() -> TestResult {
     convert_alone(&tree)?;
     assert!(seal_files(&tree.root)?.is_empty());
     assert!(decision_lines(&tree.root)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn convert_decisions_title_over_72_characters_is_shortened_and_kept_whole_locally() -> TestResult {
+    let long = "Keep the widget catalogue in one sorted file so every reader finds items";
+    let long = format!("{long} fast");
+    assert_eq!(long.chars().count(), 77);
+    let fits =
+        "Keep each widget list sorted by name so that every reader finds the item".to_owned();
+    assert_eq!(fits.chars().count(), 72);
+    let tree = Tree::unpack("F5")?;
+    tree.add_decision("D200", &long, "Ruled.")?;
+    tree.add_decision("D201", &fits, "Ruled.")?;
+    let conversion = prepare(&tree.read()?, Counterpart::Alone)?;
+    assert_eq!(
+        conversion.transforms(),
+        [Transform {
+            key: "D200".to_owned(),
+            field: "title".to_owned(),
+            original_length: 77,
+            reason: "title over the 72-character cap".to_owned(),
+        }]
+    );
+    write(&tree, &conversion)?;
+    let lines = decision_lines(&tree.root)?;
+    let title = |key: &str| {
+        lines
+            .iter()
+            .find(|line| line["key"] == key)
+            .and_then(|line| line["title"].as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        title("D200").as_deref(),
+        Some("Keep the widget catalogue in one sorted file so every reader finds...")
+    );
+    assert_eq!(title("D201"), Some(fits));
+    let full = state_bodies(&tree)?.into_iter().find_map(|body| {
+        if let Body::LegacyDecision(d) = body
+            && d.key == "D200"
+        {
+            d.row["title"].as_str().map(str::to_owned)
+        } else {
+            None
+        }
+    });
+    assert_eq!(full, Some(long));
+    Ok(())
+}
+
+#[test]
+fn convert_enveloped_task_with_a_continuation_keeps_it_in_its_state_record() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    let document = tree.root.join(F5_GENERATION).join("state.json");
+    let mut state: Value = serde_json::from_str(&fs::read_to_string(&document)?)?;
+    let continuation = serde_json::json!([{
+        "actor": "OPERATOR",
+        "at": "2026-10-01T00:00:00Z",
+        "evidence_refs": [],
+        "from_status": "DRAFT",
+        "gate_receipts": [],
+        "reason": "Replaced by a later Task",
+        "to_status": "DROPPED"
+    }]);
+    state["task"]["B029"]["continuation"] = continuation.clone();
+    fs::write(&document, serde_json::to_vec_pretty(&state)?)?;
+    convert_alone(&tree)?;
+    let task = state_bodies(&tree)?
+        .into_iter()
+        .find_map(|body| {
+            if let Body::LegacyEntity(e) = body
+                && e.collection == "task"
+                && e.key == "B029"
+            {
+                Some(e.row)
+            } else {
+                None
+            }
+        })
+        .ok_or("B029 has a state record")?;
+    assert_eq!(task["continued"]["continuation"], continuation);
+    assert_eq!(task["continued"]["status"], "DROPPED");
+    assert_eq!(task["status"], "DROPPED");
+    assert!(
+        task["continuation"].is_null(),
+        "the migrated record's own field"
+    );
+    Ok(())
+}
+
+#[test]
+fn convert_in_flight_task_takes_the_status_of_the_local_projection() -> TestResult {
+    let tree = Tree::unpack("F2")?;
+    convert_alone(&tree)?;
+    let task = state_bodies(&tree)?
+        .into_iter()
+        .find_map(|body| {
+            if let Body::LegacyEntity(e) = body
+                && e.collection == "task"
+                && e.key == "PRFB-0001"
+            {
+                Some(e.row)
+            } else {
+                None
+            }
+        })
+        .ok_or("PRFB-0001 has a state record")?;
+    assert_eq!(task["status"], "READY_TO_INTEGRATE");
+    assert_eq!(task["revision"], 5);
+    assert_eq!(task["claimed_by"], "OPERATOR");
+    Ok(())
+}
+
+#[test]
+fn convert_last_release_becomes_a_legacy_release_record() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    convert_alone(&tree)?;
+    let releases: Vec<(String, Value)> = state_bodies(&tree)?
+        .into_iter()
+        .filter_map(|body| {
+            if let Body::LegacyEntity(e) = body
+                && e.collection == "release"
+            {
+                Some((e.key, e.row))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(releases.len(), 1, "{releases:?}");
+    let (key, row) = &releases[0];
+    assert_eq!(key, "0.7.3");
+    assert_eq!(row["version"], "0.7.3");
+    assert!(row["tag"].is_string() || row["tag"].is_null());
+    assert!(row["key"].is_string());
+
+    let unreleased = Tree::unpack("F2")?;
+    convert_alone(&unreleased)?;
+    assert!(state_bodies(&unreleased)?.into_iter().all(|body| !matches!(
+        body,
+        Body::LegacyEntity(e) if e.collection == "release"
+    )));
+    Ok(())
+}
+
+#[test]
+fn convert_document_kinds_campaign_sandbox_policy_and_track_outcome_become_legacy_entities()
+-> TestResult {
+    let tree = Tree::unpack("F5")?;
+    let document = tree.root.join(F5_GENERATION).join("state.json");
+    let mut state: Value = serde_json::from_str(&fs::read_to_string(&document)?)?;
+    state["track_outcome"] = serde_json::json!({
+        "G01": {
+            "payload": {
+                "origin": {"kind": "legacy", "source_id": "G01"},
+                "payload": {"id": "G01", "status": "open", "title": "Ship the widget"},
+                "payload_digest": "sha256:0000",
+                "record_key": "G01",
+                "source_collection": "goals",
+                "target": "track_outcome",
+                "urn": null
+            },
+            "recorded_at": "2026-10-01T00:00:00Z",
+            "status": "imported"
+        }
+    });
+    fs::write(&document, serde_json::to_vec_pretty(&state)?)?;
+    convert_alone(&tree)?;
+    let mut found: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
+    for body in state_bodies(&tree)? {
+        if let Body::LegacyEntity(e) = body {
+            found.entry(e.collection).or_default().push((e.key, e.row));
+        }
+    }
+    let keys = |collection: &str| -> Vec<String> {
+        found
+            .get(collection)
+            .map(|rows| rows.iter().map(|(key, _)| key.clone()).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(keys("campaign"), ["CAM-0002", "CAM-0004"]);
+    assert_eq!(keys("sandbox_policy"), ["POL-1"]);
+    assert_eq!(keys("track_outcome"), ["G01"]);
+    let outcome = &found["track_outcome"][0].1;
+    assert_eq!(outcome["payload"]["title"], "Ship the widget");
+    assert_eq!(outcome["status"], "imported");
+    assert_eq!(found["campaign"][0].1["key"], "CAM-0002");
+    let policy = &found["sandbox_policy"][0].1;
+    assert_eq!(policy["source_collection"], "sandbox_policies");
     Ok(())
 }

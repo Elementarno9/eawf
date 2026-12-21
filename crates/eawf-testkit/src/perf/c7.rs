@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Daemon, Row, append, fixtures, init_repos, read};
+use super::{Daemon, Opened, Repos, Row, Shadow, append, fixtures, read, served};
 use crate::TestHome;
 
 /// The check number.
@@ -57,7 +57,7 @@ const INOTIFY_LINK: &str = "anon_inode:inotify";
 const SAMPLE: Duration = Duration::from_millis(5);
 
 /// The threads and watches of one loaded hub.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Threads {
     /// The runtime threads of the ready hub before any repository
     /// request: its workers.
@@ -68,34 +68,41 @@ pub struct Threads {
     pub inotify_peak: usize,
     /// The inotify instances at the last sample, after the load.
     pub inotify_last: usize,
+    /// The shadow import among the loaded repositories.
+    pub shadow: Option<Opened>,
 }
 
-/// Registers `repos` fresh repositories through a first hub, shuts it
-/// down, starts a second hub and counts its workers once ready, then
-/// loads it from many connections with reads and appends over every
-/// repository for `window`, sampling its threads and inotify instances.
+/// Serves `repos` repositories through a first hub, `shadow` among them
+/// when given and the rest registered fresh, shuts it down, starts a
+/// second hub and counts its workers once ready, opens the shadow import,
+/// then loads the hub from many connections with reads and appends over
+/// every repository for `window`, sampling its threads and inotify
+/// instances. The shadow import refuses the appends, as it is read-only.
 ///
 /// # Errors
 ///
 /// Returns the error of a fixture step, a hub that exits or misses its
-/// start wait, a load request that fails on its connection, and a `/proc`
-/// folder of the hub that cannot be listed.
-pub fn measure(repos: usize, window: Duration) -> io::Result<Threads> {
+/// start wait, a shadow read the hub refuses, a load request that fails
+/// on its connection, and a `/proc` folder of the hub that cannot be
+/// listed.
+pub fn measure(repos: usize, window: Duration, shadow: Option<&Shadow>) -> io::Result<Threads> {
     let home = TestHome::new()?;
     let parent = fixtures()?;
     let mut setup = Daemon::start(&home)?;
     let mut client = setup.ready()?;
-    let roots = Arc::new(init_repos(&mut client, parent.path(), repos)?);
+    let served_repos = Repos::create(&mut client, &home, parent.path(), repos, shadow)?;
     setup.shutdown(&mut client)?;
+    let roots = Arc::new(served_repos.all());
 
     let mut hub = Daemon::start(&home)?;
-    hub.ready()?;
+    let mut client = hub.ready()?;
     let pid = hub.pid();
     let mut earlier = thread_names(pid)?;
     thread::sleep(SAMPLE);
     let mut now = thread_names(pid)?;
     let workers = settled_runtime_threads(&earlier, &now);
     let (mut runtime_peak, mut inotify_peak) = (workers, inotify_instances(pid)?);
+    let opened = served_repos.open_shadow(&mut client)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let loaders: Vec<_> = (0..LOADERS)
@@ -130,6 +137,7 @@ pub fn measure(repos: usize, window: Duration) -> io::Result<Threads> {
         blocking_peak: runtime_peak - workers,
         inotify_peak: inotify_peak.max(inotify_last),
         inotify_last,
+        shadow: opened,
     })
 }
 
@@ -220,8 +228,12 @@ pub fn row(measured: &Threads) -> Row {
         check: CHECK,
         threshold: THRESHOLD,
         measured: format!(
-            "{} Tokio workers, peak {} blocking threads, {} inotify instances (peak {})",
-            measured.workers, measured.blocking_peak, measured.inotify_last, measured.inotify_peak
+            "{} Tokio workers, peak {} blocking threads, {} inotify instances (peak {}){}",
+            measured.workers,
+            measured.blocking_peak,
+            measured.inotify_last,
+            measured.inotify_peak,
+            served(measured.shadow.as_ref())
         ),
         pass: measured.workers <= WORKERS_LIMIT
             && measured.blocking_peak <= BLOCKING_LIMIT

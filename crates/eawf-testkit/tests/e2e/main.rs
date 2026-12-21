@@ -2,4 +2,5 @@
 
 mod perf_probes_clients;
 mod perf_probes_hub;
+mod scale_fixture;
 mod supervisor;

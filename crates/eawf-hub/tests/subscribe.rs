@@ -446,17 +446,19 @@ async fn subscribe_refuses_bad_selections_an_unregistered_cwd_and_a_call_outside
 -> TestResult {
     let harness = Harness::new(Settings::new(writer_info()?))?;
     let mut client = harness.client()?;
-    for extra in [
-        json!({"route": "backlog"}),
-        json!({"key": "ABC-0001"}),
-        json!({"kinds": ["no.such.kind"]}),
-        json!({"scope_id": "ABC"}),
-        json!({"unknown": true}),
+    // A selection outside the closed sets is invalid; parameters that fail
+    // the request type fail validation, as 0.7.4's reconnects answered.
+    for (extra, code) in [
+        (json!({"route": "backlog"}), -32_602),
+        (json!({"key": "ABC-0001"}), -32_602),
+        (json!({"kinds": ["no.such.kind"]}), -32_602),
+        (json!({"scope_id": "ABC"}), -32_002),
+        (json!({"unknown": true}), -32_002),
     ] {
         let refused = client
             .call("projection.subscribe", &harness.params(&extra))
             .await?;
-        assert_eq!(refused["error"]["code"], -32_602, "{extra}");
+        assert_eq!(refused["error"]["code"], code, "{extra}");
     }
 
     let stranger = tempfile::tempdir()?;

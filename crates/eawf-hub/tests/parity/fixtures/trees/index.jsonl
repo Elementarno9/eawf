@@ -1,3 +1,6 @@
 {"exchange": "F1-X004.1", "archive": "F1-X004.1.tar.gz", "tree_sha256": "sha256:00aea25c6f60d08edf0d2a996e4add0f42d35f1b5e880dc9073ab85d3cc39e6f"}
+{"exchange": "F1-X002", "archive": "F1-X004.1.tar.gz", "tree_sha256": "sha256:00aea25c6f60d08edf0d2a996e4add0f42d35f1b5e880dc9073ab85d3cc39e6f"}
+{"exchange": "F1-X004", "archive": "F1-X004.1.tar.gz", "tree_sha256": "sha256:00aea25c6f60d08edf0d2a996e4add0f42d35f1b5e880dc9073ab85d3cc39e6f"}
+{"exchange": "F1-X037", "archive": "F1-X037.tar.gz", "tree_sha256": "sha256:b5d9e711f2c1b1cd33ba87e11a5cfc48a3d94a5f63dcbefe33fbf8182524396d"}
 {"exchange": "F1-X077", "archive": "F1-X077.tar.gz", "tree_sha256": "sha256:740fbfa377a9acb04d844c4ffb184f83d6d3e3ab9cd2b140a935ec2823976bca"}
 {"exchange": "F1-X221", "archive": "F1-X077.tar.gz", "tree_sha256": "sha256:740fbfa377a9acb04d844c4ffb184f83d6d3e3ab9cd2b140a935ec2823976bca"}

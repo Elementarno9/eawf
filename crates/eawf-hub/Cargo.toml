@@ -10,7 +10,7 @@ publish.workspace = true
 [package.metadata.cargo-shear]
 # Planned dependencies with no use yet, or used by tests only; each
 # name leaves this list with the change that first uses it in code.
-ignored = ["anyhow", "eawf-config", "eawf-git", "eawf-layout", "eawf-model", "eawf-platform", "eawf-store", "eawf-testkit", "serde", "serde_json", "tempfile", "thiserror", "tokio", "tracing", "tracing-subscriber"]
+ignored = ["anyhow"]
 
 [[bin]]
 name = "eawfd"

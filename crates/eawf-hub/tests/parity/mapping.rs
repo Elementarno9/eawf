@@ -10,8 +10,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::corpus::CorpusError;
-use crate::normalise::remove;
+use super::corpus::CorpusError;
+use super::normalise::remove;
+use super::report::Change;
 
 /// The file of mapping entries in a corpus folder.
 const MAPPING: &str = "mapping.json";
@@ -103,21 +104,26 @@ pub struct Declared {
     pub reference: String,
 }
 
-/// One row of `intended.jsonl`: a difference designed by a spec row or a
-/// Decision.
+/// One row of `intended.jsonl`: a difference designed by a spec section,
+/// a ruling or a Decision.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntendedRow {
-    /// The 0.7.4 operation the row covers; any when absent.
+    /// The pattern of the 0.7.4 operations the row covers, `*` standing
+    /// for any run of characters inside one dotted part; any operation
+    /// when absent.
     pub operation: Option<String>,
     /// The exchange the row covers; any when absent.
     pub exchange: Option<String>,
     /// The path pattern of the differences covered.
     pub path: String,
+    /// The one kind of change the row covers, so a row for a dropped or
+    /// added field leaves a changed value unexplained; any when absent.
+    pub change: Option<Change>,
     #[expect(dead_code, reason = "the reason is for the reader of the file")]
     pub reason: String,
-    /// The spec row or Decision that designs the difference; a row without
-    /// one is refused.
+    /// The spec section, ruling or Decision that designs the difference; a
+    /// row without one is refused.
     #[serde(rename = "ref")]
     pub reference: Option<String>,
 }
@@ -139,7 +145,8 @@ impl Rules {
     /// Returns every corpus error found: an unreadable file, a mapping or
     /// row that does not parse into its closed type, two entries for one
     /// operation, and an intended row that names neither an operation nor
-    /// an exchange, or whose `ref` is absent, blank or cites a replay.
+    /// an exchange, whose path is blank, or whose `ref` cites no spec
+    /// section, ruling or Decision.
     pub fn load(corpus: &Path) -> Result<Self, Vec<CorpusError>> {
         let mut errors = Vec::new();
         let mut mapping = BTreeMap::new();
@@ -189,6 +196,12 @@ impl Rules {
                                 line: line_number,
                             });
                         }
+                        Ok(row) if row.path.trim().is_empty() => {
+                            errors.push(CorpusError::IntendedWithoutPath {
+                                path: path.clone(),
+                                line: line_number,
+                            });
+                        }
                         Ok(row) if row.operation.is_none() && row.exchange.is_none() => {
                             errors.push(CorpusError::IntendedUnscoped {
                                 path: path.clone(),
@@ -207,9 +220,9 @@ impl Rules {
         }
     }
 
-    /// Finds what covers a difference at `path` of `exchange`, recorded
-    /// under the 0.7.4 `operation`: an `added` or `equivalent` rule among
-    /// `declared`, else an intended row.
+    /// Finds what covers a difference of kind `change` at `path` of
+    /// `exchange`, recorded under the 0.7.4 `operation`: an `added` or
+    /// `equivalent` rule among `declared`, else an intended row.
     ///
     /// # Returns
     ///
@@ -221,6 +234,7 @@ impl Rules {
         exchange: &str,
         operation: &str,
         path: &str,
+        change: Change,
     ) -> Option<String> {
         let by_mapping = declared.iter().find(|rule| {
             matches!(rule.rule, RuleKind::Added | RuleKind::Equivalent) && covers(&rule.path, path)
@@ -233,20 +247,32 @@ impl Rules {
             .find(|row| {
                 row.operation
                     .as_deref()
-                    .is_none_or(|name| name == operation)
+                    .is_none_or(|pattern| names(pattern, operation))
                     && row.exchange.as_deref().is_none_or(|id| id == exchange)
+                    && row.change.is_none_or(|kind| kind == change)
                     && covers(&row.path, path)
             })
             .and_then(|row| row.reference.clone())
     }
 }
 
-/// Whether `reference` names a design: present, not blank, and not a
-/// replay report, which only shows the difference.
-fn cites_a_design(reference: Option<&str>) -> bool {
+/// Whether `reference` names a design: one of its citations, separated
+/// by `;`, is a spec section (`spec 23 ...`), a ruling (`ruling Z7 ...`)
+/// or a Decision (`decision:<slug>`). A replay report, or any other text,
+/// only shows the difference.
+pub fn cites_a_design(reference: Option<&str>) -> bool {
     reference.is_some_and(|reference| {
-        let reference = reference.trim();
-        !reference.is_empty() && !reference.starts_with("replays/")
+        reference.split(';').map(str::trim).any(|citation| {
+            let numbered = |prefix: &str, first: fn(&char) -> bool| {
+                citation
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(|c| first(&c))
+            };
+            numbered("spec ", char::is_ascii_digit)
+                || numbered("ruling ", char::is_ascii_uppercase)
+                || numbered("decision:", char::is_ascii_alphanumeric)
+        })
     })
 }
 
@@ -391,6 +417,14 @@ fn slot<'a>(record: &'a mut Value, path: &str) -> &'a mut Value {
         }
         &mut node[part]
     })
+}
+
+/// Whether the operation pattern `pattern` names `operation` whole, `*`
+/// standing for any run of characters inside one dotted part.
+pub fn names(pattern: &str, operation: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let operation: Vec<char> = operation.chars().collect();
+    glob(&pattern, &operation, 0, &|end| end == operation.len())
 }
 
 /// Whether the rule path `pattern` covers the difference path `path`: the

@@ -5,6 +5,8 @@ mod hub_start_windows;
 mod import_lint;
 mod pipe_windows;
 mod read_verbs;
+mod refusal_relay;
 mod repo_verbs;
 mod routing;
+mod stale_build;
 mod statusline_hook;

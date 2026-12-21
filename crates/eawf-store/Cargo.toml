@@ -10,7 +10,7 @@ publish.workspace = true
 [package.metadata.cargo-shear]
 # Planned dependencies with no use yet, or used by tests only; each
 # name leaves this list with the change that first uses it in code.
-ignored = ["eawf-platform", "flate2", "serde-saphyr", "tar"]
+ignored = ["eawf-platform", "serde-saphyr"]
 
 [dependencies]
 eawf-config = { workspace = true }

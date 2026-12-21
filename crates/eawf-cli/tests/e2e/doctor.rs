@@ -90,9 +90,11 @@ impl Clock for FakeClock {
     }
 }
 
-/// A managed repository in a temporary folder.
+/// A managed repository in a temporary folder, and a hub home of its own
+/// where no hub runs.
 struct Fixture {
     _dir: TempDir,
+    home: TempDir,
     repo: Repo,
 }
 
@@ -104,7 +106,11 @@ impl Fixture {
             class: Class::Managed,
         };
         fs::create_dir_all(repo.decisions().parent().ok_or("no state folder")?)?;
-        Ok(Self { _dir: dir, repo })
+        Ok(Self {
+            _dir: dir,
+            home: tempfile::tempdir()?,
+            repo,
+        })
     }
 
     /// A repository holding one seal, written by `ship open`, and a local
@@ -126,12 +132,15 @@ impl Fixture {
         Ok(self.repo.runtime(RuntimeKind::Log)?.join(name))
     }
 
-    /// Runs `eawf` with `args` in the repository.
+    /// Runs `eawf` with `args` in the repository, against the fixture's
+    /// own hub home.
     fn eawf(&self, args: &[&str]) -> Result<Output, Box<dyn Error>> {
         Ok(command(env!("CARGO_BIN_EXE_eawf"))
             .args(args)
             .current_dir(&self.repo.main_root)
             .env("EAWF_ROOT", &self.repo.main_root)
+            .env("EAWF_HOME", self.home.path())
+            .env_remove("EAWF_INSTANCE")
             .output()?)
     }
 
@@ -144,12 +153,16 @@ impl Fixture {
     }
 }
 
-/// Runs `eawf` with `args` in `dir`, with `EAWF_ROOT` unset.
+/// Runs `eawf` with `args` in `dir`, with `EAWF_ROOT` unset, against a
+/// fresh hub home where no hub runs.
 fn eawf_in(dir: &Path, args: &[&str]) -> Result<Output, Box<dyn Error>> {
+    let home = tempfile::tempdir()?;
     Ok(command(env!("CARGO_BIN_EXE_eawf"))
         .args(args)
         .current_dir(dir)
         .env_remove("EAWF_ROOT")
+        .env("EAWF_HOME", home.path())
+        .env_remove("EAWF_INSTANCE")
         .output()?)
 }
 
@@ -260,6 +273,10 @@ fn doctor_checks_list_every_table_check_by_name() -> TestResult {
             assert_eq!(check["status"], "warn", "{check}");
         } else if matches!(name, Some("seals" | "log-chain" | "key_collision")) {
             assert_eq!(check["status"], "pass", "{check}");
+        } else if name == Some("hub.supervision") {
+            // The fixture's own hub home runs no hub.
+            assert_eq!(check["status"], "skip", "{check}");
+            assert_eq!(check["message"], "the hub is not running");
         } else {
             assert_eq!(check["status"], "skip", "{check}");
             assert_eq!(check["message"], format!("not built in {VERSION}"));

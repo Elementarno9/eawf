@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use eawf_layout::{CommittedWriter, Repo, RuntimeKind};
-use eawf_model::decision::{DecisionBy, DecisionRow, RowOrigin};
+use eawf_model::decision::{DecisionBy, DecisionRow, RowOrigin, TITLE_MAX};
 use eawf_model::error::ErrorCode;
 use eawf_model::format::FORMAT_WRITE;
 use eawf_model::keys::{
@@ -39,10 +39,12 @@ use serde_json::{Value, json};
 
 use super::journal::utc_from_unix;
 use super::legacy::{
-    BatchPayload, BatchRecord, DecisionPayload, LegacyTree, MigratedRecord, MilestonePayload,
-    MilestoneRecord, StateTask, TaskPayload, TaskRecord,
+    BatchPayload, BatchRecord, DecisionPayload, Enveloped, ImportedRecord, LegacyTree,
+    MigratedRecord, MilestonePayload, MilestoneRecord, ReleaseRecordV07, StateTask, TaskPayload,
+    TaskRecord,
 };
 use super::legacy::{CommitRef, MemoryPayload};
+use super::receipt::Transform;
 use super::scrub::{scrub_text, scrub_value};
 use crate::blob;
 use crate::committed::{self, Tiers};
@@ -56,6 +58,12 @@ use crate::writer::Writer;
 
 /// The longest ruling a Decision row holds, in characters.
 const RULING_MAX: usize = 1_000;
+
+/// What ends a legacy title shortened to fit a Decision row.
+const SHORTENED: &str = "...";
+
+/// Why a Decision row's title was shortened, as the receipt names it.
+const TITLE_OVER_CAP: &str = "title over the 72-character cap";
 
 /// The PlanRevision a seal names when the legacy tree holds no approved
 /// PlanRevision for its Milestone, as for the legacy phases: no real key
@@ -182,6 +190,7 @@ pub struct Conversion {
     records: Vec<Body>,
     /// The PlanRevision bodies the records cite as blobs.
     blobs: Vec<Vec<u8>>,
+    transforms: Vec<Transform>,
 }
 
 impl Conversion {
@@ -189,6 +198,13 @@ impl Conversion {
     #[must_use]
     pub fn aliases(&self) -> &[ImportAlias] {
         &self.aliases
+    }
+
+    /// The legacy values changed to fit the new model, in Decision key
+    /// order.
+    #[must_use]
+    pub fn transforms(&self) -> &[Transform] {
+        &self.transforms
     }
 
     /// The number of seals: one per COMPLETED Milestone.
@@ -270,8 +286,8 @@ impl Conversion {
 /// [`ConvertError::KeyCollision`] when a merge finds keys in both inputs,
 /// [`ConvertError::RulingTooLong`] for a ruling over 1,000 characters,
 /// and [`ConvertError::Unconvertible`] for a row the new model refuses,
-/// such as a Decision title over 72 characters or a Milestone with no
-/// Track.
+/// such as a Milestone with no Track. A Decision title over 72 characters
+/// is shortened in its Decision row, not refused.
 pub fn prepare(
     tree: &LegacyTree,
     counterpart: Counterpart<'_>,
@@ -325,7 +341,7 @@ pub fn prepare(
             high = max_high(high, seal.high);
         }
     }
-    let decisions = rows.decision_rows(&names)?;
+    let (decisions, transforms) = rows.decision_rows(&names)?;
     let seals = rows.seals(tree, &names, high)?;
     let (records, blobs) = rows.records(tree, &names, &aliases)?;
     Ok(Conversion {
@@ -334,6 +350,7 @@ pub fn prepare(
         decisions,
         records,
         blobs,
+        transforms,
     })
 }
 
@@ -767,6 +784,16 @@ impl Rows {
                     task.row = with(task.row, "recorded_at", json!(envelope.recorded_at));
                     task
                 }
+                StateTask::Continued(continued) => {
+                    let mut task = TaskRow::legacy(&continued.status, &continued.payload);
+                    let continuation = json!({
+                        "continuation": continued.continuation,
+                        "recorded_at": continued.recorded_at,
+                        "status": continued.status,
+                    });
+                    task.row = with(task.row, "continued", continuation);
+                    task
+                }
                 StateTask::Bare(t) => {
                     rows.hashes(
                         "task",
@@ -1024,8 +1051,12 @@ impl Rows {
     }
 
     /// One Decision row per ACTIVE or SUPERSEDED Decision, in key order.
-    fn decision_rows(&self, names: &Names) -> Result<Vec<DecisionRow>, ConvertError> {
+    fn decision_rows(
+        &self,
+        names: &Names,
+    ) -> Result<(Vec<DecisionRow>, Vec<Transform>), ConvertError> {
         let mut rows = Vec::new();
+        let mut transforms = Vec::new();
         for (old, view) in self.ruled() {
             let length = view.ruling.chars().count();
             if length > RULING_MAX {
@@ -1052,10 +1083,20 @@ impl Rows {
                 .as_deref()
                 .and_then(|by| by.parse::<OperatorKey>().ok())
                 .map_or(DecisionBy::LegacyOperator, DecisionBy::Operator);
+            let title = scrub_text(&view.title);
+            let original_length = title.chars().count();
+            if original_length > TITLE_MAX {
+                transforms.push(Transform {
+                    key: key.to_string(),
+                    field: "title".to_owned(),
+                    original_length,
+                    reason: TITLE_OVER_CAP.to_owned(),
+                });
+            }
             let row = DecisionRow {
                 key,
                 at: utc_seconds(&view.at, subject)?,
-                title: scrub_text(&view.title),
+                title: row_title(&title),
                 ruling: scrub_text(&view.ruling),
                 supersedes,
                 by,
@@ -1065,7 +1106,8 @@ impl Rows {
             rows.push(row);
         }
         rows.sort_by_key(|row| number(AliasKind::Decision, row.key.as_str()));
-        Ok(rows)
+        transforms.sort_by_key(|transform| number(AliasKind::Decision, &transform.key));
+        Ok((rows, transforms))
     }
 
     /// One seal per COMPLETED Milestone, in new key order.
@@ -1196,6 +1238,63 @@ const IMPORT_ACTOR: &str = "import";
 /// The most records queued on the writer before their answers are awaited,
 /// well below its queue's bound.
 const RECORD_CHUNK: usize = 1_024;
+
+/// Returns `title` as a Decision row holds it: unchanged when it has at
+/// most [`TITLE_MAX`] characters, else cut after its last whole word that
+/// leaves room for [`SHORTENED`], which ends it. 0.7.4 set no cap on a
+/// title; the full title stays in the Decision's `legacy.decision` record.
+fn row_title(title: &str) -> String {
+    if title.chars().count() <= TITLE_MAX {
+        return title.to_owned();
+    }
+    let room = TITLE_MAX - SHORTENED.len();
+    let head: String = title.chars().take(room).collect();
+    let next_is_space = title.chars().nth(room).is_some_and(char::is_whitespace);
+    let kept = match head.rfind(char::is_whitespace) {
+        Some(at) if !next_is_space && at > 0 => &head[..at],
+        _ => head.as_str(),
+    };
+    format!("{}{SHORTENED}", kept.trim_end())
+}
+
+/// The last row of the release record store whose status is `released`;
+/// `None` when the tree released nothing.
+pub(crate) fn last_release(tree: &LegacyTree) -> Option<&ReleaseRecordV07> {
+    tree.releases
+        .record
+        .as_ref()?
+        .rows
+        .iter()
+        .rev()
+        .map(|row| &row.payload)
+        .find(|record| record.status == "released")
+}
+
+/// The tag a release record approved; `None` when it names none.
+fn release_tag(record: &ReleaseRecordV07) -> Option<&str> {
+    record
+        .approved_inputs
+        .as_ref()
+        .and_then(|inputs| inputs.get("tag"))
+        .and_then(Value::as_str)
+}
+
+/// The fields of a generation document row 0.7.4 carried over from the
+/// 0.6 store, envelope and carried record together.
+fn carried_over_row(row: &Enveloped<ImportedRecord<Value>>) -> Value {
+    let record = &row.payload;
+    json!({
+        "origin": record.origin,
+        "payload": record.payload,
+        "payload_digest": record.payload_digest,
+        "record_key": record.record_key,
+        "recorded_at": row.recorded_at,
+        "source_collection": record.source_collection,
+        "status": row.status,
+        "target": record.target,
+        "urn": record.urn,
+    })
+}
 
 /// Returns `row` with `field` set to `value`; `row` is an object.
 fn with(mut row: Value, field: &str, value: Value) -> Value {
@@ -1412,6 +1511,46 @@ impl Rows {
                 "urn": a.urn,
             });
             entity("pending_action", key.clone(), row);
+        }
+        for (key, c) in &tree.document.campaign {
+            let row = json!({
+                "approved_plan_digest": c.approved_plan_digest,
+                "artifact_revision_refs": c.artifact_revision_refs,
+                "created_at": c.created_at,
+                "evidence_budget": c.evidence_budget,
+                "idempotency_key": c.idempotency_key,
+                "key": c.key,
+                "method_policy": c.method_policy,
+                "origin": c.origin,
+                "plan_revision": c.plan_revision,
+                "plan_steps": c.plan_steps,
+                "question_context": c.question_context,
+                "revision": c.revision,
+                "status": c.status,
+                "stop": c.stop,
+                "title": c.title,
+                "track_ref": c.track_ref,
+                "uid": c.uid,
+                "updated_at": c.updated_at,
+                "urn": c.urn,
+            });
+            entity("campaign", key.clone(), row);
+        }
+        for (key, policy) in &tree.document.sandbox_policy {
+            entity("sandbox_policy", key.clone(), carried_over_row(policy));
+        }
+        for (key, outcome) in &tree.document.track_outcome {
+            entity("track_outcome", key.clone(), carried_over_row(outcome));
+        }
+        if let Some(release) = last_release(tree) {
+            let row = json!({
+                "channel": release.channel,
+                "key": release.key,
+                "sha": release.source_sha,
+                "tag": release_tag(release),
+                "version": release.version,
+            });
+            entity("release", release.version.clone(), row);
         }
         for (key, d) in &self.decisions {
             let mut row = d.row.clone();

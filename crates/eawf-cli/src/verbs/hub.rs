@@ -27,7 +27,7 @@ use eawf_model::protocol::{HubState, PROTOCOL, PingParams, StatusParams};
 use eawf_platform::supervisor::HubService;
 use serde_json::{Value, json};
 
-use super::{Invocation, VERSION};
+use super::{DEV4, Invocation, VERSION, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call::{self, Hub, Retry};
 use crate::usage::{Failure, UsageError};
@@ -46,9 +46,17 @@ pub enum Command {
     /// Restart the hub through its supervisor.
     Restart,
     /// Print the hub's log.
-    Logs,
+    Logs(Logs),
     /// Check that the hub answers.
     Ping,
+}
+
+/// Arguments of `eawf hub logs`.
+#[derive(Debug, Args)]
+pub struct Logs {
+    /// Print only this many last lines.
+    #[arg(long, value_name = "N")]
+    pub tail: Option<u32>,
 }
 
 /// Arguments of `eawf hub stop`.
@@ -243,7 +251,10 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
         Command::Status => status(&target, invocation),
         Command::Stop(Stop { retry }) => stop(&target, invocation, retry),
         Command::Restart => restart(&target, invocation),
-        Command::Logs => logs(&target),
+        Command::Logs(Logs { tail: Some(_) }) => {
+            Err(word_not_built(invocation, "--tail", DEV4).into())
+        }
+        Command::Logs(Logs { tail: None }) => logs(&target),
         Command::Ping => ping(&target, invocation),
     }
 }

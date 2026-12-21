@@ -1,8 +1,9 @@
 //! The release leaves of the repository file `.ea/config.toml`.
 //!
-//! Only the leaves the release flow reads are modelled: `schema_version`,
-//! `vcs.integration_branch`, `vcs.release_branch` and `release.targets`. Any
-//! other leaf is refused, so a file this reader cannot fully interpret never
+//! The leaves the release flow reads are modelled: `schema_version`,
+//! `vcs.integration_branch`, `vcs.release_branch` and `release.targets`,
+//! beside the `[project]` table every managed repository carries. Any other
+//! leaf is refused, so a file this reader cannot fully interpret never
 //! drives a release.
 
 use std::fmt;
@@ -56,6 +57,12 @@ pub struct RepoConfig {
 #[serde(deny_unknown_fields)]
 struct File {
     schema_version: SchemaVersion,
+    #[expect(
+        dead_code,
+        reason = "parsed to hold the table to its closed keys; the release flow reads none"
+    )]
+    #[serde(default)]
+    project: Option<Project>,
     #[serde(default)]
     vcs: Vcs,
     #[serde(default)]
@@ -67,6 +74,17 @@ struct File {
 enum SchemaVersion {
     #[serde(rename = "2.0")]
     V2,
+}
+
+/// `[project]`: the keys spec 22 allows there.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Project {
+    #[expect(dead_code, reason = "parsed to hold the table to its closed keys")]
+    code: String,
+    #[expect(dead_code, reason = "parsed to hold the table to its closed keys")]
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -181,6 +199,16 @@ mod tests {
     }
 
     #[test]
+    fn repo_config_reads_past_the_project_table() {
+        let config = RepoConfig::from_toml(
+            "schema_version = \"2.0\"\n\n[project]\ncode = \"EAWF\"\nname = \"Example service\"\n\n[vcs]\nintegration_branch = \"dev\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.integration_branch, "dev");
+        assert!(config.targets.is_empty());
+    }
+
+    #[test]
     fn repo_config_defaults_each_absent_leaf() {
         let config = RepoConfig::from_toml("schema_version = \"2.0\"\n").unwrap();
         assert_eq!(config.integration_branch, "main");
@@ -203,7 +231,8 @@ mod tests {
             "schema_version = \"1.0\"\n",
             "schema_version = 2\n",
             "schema_version = \"2.0\"\n[vcs]\nhost = \"github\"\n",
-            "schema_version = \"2.0\"\n[project]\ncode = \"ABC\"\n",
+            "schema_version = \"2.0\"\n[project]\ncode = \"ABC\"\nowner = \"x\"\n",
+            "schema_version = \"2.0\"\n[project]\nname = \"Example\"\n",
             "schema_version = \"2.0\"\n[release]\ntargets = [\"pypi\"]\n",
             "schema_version = \"2.0\"\n[release]\ntargets = \"github\"\n",
         ] {

@@ -20,8 +20,9 @@ use std::path::PathBuf;
 use eawf_layout::{Class, Repo};
 
 pub use document::{
-    CampaignRecord, Enveloped, OpenQuestion, PendingAction, PlanRevision, ProjectName, ProjectRow,
-    RepositoryRow, StateDocument, StateProject, StateTask, TrackRecord,
+    CampaignRecord, Enveloped, InFlightTask, OpenQuestion, PendingAction, PlanRevision,
+    PreviousProjection, ProjectName, ProjectRow, RepositoryRow, StateDocument, StateProject,
+    StateTask, StatusFile, StatusHalf, StatusProjection, TrackRecord, UnboundStatus,
 };
 pub use error::{LegacyError, RowDefect};
 pub use generation::{
@@ -55,6 +56,9 @@ pub struct LegacyTree {
     pub document: StateDocument,
     /// The generation document's path, relative to the main checkout.
     pub document_path: PathBuf,
+    /// The generation's status projection, relative to the main checkout;
+    /// `None` when the tree has none. It is laid over `document`.
+    pub status_path: Option<PathBuf>,
     pub project: ProjectName,
     pub ledgers: Ledgers,
     /// The committed change history, then the local one.
@@ -69,8 +73,9 @@ pub struct LegacyTree {
 /// every ledger, change history and release store, and its rewrite map.
 ///
 /// The tree is opened read-only and nothing is written. The generation's
-/// local tier is read where present: its ledgers and its change history;
-/// its `status.json`, which the importer does not convert, is not read.
+/// local tier is read where present: its ledgers, its change history and
+/// its `status.json`, which is laid over the generation document as 0.7.4
+/// reads it, so a Task in flight keeps its status.
 ///
 /// # Errors
 ///
@@ -88,7 +93,14 @@ pub fn read_tree(repo: &Repo) -> Result<LegacyTree, LegacyError> {
     let root = repo.main_root.as_path();
     let generation = generation::resolve(root)?;
     let document_path = generation.dir.join("state.json");
-    let document: StateDocument = lines::read_document(root, document_path.clone())?;
+    let (mut document, digest): (StateDocument, String) =
+        lines::read_document_with_digest(root, document_path.clone())?;
+    let status_path = Some(generation.dir.join("local").join("status.json"))
+        .filter(|rel| root.join(rel).is_file());
+    if let Some(rel) = &status_path {
+        let projection: StatusFile = lines::read_document(root, rel.clone())?;
+        document.overlay(&projection, &digest);
+    }
     let project = document.project_name(&document_path)?;
     let ledgers = ledger::read_ledgers(root, &generation.dir)?;
     let history = ledger::read_history(root, &generation.dir)?;
@@ -98,6 +110,7 @@ pub fn read_tree(repo: &Repo) -> Result<LegacyTree, LegacyError> {
         generation,
         document,
         document_path,
+        status_path,
         project,
         ledgers,
         history,

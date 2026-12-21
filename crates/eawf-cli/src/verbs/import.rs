@@ -16,7 +16,9 @@ use eawf_layout::{Class, CommittedWriter, DiscoverError, Env, Instance, Repo, Us
 use eawf_model::error::ErrorCode;
 use eawf_model::repo_ops::{RepoAddParams, RepoCodeParams};
 use eawf_model::seal::UtcTimestamp;
-use eawf_store::import::config::{Action as ConfigAction, ConfigImport, ReportRow, import_config};
+use eawf_store::import::config::{
+    Action as ConfigAction, ConfigImport, REPORT_FILE, ReportRow, import_config,
+};
 use eawf_store::import::legacy::read_tree;
 use eawf_store::import::receipt::{Mode, Receipt};
 use eawf_store::import::registry::{self, import_registry};
@@ -406,8 +408,9 @@ fn config_needs_legacy(repo: &Path, class: &str) -> Failure {
 }
 
 /// Makes `scratch` afresh and copies into it each configuration target of
-/// `found` and the user file at `user_output` that exists, which the
-/// conversion then keeps as the real run would.
+/// `found`, its configuration report and the user file at `user_output`
+/// that exists, which the conversion then keeps or skips as the real run
+/// would.
 fn prepare_scratch(
     scratch: &Path,
     found: &Repo,
@@ -419,7 +422,8 @@ fn prepare_scratch(
         Ok(()) | Err(_) => {}
     }
     fs::create_dir_all(scratch)?;
-    let targets = [Repo::CONFIG_REL, Repo::LOCAL_CONFIG_REL].map(|rel| {
+    let report = format!("{}{REPORT_FILE}", Repo::IMPORT_DIR_REL);
+    let targets = [Repo::CONFIG_REL, Repo::LOCAL_CONFIG_REL, report.as_str()].map(|rel| {
         let native: PathBuf = rel.split('/').collect();
         (found.main_root.join(&native), scratch.join(native))
     });

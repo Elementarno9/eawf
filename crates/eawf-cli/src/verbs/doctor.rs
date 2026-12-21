@@ -35,7 +35,7 @@ pub enum Command {
 /// Every check of the Doctor table, in its order; the store integrity row
 /// is the four checks of the store and the evidence digest check.
 const CHECKS: [&str; 17] = [
-    "hub.supervision",
+    HUB_SUPERVISION,
     "plugin.version",
     "hooks",
     "claude.statusline",
@@ -53,6 +53,10 @@ const CHECKS: [&str; 17] = [
     "leftovers",
     "disk-use",
 ];
+
+/// The hub check: of its rows this build runs only whether the hub runs
+/// the build installed at its executable's path.
+const HUB_SUPERVISION: &str = "hub.supervision";
 
 /// The checks that read the repository's store.
 const STORE_CHECKS: [&str; 4] = [
@@ -89,6 +93,42 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     }
 }
 
+/// Reports whether the hub runs the build now installed at its
+/// executable's path: a warning naming the path and the fix when it runs
+/// an older one. The supervisor unit rows are not built, so a hub that
+/// does not answer is skipped as not running.
+///
+/// # Errors
+///
+/// Returns the usage error of an instance name that does not parse and
+/// the defect of an unknown home folder.
+fn hub_supervision(invocation: &Invocation) -> Result<CheckReport, Failure> {
+    let (status, message) = match hub_call::try_connect(invocation)? {
+        Ok(hub) => match hub.older_build() {
+            Some(path) => (
+                CheckStatus::Warn,
+                format!(
+                    "degraded: the hub runs an older build of {}; {}",
+                    path.display(),
+                    hub_call::OLDER_BUILD_FIX
+                ),
+            ),
+            None => (
+                CheckStatus::Pass,
+                "the hub answers and runs the installed build".to_owned(),
+            ),
+        },
+        // The supervisor unit rows that would tell why are not built.
+        Err(_) => (CheckStatus::Skip, "the hub is not running".to_owned()),
+    };
+    Ok(CheckReport {
+        name: HUB_SUPERVISION.to_owned(),
+        status,
+        message,
+        remediation: None,
+    })
+}
+
 /// Runs every check, or only `selected`, prints the reports and fails
 /// when one check fails.
 fn run(selected: Option<&str>, invocation: &Invocation) -> Result<(), Failure> {
@@ -106,21 +146,24 @@ fn run(selected: Option<&str>, invocation: &Invocation) -> Result<(), Failure> {
     };
     let store = names.iter().any(|name| STORE_CHECKS.contains(name));
     let repo = if store { Some(repo(invocation)?) } else { None };
-    let checks: Vec<CheckReport> = names
+    let checks = names
         .into_iter()
-        .map(|name| match (name, &repo) {
-            (doctor::SEALS, Some(repo)) => doctor::seals(repo),
-            (doctor::LOG_CHAIN, Some(repo)) => doctor::log_chain(repo),
-            (doctor::BACKUP, Some(repo)) => doctor::backup(repo),
-            (doctor::KEY_COLLISION, Some(repo)) => doctor::key_collision(repo),
-            _ => CheckReport {
-                name: name.to_owned(),
-                status: CheckStatus::Skip,
-                message: format!("not built in {VERSION}"),
-                remediation: None,
-            },
+        .map(|name| {
+            Ok(match (name, &repo) {
+                (HUB_SUPERVISION, _) => hub_supervision(invocation)?,
+                (doctor::SEALS, Some(repo)) => doctor::seals(repo),
+                (doctor::LOG_CHAIN, Some(repo)) => doctor::log_chain(repo),
+                (doctor::BACKUP, Some(repo)) => doctor::backup(repo),
+                (doctor::KEY_COLLISION, Some(repo)) => doctor::key_collision(repo),
+                _ => CheckReport {
+                    name: name.to_owned(),
+                    status: CheckStatus::Skip,
+                    message: format!("not built in {VERSION}"),
+                    remediation: None,
+                },
+            })
         })
-        .collect();
+        .collect::<Result<Vec<CheckReport>, Failure>>()?;
     let failed = checks.iter().any(|check| check.status == CheckStatus::Fail);
     if invocation.json {
         print_envelope(&invocation.verb, DoctorResult { checks })?;

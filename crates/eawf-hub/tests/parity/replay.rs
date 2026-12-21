@@ -1,7 +1,10 @@
 //! What one L4 replay reads and writes, resolved from the environment, and
 //! the replay itself: every RPC read of the recording sent to a hub serving
-//! the shadow import of its pre-exchange tree and compared with the record.
+//! the shadow import of its pre-exchange tree, and every CLI read run
+//! through the built `eawf` against such a hub, each compared with the
+//! record.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,12 +12,13 @@ use std::path::{Path, PathBuf};
 use eawf_model::operations::OPERATIONS;
 use serde_json::{Map, Value, json};
 
-use crate::compare;
-use crate::corpus::{self, CorpusError, Exchange, Surface, TreeRow, Trees};
-use crate::hub::{Home, HubError, Transport};
-use crate::mapping::{self, Mapped, Rules};
-use crate::normalise::remove;
-use crate::report::{ExchangeReport, Report};
+use super::cli::{Eawf, Verb};
+use super::compare;
+use super::corpus::{self, CorpusError, Exchange, Surface, TreeRow, Trees};
+use super::hub::{Home, HubError, Transport};
+use super::mapping::{self, Mapped, Rules};
+use super::normalise::remove;
+use super::report::{ExchangeReport, Report};
 
 /// The members of a JSON-RPC 2.0 request; the replay sends a recorded
 /// frame with these only, since a member outside them belongs to the 0.7.4
@@ -52,6 +56,8 @@ pub enum ReplayError {
     Transport { value: OsString },
     #[error("start the replay runtime: {0}")]
     Runtime(io::Error),
+    #[error("probe eawf {verb}: {source}")]
+    Probe { verb: String, source: io::Error },
     #[error("replay {exchange}: {source}")]
     Hub { exchange: String, source: HubError },
     #[error("write the report {}: {source}", path.display())]
@@ -60,11 +66,15 @@ pub enum ReplayError {
 
 /// What the replay does with one exchange.
 enum Step<'a> {
-    /// Not sent: a CLI exchange, or a mutating one, which a shadow refuses.
+    /// Not sent: a mutating exchange, which a shadow refuses, or a verb
+    /// the built `eawf` lacks or holds no handler for.
     NotServed,
     /// Sent to a hub serving the shadow import of this tree; a protocol
     /// probe reads none.
     Serve(Option<&'a TreeRow>),
+    /// Run through this `eawf` against a hub serving the shadow import of
+    /// this tree.
+    Cli(&'a TreeRow, &'static Eawf),
 }
 
 fn list(errors: &[CorpusError]) -> String {
@@ -113,8 +123,9 @@ impl Replay {
     }
 
     /// Loads the recording, its mapping, intended rows and trees, replays
-    /// every RPC read and protocol probe, classes every exchange and writes
-    /// the report.
+    /// every RPC read and protocol probe, and every CLI read through `eawf`
+    /// when one is given, classes every exchange and writes the report.
+    /// Without `eawf` every CLI exchange is classed `not_served`.
     ///
     /// # Returns
     ///
@@ -126,11 +137,13 @@ impl Replay {
     /// exchange is compared and without writing a report: a damaged record
     /// or row, a mapping or intended row that does not parse or is refused,
     /// an RPC operation that is neither in the operation index nor mapped,
-    /// a mapping naming an operation the index lacks, and a read whose tree
-    /// the corpus lacks. Returns [`ReplayError::Hub`] when an exchange
-    /// cannot be replayed, [`ReplayError::Runtime`] when no runtime starts
-    /// and [`ReplayError::Write`] when the report cannot be written.
-    pub fn run(&self) -> Result<Report, ReplayError> {
+    /// a mapping naming an operation the index or a verb the catalogue
+    /// lacks, and a read whose tree the corpus lacks. Returns
+    /// [`ReplayError::Probe`] when a verb cannot be probed,
+    /// [`ReplayError::Hub`] when an exchange cannot be replayed,
+    /// [`ReplayError::Runtime`] when no runtime starts and
+    /// [`ReplayError::Write`] when the report cannot be written.
+    pub fn run(&self, eawf: Option<&'static Eawf>) -> Result<Report, ReplayError> {
         let exchanges = corpus::load(&self.recording).map_err(ReplayError::Corpus)?;
         let rules = Rules::load(&self.corpus);
         let trees = corpus::trees(&self.corpus);
@@ -142,7 +155,12 @@ impl Replay {
                 return Err(ReplayError::Corpus(errors));
             }
         };
-        let steps = plan(&exchanges, &rules, &trees).map_err(ReplayError::Corpus)?;
+        let verbs = match eawf {
+            Some(eawf) => Some((eawf, verbs(&exchanges, &rules, eawf)?)),
+            None => None,
+        };
+        let cli = verbs.as_ref().map(|(eawf, verbs)| (*eawf, verbs));
+        let steps = plan(&exchanges, &rules, &trees, cli).map_err(ReplayError::Corpus)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -155,6 +173,15 @@ impl Replay {
                 Step::Serve(tree) => {
                     let replayed = self
                         .replay(&runtime, exchange, &rules, &trees, tree)
+                        .map_err(|source| ReplayError::Hub {
+                            exchange: exchange.row.exchange.clone(),
+                            source,
+                        })?;
+                    compare::exchange(exchange, &replayed, &rules)
+                }
+                Step::Cli(tree, eawf) => {
+                    let replayed = self
+                        .replay_cli(&runtime, eawf, exchange, &rules, &trees, tree)
                         .map_err(|source| ReplayError::Hub {
                             exchange: exchange.row.exchange.clone(),
                             source,
@@ -201,27 +228,114 @@ impl Replay {
         remove(&mut record, "template");
         Ok(record)
     }
+
+    /// Runs the CLI exchange `exchange` through `eawf` with `EAWF_ROOT` at
+    /// the shadow import of `tree`, against a hub serving it.
+    ///
+    /// # Returns
+    ///
+    /// The replayed record: the expected record with the replay's context
+    /// and the exit status and output of the run as its `cli`.
+    fn replay_cli(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        eawf: &'static Eawf,
+        exchange: &Exchange,
+        rules: &Rules,
+        trees: &Trees,
+        tree: &TreeRow,
+    ) -> Result<Value, HubError> {
+        let expected = compare::expect(&exchange.record, rules, exchange.row.kind.as_deref());
+        let home = Home::new(trees, Some(tree))?;
+        let shadow = home
+            .shadow
+            .clone()
+            .ok_or_else(|| io::Error::other("the shadow import published no folder"))?;
+        let context = home.context();
+        let cli = expected.record["cli"].clone();
+        let output = runtime.block_on(home.serve(self.transport, |reach| {
+            let (cli, context, root) = (cli.clone(), context.clone(), home.home.clone());
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    eawf.run(&cli, &context, &shadow, &root, &reach)
+                })
+                .await
+                .map_err(io::Error::other)?
+            }
+        }))?;
+        let mut record = expected.record;
+        record["cli"] = super::cli::outcome(&cli, &output);
+        record["context"] = context;
+        remove(&mut record, "template");
+        Ok(record)
+    }
 }
 
-/// Decides what the replay does with each exchange.
+/// The command after `eawf` that a CLI operation is replayed through: its
+/// mapping entry's Rust name, else its own; a verb path, perhaps followed
+/// by arguments.
+pub fn command_of<'a>(operation: &'a str, rules: &'a Rules) -> &'a str {
+    let name = rules
+        .mapping
+        .get(operation)
+        .map_or(operation, |entry| &entry.rust_operation);
+    name.strip_prefix("eawf ").unwrap_or(name)
+}
+
+/// Classes the verb of every CLI exchange with the built `eawf`, once per
+/// verb.
+///
+/// # Errors
+///
+/// Returns [`ReplayError::Probe`] when a verb cannot be probed.
+fn verbs(
+    exchanges: &[Exchange],
+    rules: &Rules,
+    eawf: &Eawf,
+) -> Result<BTreeMap<String, Verb>, ReplayError> {
+    let mut verbs = BTreeMap::new();
+    for exchange in exchanges {
+        if exchange.row.surface != Surface::Cli {
+            continue;
+        }
+        let verb = command_of(&exchange.row.operation, rules);
+        if !verbs.contains_key(verb) {
+            let class = eawf.verb(verb).map_err(|source| ReplayError::Probe {
+                verb: verb.to_owned(),
+                source,
+            })?;
+            verbs.insert(verb.to_owned(), class);
+        }
+    }
+    Ok(verbs)
+}
+
+/// Decides what the replay does with each exchange; `cli` names the
+/// `eawf` that runs the CLI reads and the class of every CLI exchange's
+/// verb, and without it every CLI exchange is not served.
 ///
 /// # Errors
 ///
 /// Returns every exchange the corpus cannot replay: an RPC operation that
 /// is neither in the operation index nor mapped (a protocol probe excepted),
-/// a mapping naming an operation the index lacks, and a read without a
-/// tree.
+/// a mapping naming an operation the index or a verb the catalogue lacks,
+/// and a read without a tree.
 fn plan<'a>(
     exchanges: &[Exchange],
     rules: &Rules,
     trees: &'a Trees,
+    cli: Option<(&'static Eawf, &BTreeMap<String, Verb>)>,
 ) -> Result<Vec<Step<'a>>, Vec<CorpusError>> {
     let mut steps = Vec::with_capacity(exchanges.len());
     let mut errors = Vec::new();
     for exchange in exchanges {
         let row = &exchange.row;
         if row.surface == Surface::Cli {
-            steps.push(Step::NotServed);
+            match cli.map(|(eawf, verbs)| cli_step(exchange, rules, trees, eawf, verbs)) {
+                None => steps.push(Step::NotServed),
+                Some(Ok(step)) => steps.push(step),
+                Some(Err(error)) => errors.push(error),
+            }
             continue;
         }
         let entry = rules.mapping.get(&row.operation);
@@ -254,6 +368,39 @@ fn plan<'a>(
         Ok(steps)
     } else {
         Err(errors)
+    }
+}
+
+/// What the replay does with the CLI exchange `exchange`: a read is run
+/// against its tree, a mutating verb or one the built `eawf` lacks or
+/// holds no handler for is not served (spec 10 item 4, `not_served`).
+///
+/// # Errors
+///
+/// Returns [`CorpusError::UnknownTarget`] for a mapping entry naming a
+/// verb the catalogue lacks and [`CorpusError::NoTree`] for a read whose
+/// tree the corpus lacks.
+fn cli_step<'a>(
+    exchange: &Exchange,
+    rules: &Rules,
+    trees: &'a Trees,
+    eawf: &'static Eawf,
+    verbs: &BTreeMap<String, Verb>,
+) -> Result<Step<'a>, CorpusError> {
+    let row = &exchange.row;
+    let verb = command_of(&row.operation, rules);
+    match (verbs.get(verb), rules.mapping.get(&row.operation)) {
+        (Some(Verb::Read), _) => trees
+            .of(&row.exchange)
+            .map(|tree| Step::Cli(tree, eawf))
+            .ok_or_else(|| CorpusError::NoTree {
+                exchange: row.exchange.clone(),
+            }),
+        (Some(Verb::Missing) | None, Some(entry)) => Err(CorpusError::UnknownTarget {
+            exchange: row.exchange.clone(),
+            rust_operation: entry.rust_operation.clone(),
+        }),
+        (Some(Verb::Mutating | Verb::NotBuilt | Verb::Missing) | None, _) => Ok(Step::NotServed),
     }
 }
 

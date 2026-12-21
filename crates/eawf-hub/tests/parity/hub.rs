@@ -1,7 +1,7 @@
 //! The hub side of a replay: the pre-exchange tree unpacked and checked
 //! against its digest, shadow-imported with the importer into a test hub
-//! home, and one frame sent to an in-process hub serving that home over
-//! the transport the replay names.
+//! home, and an in-process hub serving that home over the transport the
+//! replay names while one frame is sent to it or one CLI verb runs.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -24,11 +24,11 @@ use serde_json::{Map, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 
-use crate::corpus::{TreeRow, Trees};
-use crate::sha256;
+use super::corpus::{TreeRow, Trees};
+use super::sha256;
 
 /// The instance every replay hub runs as.
-const INSTANCE: &str = "test-parity";
+pub const INSTANCE: &str = "test-parity";
 
 /// How long the replay waits for one answer.
 const ANSWER_WAIT: Duration = Duration::from_secs(30);
@@ -140,10 +140,42 @@ impl Home {
     ///
     /// # Errors
     ///
-    /// Returns [`HubError::Unavailable`] for a transport the host lacks and
-    /// [`HubError::Io`] when the endpoint cannot be bound or reached, or no
-    /// answer arrives within the wait.
+    /// Returns the errors of [`Home::serve`], and [`HubError::Io`] when the
+    /// endpoint cannot be reached or no answer arrives within the wait.
     pub async fn send(&self, transport: Transport, frame: &str) -> Result<String, HubError> {
+        self.serve(transport, |reach| async move {
+            let mut stream = BufReader::new(reach.connect().await?);
+            let client = stream.get_mut();
+            client.write_all(frame.as_bytes()).await?;
+            client.write_all(b"\n").await?;
+            client.flush().await?;
+            let mut line = String::new();
+            stream.read_line(&mut line).await?;
+            Ok(line.trim_end().to_owned())
+        })
+        .await
+    }
+
+    /// Serves this home with an in-process hub over `transport` while the
+    /// future `client` makes for the endpoint runs, then stops the hub.
+    ///
+    /// # Returns
+    ///
+    /// What `client`'s future returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HubError::Unavailable`] for a transport the host lacks,
+    /// and [`HubError::Io`] when the endpoint cannot be bound, the client
+    /// fails, or it does not finish within the wait.
+    pub async fn serve<T, F>(
+        &self,
+        transport: Transport,
+        client: impl FnOnce(Reach) -> F,
+    ) -> Result<T, HubError>
+    where
+        F: Future<Output = io::Result<T>>,
+    {
         match transport {
             #[cfg(unix)]
             Transport::Socket => {
@@ -152,45 +184,74 @@ impl Home {
                 let path = self.runtime().join("hub.sock");
                 let listener = unix::bind(&path)?;
                 let owner = PeerIdentity::Uid(eawf_platform::process::effective_uid());
-                exchange(listener, owner, self, unix::connect(&path), frame).await
+                with_hub(listener, owner, self, client(Reach::Socket(path))).await
             }
             #[cfg(windows)]
             Transport::Pipe => {
-                let (name, sid) = pipe_endpoint()?;
+                let (instance, name, sid) = pipe_endpoint()?;
                 let listener = eawf_hub::transport::pipe::bind(&name, &sid)
                     .await
                     .map_err(io::Error::other)?;
                 let owner = PeerIdentity::Sid(sid.clone());
-                let deadline = std::time::Instant::now() + ANSWER_WAIT;
-                let connect = async {
-                    eawf_hub::transport::pipe::connect(&name, &sid, deadline)
-                        .await
-                        .map_err(io::Error::other)
+                let reach = Reach::Pipe {
+                    instance,
+                    name,
+                    sid,
                 };
-                exchange(listener, owner, self, connect, frame).await
+                with_hub(listener, owner, self, client(reach)).await
             }
             transport => Err(HubError::Unavailable { transport }),
         }
     }
 
-    /// The folder of the endpoint.
+    /// The folder of the endpoint: `run/` in the hub home, where the
+    /// client of a test home looks for the socket.
     fn runtime(&self) -> PathBuf {
-        self.root.join("rt")
+        self.home.join("run")
     }
 }
 
-/// Serves `listener` as `owner`, connects, sends `frame` and reads one
-/// answer line, then stops serving.
-async fn exchange<L, S>(
+/// Where a client reaches the hub a [`Home`] serves; one kind per host.
+pub enum Reach {
+    /// The socket in the hub home's `run/`.
+    #[cfg(unix)]
+    Socket(PathBuf),
+    /// The pipe of a throwaway instance, with its name and owner SID.
+    #[cfg(windows)]
+    Pipe {
+        instance: Instance,
+        name: String,
+        sid: String,
+    },
+}
+
+impl Reach {
+    /// Opens one connection to the hub.
+    async fn connect(&self) -> io::Result<impl AsyncRead + AsyncWrite + Unpin> {
+        match self {
+            #[cfg(unix)]
+            Self::Socket(path) => eawf_hub::transport::unix::connect(path).await,
+            #[cfg(windows)]
+            Self::Pipe { name, sid, .. } => {
+                let deadline = std::time::Instant::now() + ANSWER_WAIT;
+                eawf_hub::transport::pipe::connect(name, sid, deadline)
+                    .await
+                    .map_err(io::Error::other)
+            }
+        }
+    }
+}
+
+/// Serves `listener` as `owner` with an in-process hub over `home` while
+/// `client` runs, then stops serving.
+async fn with_hub<L, T>(
     listener: L,
     owner: PeerIdentity,
     home: &Home,
-    connect: impl Future<Output = io::Result<S>>,
-    frame: &str,
-) -> Result<String, HubError>
+    client: impl Future<Output = io::Result<T>>,
+) -> Result<T, HubError>
 where
     L: Listener,
-    S: AsyncRead + AsyncWrite + Unpin,
 {
     let instance = Instance::parse(INSTANCE).map_err(io::Error::other)?;
     let version = env!("CARGO_PKG_VERSION")
@@ -207,26 +268,16 @@ where
         registry: RegistryTask::load(Identity::running(instance, home.home.clone())),
     });
     let served = tokio::spawn(serve(listener, hub));
-    let answer = async {
-        let mut stream = BufReader::new(connect.await?);
-        let client = stream.get_mut();
-        client.write_all(frame.as_bytes()).await?;
-        client.write_all(b"\n").await?;
-        client.flush().await?;
-        let mut line = String::new();
-        stream.read_line(&mut line).await?;
-        Ok::<_, io::Error>(line.trim_end().to_owned())
-    };
-    let answer = tokio::time::timeout(ANSWER_WAIT, answer).await;
+    let outcome = tokio::time::timeout(ANSWER_WAIT, client).await;
     served.abort();
-    let line = answer.map_err(|elapsed| io::Error::new(io::ErrorKind::TimedOut, elapsed))??;
-    Ok(line)
+    let value = outcome.map_err(|elapsed| io::Error::new(io::ErrorKind::TimedOut, elapsed))??;
+    Ok(value)
 }
 
-/// The name and owner SID of a pipe no other replay uses, through the
-/// layout's own pipe naming.
+/// The instance, name and owner SID of a pipe no other replay uses,
+/// through the layout's own pipe naming.
 #[cfg(windows)]
-fn pipe_endpoint() -> io::Result<(String, String)> {
+fn pipe_endpoint() -> io::Result<(Instance, String, String)> {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use eawf_layout::{Endpoint, Env, System, User};
@@ -245,7 +296,7 @@ fn pipe_endpoint() -> io::Result<(String, String)> {
         home: std::env::temp_dir(),
     };
     match user.roots(&instance).endpoint {
-        Endpoint::Pipe(endpoint) => Ok((endpoint.name(&sid), sid)),
+        Endpoint::Pipe(endpoint) => Ok((instance, endpoint.name(&sid), sid)),
         Endpoint::Socket(path) => Err(io::Error::other(format!(
             "the Windows endpoint is a socket: {}",
             path.display()

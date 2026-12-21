@@ -7,7 +7,7 @@ use eawf_model::keys::TaskKey;
 use eawf_model::status::EntityRef;
 use eawf_model::urn::EntityKey;
 
-use super::{DEV4, Invocation, not_built};
+use super::{DEV4, Invocation, not_built, word_not_built};
 use crate::hub_call::{self, Retry};
 use crate::usage::Failure;
 
@@ -19,11 +19,19 @@ pub enum Command {
     /// Print one Task with its criteria and evidence.
     Show(Show),
     /// List the Tasks.
-    List,
+    List(List),
     /// Move a Task to another status.
     Edit(Edit),
     /// Run a Task's gates and record the result.
     Prove,
+}
+
+/// Arguments of `eawf task list`.
+#[derive(Debug, Args)]
+pub struct List {
+    /// List only the Tasks in this status.
+    #[arg(long, value_name = "status")]
+    pub status: Option<String>,
 }
 
 /// Arguments of `eawf task create`.
@@ -109,7 +117,10 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
             )
         }
         Command::Show(args) => hub_call::show(invocation, group, args.task),
-        Command::List => hub_call::list(invocation, group),
+        Command::List(List { status: Some(_) }) => {
+            Err(word_not_built(invocation, "--status", DEV4).into())
+        }
+        Command::List(List { status: None }) => hub_call::list(invocation, group),
         Command::Edit(args) => hub_call::transition(
             invocation,
             group,

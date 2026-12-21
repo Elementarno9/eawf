@@ -274,6 +274,11 @@ fn ledger_row_identity_refuses_malformed_test_path_proofs() -> Result<()> {
         "./crates/xtask/tests/ledger.rs::t",
         "crates/xtask/../xtask/src/ledger.rs::t",
         "crates/xtask/tests/common/mod.rs::t",
+        "crates/xtask/tests/common/mod.rs::mod::t",
+        "crates/eawf-cli/tests/e2e/main.rs::main::t",
+        "crates/eawf-cli/tests/e2e/routing/inner.rs::routing::t",
+        "crates/eawf-cli/tests/e2e/routing.rs::routing",
+        "crates/eawf-cli/tests/e2e/routing.rs::routingx::t",
         "crates/xtask/benches/ledger.rs::t",
         "crates/xtask/Cargo.toml::t",
         "docs/ledger.rs::t",
@@ -383,6 +388,215 @@ fn ledger_row_identity_matches_the_binary_id_of_the_test_location() -> Result<()
             &format!(
                 "rc2:F2.7 (line 7): nextest list shows no test {MISSING_TEST} in binary xtask"
             ),
+        ],
+    )
+}
+
+/// Writes a nextest list holding `suites`, each a binary id with the
+/// names of its tests.
+fn nextest_list(suites: &[(&str, &[&str])]) -> Result<(TempDir, PathBuf)> {
+    let suites: serde_json::Map<String, Value> = suites
+        .iter()
+        .map(|(binary, tests)| {
+            let cases: serde_json::Map<String, Value> = tests
+                .iter()
+                .map(|test| ((*test).to_owned(), json!({"kind": "test"})))
+                .collect();
+            ((*binary).to_owned(), json!({"testcases": cases}))
+        })
+        .collect();
+    let dir = tempfile::tempdir().context("create the temporary folder")?;
+    let path = dir.path().join("list.json");
+    fs::write(&path, json!({"rust-suites": suites}).to_string()).context("write the list")?;
+    Ok((dir, path))
+}
+
+const ROUTING_TEST: &str = "routing::routing_rules_w_selects_the_checkouts_owner_not_the_cwds";
+
+#[test]
+fn ledger_row_identity_finds_a_nested_end_to_end_test_in_its_target_binary() -> Result<()> {
+    let (_list_dir, list) = nextest_list(&[(
+        "eawf-cli::e2e",
+        &[ROUTING_TEST, "doctor::doctor_reports_a_check"],
+    )])?;
+    let (_dir, path) = ledger(&[
+        row(
+            "rc2:E2E.1",
+            "covered_by_test",
+            &format!("crates/eawf-cli/tests/e2e/routing.rs::{ROUTING_TEST}"),
+            "S1b",
+        ),
+        // The test must be in the binary, under the file's own module.
+        row(
+            "rc2:E2E.2",
+            "covered_by_test",
+            "crates/eawf-cli/tests/e2e/routing.rs::routing::no_such_test",
+            "S1b",
+        ),
+        row(
+            "rc2:E2E.3",
+            "covered_by_test",
+            "crates/eawf-cli/tests/e2e/routing.rs::doctor::doctor_reports_a_check",
+            "S1b",
+        ),
+        row(
+            "rc2:E2E.4",
+            "covered_by_test",
+            "crates/eawf-cli/tests/e2e/absent.rs::absent::some_test",
+            "S1b",
+        ),
+    ])?;
+    assert_findings(
+        &check("S1b", &path, &list)?,
+        &[
+            "rc2:E2E.3 (line 3): proof \"crates/eawf-cli/tests/e2e/routing.rs::doctor::doctor_reports_a_check\" is not <repo-relative .rs path>::<test name>",
+            "rc2:E2E.4 (line 4): test file crates/eawf-cli/tests/e2e/absent.rs does not exist",
+            // The list is read once every row's form and file are checked.
+            "rc2:E2E.2 (line 2): nextest list shows no test routing::no_such_test in binary eawf-cli::e2e",
+        ],
+    )
+}
+
+const BIN_TEST: &str =
+    "verbs::hub::tests::hub_verbs_restart_on_macos_loads_the_agent_only_after_launchd_unloads_it";
+
+#[test]
+fn ledger_row_identity_finds_a_unit_test_of_a_binary_target_in_that_binary() -> Result<()> {
+    let (_list_dir, list) = nextest_list(&[
+        ("eawf-cli", &["client::tests::connect_refuses_a_stranger"]),
+        (
+            "eawf-cli::bin/eawf",
+            &[BIN_TEST, "cli::tests::walk_stops_at_a_word"],
+        ),
+    ])?;
+    let (_dir, path) = ledger(&[
+        // A module `src/main.rs` declares is in the binary target.
+        row(
+            "changelog:0.6.4:721",
+            "covered_by_test",
+            &format!("crates/eawf-cli/src/verbs/hub.rs::{BIN_TEST}"),
+            "S1b",
+        ),
+        row(
+            "changelog:0.6.4:722",
+            "covered_by_test",
+            "crates/eawf-cli/src/main.rs::cli::tests::walk_stops_at_a_word",
+            "S1b",
+        ),
+        // A module of the library is looked up in the library only.
+        row(
+            "changelog:0.6.4:723",
+            "covered_by_test",
+            &format!("crates/eawf-cli/src/client.rs::{BIN_TEST}"),
+            "S1b",
+        ),
+        row(
+            "changelog:0.6.4:724",
+            "covered_by_test",
+            "crates/eawf-cli/src/client.rs::tests::connect_refuses_a_stranger",
+            "S1b",
+        ),
+        row(
+            "changelog:0.6.4:725",
+            "covered_by_test",
+            "crates/eawf-cli/src/verbs/hub.rs::tests::no_such_test",
+            "S1b",
+        ),
+    ])?;
+    assert_findings(
+        &check("S1b", &path, &list)?,
+        &[
+            &format!(
+                "changelog:0.6.4:723 (line 3): nextest list shows no test {BIN_TEST} in binary eawf-cli"
+            ),
+            "changelog:0.6.4:725 (line 5): nextest list shows no test tests::no_such_test in binary eawf-cli::bin/eawf",
+        ],
+    )
+}
+
+const PIPE_TEST: &str = "windows_pipe::pipe_bind_and_ping";
+const PIPE_E2E_TEST: &str = "pipe_windows::pipe_status_reaches_the_running_hub_over_the_pipe";
+
+#[test]
+fn ledger_row_identity_takes_a_windows_only_test_by_its_source_off_windows() -> Result<()> {
+    // The list of a host that is not Windows: neither test is built.
+    let (_list_dir, list) = nextest_list(&[
+        ("eawf-hub::transport", &[]),
+        ("eawf-cli::e2e", &[ROUTING_TEST]),
+    ])?;
+    let windows_only = [
+        format!("crates/eawf-hub/tests/transport.rs::{PIPE_TEST}"),
+        format!("crates/eawf-cli/tests/e2e/pipe_windows.rs::{PIPE_E2E_TEST}"),
+    ];
+    let (_dir, path) = ledger(&[
+        row(
+            "changelog:0.6.0:795",
+            "covered_by_test",
+            &windows_only[0],
+            "S1b",
+        ),
+        row(
+            "changelog:0.6.0:796",
+            "covered_by_test",
+            &windows_only[1],
+            "S1b",
+        ),
+    ])?;
+    let output = check("S1b", &path, &list)?;
+    if cfg!(windows) {
+        // On Windows the list is the only proof.
+        assert_findings(
+            &output,
+            &[
+                &format!(
+                    "changelog:0.6.0:795 (line 1): nextest list shows no test {PIPE_TEST} in binary eawf-hub::transport"
+                ),
+                &format!(
+                    "changelog:0.6.0:796 (line 2): nextest list shows no test {PIPE_E2E_TEST} in binary eawf-cli::e2e"
+                ),
+            ],
+        )?;
+    } else {
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout)?,
+            format!(
+                "ledger: changelog:0.6.0:795 (line 1): {PIPE_TEST} is cfg(windows); found in crates/eawf-hub/tests/transport.rs, unverified on this host\n\
+                 ledger: changelog:0.6.0:796 (line 2): {PIPE_E2E_TEST} is cfg(windows); found in crates/eawf-cli/tests/e2e/pipe_windows.rs, unverified on this host\n\
+                 ledger: stage S1b: 2 rows proved, 2 unverified on this host\n"
+            )
+        );
+        assert!(output.stderr.is_empty());
+    }
+
+    // A test outside a cfg(windows) item, a name no function has and a
+    // function that is no test still need the list.
+    let (_dir, path) = ledger(&[
+        row(
+            "changelog:0.6.0:797",
+            "covered_by_test",
+            "crates/eawf-hub/tests/transport.rs::transport_conformance_over_the_host_endpoint",
+            "S1b",
+        ),
+        row(
+            "changelog:0.6.0:798",
+            "covered_by_test",
+            "crates/eawf-hub/tests/transport.rs::windows_pipe::pipe_no_such_test",
+            "S1b",
+        ),
+        row(
+            "changelog:0.6.0:799",
+            "covered_by_test",
+            "crates/eawf-cli/tests/e2e/pipe_windows.rs::pipe_windows::pipe_exists",
+            "S1b",
+        ),
+    ])?;
+    assert_findings(
+        &check("S1b", &path, &list)?,
+        &[
+            "changelog:0.6.0:797 (line 1): nextest list shows no test transport_conformance_over_the_host_endpoint in binary eawf-hub::transport",
+            "changelog:0.6.0:798 (line 2): nextest list shows no test windows_pipe::pipe_no_such_test in binary eawf-hub::transport",
+            "changelog:0.6.0:799 (line 3): nextest list shows no test pipe_windows::pipe_exists in binary eawf-cli::e2e",
         ],
     )
 }

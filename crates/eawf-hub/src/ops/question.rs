@@ -9,7 +9,7 @@ use eawf_model::question_read::{
     LegacyQuestion, LegacyQuestions, QuestionFilter, QuestionReadParams, QuestionView,
 };
 
-use super::{Call, Method, Reply, params};
+use super::{Call, Method, Reply, validated};
 use crate::index::Index;
 use crate::ops::read::question_records;
 use crate::registry::Refusal;
@@ -24,7 +24,7 @@ pub const METHODS: &[Method] = &[Method {
 /// Answers the question `key`, or the questions the filter selects.
 fn read(call: Call) -> Reply {
     Box::pin(async move {
-        let request: QuestionReadParams = params(call.params)?;
+        let request: QuestionReadParams = validated(call.params)?;
         let cwd = request.cwd.clone();
         answer_read(&call.hub, "question.read", &cwd, move |state, _| {
             let project = state.project();

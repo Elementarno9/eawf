@@ -1,10 +1,10 @@
 # Install Eä
 
-Eä is an agent-driven development framework. You install three programs: `eawf`, the command line; `eawfd`, the hub daemon that later builds run in the background; and `eawf-hook`, the small program the Claude Code and Codex plugins call.
+Eä is an agent-driven development framework. You install three programs: `eawf`, the command line; `eawfd`, the hub daemon that keeps the project state and runs in the background; and `eawf-hook`, the small program that draws the Claude Code status line and that the Claude Code and Codex plugins call once they ship.
 
-## What 0.1.0-dev.2 does
+## What 0.1.0-dev.3 does
 
-0.1.0-dev.2 is the first published pre-release of the Rust implementation. It proves the release path: the platform tarballs, the checksums, the build attestations, the install scripts and the npm packages. The programs themselves do almost nothing yet: `eawf --version` prints the version and `eawf --help` prints the help; `eawfd` and `eawf-hook` exit at once. This build has no hub, no Runs (a Run is one agent working on one Task) and no `eawf setup`, and it writes no configuration or state. See [Known limitations](limitations.md) for what is missing.
+0.1.0-dev.3 is the first pre-release with a working hub. `eawfd` keeps the registry of your repositories and one store per repository. `eawf` creates a project with `eawf init`, imports a repository that eawf 0.7.4 manages with `eawf import`, and reads and changes Tracks, Milestones, Batches, Tasks and Runs through the hub. `eawf-hook` draws the status line; called as a hook, it also guards a managed repository against data-loss commands, but no plugin installs it as a hook yet. This build starts no agent: a Run (one agent working on one Task) can be recorded, not started. There is no `eawf setup` and no plugin. See [Known limitations](limitations.md) for what is missing.
 
 ## Supported platforms
 
@@ -24,7 +24,7 @@ No other platform is supported, including macOS on Intel. Each platform ships on
 | `latest` | the newest stable release, such as `0.1.0` | `latest` |
 | `next` | the newest release, pre-release or stable, so it is never older than `latest` | `next` |
 
-Until 0.1.0 is released there is no stable release, so `latest` finds nothing. Install a pre-release with channel `next` as the commands below show. Replace `<version>` with the version you want, for example `0.1.0-dev.2`.
+Until 0.1.0 is released there is no stable release, so `latest` finds nothing. Install a pre-release with channel `next` as the commands below show. Replace `<version>` with the version you want, for example `0.1.0-dev.3`.
 
 ## Install paths
 
@@ -36,7 +36,7 @@ curl -fsSL https://github.com/Elementarno9/eawf/releases/download/v<version>/ins
 
 From 0.1.0 on, the stable command is `curl -fsSL https://github.com/Elementarno9/eawf/releases/latest/download/install.sh | sh`.
 
-`install.sh` takes `--channel latest|next` (default `latest`), `--version <semver>` (overrides the channel), `--prefix <dir>` (default `~/.local/bin`) and `--no-setup`. It detects the platform, reads `release-manifest.json` to find the tarball of the platform's npm package, downloads the tarball and `SHA256SUMS`, and checks the tarball's SHA-256 sum before it installs anything. A mismatch stops it with `checksum mismatch for <file>; nothing installed`. When the GitHub command line `gh` is on your `PATH`, it also verifies the build attestation; otherwise it prints `build attestation not checked: gh not found`. It then unpacks the tarball with `tar`, moves `eawf`, `eawfd` and `eawf-hook` from its `package/bin/` into the prefix and prints `eawf --version`. When the prefix is not on your `PATH`, it prints the line to add to your shell. Pass `--no-setup` with 0.1.0-dev.2, because `eawf setup` is not part of this build.
+`install.sh` takes `--channel latest|next` (default `latest`), `--version <semver>` (overrides the channel), `--prefix <dir>` (default `~/.local/bin`) and `--no-setup`. It detects the platform, reads `release-manifest.json` to find the tarball of the platform's npm package, downloads the tarball and `SHA256SUMS`, and checks the tarball's SHA-256 sum before it installs anything. A mismatch stops it with `checksum mismatch for <file>; nothing installed`. When the GitHub command line `gh` is on your `PATH`, it also verifies the build attestation; otherwise it prints `build attestation not checked: gh not found`. It then unpacks the tarball with `tar`, moves `eawf`, `eawfd` and `eawf-hook` from its `package/bin/` into the prefix and prints `eawf --version`. When the prefix is not on your `PATH`, it prints the line to add to your shell. Pass `--no-setup` with 0.1.0-dev.3, because `eawf setup` is not part of this build.
 
 ### Install script on Windows
 
@@ -70,6 +70,33 @@ cargo install --locked --path crates/eawf-hook
 
 A source build has no channel and no attestation.
 
+## Start the hub
+
+Every `eawf` command that reads or changes project state talks to the hub, `eawfd`. After you install, hand the hub to your system's service manager once:
+
+```sh
+eawf hub install
+```
+
+On Linux it writes the systemd user units `eawf-hub@<instance>.socket` and `eawf-hub@<instance>.service` into `~/.config/systemd/user/` (or `$XDG_CONFIG_HOME/systemd/user/`) and enables and starts the socket unit. On macOS it writes the launchd agent `dev.eawf.hub.<instance>.plist` into `~/Library/LaunchAgents/` and loads it. On both, the service manager starts the hub on the first connection to its socket, and the hub exits after 30 minutes without a connection. On Windows it writes the autostart value `eawf-hub`, or `eawf-hub-<instance>` for any instance but `default`, under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, which starts the hub at logon, and starts the hub at once; there the hub listens on a named pipe. The units and the autostart value name `eawfd` by its absolute path in the folder of the `eawf` you ran, which the first `eawf hub install` records.
+
+Without the hub, a command that needs it exits 4 with `hub not supervised` and the hint `run eawf hub install`. To run the hub in the foreground instead, run `eawf hub run`. `eawf hub status`, `eawf hub ping` and `eawf hub logs` look at the hub, `eawf hub stop` and `eawf hub restart` stop or restart it, and `eawf status` prints the status of the repository you are in.
+
+### Instances
+
+An instance is one independent installation of Eä with its own hub, folders and service units, so a development build can run beside a released one. `--instance <name>`, the variable `EAWF_INSTANCE` or a binary named `eawf-<name>` selects the instance; otherwise the published binaries run as the instance `default`, so `<instance>` in the unit names above is `default` and their hub home on Linux is `~/.local/state/eawf/default`. Binaries you build from source run as the instance `dev`. Each instance keeps its files in these folders:
+
+| Folder | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Configuration | `~/.config/eawf/<instance>` | `~/.config/eawf/<instance>` | `%APPDATA%\eawf\<instance>` |
+| Hub home: the registry, the install record, the hub log and shadow imports | `~/.local/state/eawf/<instance>` | `~/Library/Application Support/eawf/<instance>` | `%LOCALAPPDATA%\eawf\<instance>` |
+| Cache | `~/.cache/eawf/<instance>` | `~/Library/Caches/eawf/<instance>` | `cache` in the hub home |
+| Hub socket folder | `$XDG_RUNTIME_DIR/eawf/<instance>`, else `run` in the hub home | `~/.eawf-run/<instance>`, or `/tmp/eawf-<key>/<instance>` with a key derived from your home folder when the first path is too long for a socket | none: the hub listens on a named pipe |
+
+On Linux, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` replace `~/.config`, `~/.local/state` and `~/.cache` when they are set.
+
+`eawf init` creates a project in the repository you run it in: it writes the `.ea/` files and the managed blocks of `.gitignore` and `.gitattributes`, registers the repository with the hub and commits the result. `eawf import` converts a repository that eawf 0.7.4 manages and stages the result for you to commit, and `eawf import --shadow` builds a read-only copy of its state under the hub home's `shadow/` folder instead, which you can read by running `eawf` commands inside it.
+
 ## Checking a download by hand
 
 The install scripts check the sum for you. To check a tarball you downloaded yourself, fetch it with `SHA256SUMS` from the same release and compare. Shown for Linux x86_64; use your platform's tarball name:
@@ -84,7 +111,7 @@ On macOS use `shasum -a 256 -c` in place of `sha256sum -c`. On Windows compare t
 
 ## Upgrade
 
-Run the install command again with the new version, or run `npm install -g @elementarno/eawf@next` (from 0.1.0 on, `npm update -g @elementarno/eawf`). 0.1.0-dev.2 keeps no state, so nothing else needs to change.
+Run the install command again with the new version, or run `npm install -g @elementarno/eawf@next` (from 0.1.0 on, `npm update -g @elementarno/eawf`). Install into the same folder as before, then run `eawf hub install` again: it records the new version, stops a running hub after it finishes its work in hand, and has the service manager take the units again, so the next connection starts the new `eawfd`. The hub keeps running the `eawfd` of the folder the first `eawf hub install` recorded; to move it to another folder, delete `instance.json` in the hub home and run `eawf hub install` from the new folder. Your repositories and the hub home keep their state across the upgrade.
 
 ## Windows
 
@@ -97,13 +124,46 @@ Hub-launched Runs on Windows are on by default. Eä runs each worker in a Window
 - If Smart App Control is on, Windows blocks the unsigned binaries with no exception, and `install.ps1` stops and tells you.
 - `install.ps1` installs into `%LOCALAPPDATA%\Programs\eawf\` and adds that folder to your user `Path`. `eawf setup --uninstall` removes the entry.
 
-### What 0.1.0-dev.2 does on Windows
+### What 0.1.0-dev.3 does on Windows
 
-The limits above describe hub-launched Runs and commands that 0.1.0-dev.2 does not have yet: this build starts no worker and has no `eawf doctor` and no `eawf setup`. What applies to it now is the unsigned-binary notice, Smart App Control and the install folder. To remove the `Path` entry with this build, follow [Uninstall](#uninstall).
+The limits above describe hub-launched Runs and commands that 0.1.0-dev.3 does not have yet: this build starts no worker, its `eawf doctor` runs only the store checks, and it has no `eawf setup`. What applies to it now is the unsigned-binary notice, Smart App Control and the install folder. The hub listens on a named pipe that only your user can open; [Known limitations](limitations.md) lists what this build does not do on Windows yet. To remove the `Path` entry with this build, follow [Uninstall](#uninstall).
 
 ## Uninstall
 
-0.1.0-dev.2 writes no hub units, configuration or state, so removing the three binaries removes everything it installed.
+0.1.0-dev.3 has no uninstall command. Remove what it wrote in four steps, for each instance you used; `<instance>` is `default` for the published binaries and `dev` for a source build, unless you selected another (see [Instances](#instances)).
+
+First stop the hub and take it away from the service manager:
+
+- Linux:
+
+  ```sh
+  eawf --instance <instance> hub stop
+  systemctl --user disable --now eawf-hub@<instance>.socket
+  systemctl --user stop eawf-hub@<instance>.service
+  rm ~/.config/systemd/user/eawf-hub@<instance>.socket ~/.config/systemd/user/eawf-hub@<instance>.service
+  systemctl --user daemon-reload
+  ```
+
+- macOS:
+
+  ```sh
+  eawf --instance <instance> hub stop
+  launchctl bootout gui/$(id -u)/dev.eawf.hub.<instance>
+  rm ~/Library/LaunchAgents/dev.eawf.hub.<instance>.plist
+  ```
+
+- Windows, in PowerShell, shown for the instance `default`, whose autostart value is `eawf-hub`; for any other instance the value is `eawf-hub-<instance>`:
+
+  ```powershell
+  eawf --instance default hub stop
+  Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'eawf-hub'
+  ```
+
+Then delete the instance's folders listed under [Instances](#instances): the configuration folder, the hub home, which holds the registry, the hub log and any shadow import, and the cache folder.
+
+If you ran `eawf statusline install`, remove the `statusLine` entry it wrote from `~/.claude/settings.json`, or from `.claude/settings.local.json` in the repository for `--scope local`. Repositories you ran `eawf init` or `eawf import` in keep their `.ea/` folder and the managed blocks of `.gitignore` and `.gitattributes`; remove them with a commit of your own.
+
+Last, remove the three binaries:
 
 - Install script on Linux and macOS: `rm ~/.local/bin/eawf ~/.local/bin/eawfd ~/.local/bin/eawf-hook`, or the same three names under the `--prefix` you chose.
 - Install script on Windows: delete the folder `%LOCALAPPDATA%\Programs\eawf\` (or your `-Prefix`), then remove that folder from your user `Path` under "Edit environment variables for your account".

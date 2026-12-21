@@ -308,10 +308,14 @@ fn jsonrpc_error_codes_over_the_socket() -> TestResult {
     let mut client = hub.client()?;
 
     let ping = client.call("daemon.ping", &json!({}))?;
-    assert_eq!(
-        ping["result"],
-        json!({ "protocol": "1.0", "state": "ready" })
-    );
+    // The booted hub names the executable it started from, for the
+    // client's stale-build check.
+    let exe = fs::canonicalize(env!("CARGO_BIN_EXE_eawfd"))?;
+    let len = fs::metadata(&exe)?.len();
+    assert_eq!(ping["result"]["protocol"], "1.0");
+    assert_eq!(ping["result"]["state"], "ready");
+    assert_eq!(ping["result"]["executable"]["path"], json!(exe), "{ping}");
+    assert_eq!(ping["result"]["executable"]["len"], len, "{ping}");
     let bare = client.send(br#"{"jsonrpc":"2.0","id":2,"method":"daemon.ping"}"#)?;
     assert_eq!(bare["result"]["protocol"], "1.0");
 

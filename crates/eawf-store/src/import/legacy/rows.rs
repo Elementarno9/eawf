@@ -126,7 +126,8 @@ pub struct BatchRecord {
     pub repository_ref: String,
     pub revision: u64,
     pub status: String,
-    pub target_branch: String,
+    /// `None` for a PLANNED Batch not yet bound to a branch.
+    pub target_branch: Option<String>,
     pub task_refs: Vec<String>,
     pub title: Option<String>,
     pub uid: String,
@@ -315,7 +316,8 @@ pub struct AuditRecord {
     pub id: String,
     pub integrity_results: Value,
     pub kind: String,
-    pub report_artifact_id: String,
+    /// `None` for an audit recorded without a report artifact.
+    pub report_artifact_id: Option<String>,
     pub scope_id: String,
     pub status: String,
     pub verdict: String,
@@ -329,8 +331,10 @@ pub struct ArtifactRecord {
     pub id: String,
     pub kind: String,
     pub metadata: Value,
-    pub sha256: String,
-    pub size_bytes: u64,
+    /// `None` for an artifact recorded without its digest.
+    pub sha256: Option<String>,
+    /// `None` for an artifact recorded without its size.
+    pub size_bytes: Option<u64>,
     pub uri: String,
     pub urn: String,
 }
@@ -412,12 +416,15 @@ pub struct CalibrationImport {
     pub calibration_excluded: Option<bool>,
     pub kind: String,
     pub map_key: String,
+    /// The 0.6 fields 0.7.4 set to null on the way over, by name.
+    pub nulled_fields: Option<Vec<String>>,
     pub origin: Value,
     pub payload: Value,
     pub quality_marker: String,
     pub source_collection: String,
     pub source_row_id: String,
-    pub task_ref: String,
+    /// `None` for a row of a 0.6 wave that named no Task.
+    pub task_ref: Option<String>,
 }
 
 /// A 0.6 session or worktree row of `legacy.jsonl`, row status `imported`.

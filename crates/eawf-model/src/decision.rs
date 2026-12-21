@@ -16,7 +16,7 @@ use crate::seal::{
 };
 
 /// The longest title, in characters.
-const TITLE_MAX: usize = 72;
+pub const TITLE_MAX: usize = 72;
 
 /// The longest ruling, in characters: room for the longest legacy ruling.
 const RULING_MAX: usize = 1_000;

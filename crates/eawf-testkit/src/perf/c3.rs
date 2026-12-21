@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Daemon, Row, append, fixtures, init_repos, millis, ping};
+use super::{Daemon, Opened, Repos, Row, Shadow, append, fixtures, millis, ping, served};
 use crate::TestHome;
 
 /// The check number.
@@ -38,6 +38,8 @@ pub struct PingFlood {
     pub latencies: Vec<Duration>,
     /// The record appends the hub accepted during the flood.
     pub appends: usize,
+    /// The shadow import the hub held open through the flood.
+    pub shadow: Option<Opened>,
 }
 
 impl PingFlood {
@@ -52,8 +54,9 @@ impl PingFlood {
     }
 }
 
-/// Starts a hub with one repository, floods it with record appends from
-/// several connections for `window`, and sends `pings` pings on their own
+/// Starts a hub with one repository and `shadow`, when given, opened
+/// beside it, floods the repository with record appends from several
+/// connections for `window`, and sends `pings` pings on their own
 /// connection, spread evenly over the window once the first append has
 /// been accepted.
 ///
@@ -61,15 +64,24 @@ impl PingFlood {
 ///
 /// Returns an error for `pings` above `u32::MAX`, the error of a fixture
 /// step, a hub that exits or misses its start wait, a connection error, a
-/// ping the hub answers with an error, and a flood whose first append is
-/// not accepted within the start wait.
-pub fn measure(window: Duration, pings: usize) -> io::Result<PingFlood> {
+/// ping the hub answers with an error, a shadow read the hub refuses, and
+/// a flood whose first append is not accepted within the start wait.
+pub fn measure(window: Duration, pings: usize, shadow: Option<&Shadow>) -> io::Result<PingFlood> {
     let count = u32::try_from(pings).map_err(io::Error::other)?;
     let home = TestHome::new()?;
     let parent = fixtures()?;
     let mut hub = Daemon::start(&home)?;
     let mut client = hub.ready()?;
-    let repo = init_repos(&mut client, parent.path(), 1)?
+    let repos = Repos::create(
+        &mut client,
+        &home,
+        parent.path(),
+        1 + usize::from(shadow.is_some()),
+        shadow,
+    )?;
+    let opened = repos.open_shadow(&mut client)?;
+    let repo = repos
+        .generated
         .into_iter()
         .next()
         .ok_or_else(|| io::Error::other("one repository was created"))?;
@@ -129,6 +141,7 @@ pub fn measure(window: Duration, pings: usize) -> io::Result<PingFlood> {
         window,
         latencies,
         appends,
+        shadow: opened,
     })
 }
 
@@ -141,11 +154,12 @@ pub fn row(measured: &PingFlood) -> Row {
         check: CHECK,
         threshold: THRESHOLD,
         measured: format!(
-            "ping p99 {} over {} pings during a {:.1} s flood of {} record appends",
+            "ping p99 {} over {} pings during a {:.1} s flood of {} record appends{}",
             p99.map_or_else(|| "none".to_owned(), |p99| format!("{:.2} ms", millis(p99))),
             measured.latencies.len(),
             measured.window.as_secs_f64(),
-            measured.appends
+            measured.appends,
+            served(measured.shadow.as_ref())
         ),
         pass: measured.latencies.len() >= PINGS
             && measured.window >= WINDOW

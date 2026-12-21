@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::sha256;
+use super::sha256;
 
 /// The only record format this harness reads.
 const RECORD_FORMAT: u32 = 1;
@@ -240,8 +240,10 @@ pub enum CorpusError {
         line: usize,
         source: serde_json::Error,
     },
-    #[error("row {line} of {} names no spec row or Decision in ref", path.display())]
+    #[error("row {line} of {} names no spec section, ruling or Decision in ref", path.display())]
     IntendedWithoutRef { path: PathBuf, line: usize },
+    #[error("row {line} of {} names no path", path.display())]
+    IntendedWithoutPath { path: PathBuf, line: usize },
     #[error("row {line} of {} names neither an operation nor an exchange", path.display())]
     IntendedUnscoped { path: PathBuf, line: usize },
     #[error("{exchange}: {operation} is neither an operation of the index nor mapped")]

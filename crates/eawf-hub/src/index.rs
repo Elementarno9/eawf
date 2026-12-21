@@ -606,6 +606,26 @@ impl Index {
         self.entities.get(collection)?.get(key)
     }
 
+    /// Returns the rows created through the hub, in kind and key order; an
+    /// imported entity has none.
+    pub fn created_rows(&self) -> impl Iterator<Item = &EntityRow> {
+        self.rows.values()
+    }
+
+    /// Returns the status the last create or move set on `key` of `kind`,
+    /// as the wire spells it; `None` for an entity no create or move named,
+    /// whose status is its legacy row's.
+    #[must_use]
+    pub fn moved_status(&self, kind: EntityKind, key: &str) -> Option<&'static str> {
+        Some(match self.statuses.get(&(kind, key.to_owned()))? {
+            EntityStatus::Track(status) => status.as_str(),
+            EntityStatus::Milestone(status) => status.as_str(),
+            EntityStatus::Batch(status) => status.as_str(),
+            EntityStatus::Task(status) => status.as_str(),
+            EntityStatus::Run(status) => status.as_str(),
+        })
+    }
+
     /// Returns every legacy row of `collection` with its key, in key order;
     /// none for a collection the index holds no row of.
     pub fn entities(&self, collection: &str) -> impl Iterator<Item = (&str, &Value)> {

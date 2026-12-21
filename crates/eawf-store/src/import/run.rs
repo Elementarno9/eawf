@@ -38,8 +38,8 @@ use eawf_model::seal::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::config::{ConfigError, ConfigImport, import_config, merge_config};
-use super::convert::{Collision, Conversion, ConvertError, Counterpart, prepare};
+use super::config::{ConfigError, ConfigImport, import_config, merge_config, report_rel};
+use super::convert::{Collision, Conversion, ConvertError, Counterpart, last_release, prepare};
 use super::git;
 use super::journal::{Journal, JournalError, JournalRow, Status, Step, now};
 use super::legacy::{LegacyError, LegacyTree, opt_in_path, read_tree};
@@ -564,6 +564,8 @@ fn execute(options: &Options, host: &Host) -> Result<Outcome, ImportError> {
         staged: Vec::new(),
         committed_bytes: 0,
         at: None,
+        transforms: Vec::new(),
+        release: None,
     });
     let resume_after = journal.as_ref().and_then(Journal::last_done);
     let mut import = Import {
@@ -955,12 +957,17 @@ fn committed_tree(repository: &Repo, import: &str) -> Result<LegacyTree, ImportE
     Ok(tree)
 }
 
-/// Copies the repository's configuration and rule files into a dry run's
-/// folder, so step 9 there skips what it skips in the repository.
+/// Copies the repository's configuration and rule files and its
+/// configuration report into a dry run's folder, so step 9 there keeps,
+/// compares and skips what it would in the repository.
 fn seed(repository: &Repo, output: &Repo) -> Result<(), ImportError> {
     for (source, target) in [
         (repository.config(), output.config()),
         (repository.rules(), output.rules()),
+        (
+            repository.main_root.join(report_rel()),
+            output.main_root.join(report_rel()),
+        ),
     ] {
         match fs::read(&source) {
             Ok(bytes) => {
@@ -974,60 +981,6 @@ fn seed(repository: &Repo, output: &Repo) -> Result<(), ImportError> {
         }
     }
     Ok(())
-}
-
-/// The last release of the release record store, written by step 5 to
-/// `.ea/local/release/<version>.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LastRelease {
-    /// The released version.
-    version: String,
-    /// The tag the release approved; `None` when the record names none.
-    tag: Option<String>,
-    /// The commit the release was cut from, a legacy commit id.
-    sha: Option<String>,
-}
-
-/// The last row of the release record store whose status is `released`.
-fn last_release(tree: &LegacyTree) -> Result<Option<LastRelease>, ImportError> {
-    let Some(store) = &tree.releases.record else {
-        return Ok(None);
-    };
-    let Some(row) = store
-        .rows
-        .iter()
-        .rev()
-        .find(|row| row.payload.status == "released")
-    else {
-        return Ok(None);
-    };
-    let record = &row.payload;
-    // The version names a file, so it must be one plain name.
-    let plain = !record.version.is_empty()
-        && record.version != "."
-        && record.version != ".."
-        && record
-            .version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
-    if !plain {
-        return Err(ConvertError::Unconvertible {
-            subject: format!("release {}", record.key),
-            reason: format!("version {:?} cannot name a file", record.version),
-        }
-        .into());
-    }
-    Ok(Some(LastRelease {
-        version: record.version.clone(),
-        tag: record
-            .approved_inputs
-            .as_ref()
-            .and_then(|inputs| inputs.get("tag"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        sha: record.source_sha.clone(),
-    }))
 }
 
 /// One import underway.
@@ -1198,6 +1151,7 @@ impl Import<'_> {
         self.receipt.sources = sources;
         self.receipt.counts = counts;
         self.receipt.aliases = conversion.aliases().len();
+        self.receipt.transforms = conversion.transforms().to_vec();
         self.conversion = Some(conversion);
         Ok(())
     }
@@ -1261,19 +1215,11 @@ impl Import<'_> {
         Ok(())
     }
 
-    /// Step 5: the last release, unless its file exists.
+    /// Step 5: names the last release in the receipt. Its record entered
+    /// the `state` stream at step 3; the release cache folder belongs to
+    /// the hub, which alone writes it.
     fn write_release(&mut self) -> Result<(), ImportError> {
-        let Some(release) = last_release(&self.tree)? else {
-            return Ok(());
-        };
-        let rel = native(Repo::LOCAL_RELEASE_DIR_REL).join(format!("{}.json", release.version));
-        if self.output.main_root.join(&rel).exists() {
-            return Ok(());
-        }
-        // Serializing three strings cannot fail.
-        let mut bytes = serde_json::to_vec_pretty(&release).unwrap_or_default();
-        bytes.push(b'\n');
-        committed::write_file(&self.output, &rel, &bytes, None)?;
+        self.receipt.release = last_release(&self.tree).map(|release| release.version.clone());
         Ok(())
     }
 

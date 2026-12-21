@@ -1,14 +1,16 @@
 //! The member manifests, read as TOML: the crate graph keeps the direction
 //! the architecture fixes, every member declares the dependencies planned
 //! for it, and every name a cargo-shear ignore list holds is a dependency
-//! of that crate. Each check also runs on a fixture with the defect it
-//! exists for, most of them manifests of an earlier commit.
+//! of that crate that no source able to link it uses. Each check also
+//! runs on a fixture with the defect it exists for, most of them manifests
+//! of an earlier commit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use regex::Regex;
 
 const LEAVES: [&str; 3] = ["eawf-model", "eawf-platform", "eawf-layout"];
 
@@ -182,6 +184,84 @@ const PLANNED: [(&str, &[&str], &[&str]); 16] = [
     ),
 ];
 
+/// Each member whose cargo-shear ignore list is not empty, with every name
+/// the list holds and why cargo-shear flags that dependency without it.
+const SHEAR_IGNORED: [(&str, &[(&str, &str)]); 11] = [
+    (
+        "eawf-cli",
+        &[
+            ("anyhow", "planned; no code uses it yet"),
+            (
+                "clap_complete",
+                "planned shell completions; no code uses it yet",
+            ),
+            ("insta", "planned snapshot tests; no test uses it yet"),
+        ],
+    ),
+    (
+        "eawf-config",
+        &[("insta", "planned snapshot tests; no test uses it yet")],
+    ),
+    (
+        "eawf-git",
+        &[("eawf-model", "planned; no code uses it yet")],
+    ),
+    (
+        "eawf-hub",
+        &[(
+            "anyhow",
+            "planned for the daemon; only tests use it, so cargo-shear calls it misplaced",
+        )],
+    ),
+    (
+        "eawf-jail",
+        &[
+            ("eawf-model", "the jail policy compiler has no code yet"),
+            ("eawf-platform", "the jail policy compiler has no code yet"),
+            ("thiserror", "the jail policy compiler has no code yet"),
+        ],
+    ),
+    (
+        "eawf-model",
+        &[("insta", "planned snapshot tests; no test uses it yet")],
+    ),
+    (
+        "eawf-release",
+        &[
+            ("base64", "planned; no code uses it yet"),
+            ("eawf-git", "planned; no code uses it yet"),
+            ("eawf-model", "planned; no code uses it yet"),
+            ("flate2", "planned; no code uses it yet"),
+        ],
+    ),
+    (
+        "eawf-rules",
+        &[
+            ("eawf-layout", "the rule renderer has no code yet"),
+            ("eawf-model", "the rule renderer has no code yet"),
+            ("thiserror", "the rule renderer has no code yet"),
+        ],
+    ),
+    (
+        "eawf-store",
+        &[
+            ("eawf-platform", "planned; no code uses it yet"),
+            ("serde-saphyr", "planned; no code uses it yet"),
+        ],
+    ),
+    (
+        "eawf-testkit",
+        &[("eawf-hub", "planned dev-dependency; no test uses it yet")],
+    ),
+    (
+        "eawf-ui",
+        &[
+            ("crossterm", "the console has no code yet"),
+            ("ratatui", "the console has no code yet"),
+        ],
+    ),
+];
+
 /// A dependency table of a manifest, at its top level or under a
 /// `[target.<cfg>]` table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +282,16 @@ impl Kind {
             Self::Normal => "dependencies",
             Self::Dev => "dev-dependencies",
             Self::Build => "build-dependencies",
+        }
+    }
+
+    /// The paths under a member folder whose sources Cargo builds with the
+    /// dependencies of this kind in scope.
+    fn source_roots(self) -> &'static [&'static str] {
+        match self {
+            Self::Normal => &["src"],
+            Self::Dev => &["src", "tests", "benches", "examples"],
+            Self::Build => &["build.rs"],
         }
     }
 }
@@ -529,6 +619,73 @@ fn ignore_violations(members: &[Manifest]) -> Result<Vec<String>> {
     Ok(violations)
 }
 
+/// Adds every `.rs` file at or below `path` to `found`; a missing path adds
+/// nothing. Folders named `fixtures` stay out, as Cargo builds none of
+/// their files.
+///
+/// # Errors
+///
+/// Fails when a folder cannot be listed.
+fn rust_files(path: &Path, found: &mut BTreeSet<PathBuf>) -> Result<()> {
+    if path.is_file() {
+        if path.extension().is_some_and(|extension| extension == "rs") {
+            found.insert(path.to_owned());
+        }
+        return Ok(());
+    }
+    if !path.is_dir() || path.file_name().is_some_and(|name| name == "fixtures") {
+        return Ok(());
+    }
+    for entry in fs::read_dir(path).with_context(|| format!("list {}", path.display()))? {
+        rust_files(&entry?.path(), found)?;
+    }
+    Ok(())
+}
+
+/// Each name the cargo-shear ignore list of `member` holds that a source
+/// in scope for one of its dependency kinds uses, `dir` being the member's
+/// folder; empty when the list names only unused dependencies. A source
+/// uses a crate when a line that is not a `//` comment names `crate::` or
+/// `use crate` or `extern crate crate`. A normal dependency only tests use
+/// passes, as cargo-shear flags it as misplaced unless ignored.
+///
+/// # Errors
+///
+/// Fails when the ignore list is malformed or a source cannot be read.
+fn use_violations(member: &Manifest, dir: &Path) -> Result<Vec<String>> {
+    let mut violations = Vec::new();
+    for name in member.shear_ignored()? {
+        let ident = regex::escape(&name.replace('-', "_"));
+        let pattern = Regex::new(&format!(
+            r"\b{ident}::|\b(?:use|extern\s+crate)\s+{ident}\b"
+        ))?;
+        let mut files = BTreeSet::new();
+        for kind in Kind::ALL {
+            if member.declared(&[kind]).contains(&name) {
+                for root in kind.source_roots() {
+                    rust_files(&dir.join(root), &mut files)?;
+                }
+            }
+        }
+        for file in files {
+            let used = read(&file)?
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .any(|line| pattern.is_match(line));
+            if used {
+                let relative = file.strip_prefix(dir)?;
+                violations.push(format!(
+                    "{}: cargo-shear ignores {name}, which {} uses",
+                    member.name,
+                    relative.to_string_lossy().replace('\\', "/")
+                ));
+                break;
+            }
+        }
+    }
+    Ok(violations)
+}
+
 #[test]
 fn manifest_graph_keeps_the_spec_direction_in_the_committed_manifests() -> Result<()> {
     let (workspace, members) = committed()?;
@@ -695,5 +852,97 @@ fn manifest_shear_ignores_declared_refuses_a_missing_plan() -> Result<()> {
         "eawf-hub lacks dev-dependencies [\"eawf-testkit\", \"tempfile\"]"
     );
     assert_eq!(violations[4], "eawf-reflect has no manifest");
+    Ok(())
+}
+
+#[test]
+fn manifest_shear_ignores_unused_hold_in_the_committed_manifests() -> Result<()> {
+    let root = workspace_root()?;
+    let (_, members) = committed()?;
+    let mut lists = BTreeMap::new();
+    for member in &members {
+        let dir = root.join("crates").join(&member.name);
+        assert_eq!(use_violations(member, &dir)?, Vec::<String>::new());
+        let ignored = member.shear_ignored()?;
+        if !ignored.is_empty() {
+            lists.insert(member.name.as_str(), ignored);
+        }
+    }
+    let pinned: BTreeMap<&str, Vec<String>> = SHEAR_IGNORED
+        .iter()
+        .map(|(name, entries)| {
+            (
+                *name,
+                entries.iter().map(|(dep, _)| (*dep).to_owned()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(lists, pinned);
+    assert!(
+        SHEAR_IGNORED
+            .iter()
+            .flat_map(|(_, entries)| entries.iter())
+            .all(|(_, why)| !why.is_empty())
+    );
+    Ok(())
+}
+
+#[test]
+fn manifest_shear_ignores_unused_refuses_the_used_ignores_of_an_earlier_commit() -> Result<()> {
+    // The command line's manifest from before its ignore list was pruned,
+    // read against the committed command line sources.
+    let cli = Manifest::parse("eawf-cli", &read(&fixture("cli-used-ignore.toml"))?)?;
+    let violations = use_violations(&cli, &workspace_root()?.join("crates/eawf-cli"))?;
+    let used = [
+        "eawf-config",
+        "eawf-layout",
+        "eawf-model",
+        "eawf-platform",
+        "eawf-store",
+        "eawf-testkit",
+        "serde",
+        "serde_json",
+        "tempfile",
+    ];
+    assert_eq!(violations.len(), used.len(), "{violations:?}");
+    for (violation, name) in violations.iter().zip(used) {
+        assert!(
+            violation.starts_with(&format!("eawf-cli: cargo-shear ignores {name}, which ")),
+            "{violations:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn manifest_shear_ignores_unused_reads_the_sources_in_scope_for_each_kind() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::create_dir_all(dir.path().join("src"))?;
+    fs::create_dir_all(dir.path().join("tests/fixtures"))?;
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        "//! Mentions tokio::spawn in a comment only.\nuse serde_json as json;\n",
+    )?;
+    fs::write(
+        dir.path().join("tests/flow.rs"),
+        "fn flow() -> anyhow::Result<()> { insta::assert_snapshot!(\"\"); Ok(()) }\n",
+    )?;
+    fs::write(dir.path().join("tests/fixtures/lib.rs"), "use tempfile;\n")?;
+    let hub = Manifest::parse(
+        "eawf-hub",
+        "[package.metadata.cargo-shear]\n\
+         ignored = [\"anyhow\", \"insta\", \"serde_json\", \"tempfile\", \"tokio\"]\n\
+         [dependencies]\nanyhow = {}\nserde_json = {}\ntokio = {}\n\
+         [dev-dependencies]\ninsta = {}\ntempfile = {}\n",
+    )?;
+    assert_eq!(
+        use_violations(&hub, dir.path())?,
+        vec![
+            "eawf-hub: cargo-shear ignores insta, which tests/flow.rs uses".to_owned(),
+            "eawf-hub: cargo-shear ignores serde_json, which src/lib.rs uses".to_owned(),
+        ]
+    );
+    let unlisted = Manifest::parse("eawf-hub", "[dependencies]\ntokio = {}\n")?;
+    assert_eq!(use_violations(&unlisted, dir.path())?, Vec::<String>::new());
     Ok(())
 }

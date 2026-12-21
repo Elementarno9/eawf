@@ -21,7 +21,7 @@ use std::time::SystemTime;
 use eawf_layout::{Instance, Repo};
 use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_store::import::journal::{JournalRow, Status, Step};
-use eawf_store::import::receipt::{Destination, Mode, Receipt, ReceiptFile};
+use eawf_store::import::receipt::{Destination, Mode, Receipt, ReceiptFile, Transform};
 use eawf_store::import::run::{Action, ActionKind};
 use eawf_store::import::{ImportError, Options, Outcome, run};
 use sha2::{Digest as _, Sha256};
@@ -318,13 +318,10 @@ fn import_shadow_replaces_its_folder_whole_and_leaves_the_source_untouched() -> 
     assert_eq!(receipt_file(&live)?.imports, vec![receipt.clone()]);
     assert!(live.join(".ea").join("config.toml").is_file());
     assert!(live.join(".ea").join("rules.yaml").is_file());
-    assert!(
-        live.join(".ea")
-            .join("local")
-            .join("release")
-            .join("0.7.3.json")
-            .is_file()
-    );
+    // The last release is a legacy record named in the receipt; the
+    // release cache folder belongs to the hub.
+    assert_eq!(receipt.release.as_deref(), Some("0.7.3"));
+    assert!(!live.join(".ea").join("local").join("release").exists());
     assert!(
         !live
             .join(".ea")
@@ -721,7 +718,7 @@ fn import_dry_run_lists_every_action_and_writes_nothing() -> TestResult {
         "{actions:?}"
     );
     assert!(writes(Step::Seals).contains(".ea/state/decisions.jsonl"));
-    assert!(writes(Step::Release).contains(".ea/local/release/0.7.3.json"));
+    assert!(writes(Step::Release).is_empty(), "{actions:?}");
     assert!(writes(Step::Config).contains(".ea/config.toml"));
     // The repository holds its rule file already, so step 9 leaves it.
     assert!(!writes(Step::Config).contains(".ea/rules.yaml"));
@@ -752,5 +749,91 @@ fn import_dry_run_and_shadow_receipt_count_the_committed_bytes() -> TestResult {
     }
     assert_eq!(receipt.committed_bytes, expected);
     assert!(receipt.committed_bytes > 0);
+    Ok(())
+}
+
+#[test]
+fn import_shadow_receipt_names_each_shortened_decision_title() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    let ledger = tree
+        .root
+        .join(".ea")
+        .join("generations")
+        .join(F5_GENERATION)
+        .join("ledger")
+        .join("decision.jsonl");
+    let text = fs::read_to_string(&ledger)?;
+    let line = text
+        .lines()
+        .find(|line| line.contains("\"record_key\":\"D74\""))
+        .ok_or("F5 holds D74")?;
+    let mut row: serde_json::Value = serde_json::from_str(line)?;
+    let title = "Keep the widget catalogue in one sorted file so every reader finds items fast";
+    row["record_key"] = "D200".into();
+    row["payload"]["payload"]["key"] = "D200".into();
+    row["payload"]["payload"]["title"] = title.into();
+    fs::write(&ledger, format!("{text}{}\n", serde_json::to_string(&row)?))?;
+    tree.git_init("main", true)?;
+
+    let receipt = imported(run(&tree.shadow_options())?)?;
+    let shortened = Transform {
+        key: "D200".to_owned(),
+        field: "title".to_owned(),
+        original_length: 77,
+        reason: "title over the 72-character cap".to_owned(),
+    };
+    assert_eq!(receipt.transforms, vec![shortened]);
+    let live = tree.hub.join("shadow").join("EAWF");
+    assert_eq!(receipt_file(&live)?.imports, vec![receipt]);
+
+    let plain = Tree::unpack("F5")?;
+    plain.git_init("main", true)?;
+    assert!(
+        imported(run(&plain.shadow_options())?)?
+            .transforms
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn import_dry_run_keeps_a_valid_config_toml_and_reports_the_legacy_file() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    fs::write(
+        tree.root.join(".ea").join("config.toml"),
+        "schema_version = \"2.0\"\n\n[project]\ncode = \"EAWF\"\n",
+    )?;
+    tree.git_init("feature/import", false)?;
+    let actions = planned(run(&Options {
+        dry_run: true,
+        ..tree.options()
+    })?)?;
+    let config: BTreeSet<String> = actions
+        .iter()
+        .filter(|action| action.step == Step::Config && action.action == ActionKind::Write)
+        .map(|action| action.to.clone())
+        .collect();
+    assert!(
+        config.contains(".ea/local/runtime/import/config-report.json"),
+        "{actions:?}"
+    );
+    assert!(!config.contains(".ea/config.toml"), "{actions:?}");
+    Ok(())
+}
+
+#[test]
+fn import_shadow_receipt_counts_each_document_kind_it_converts() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    tree.git_init("main", true)?;
+    let receipt = imported(run(&tree.shadow_options())?)?;
+    for (kind, rows) in [("campaign", 2), ("sandbox_policy", 1)] {
+        let count = receipt.counts.get(kind).ok_or(kind)?;
+        assert_eq!(
+            (count.source, count.written, count.destination),
+            (rows, rows, Destination::State),
+            "{kind}"
+        );
+    }
+    assert!(!receipt.counts.contains_key("track_outcome"));
     Ok(())
 }

@@ -1,11 +1,12 @@
 //! The boot path of `eawfd`: select the instance, take the single-instance
 //! claim, bind before any repository work, then serve until idle.
 
+use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use eawf_layout::{
@@ -13,6 +14,7 @@ use eawf_layout::{
     User, UserRoots,
 };
 use eawf_model::error::ExitCode;
+use eawf_model::protocol::HubExecutable;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::{FormatTime as _, SystemTime};
@@ -23,6 +25,38 @@ use crate::diagnostics::{self, Claim};
 use crate::diagnostics::{HubJson, HubLog};
 use crate::instance::{InstanceRecord, RecordError};
 use crate::runtime;
+
+/// The executable this hub process was started from, recorded once at
+/// boot by [`record_executable`].
+static EXECUTABLE: OnceLock<Option<HubExecutable>> = OnceLock::new();
+
+/// Records the identity of the file this process was started from, the
+/// first time it is called, and returns it; `None` when the file or its
+/// metadata cannot be read, which is logged.
+fn record_executable() -> Option<&'static HubExecutable> {
+    EXECUTABLE
+        .get_or_init(|| {
+            let read = env::current_exe()
+                .and_then(fs::canonicalize)
+                .and_then(|path| fs::metadata(&path).map(|metadata| (path, metadata)));
+            match read {
+                Ok((path, metadata)) => HubExecutable::from_metadata(path, &metadata),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the hub's own executable");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Returns the identity of the executable recorded at boot; `None` for a
+/// hub served inside another process, which never boots, or when boot
+/// could not read it.
+#[must_use]
+pub fn executable() -> Option<&'static HubExecutable> {
+    EXECUTABLE.get()?.as_ref()
+}
 
 /// The command line `eawfd` accepts.
 pub const USAGE: &str = "usage: eawfd [--instance <name>] [--background]\n       eawfd [--instance <name>] hub run --foreground";
@@ -253,6 +287,7 @@ pub fn run(args: &Args) -> Result<(), BootError> {
         pid,
         version,
         installed_version = record.as_ref().map(|record| record.version.as_str()),
+        executable = ?record_executable().map(|executable| &executable.path),
         "hub starting"
     );
     #[cfg(unix)]

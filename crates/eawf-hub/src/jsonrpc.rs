@@ -140,6 +140,11 @@ pub enum RpcError {
     /// The parameters fail the operation's request type.
     #[error("invalid params: {0}")]
     InvalidParams(String),
+    /// The parameters fail the request type of a projection or question
+    /// read, which 0.7.4's projection and runtime reads refused as a
+    /// validation failure.
+    #[error("validation failed: {0}")]
+    ValidationFailed(String),
     /// A defect in the hub.
     #[error("internal error: {0}")]
     Internal(String),
@@ -159,9 +164,9 @@ pub enum RpcError {
 
 impl RpcError {
     /// Returns the JSON-RPC code: -32700 parse, -32600 invalid request,
-    /// -32601 method not found, -32602 invalid params, -32603 internal,
-    /// -32000 unauthorized and -32008 catch-up too large, as 0.7.4
-    /// answers. A guard refusal is a `status: refused` result, never an
+    /// -32601 method not found, -32602 invalid params, -32002 validation
+    /// failed, -32603 internal, -32000 unauthorized and -32008 catch-up too
+    /// large, as 0.7.4 answers. A guard refusal is a `status: refused` result, never an
     /// error.
     #[must_use]
     pub const fn code(&self) -> i64 {
@@ -170,6 +175,7 @@ impl RpcError {
             Self::InvalidRequest(_) => -32_600,
             Self::MethodNotFound(_) => -32_601,
             Self::InvalidParams(_) => -32_602,
+            Self::ValidationFailed(_) => -32_002,
             Self::Internal(_) => -32_603,
             Self::Unauthorized { .. } => -32_000,
             Self::CatchUpTooLarge(_) => -32_008,

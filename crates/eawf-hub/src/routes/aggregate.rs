@@ -35,6 +35,7 @@ use crate::ops::result;
 use crate::registry::{Refusal, Refused};
 use crate::repo_state::{Phase, RepoState};
 use crate::resolve::repo_for;
+use crate::routes::facts::row_facts;
 use crate::server::Hub;
 use crate::snapshot::{STATUS_FILE, Status};
 
@@ -253,7 +254,7 @@ fn repo_route(
         let rows = match route {
             "activity" => records(index, project, EntityGroup::Run, runs)
                 .into_iter()
-                .map(|record| entity_row(EntityGroup::Run, record))
+                .map(|record| entity_row(index, EntityGroup::Run, record))
                 .collect(),
             "attention" => QUESTION_GROUPS
                 .iter()
@@ -261,12 +262,12 @@ fn repo_route(
                     records(index, project, *group, runs)
                         .into_iter()
                         .filter(is_waiting)
-                        .map(|record| entity_row(*group, record))
+                        .map(|record| entity_row(index, *group, record))
                 })
                 .collect(),
             "release" => records(index, project, EntityGroup::Release, runs)
                 .into_iter()
-                .map(|record| entity_row(EntityGroup::Release, record))
+                .map(|record| entity_row(index, EntityGroup::Release, record))
                 .collect(),
             _ => Vec::new(),
         };
@@ -285,12 +286,12 @@ fn repo_route(
 }
 
 /// Spells `record` of `group` as a projection row.
-fn entity_row(group: EntityGroup, record: Record) -> ProjectionRow {
+fn entity_row(index: &Index, group: EntityGroup, record: Record) -> ProjectionRow {
     let assignee_ref = (group == EntityGroup::Action)
         .then(|| record.row.get("assignee_ref").and_then(Value::as_str))
         .flatten()
         .map(str::to_owned);
-    let mut facts = BTreeMap::new();
+    let mut facts = row_facts(index, group, &record);
     if group == EntityGroup::Release
         && let Some(milestones) = record.row.get("milestones").and_then(Value::as_array)
     {

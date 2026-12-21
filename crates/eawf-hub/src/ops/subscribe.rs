@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::{Call, Method, Reply, params, result};
+use super::{Call, Method, Reply, result, validated};
 use crate::bus::{Event, Subscription};
 use crate::jsonrpc::{RpcError, Version};
 use crate::registry::{Refusal, Refused};
@@ -162,7 +162,7 @@ impl Selection {
 /// size, and leaves the frames to a task that ends with the connection.
 fn subscribe(call: Call) -> Reply {
     Box::pin(async move {
-        let request: SubscribeParams = params(call.params)?;
+        let request: SubscribeParams = validated(call.params)?;
         let push = PUSH
             .try_with(mpsc::Sender::clone)
             .map_err(|_| RpcError::Internal(format!("{OPERATION} needs a connection")))?;

@@ -604,6 +604,7 @@ fn client_decode_table_equals_the_operation_index() -> TestResult {
         Reply::Ok(Answer::Ping(PingResult {
             protocol: "1.3".to_owned(),
             state: HubState::Ready,
+            executable: None,
         }))
     );
     Ok(())

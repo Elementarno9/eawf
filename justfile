@@ -38,9 +38,9 @@ lint: fmt-check clippy deny shear
 check *args:
     cargo check --locked --workspace --all-targets "$@"
 
-# Build the release binaries for one target triple.
+# Build the release binaries for one target triple, compiled in instance `default`.
 build-release target:
-    cargo build --locked --release --bins --target "$1"
+    EAWF_BUILD_INSTANCE=default cargo build --locked --release --bins --target "$1"
 
 # Copy the release binaries of one target triple into <out>/<triple>/, e.g. `just dist-binaries x86_64-unknown-linux-gnu out`.
 dist-binaries target out:
@@ -87,3 +87,15 @@ release-facts sha:
 # Run cargo-mutants with the arguments given.
 mutants *args:
     cargo mutants "$@"
+
+# Write the doubled store fixture of a 0.7.4 tree into a folder outside any git repository, e.g. `just scale-fixture --from seed --out ../doubled`.
+scale-fixture *args:
+    cargo run --locked --release -p eawf-testkit --bin scale-fixture -- "$@"
+
+# Import a 0.7 tree as a shadow into the hub home EAWF_HOME names, e.g. `just import-shadow ../doubled`.
+import-shadow tree:
+    cargo run --locked --release -p eawf-cli --bin eawf -- import --shadow --repo "$1"
+
+# Measure performance checks, e.g. `just perf --check 2`; EAWF_PERF_TREE names a shadow import that hub checks 1, 2, 3, 6 and 7 serve.
+perf *args:
+    cargo xtask perf "$@"

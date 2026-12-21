@@ -10,8 +10,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::corpus::Exchange;
-use crate::mapping::{Declared, Rules};
+use super::corpus::Exchange;
+use super::mapping::{Declared, Rules};
 
 /// One replay's report, as written to `report.json`.
 #[derive(Debug, Serialize, Deserialize)]

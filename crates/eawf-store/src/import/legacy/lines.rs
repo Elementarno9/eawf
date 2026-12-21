@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use super::error::{LegacyError, RowDefect};
+use crate::log::sha256_hex;
 
 /// The rows of one source file, in file order.
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +88,22 @@ pub(super) fn read_document<T: DeserializeOwned>(
 ) -> Result<T, LegacyError> {
     let bytes = read_bytes(root, &rel)?;
     parse(&bytes).map_err(|defect| LegacyError::Document { file: rel, defect })
+}
+
+/// Reads the JSON document `root/rel` into `T` with the lowercase hex
+/// sha256 of its bytes, which a 0.7.4 status projection is bound to.
+///
+/// # Errors
+///
+/// As [`read_document`].
+pub(super) fn read_document_with_digest<T: DeserializeOwned>(
+    root: &Path,
+    rel: PathBuf,
+) -> Result<(T, String), LegacyError> {
+    let bytes = read_bytes(root, &rel)?;
+    let digest = sha256_hex(&bytes);
+    let document = parse(&bytes).map_err(|defect| LegacyError::Document { file: rel, defect })?;
+    Ok((document, digest))
 }
 
 fn read_bytes(root: &Path, rel: &Path) -> Result<Vec<u8>, LegacyError> {

@@ -29,6 +29,7 @@ fn ping(call: Call) -> Reply {
             } else {
                 HubState::Ready
             },
+            executable: crate::boot::executable().cloned(),
         })
     })
 }

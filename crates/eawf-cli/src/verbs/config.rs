@@ -23,7 +23,7 @@ use eawf_model::hub_control::{ConfigProposal, ProposalLayer, ProposalOp, Propose
 use eawf_model::keys::ProjectCode;
 use serde::Serialize;
 
-use super::Invocation;
+use super::{DEV4, Invocation, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call::{self, Hub, Retry};
 use crate::usage::{Failure, UsageError};
@@ -149,6 +149,10 @@ pub struct Check {
     /// Rewrite the local layers to fix what the check finds.
     #[arg(long)]
     pub fix: bool,
+
+    /// Check the layers composed into one configuration.
+    #[arg(long)]
+    pub composed: bool,
 }
 
 /// Arguments of `eawf config schema`.
@@ -206,9 +210,13 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
         }),
         // This release's catalogue renames and retires no key, so `--fix`
         // finds nothing to rewrite.
-        Command::Check(Check { fix: _ }) => {
-            read(invocation, |inputs, _| verbs::check(&CATALOGUE, inputs))
+        Command::Check(Check { composed: true, .. }) => {
+            Err(word_not_built(invocation, "--composed", DEV4).into())
         }
+        Command::Check(Check {
+            fix: _,
+            composed: false,
+        }) => read(invocation, |inputs, _| verbs::check(&CATALOGUE, inputs)),
         Command::Set(set) => {
             // clap lets at most one of the three through.
             let (op, value) = match (set.value, set.add, set.remove) {

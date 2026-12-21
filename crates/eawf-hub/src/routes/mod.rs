@@ -4,6 +4,7 @@
 
 pub mod aggregate;
 pub mod entity;
+pub mod facts;
 
 /// The module answering a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -95,3 +95,19 @@ pub fn not_built(invocation: &Invocation, planned: &str) -> UsageError {
         remediation: format!("not built in {VERSION}; planned for {planned}"),
     }
 }
+
+/// Returns the usage error of a flag or argument this build parses but
+/// does not run, on a verb it does run.
+///
+/// `word` is the flag, such as `--tail`, or the argument's placeholder,
+/// such as `<path>`; `planned` is the release planned to build it.
+pub fn word_not_built(invocation: &Invocation, word: &str, planned: &str) -> UsageError {
+    UsageError {
+        message: format!(
+            "eawf {} {word} has no handler in this build",
+            invocation.verb
+        ),
+        entity_ref: Some(word.to_owned()),
+        remediation: format!("not built in {VERSION}; planned for {planned}"),
+    }
+}

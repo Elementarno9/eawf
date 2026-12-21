@@ -1238,3 +1238,75 @@ fn write_newer_format(dir: &Path, code: &str) -> TestResult {
     }
     Err("no segment header names the current format".into())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entity_reads_list_and_show_hub_created_entities_at_their_revision() -> TestResult {
+    let fixture = Fixture::new(&["ABC"])?;
+    let mut lifecycles = Lifecycles {
+        fixture: &fixture,
+        code: "ABC",
+        next: 0,
+    };
+    let spec = json!({"key": "TRK-CORE", "name": "Core"});
+    lifecycles
+        .create("domain.track.create", "track", "TRK-CORE", spec)
+        .await?;
+    let spec = json!({"key": "MLS-0001", "track": "TRK-CORE", "title": "m", "description": "d"});
+    lifecycles
+        .create("domain.milestone.create", "milestone", "MLS-0001", spec)
+        .await?;
+    for (group, key, parent) in [
+        ("track", "TRK-CORE", Value::Null),
+        ("milestone", "MLS-0001", json!("TRK-CORE")),
+    ] {
+        let listed = fixture
+            .call("ABC", "entity.list", json!({"group": group}))
+            .await?;
+        let keys: Vec<&str> = listed["rows"]
+            .as_array()
+            .ok_or("a list of rows")?
+            .iter()
+            .filter_map(|row| row["key"].as_str())
+            .collect();
+        assert_eq!(keys, [key], "{listed}");
+        let shown = fixture
+            .call("ABC", "entity.show", json!({"group": group, "key": key}))
+            .await?;
+        let record = &shown["record"];
+        assert_eq!(record["key"], key, "{shown}");
+        assert_eq!(record["revision"], 1, "{shown}");
+        assert_eq!(record["parent"], parent, "{shown}");
+    }
+
+    // Each move takes the revision entity.show answers, as the CLI does.
+    let task = lifecycles.fresh(Fresh::Task).await?;
+    let EntityRef::Task(key) = &task else {
+        return Err("a Task".into());
+    };
+    for (number, to) in [TaskStatus::Planned, TaskStatus::Draft, TaskStatus::Planned]
+        .into_iter()
+        .enumerate()
+    {
+        let shown = fixture
+            .call(
+                "ABC",
+                "entity.show",
+                json!({"group": "task", "key": key.to_string()}),
+            )
+            .await?;
+        let revision = shown["record"]["revision"]
+            .as_u64()
+            .ok_or_else(|| format!("no revision in {shown}"))?;
+        let request = TransitionRequest {
+            cwd: fixture.dir("ABC")?,
+            entity: task.clone(),
+            to: target(to)?,
+            reason: None,
+            expected_revision: revision,
+            idempotency_key: format!("shown-move-{number}"),
+        };
+        let answer = apply_transition(&fixture.hub, request, Actor::Session).await?;
+        ok(&answer).map_err(|error| format!("move {number} to {to:?}: {error}"))?;
+    }
+    Ok(())
+}

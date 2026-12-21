@@ -12,8 +12,9 @@
 //! `.ea/local/runtime/import/config-report.json`: applied to its target,
 //! reported and not applied, dropped with its reason, or unmapped when the
 //! importer's table does not know it. A target file that exists is kept as
-//! it is and its source is not read, so a second run writes nothing and
-//! reports no row.
+//! it is and its source is compared with it, each differing or absent value
+//! reported and not applied; a source the report already lists is skipped,
+//! so a second run writes nothing and reports no row.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -61,6 +62,9 @@ const MIN_STALL_SECONDS: i64 = 60;
 /// The 0.7.4 default of `local.scratch_root`, under a folder v0.8 never
 /// writes.
 const LEGACY_SCRATCH_ROOT: &str = "~/.eawf/scratch";
+
+/// The configuration report's file name in the import folder.
+pub const REPORT_FILE: &str = "config-report.json";
 
 /// The label of the 0.7.4 user file in the report and in refusals; its
 /// path is the user's, so it is not printed.
@@ -555,6 +559,17 @@ impl FileKind {
         }
     }
 
+    /// Whether a value from `source` was written by a file of this kind;
+    /// a user file also writes its `projects.<CODE>` table.
+    const fn wrote(self, source: &Source) -> bool {
+        matches!(
+            (self, source),
+            (Self::Repository, Source::Repository(_))
+                | (Self::Local, Source::Local(_))
+                | (Self::User, Source::User(_) | Source::Project(_))
+        )
+    }
+
     const fn target_label(self) -> &'static str {
         match self {
             Self::Repository => Repo::CONFIG_REL,
@@ -583,21 +598,29 @@ struct Converted {
 /// source, writing nothing unless every converted file loads.
 ///
 /// Each of `.ea/config.yaml`, `.ea/local/config.yaml` and the user file is
-/// converted when it exists and its target does not. `.ea/rules.yaml` is
-/// copied byte for byte when its target does not exist. When any file is
-/// converted, the report is written to
-/// `.ea/local/runtime/import/config-report.json` of the output repository.
+/// converted when it exists and its target does not. When its target
+/// exists, the target is kept byte for byte and the file is compared with
+/// it, as a cutover merge compares the repository file: every key has a
+/// row, a converted value the kept file lacks or holds otherwise reported
+/// and not applied. A file the existing report already lists was imported
+/// by an earlier run, which a rerun repeats with no row. `.ea/rules.yaml`
+/// is copied byte for byte when its target does not exist. When any file
+/// is converted or compared, the report is written to
+/// `.ea/local/runtime/import/config-report.json` of the output repository,
+/// keeping the earlier rows of the files this run did not read.
 ///
 /// Returns the report rows, in file order: the repository file, the local
-/// file, then the user file. A run that converts nothing returns none.
+/// file, then the user file. A run that converts and compares nothing
+/// returns none.
 ///
 /// # Errors
 ///
 /// [`ConfigError::BranchOverrides`] when the source tree holds
 /// `.ea/branches/`, [`ConfigError::Yaml`] for a source that is not YAML in
 /// the subset or holds no mapping, [`ConfigError::Load`] for a converted
-/// file eawf-config refuses, [`ConfigError::Io`] for a source that cannot
-/// be read, and [`ConfigError::Store`] for a file that cannot be written.
+/// or kept file eawf-config refuses, [`ConfigError::Io`] for a source, a
+/// kept file or the existing report that cannot be read, and
+/// [`ConfigError::Store`] for a file that cannot be written.
 pub fn import_config(job: &ConfigImport<'_>) -> Result<Vec<ReportRow>, ConfigError> {
     refuse_branch_overrides(job.source)?;
     let files = [
@@ -618,26 +641,32 @@ pub fn import_config(job: &ConfigImport<'_>) -> Result<Vec<ReportRow>, ConfigErr
         ),
     ];
 
+    let earlier = read_report(job.output)?;
     let mut rows = Vec::new();
+    let mut read = Vec::new();
     let mut converted = Vec::new();
     for (kind, source, destination) in files {
-        let exists = match &destination {
-            Destination::Repository(rel) => job.output.main_root.join(rel).exists(),
-            Destination::User(path) => path.exists(),
-        };
-        if exists {
-            continue;
-        }
         let Some(text) = read_if_present(&source)? else {
             continue;
         };
-        let (text, mut file_rows) = convert(kind, job.project, &text)?;
-        rows.append(&mut file_rows);
-        converted.push(Converted {
-            kind,
-            destination,
-            text,
-        });
+        let kept = match &destination {
+            Destination::Repository(rel) => read_if_present(&job.output.main_root.join(rel))?,
+            Destination::User(path) => read_if_present(path)?,
+        };
+        match kept {
+            None => {
+                let (text, mut file_rows) = convert(kind, job.project, &text)?;
+                rows.append(&mut file_rows);
+                converted.push(Converted {
+                    kind,
+                    destination,
+                    text,
+                });
+            }
+            Some(_) if earlier.iter().any(|row| row.file == kind.source_label()) => continue,
+            Some(kept) => rows.append(&mut kept_rows(kind, job.project, &text, &kept)?),
+        }
+        read.push(kind.source_label());
     }
     check_loads(&converted)?;
 
@@ -650,8 +679,13 @@ pub fn import_config(job: &ConfigImport<'_>) -> Result<Vec<ReportRow>, ConfigErr
         }
     }
     copy_rules(job)?;
-    if !converted.is_empty() {
-        write_report(job.output, &rows)?;
+    if !read.is_empty() {
+        let mut report: Vec<ReportRow> = earlier
+            .into_iter()
+            .filter(|row| !read.contains(&row.file.as_str()))
+            .collect();
+        report.extend(rows.iter().cloned());
+        write_report(job.output, &report)?;
     }
     Ok(rows)
 }
@@ -689,16 +723,48 @@ pub fn merge_config(
         path: config.clone(),
         source,
     })?;
-    let (converted, rows) = convert(FileKind::Repository, project, &legacy)?;
-    let kept = repository_effective(Repo::CONFIG_REL, &kept)?;
-    let converted_label = format!("converted {}", Repo::LEGACY_CONFIG_REL);
-    let converted = repository_effective(&converted_label, &converted)?;
-    let rows: Vec<ReportRow> = rows
-        .into_iter()
-        .filter_map(|row| merged_row(row, &kept, &converted))
-        .collect();
+    let rows = kept_rows(FileKind::Repository, project, &legacy, &kept)?;
     write_report(output, &rows)?;
     Ok(rows)
+}
+
+/// Converts the 0.7.4 file `legacy` of `kind` in memory and compares it
+/// with `kept`, the text of its existing target: every converted key whose
+/// value differs from the kept file's, or is absent from it, is reported
+/// and not applied; a key whose value the kept file already holds has no
+/// row; the dropped, reported and unmapped rows of the conversion stay.
+fn kept_rows(
+    kind: FileKind,
+    project: &ProjectName,
+    legacy: &str,
+    kept: &str,
+) -> Result<Vec<ReportRow>, ConfigError> {
+    let (converted, rows) = convert(kind, project, legacy)?;
+    let kept = effective(kind, kind.target_label(), kept)?;
+    let converted_label = format!("converted {}", kind.source_label());
+    let converted = effective(kind, &converted_label, &converted)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| merged_row(row, kind, &kept, &converted))
+        .collect())
+}
+
+/// The configuration report, relative to the main checkout.
+pub(crate) fn report_rel() -> PathBuf {
+    native(Repo::IMPORT_DIR_REL).join(REPORT_FILE)
+}
+
+/// The rows of `.ea/local/runtime/import/config-report.json` of `output`;
+/// none when no import wrote it.
+fn read_report(output: &Repo) -> Result<Vec<ReportRow>, ConfigError> {
+    let path = output.main_root.join(report_rel());
+    let Some(text) = read_if_present(&path)? else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(&text).map_err(|error| ConfigError::Io {
+        path,
+        source: io::Error::from(error),
+    })
 }
 
 /// Converts the text of one 0.7.4 file; returns the TOML text and the rows.
@@ -717,12 +783,23 @@ fn convert(
     Ok((render(&conversion.tree), conversion.rows))
 }
 
-/// Resolves a repository file alone, so each key shows the value that file
-/// wrote.
-fn repository_effective(file: &str, text: &str) -> Result<Effective, LoadError> {
-    let inputs = LayerInputs {
-        repository: Some(LayerText { file, text }),
-        ..LayerInputs::default()
+/// Resolves one layer file of `kind` alone, so each key shows the value
+/// that file wrote.
+fn effective(kind: FileKind, file: &str, text: &str) -> Result<Effective, LoadError> {
+    let layer = Some(LayerText { file, text });
+    let inputs = match kind {
+        FileKind::Repository => LayerInputs {
+            repository: layer,
+            ..LayerInputs::default()
+        },
+        FileKind::Local => LayerInputs {
+            local: layer,
+            ..LayerInputs::default()
+        },
+        FileKind::User => LayerInputs {
+            user: layer,
+            ..LayerInputs::default()
+        },
     };
     let layers = load::layers(&CATALOGUE, &inputs)?;
     Ok(merge::resolve(&CATALOGUE, &layers, &BTreeMap::new()))
@@ -730,12 +807,17 @@ fn repository_effective(file: &str, text: &str) -> Result<Effective, LoadError> 
 
 /// Returns the row of a merge: an applied row becomes a reported one when
 /// the kept file's value differs, and has no row when it is the same.
-fn merged_row(row: ReportRow, kept: &Effective, converted: &Effective) -> Option<ReportRow> {
+fn merged_row(
+    row: ReportRow,
+    kind: FileKind,
+    kept: &Effective,
+    converted: &Effective,
+) -> Option<ReportRow> {
     let (Action::Applied, Some(target)) = (row.action, row.target.as_deref()) else {
         return Some(row);
     };
-    let kept_value = written(kept, target);
-    let converted_value = written(converted, target);
+    let kept_value = written(kept, target, kind);
+    let converted_value = written(converted, target, kind);
     // The files differ in positions, so only the values are compared.
     if kept_value.as_ref().map(|setter| &setter.value)
         == converted_value.as_ref().map(|setter| &setter.value)
@@ -749,20 +831,22 @@ fn merged_row(row: ReportRow, kept: &Effective, converted: &Effective) -> Option
     };
     Some(ReportRow {
         action: Action::Reported,
-        reason: Some(format!("{reason} {}, which is kept", Repo::CONFIG_REL)),
+        reason: Some(format!("{reason} {}, which is kept", kind.target_label())),
         ..row
     })
 }
 
-/// Returns the value the repository file wrote for `target`: a key, or one
+/// Returns the value the file of `kind` wrote for `target`: a key, or one
 /// entry of a map key such as `routing.routes.default`. A guarded value the
 /// ratchet held is still the value the file wrote.
-fn written(effective: &Effective, target: &str) -> Option<Setter> {
+fn written(effective: &Effective, target: &str, kind: FileKind) -> Option<Setter> {
     let resolved = effective.settings.get(target).or_else(|| {
         let (key, entry) = target.rsplit_once('.')?;
         effective.settings.get(key)?.entries.get(entry)
     })?;
-    if let (Source::Repository(_), Some(value)) = (&resolved.winner, &resolved.value) {
+    if let Some(value) = &resolved.value
+        && kind.wrote(&resolved.winner)
+    {
         return Some(Setter {
             source: resolved.winner.clone(),
             value: value.clone(),
@@ -773,7 +857,7 @@ fn written(effective: &Effective, target: &str) -> Option<Setter> {
         .iter()
         .map(|step| &step.setter)
         .chain(&resolved.overridden)
-        .find(|setter| matches!(setter.source, Source::Repository(_)))
+        .find(|setter| kind.wrote(&setter.source))
         .cloned()
 }
 
@@ -1292,7 +1376,7 @@ fn write_report(output: &Repo, rows: &[ReportRow]) -> Result<(), ConfigError> {
             path: output.main_root.join(native(Repo::RUNTIME_DIR_REL)),
             source,
         })?;
-    let rel = native(Repo::IMPORT_DIR_REL).join("config-report.json");
+    let rel = report_rel();
     // Serializing these rows cannot fail: every field is a string, an
     // optional string or a unit variant.
     let mut bytes = serde_json::to_vec_pretty(rows).unwrap_or_default();

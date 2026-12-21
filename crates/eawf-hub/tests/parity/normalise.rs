@@ -10,7 +10,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::shapes::{self, TIME_VALUE, VALUE_SHAPES};
+use super::shapes::{self, TIME_VALUE, VALUE_SHAPES};
 
 /// N0: the fields that describe the recording, never compared.
 const ENVELOPE: [&str; 8] = [

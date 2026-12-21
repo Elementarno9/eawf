@@ -7,7 +7,7 @@ use std::io;
 use std::thread;
 use std::time::Duration;
 
-use super::{Daemon, Row, fixtures, init_repos, read};
+use super::{Daemon, Opened, Repos, Row, Shadow, fixtures, read, served};
 use crate::TestHome;
 
 /// The check number.
@@ -41,7 +41,7 @@ const MB: u64 = 1_000_000;
 const USER_HZ: u64 = 100;
 
 /// Memory and CPU time of one idle hub.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Idle {
     /// The repositories registered and then loaded.
     pub repos: usize,
@@ -53,6 +53,8 @@ pub struct Idle {
     pub idle: Duration,
     /// The user and system CPU time the hub spent over the idle window.
     pub cpu: Duration,
+    /// The shadow import among the loaded repositories.
+    pub shadow: Option<Opened>,
 }
 
 impl Idle {
@@ -67,41 +69,44 @@ impl Idle {
     }
 }
 
-/// Registers `repos` fresh repositories through a first hub, shuts it
-/// down, starts a second hub and reads its resident memory once ready and
-/// again once every repository has answered a read, then reads the CPU
-/// time it spends over `idle` with no request.
+/// Serves `repos` repositories through a first hub, `shadow` among them
+/// when given and the rest registered fresh, shuts it down, starts a
+/// second hub and reads its resident memory once ready and again once
+/// every repository, the shadow import included, has answered a read,
+/// then reads the CPU time it spends over `idle` with no request.
 ///
 /// # Errors
 ///
 /// Returns the error of a fixture step, a hub that exits or misses its
 /// start wait, a read the hub refuses, and a `/proc` file of the hub that
 /// cannot be read or parsed.
-pub fn measure(repos: usize, idle: Duration) -> io::Result<Idle> {
+pub fn measure(repos: usize, idle: Duration, shadow: Option<&Shadow>) -> io::Result<Idle> {
     let home = TestHome::new()?;
     let parent = fixtures()?;
     let mut setup = Daemon::start(&home)?;
     let mut client = setup.ready()?;
-    let roots = init_repos(&mut client, parent.path(), repos)?;
+    let served_repos = Repos::create(&mut client, &home, parent.path(), repos, shadow)?;
     setup.shutdown(&mut client)?;
 
     let mut hub = Daemon::start(&home)?;
     let mut client = hub.ready()?;
     let pid = hub.pid();
     let unloaded_rss = rss(pid)?;
-    for root in &roots {
+    for root in &served_repos.generated {
         read(&mut client, root)?;
     }
+    let opened = served_repos.open_shadow(&mut client)?;
     let loaded_rss = rss(pid)?;
     let before = cpu_time(pid)?;
     thread::sleep(idle);
     let cpu = cpu_time(pid)?.saturating_sub(before);
     Ok(Idle {
-        repos,
+        repos: served_repos.count(),
         unloaded_rss,
         loaded_rss,
         idle,
         cpu,
+        shadow: opened,
     })
 }
 
@@ -143,11 +148,12 @@ pub fn row(measured: &Idle) -> Row {
         check: CHECK,
         threshold: THRESHOLD,
         measured: format!(
-            "RSS {:.1} MB unloaded, {:.1} MB with {} repositories loaded, CPU {cpu:.3}% over {} s idle",
+            "RSS {:.1} MB unloaded, {:.1} MB with {} repositories loaded, CPU {cpu:.3}% over {} s idle{}",
             megabytes(measured.unloaded_rss),
             megabytes(measured.loaded_rss),
             measured.repos,
-            measured.idle.as_secs()
+            measured.idle.as_secs(),
+            served(measured.shadow.as_ref())
         ),
         pass: measured.repos > 0
             && measured.idle >= IDLE

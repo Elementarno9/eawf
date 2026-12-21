@@ -443,7 +443,9 @@ fn import_git_convert_stopped_after_step_8_resumes_and_finishes_steps_9_to_11() 
         Class::Managed
     );
     fs::remove_dir_all(&blocker)?;
-    fs::remove_file(tree.root.join(".ea").join("config.toml"))?;
+    // Step 9 reads the report before it writes, so it stopped with no
+    // configuration file written.
+    assert!(!tree.root.join(".ea").join("config.toml").exists());
 
     // The journal ends after step 8.
     let path = tree.import_dir().join("journal.jsonl");

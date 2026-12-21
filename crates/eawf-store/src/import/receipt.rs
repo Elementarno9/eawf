@@ -54,6 +54,27 @@ pub struct Receipt {
     pub committed_bytes: u64,
     /// When the leak gate passed; `None` before it ran.
     pub at: Option<UtcTimestamp>,
+    /// Each legacy value the converter changed to fit the new model.
+    pub transforms: Vec<Transform>,
+    /// The version of the tree's last release, kept as a `legacy.entity`
+    /// record of collection `release` in the `state` stream; `None` when
+    /// the tree released nothing.
+    pub release: Option<String>,
+}
+
+/// One legacy value the converter changed to fit the new model; the
+/// unchanged value stays in the row's legacy state record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transform {
+    /// The key of the converted row, after any alias.
+    pub key: String,
+    /// The field changed.
+    pub field: String,
+    /// The legacy value's length in characters.
+    pub original_length: usize,
+    /// Why it was changed, such as `title over the 72-character cap`.
+    pub reason: String,
 }
 
 /// How a tree is imported.
@@ -242,6 +263,7 @@ pub(crate) fn source_files(
     label: SourceTree,
 ) -> Result<Vec<SourceFile>, StoreError> {
     let mut files = vec![(tree.document_path.clone(), 1)];
+    files.extend(tree.status_path.iter().map(|rel| (rel.clone(), 1)));
     for (_, rows) in collection_files(tree) {
         files.extend(rows);
     }
@@ -260,13 +282,34 @@ pub(crate) fn source_files(
         .collect()
 }
 
-/// Counts the rows of every collection of `tree` that has a file, with the
-/// destination the importer's mapping gives it; `written` is 0 until the
-/// step that writes the collection sets it. The Milestone and Decision
+/// Counts the rows of every collection of `tree` that has a file, and of
+/// its generation document's campaigns, sandbox policies and Track
+/// outcomes when it holds any, with the destination the importer's mapping
+/// gives it;
+/// `written` is 0 until the step that writes the collection sets it. The Milestone and Decision
 /// counts are those `conversion` seals and rules, so the receipt and the
 /// converter cannot disagree.
 #[must_use]
 pub(crate) fn counts(tree: &LegacyTree, conversion: &Conversion) -> BTreeMap<String, Count> {
+    let document = &tree.document;
+    let kinds = [
+        ("campaign", document.campaign.len()),
+        ("sandbox_policy", document.sandbox_policy.len()),
+        ("track_outcome", document.track_outcome.len()),
+    ];
+    let rows = kinds
+        .into_iter()
+        .filter(|(_, rows)| *rows > 0)
+        .map(|(kind, rows)| {
+            (
+                kind.to_owned(),
+                Count {
+                    source: rows,
+                    written: 0,
+                    destination: Destination::State,
+                },
+            )
+        });
     collection_files(tree)
         .into_iter()
         .filter(|(_, files)| !files.is_empty())
@@ -302,6 +345,7 @@ pub(crate) fn counts(tree: &LegacyTree, conversion: &Conversion) -> BTreeMap<Str
                 },
             )
         })
+        .chain(rows)
         .collect()
 }
 

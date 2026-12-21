@@ -22,7 +22,7 @@ use eawf_model::status::TaskStatus;
 use eawf_store::import::convert::{Counterpart, prepare};
 use eawf_store::import::legacy::read_tree;
 use eawf_store::log::{Clock, Log, NewRecord, SystemClock};
-use eawf_store::record::{Body, TaskStatusSet, WriterInfo};
+use eawf_store::record::{Body, LegacyEntity, TaskStatusSet, WriterInfo};
 use eawf_store::registry::{Registry, RepoEntry, Workspace, repo_id};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -371,6 +371,35 @@ async fn projection_routes_answer_each_of_the_25_routes_on_f2() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projection_routes_refuse_an_unknown_field_with_validation_failed() -> TestResult {
+    let fixture = Fixture::new()?;
+    let cwd = fixture.f2.display().to_string();
+    // The projection and question reads answer -32002, as 0.7.4's
+    // projection and runtime reads did; daemon.ping keeps -32602.
+    for (method, params) in [
+        (
+            "projection.read",
+            json!({"route": "track", "cwd": cwd, "extra": 1}),
+        ),
+        (
+            "projection.subscribe",
+            json!({"route": "track", "cwd": cwd, "extra": 1}),
+        ),
+        ("question.read", json!({"cwd": cwd, "extra": 1})),
+    ] {
+        let reply = fixture.call(method, params).await?;
+        assert_eq!(
+            reply.pointer("/error/code"),
+            Some(&json!(-32_002)),
+            "{method}: {reply}"
+        );
+    }
+    let ping = fixture.call("daemon.ping", json!({"extra": 1})).await?;
+    assert_eq!(ping.pointer("/error/code"), Some(&json!(-32_602)), "{ping}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn projection_routes_refuse_a_route_outside_the_closed_set() -> TestResult {
     let fixture = Fixture::new()?;
     let cwd = fixture.f2.display().to_string();
@@ -501,7 +530,7 @@ async fn question_release_reads_answer_a_question_by_key_and_the_waiting_questio
     let stranger = fixture
         .call("question.read", json!({"cwd": cwd, "render": "fax"}))
         .await?;
-    assert_eq!(stranger.pointer("/error/code"), Some(&json!(-32_602)));
+    assert_eq!(stranger.pointer("/error/code"), Some(&json!(-32_002)));
     Ok(())
 }
 
@@ -550,5 +579,155 @@ async fn question_release_reads_answer_a_named_and_the_newest_release() -> TestR
         .call("release.show", json!({"cwd": cwd, "version": "nine"}))
         .await?;
     assert_eq!(malformed.pointer("/error/code"), Some(&json!(-32_602)));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projection_routes_keep_the_imported_urn_and_the_stored_facts_of_each_row() -> TestResult {
+    let fixture = Fixture::new()?;
+    let cwd = fixture.f2.display().to_string();
+    let home = fixture
+        .result(
+            "projection.read",
+            json!({"route": "scope.home", "cwd": cwd}),
+        )
+        .await?;
+
+    // Spec 24: an imported record keeps its URN as minted.
+    let track = row(&home, "TRK-PRFB")?;
+    let minted = "eawf://PRFB/PRFB/PRFB/track/TRK-PRFB";
+    assert_eq!(track.get("urn"), Some(&json!(minted)), "{track}");
+    assert_eq!(
+        track.pointer("/status/provenance_refs/0"),
+        Some(&json!(minted))
+    );
+
+    // Spec 23 M1: each route's rows carry the 0.7.4 declared fields.
+    let task = row(&home, "PRFB-0001")?;
+    assert_eq!(fact(task, "criteria"), Some("1"), "{task}");
+    assert!(
+        fact(task, "criterion.1").is_some_and(|text| text.starts_with("CR-01 · ")),
+        "{task}"
+    );
+    assert_eq!(fact(task, "write_claims"), Some("notes/1.txt"), "{task}");
+    assert_eq!(fact(task, "due"), Some("MLS-0001"), "{task}");
+    let batch = row(&home, "BAT-0001")?;
+    assert_eq!(fact(batch, "track"), Some("TRK-PRFB"), "{batch}");
+    assert_eq!(fact(batch, "repository"), Some("PRFB"), "{batch}");
+    assert_eq!(fact(batch, "tasks"), Some("1"), "{batch}");
+
+    // A pending action states its question as a fact, not as its title.
+    let attention = fixture
+        .result(
+            "projection.read",
+            json!({"route": "attention", "cwd": fixture.f4.display().to_string()}),
+        )
+        .await?;
+    let action = row(&attention, "ACT-0001")?;
+    assert_eq!(action.get("title"), Some(&Value::Null), "{action}");
+    assert_eq!(fact(action, "kind"), Some("operator_decision"), "{action}");
+    assert!(fact(action, "question").is_some(), "{action}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn question_release_reads_answer_the_legacy_release_record() -> TestResult {
+    let fixture = Fixture::new()?;
+    let cwd = fixture.f2.display().to_string();
+    let mut log = Log::open(
+        &repo_at(&fixture.f2),
+        "PRFB".parse()?,
+        writer_info()?,
+        |_| {},
+    )?;
+    log.append(NewRecord {
+        actor: "hub".to_owned(),
+        body: Body::LegacyEntity(LegacyEntity {
+            collection: "release".to_owned(),
+            key: "0.7.3".to_owned(),
+            row: json!({
+                "key": "REL-0.7.3",
+                "version": "0.7.3",
+                "channel": "stable",
+                "tag": "v0.7.3",
+                "sha": null,
+            }),
+        }),
+    })?;
+    drop(log);
+
+    let release = fixture
+        .result("projection.read", json!({"route": "release", "cwd": cwd}))
+        .await?;
+    let kept = row(&release, "0.7.3")?;
+    assert_eq!(status(kept), Some("RELEASED"), "{kept}");
+    assert_eq!(fact(kept, "tag"), Some("v0.7.3"), "{kept}");
+    assert_eq!(fact(kept, "channel"), Some("stable"), "{kept}");
+    assert_eq!(fact(kept, "release_record_id"), Some("REL-0.7.3"), "{kept}");
+
+    // The legacy record is no release cache: release.show names it.
+    let shown = fixture.call("release.show", json!({"cwd": cwd})).await?;
+    assert_eq!(
+        shown.pointer("/result/errors/0/code"),
+        Some(&json!("identity_not_found")),
+        "{shown}"
+    );
+    assert_eq!(
+        shown.pointer("/result/errors/0/entity_ref"),
+        Some(&json!("0.7.3")),
+        "{shown}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projection_routes_list_every_record_of_the_list_routes_as_0_7_4_did() -> TestResult {
+    let fixture = Fixture::new()?;
+    let cwd = fixture.f2.display().to_string();
+    let keys = |projection: &Value| -> Result<Vec<String>, Box<dyn Error>> {
+        Ok(rows(projection)?
+            .iter()
+            .filter_map(|row| row.get("key").and_then(Value::as_str).map(str::to_owned))
+            .collect())
+    };
+    for route in ["milestone", "history", "history.diff"] {
+        let listed = fixture
+            .result(
+                "projection.read",
+                json!({"route": route, "cwd": cwd, "key": "MLS-0001"}),
+            )
+            .await?;
+        let listed = keys(&listed)?;
+        for key in ["MLS-0001", "MLS-0002", "PRFB-0004", "PRFB-0005"] {
+            assert!(
+                listed.iter().any(|held| held == key),
+                "{route} lacks {key}: {listed:?}"
+            );
+        }
+        assert!(
+            !listed.iter().any(|held| held == "PRFB-0003"),
+            "{route}: {listed:?}"
+        );
+    }
+    let history = fixture
+        .result(
+            "projection.read",
+            json!({"route": "history", "cwd": cwd, "key": "MLS-0001"}),
+        )
+        .await?;
+    assert!(keys(&history)?.iter().any(|key| key == "TRK-PRFB"));
+    let search = fixture
+        .result("projection.read", json!({"route": "search", "cwd": cwd}))
+        .await?;
+    assert!(!keys(&search)?.iter().any(|key| key == "PRFB-0003"));
+
+    // A detail route still narrows to its key.
+    let detail = fixture
+        .result(
+            "projection.read",
+            json!({"route": "task.detail", "cwd": cwd, "key": "PRFB-0001"}),
+        )
+        .await?;
+    assert_eq!(keys(&detail)?, ["PRFB-0001"]);
     Ok(())
 }

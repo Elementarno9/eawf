@@ -1,13 +1,18 @@
-//! L4 parity: replays the recorded 0.7.4 corpus against the hub and writes
-//! the comparator report the gate lane uploads.
+//! L4 parity: the harness that replays the recorded 0.7.4 corpus against
+//! the hub, and its tests that spawn no `eawf`.
 //!
 //! Each RPC read of the recording is sent to an in-process hub serving the
 //! shadow import of the exchange's pre-exchange tree, and each protocol
-//! probe to a hub with an empty home; CLI exchanges and mutating ones,
-//! which a shadow refuses, are classed `not_served`. Both records are
+//! probe to a hub with an empty home; each CLI read runs the built `eawf`
+//! with `EAWF_ROOT` at that shadow import against such a hub. Mutating
+//! exchanges, which a shadow refuses, and verbs the built `eawf` lacks or
+//! holds no handler for are classed `not_served`. Both records are
 //! normalised (rules N0 to N11), the 0.7.4 one rewritten by its mapping
 //! entry, and every difference classed by the mapping and the intended
-//! rows.
+//! rows. The tests here replay without the CLI, which classes every CLI
+//! exchange `not_served`; the end-to-end target's `parity_cli` module
+//! builds `eawf`, replays the CLI reads and writes the report the gate
+//! lane uploads.
 //!
 //! `EAWF_PARITY_CORPUS` names a corpus folder laid out as
 //! `corpus/<recording>/index.jsonl` plus records, `mapping.json`,
@@ -18,6 +23,11 @@
 //! `EAWF_PARITY_TRANSPORT` the transport, `socket` or `pipe` (default: the
 //! host's endpoint).
 
+#[allow(
+    dead_code,
+    reason = "this target replays without the CLI and never builds eawf"
+)]
+mod cli;
 mod compare;
 mod corpus;
 mod hub;
@@ -27,62 +37,28 @@ mod replay;
 mod report;
 mod sha256;
 mod shapes;
+mod support;
 
-use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsString;
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use eawf_model::operations::OPERATIONS;
 use serde_json::{Value, json};
 
-use crate::corpus::{CorpusError, Exchange, Surface};
+use crate::corpus::{CorpusError, Exchange};
 use crate::hub::HubError;
 use crate::mapping::{Declared, RuleKind, Rules};
 use crate::normalise::{normalise, untemplate};
 use crate::replay::{Replay, ReplayError};
 use crate::report::{Change, DifferenceClass, ExchangeClass, Report};
+use crate::support::{
+    RECORDING, Scratch, assert_adds_up, copy_tree, corpus_errors, lookup, refused, replay_of,
+    rewrite_index_row, rewrite_mapping, rewrite_record,
+};
 
-/// The recording the committed subset holds, and its second recording.
-const RECORDING: &str = "2026-12-10-7";
+/// The second recording of the committed subset.
 const SECOND: &str = "2026-12-10-8";
-
-#[test]
-fn parity_replay_reads_compares_every_rpc_read_and_serves_no_mutation() -> Result<()> {
-    let replay = Replay::from_env(|name| std::env::var_os(name))?;
-    let report = replay.run()?;
-
-    let exchanges = corpus::load(&replay.recording).map_err(corpus_errors)?;
-    ensure!(
-        !exchanges.is_empty(),
-        "the replayed recording holds no exchange"
-    );
-    assert_eq!(report.exchanges.len(), exchanges.len());
-    let rules = Rules::load(&replay.corpus).map_err(corpus_errors)?;
-    let mut reads = 0;
-    for (exchange, row) in exchanges.iter().zip(&report.exchanges) {
-        assert_eq!(row.exchange, exchange.row.exchange);
-        let compared = row.class != ExchangeClass::NotServed;
-        match served_as(exchange, &rules) {
-            Served::Read => {
-                reads += 1;
-                assert!(compared, "the read {} was not served", row.exchange);
-            }
-            Served::Probe => assert!(compared, "the probe {} was not sent", row.exchange),
-            Served::Mutation | Served::Cli => {
-                assert!(!compared, "{} was compared", row.exchange);
-                assert!(row.differences.is_empty(), "{}", row.exchange);
-            }
-        }
-    }
-    ensure!(reads > 0, "the replayed recording holds no RPC read");
-
-    let written: Report = serde_json::from_str(&fs::read_to_string(&replay.report)?)?;
-    assert_adds_up(&written);
-    assert_eq!(written.totals.not_served, report.totals.not_served);
-    Ok(())
-}
 
 #[test]
 fn parity_replay_reads_the_committed_subset_by_default() -> Result<()> {
@@ -97,7 +73,7 @@ fn parity_replay_reads_the_committed_subset_by_default() -> Result<()> {
         replay.corpus.join("corpus").join(RECORDING)
     );
 
-    let report = replay.run()?;
+    let report = replay.run(None)?;
     let rows = index_rows(&replay.recording)?;
     ensure!(
         (1..=20).contains(&rows),
@@ -129,7 +105,7 @@ fn parity_replay_reads_refuses_a_tree_whose_digest_differs_from_its_row() -> Res
     row["tree_sha256"] = Value::from(wrong.as_str());
     fs::write(&index, text.replacen(first, &row.to_string(), 1))?;
 
-    match replay_of(&scratch)?.run() {
+    match replay_of(&scratch)?.run(None) {
         Err(ReplayError::Hub {
             exchange,
             source: HubError::TreeDigest { expected, .. },
@@ -153,7 +129,7 @@ fn parity_replay_reads_refuses_a_read_whose_tree_the_corpus_lacks() -> Result<()
         .collect();
     fs::write(&index, kept)?;
 
-    let errors = refused(&scratch)?;
+    let errors = refused(&scratch, None)?;
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
         matches!(&errors[0], CorpusError::NoTree { exchange } if exchange == "F1-X221"),
@@ -184,7 +160,7 @@ fn parity_replay_reads_refuses_the_pipe_on_a_host_without_one() -> Result<()> {
         ("EAWF_PARITY_TRANSPORT", Path::new("pipe")),
         ("EAWF_PARITY_REPORT", &scratch.0.join("report.json")),
     ]))?;
-    match replay.run() {
+    match replay.run(None) {
         Err(ReplayError::Hub {
             source: HubError::Unavailable { transport },
             ..
@@ -281,6 +257,47 @@ fn parity_normaliser_reports_a_planted_change_unexplained_with_its_path_and_both
     assert_eq!(difference.reference, None);
     assert_eq!(report.unexplained_differences, 1);
     assert_eq!(report.totals.unexplained, 1);
+    Ok(())
+}
+
+#[test]
+fn parity_compare_classes_a_missing_handler_not_served_unless_a_row_rules_it() -> Result<()> {
+    let (baseline, second) = recordings()?;
+    let recorded = find(&baseline, "F1-X077")?;
+    let mut answered = find(&second, "F1-X077")?.record.clone();
+    let id = answered["rpc"]["response"]["id"].clone();
+    answered["rpc"]["response"] = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": -32_601, "message": "method not found: daemon.ping"},
+    });
+
+    let row = compare::exchange(recorded, &answered, &Rules::default());
+    assert_eq!(row.class, ExchangeClass::NotServed);
+    assert!(row.differences.is_empty(), "{:?}", row.differences);
+
+    let mut rules = Rules::default();
+    for (path, change) in [
+        ("rpc.response.error", "added"),
+        ("rpc.response.result", "missing"),
+    ] {
+        rules.intended.push(serde_json::from_value(json!({
+            "operation": "daemon.ping",
+            "path": path,
+            "change": change,
+            "reason": "This build holds no handler for the read.",
+            "ref": "spec 10 Importer (R14), Run ledger",
+        }))?);
+    }
+    let row = compare::exchange(recorded, &answered, &rules);
+    assert_eq!(row.class, ExchangeClass::Intended, "{:?}", row.differences);
+    assert!(
+        row.differences
+            .iter()
+            .any(|difference| difference.path == "rpc.response.error"),
+        "{:?}",
+        row.differences
+    );
     Ok(())
 }
 
@@ -577,7 +594,7 @@ fn parity_mapping_refuses_a_merged_operation_without_an_entry_before_any_compari
         entries.retain(|entry| entry["operation_074"] != "domain.task.release");
     })?;
 
-    let errors = refused(&scratch)?;
+    let errors = refused(&scratch, None)?;
     let unmapped: Vec<&str> = errors
         .iter()
         .filter_map(|error| {
@@ -609,7 +626,7 @@ fn parity_mapping_refuses_an_entry_naming_an_operation_the_index_lacks() -> Resu
         }
     })?;
 
-    let errors = refused(&scratch)?;
+    let errors = refused(&scratch, None)?;
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
         matches!(&errors[0], CorpusError::UnknownTarget { exchange, rust_operation }
@@ -634,7 +651,7 @@ fn parity_mapping_refuses_an_intended_row_without_ref() -> Result<()> {
     let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
     fs::write(scratch.0.join("intended.jsonl"), text)?;
 
-    let errors = refused(&scratch)?;
+    let errors = refused(&scratch, None)?;
     assert_eq!(errors.len(), 5, "{errors:?}");
     for (error, line) in errors[..3].iter().zip(1..) {
         assert!(
@@ -711,7 +728,7 @@ fn parity_corpus_refuses_record_format_2() -> Result<()> {
         record["record_format"] = Value::from(2);
     })?;
 
-    let errors = refused(&scratch)?;
+    let errors = refused(&scratch, None)?;
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
         matches!(&errors[0], CorpusError::RecordFormat { path, found: 2 } if path.ends_with("F1/X002.json")),
@@ -734,7 +751,7 @@ fn parity_corpus_refuses_unknown_fields_in_records_and_index_rows() -> Result<()
         row["note"] = Value::from("extra");
     })?;
 
-    let errors = refused(&scratch)?;
+    let errors = refused(&scratch, None)?;
     assert_eq!(errors.len(), 3, "{errors:?}");
     assert!(
         errors
@@ -765,7 +782,7 @@ fn parity_corpus_refuses_a_surface_other_than_cli_or_rpc() -> Result<()> {
         record["surface"] = Value::from("web");
     })?;
 
-    let errors = refused(&scratch)?;
+    let errors = refused(&scratch, None)?;
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
         is_record_data_error(&errors[0], "F1/X077.json"),
@@ -782,7 +799,7 @@ fn parity_corpus_refuses_a_record_whose_digest_differs_from_its_index_row() -> R
     bytes.insert(bytes.len() - 1, b' ');
     fs::write(&record, bytes)?;
 
-    let errors = refused(&scratch)?;
+    let errors = refused(&scratch, None)?;
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
         matches!(&errors[0], CorpusError::Digest { path, .. } if path.ends_with("F2/X068.json")),
@@ -804,7 +821,7 @@ fn parity_corpus_refuses_a_record_that_disagrees_with_its_index_row() -> Result<
         }
     })?;
 
-    let errors = refused(&scratch)?;
+    let errors = refused(&scratch, None)?;
     assert_eq!(errors.len(), 2, "{errors:?}");
     assert!(
         errors.iter().any(|error| matches!(
@@ -829,7 +846,7 @@ fn parity_corpus_refuses_a_record_that_disagrees_with_its_index_row() -> Result<
 fn parity_report_shape_parses_the_written_report_against_the_closed_shape() -> Result<()> {
     let scratch = Scratch::new("report-shape")?;
     let path = scratch.0.join("nested/report.json");
-    Replay::from_env(lookup(&[("EAWF_PARITY_REPORT", &path)]))?.run()?;
+    Replay::from_env(lookup(&[("EAWF_PARITY_REPORT", &path)]))?.run(None)?;
 
     let text = fs::read_to_string(&path)?;
     let report: Report = serde_json::from_str(&text)?;
@@ -876,7 +893,7 @@ fn parity_report_shape_parses_the_written_report_against_the_closed_shape() -> R
 fn parity_report_shape_refuses_unknown_fields_and_classes() -> Result<()> {
     let scratch = Scratch::new("report-closed")?;
     let path = scratch.0.join("report.json");
-    Replay::from_env(lookup(&[("EAWF_PARITY_REPORT", &path)]))?.run()?;
+    Replay::from_env(lookup(&[("EAWF_PARITY_REPORT", &path)]))?.run(None)?;
     let written: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
 
     let mut extra_field = written.clone();
@@ -912,7 +929,7 @@ fn parity_local_corpus_replays_the_lexically_greatest_recording_by_default() -> 
     ]))?;
     assert_eq!(replay.recording, scratch.recording(SECOND));
 
-    let report = replay.run()?;
+    let report = replay.run(None)?;
     assert_eq!(report.exchanges.len(), 5);
     assert_eq!(report.totals.not_served, 5);
     Ok(())
@@ -928,7 +945,7 @@ fn parity_local_corpus_replays_the_recording_named_by_eawf_parity_recording() ->
     ]))?;
     assert_eq!(replay.recording, scratch.recording(RECORDING));
 
-    let report = replay.run()?;
+    let report = replay.run(None)?;
     assert_eq!(report.exchanges.len(), index_rows(&replay.recording)?);
     Ok(())
 }
@@ -944,6 +961,157 @@ fn parity_local_corpus_refuses_a_corpus_without_a_recording() -> Result<()> {
             if matches!(errors[..], [CorpusError::NoRecording { .. }])),
         "{refused:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn parity_replay_cli_fills_the_context_placeholders_only() {
+    let context = json!({"root": "/s/PRFA", "home": "/s", "base": "/b"});
+    for (template, filled) in [
+        ("", ""),
+        ("{root}", "/s/PRFA"),
+        ("{root}/x {home} {base}", "/s/PRFA/x /s /b"),
+        ("{runtime}/x", "{runtime}/x"),
+        ("{seq} {rev:T-1} {roots}", "{seq} {rev:T-1} {roots}"),
+        ("{{root}}", "{/s/PRFA}"),
+    ] {
+        assert_eq!(cli::fill(template, &context), filled, "{template}");
+    }
+}
+
+#[test]
+fn parity_intended_rows_of_the_committed_subset_each_name_a_path_and_a_design() -> Result<()> {
+    let text = fs::read_to_string(replay::committed_corpus().join("intended.jsonl"))?;
+    let mut rows = 0;
+    for line in text.lines() {
+        rows += 1;
+        let row: Value = serde_json::from_str(line)?;
+        let path = row["path"].as_str().unwrap_or_default();
+        ensure!(!path.trim().is_empty(), "a row names no path: {line}");
+        ensure!(
+            mapping::cites_a_design(row["ref"].as_str()),
+            "a row cites no spec section, ruling or Decision: {line}"
+        );
+    }
+    ensure!(rows > 0, "the committed intended.jsonl holds no row");
+    let rules = Rules::load(&replay::committed_corpus()).map_err(corpus_errors)?;
+    assert_eq!(rules.intended.len(), rows);
+    Ok(())
+}
+
+#[test]
+fn parity_intended_rows_refuse_a_ref_naming_only_the_replay() -> Result<()> {
+    let scratch = Scratch::with_committed_corpus("intended-design")?;
+    let refused_refs = [
+        "replays/2026-12-21-275dec4/report.json",
+        "the parity replay of 2026-12-21",
+        "report.json; replays/2026-12-21-275dec4",
+        "spec",
+        "spec 23",
+        "rulings",
+        "decision:",
+    ];
+    let accepted_refs = [
+        "spec 10 item 4",
+        "ruling Z7 of 2026-12-20 (no 0.7.4 schema carried forward)",
+        "decision:2026-12-20-no-0.7.4-schema",
+        "replays/2026-12-21-275dec4/report.json; spec 23 API contract",
+    ];
+    let rows: String = refused_refs
+        .iter()
+        .chain(&accepted_refs)
+        .map(|reference| {
+            let row = json!({"operation": "daemon.ping", "path": "a", "reason": "r",
+                             "ref": reference});
+            format!("{row}\n")
+        })
+        .collect();
+    fs::write(scratch.0.join("intended.jsonl"), rows)?;
+
+    let lines: Vec<usize> = Rules::load(&scratch.0)
+        .err()
+        .unwrap_or_default()
+        .iter()
+        .map(|error| {
+            if let CorpusError::IntendedWithoutRef { line, .. } = error {
+                Ok(*line)
+            } else {
+                Err(anyhow::anyhow!("{error}"))
+            }
+        })
+        .collect::<Result<_>>()?;
+    // "spec 23" is a spec section; the other refused refs are not.
+    assert_eq!(lines, [1, 2, 3, 4, 6, 7]);
+    Ok(())
+}
+
+#[test]
+fn parity_intended_rows_refuse_a_row_without_a_path() -> Result<()> {
+    let scratch = Scratch::with_committed_corpus("intended-path")?;
+    let rows: String = ["", "  ", "a"]
+        .iter()
+        .map(|path| {
+            let row = json!({"operation": "daemon.ping", "path": path, "reason": "r",
+                             "ref": "spec 23"});
+            format!("{row}\n")
+        })
+        .collect();
+    fs::write(scratch.0.join("intended.jsonl"), rows)?;
+
+    let errors = Rules::load(&scratch.0).err().unwrap_or_default();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for (error, line) in errors.iter().zip(1..) {
+        assert!(
+            matches!(error, CorpusError::IntendedWithoutPath { line: found, .. } if *found == line),
+            "{errors:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parity_intended_rows_cover_by_operation_pattern_and_change() -> Result<()> {
+    let scratch = Scratch::with_committed_corpus("intended-cover")?;
+    let row = json!({"operation": "eawf *", "path": "cli.stdout.errors", "change": "missing",
+                     "reason": "r", "ref": "spec 08"});
+    fs::write(scratch.0.join("intended.jsonl"), format!("{row}\n"))?;
+    let rules = Rules::load(&scratch.0).map_err(corpus_errors)?;
+    let cover =
+        |operation: &str, path: &str, change| rules.cover(&[], "F1-X004", operation, path, change);
+    let path = "cli.stdout.errors";
+    assert_eq!(
+        cover("eawf daemon ping", path, Change::Missing).as_deref(),
+        Some("spec 08")
+    );
+    assert_eq!(cover("eawf daemon ping", path, Change::Changed), None);
+    assert_eq!(cover("eawf daemon ping", path, Change::Added), None);
+    assert_eq!(
+        cover(
+            "eawf daemon ping",
+            "cli.stdout.errors[0].code",
+            Change::Changed
+        ),
+        None
+    );
+    assert_eq!(cover("daemon.ping", path, Change::Missing), None);
+
+    for (pattern, operation, named) in [
+        ("eawf *", "eawf task show", true),
+        ("eawf *", "eawf ", true),
+        ("eawf *", "eawf", false),
+        ("daemon.ping", "daemon.ping", true),
+        ("daemon.*", "daemon.ping", true),
+        ("daemon.*", "daemon.ping.x", false),
+        ("daemon.ping", "daemon.pings", false),
+        ("", "", true),
+        ("", "x", false),
+    ] {
+        assert_eq!(
+            mapping::names(pattern, operation),
+            named,
+            "{pattern} on {operation}"
+        );
+    }
     Ok(())
 }
 
@@ -989,70 +1157,6 @@ fn sha256_digest_matches_the_reference_vectors_at_every_padding_boundary() {
     }
 }
 
-/// How the replay treats an exchange, judged from the operation index and
-/// the mapping rather than from the report under test.
-enum Served {
-    Read,
-    Probe,
-    Mutation,
-    Cli,
-}
-
-fn served_as(exchange: &Exchange, rules: &Rules) -> Served {
-    let row = &exchange.row;
-    if row.surface == Surface::Cli {
-        return Served::Cli;
-    }
-    let name = rules
-        .mapping
-        .get(&row.operation)
-        .map_or(row.operation.as_str(), |entry| &entry.rust_operation);
-    match OPERATIONS.iter().find(|operation| operation.name == name) {
-        Some(operation) if operation.mutating => Served::Mutation,
-        Some(_) => Served::Read,
-        None => Served::Probe,
-    }
-}
-
-/// Checks that the report's totals and count of unexplained differences
-/// agree with its rows, and each row's class with its differences.
-fn assert_adds_up(report: &Report) {
-    let count = |class| {
-        report
-            .exchanges
-            .iter()
-            .filter(|exchange| exchange.class == class)
-            .count() as u64
-    };
-    assert_eq!(report.totals.equal, count(ExchangeClass::Equal));
-    assert_eq!(report.totals.intended, count(ExchangeClass::Intended));
-    assert_eq!(report.totals.unexplained, count(ExchangeClass::Unexplained));
-    assert_eq!(report.totals.not_served, count(ExchangeClass::NotServed));
-    let mut pairs = BTreeSet::new();
-    for exchange in &report.exchanges {
-        let mut unexplained = false;
-        for difference in &exchange.differences {
-            match difference.class {
-                DifferenceClass::Unexplained => {
-                    unexplained = true;
-                    pairs.insert((exchange.exchange.as_str(), difference.path.as_str()));
-                    assert_eq!(difference.reference, None, "{}", exchange.exchange);
-                }
-                DifferenceClass::Intended => {
-                    assert!(difference.reference.is_some(), "{}", exchange.exchange);
-                }
-            }
-        }
-        let consistent = match exchange.class {
-            ExchangeClass::Equal | ExchangeClass::NotServed => exchange.differences.is_empty(),
-            ExchangeClass::Intended => !exchange.differences.is_empty() && !unexplained,
-            ExchangeClass::Unexplained => unexplained,
-        };
-        assert!(consistent, "{}: {:?}", exchange.exchange, exchange.class);
-    }
-    assert_eq!(report.unexplained_differences, pairs.len() as u64);
-}
-
 /// The committed recording and its second recording.
 fn recordings() -> Result<(Vec<Exchange>, Vec<Exchange>)> {
     let second = replay::committed_corpus().join("self-check").join(SECOND);
@@ -1069,62 +1173,6 @@ fn find<'a>(exchanges: &'a [Exchange], id: &str) -> Result<&'a Exchange> {
         .iter()
         .find(|exchange| exchange.row.exchange == id)
         .with_context(|| format!("{id} in the committed subset"))
-}
-
-fn corpus_errors(errors: Vec<CorpusError>) -> anyhow::Error {
-    ReplayError::Corpus(errors).into()
-}
-
-/// The replay of `scratch`'s corpus, writing its report into it.
-fn replay_of(scratch: &Scratch) -> Result<Replay> {
-    Ok(Replay::from_env(lookup(&[
-        ("EAWF_PARITY_CORPUS", &scratch.0),
-        ("EAWF_PARITY_REPORT", &scratch.0.join("report.json")),
-    ]))?)
-}
-
-/// Edits the mapping entries of `scratch`'s corpus.
-fn rewrite_mapping(scratch: &Scratch, edit: impl FnOnce(&mut Vec<Value>)) -> Result<()> {
-    let path = scratch.0.join("mapping.json");
-    let mut entries: Vec<Value> = serde_json::from_str(&fs::read_to_string(&path)?)?;
-    edit(&mut entries);
-    fs::write(path, serde_json::to_vec_pretty(&entries)?)?;
-    Ok(())
-}
-
-/// A folder under the target's test scratch root, removed on drop.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    /// Creates an empty folder named after `name` and this process, so
-    /// tests running side by side never share one.
-    fn new(name: &str) -> Result<Self> {
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("parity-{name}-{}", std::process::id()));
-        if path.exists() {
-            fs::remove_dir_all(&path)?;
-        }
-        fs::create_dir_all(&path)?;
-        Ok(Self(path))
-    }
-
-    /// Creates a folder holding a copy of the committed corpus.
-    fn with_committed_corpus(name: &str) -> Result<Self> {
-        let scratch = Self::new(name)?;
-        copy_tree(&replay::committed_corpus(), &scratch.0)?;
-        Ok(scratch)
-    }
-
-    /// The folder of the recording `name` in this corpus.
-    fn recording(&self, name: &str) -> PathBuf {
-        self.0.join("corpus").join(name)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 /// A corpus with the committed recording as `2026-12-10-7`, its first five
@@ -1145,32 +1193,9 @@ fn two_recordings(name: &str) -> Result<Scratch> {
     Ok(scratch)
 }
 
-/// Runs the replay of `scratch` and returns the corpus errors it refused
-/// with, after checking that no report was written.
-fn refused(scratch: &Scratch) -> Result<Vec<CorpusError>> {
-    let report = scratch.0.join("report.json");
-    match replay_of(scratch)?.run() {
-        Err(ReplayError::Corpus(errors)) => {
-            ensure!(!report.exists(), "a refused corpus still wrote a report");
-            Ok(errors)
-        }
-        Err(other) => Err(other.into()),
-        Ok(_) => anyhow::bail!("the damaged corpus replayed"),
-    }
-}
-
 fn is_record_data_error(error: &CorpusError, record: &str) -> bool {
     matches!(error, CorpusError::Record { path, source }
         if path.ends_with(record) && source.classify() == serde_json::error::Category::Data)
-}
-
-/// An environment of the variables in `pairs` only.
-fn lookup(pairs: &[(&str, &Path)]) -> impl Fn(&str) -> Option<OsString> {
-    let vars: HashMap<String, OsString> = pairs
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), value.as_os_str().to_owned()))
-        .collect();
-    move |name| vars.get(name).cloned()
 }
 
 fn index_rows(recording: &Path) -> Result<usize> {
@@ -1186,50 +1211,4 @@ fn keys(value: &Value) -> Result<BTreeSet<&str>> {
         .keys()
         .map(String::as_str)
         .collect())
-}
-
-/// Edits the record at `path` of `recording` and rewrites its index row's
-/// digest, so the edit reaches the record checks rather than the digest
-/// check.
-fn rewrite_record(recording: &Path, path: &str, edit: impl FnOnce(&mut Value)) -> Result<()> {
-    let file = recording.join(path);
-    let mut record: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
-    edit(&mut record);
-    let bytes = serde_json::to_vec_pretty(&record)?;
-    fs::write(&file, &bytes)?;
-    let digest = sha256::digest(&bytes);
-    rewrite_index_row(recording, path, |row| row["sha256"] = Value::from(digest))
-}
-
-/// Edits the index row of `recording` whose `path` is `path`.
-fn rewrite_index_row(recording: &Path, path: &str, edit: impl FnOnce(&mut Value)) -> Result<()> {
-    let index = recording.join("index.jsonl");
-    let mut edit = Some(edit);
-    let mut lines = Vec::new();
-    for line in fs::read_to_string(&index)?.lines() {
-        let mut row: Value = serde_json::from_str(line)?;
-        if row["path"] == path
-            && let Some(edit) = edit.take()
-        {
-            edit(&mut row);
-        }
-        lines.push(format!("{row}\n"));
-    }
-    ensure!(edit.is_none(), "no index row names {path}");
-    fs::write(index, lines.concat())?;
-    Ok(())
-}
-
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
 }

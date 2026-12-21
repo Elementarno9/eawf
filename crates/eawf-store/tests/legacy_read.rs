@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use eawf_layout::{Class, Env, Repo};
 use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_store::import::legacy::{
-    CommitRef, DecisionPayload, LegacyError, LegacyTree, MilestonePayload, RowDefect, StateProject,
-    StateTask, TaskPayload, marker_path, read_tree, selection_path,
+    ArtifactPayload, AuditPayload, CalibrationPayload, CommitRef, DecisionPayload, LegacyError,
+    LegacyTree, MilestonePayload, RowDefect, StateProject, StateTask, TaskPayload, marker_path,
+    read_tree, selection_path,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -157,6 +158,25 @@ impl Tree {
         let mut document: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
         change(&mut document);
         fs::write(&path, serde_json::to_string_pretty(&document)? + "\n")?;
+        Ok(())
+    }
+
+    /// Rewrites the generation document by `change`.
+    fn edit_generation_document(&self, change: impl FnOnce(&mut Value)) -> TestResult {
+        let path = self.generation_file("state.json");
+        self.edit_document(path.strip_prefix(&self.root)?, change)
+    }
+
+    /// Rewrites line `line` (from 1) of the generation file `rel` by
+    /// `change`, keeping it one line.
+    fn edit_row(&self, rel: &str, line: usize, change: impl FnOnce(&mut Value)) -> TestResult {
+        let path = self.generation_file(rel);
+        let text = fs::read_to_string(&path)?;
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let mut row: Value = serde_json::from_str(&lines[line - 1])?;
+        change(&mut row);
+        lines[line - 1] = serde_json::to_string(&row)?;
+        fs::write(&path, lines.join("\n") + "\n")?;
         Ok(())
     }
 }
@@ -715,5 +735,359 @@ fn legacy_generation_rewrite_map_translates_recorded_hashes_only() -> TestResult
         tree.read()?,
         Err(LegacyError::RewriteCycle { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn legacy_read_plan_revision_without_a_provider_tuple() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    tree.edit_generation_document(|document| {
+        if let Some(plan) = document["plan_revision"]["PRV-0331"].as_object_mut() {
+            plan.remove("provider_tuple");
+        }
+    })?;
+    let read = tree.read()??;
+    let plans = &read.document.plan_revision;
+    assert_eq!(plans.len(), 4);
+    assert_eq!(plans["PRV-0331"].provider_tuple, None);
+    assert!(plans["PRV-0332"].provider_tuple.is_some());
+    Ok(())
+}
+
+#[test]
+fn legacy_read_calibration_rows_with_no_task_and_nulled_fields() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    for ledger in ["ledger/actual.jsonl", "ledger/estimate.jsonl"] {
+        tree.edit_row(ledger, 1, |row| {
+            row["payload"]["task_ref"] = Value::Null;
+            row["payload"]["nulled_fields"] = serde_json::json!(["cost_usd", "tokens"]);
+        })?;
+    }
+    let read = tree.read()??;
+    for (ledger, rows) in [(&read.ledgers.actual, 13), (&read.ledgers.estimate, 4)] {
+        let source = &ledger.sources[0];
+        assert_eq!(source.rows.len(), rows);
+        let CalibrationPayload::Legacy(first) = &source.rows[0].payload;
+        assert_eq!(first.task_ref, None);
+        assert_eq!(
+            first.nulled_fields.as_deref(),
+            Some(["cost_usd".to_owned(), "tokens".to_owned()].as_slice())
+        );
+        let CalibrationPayload::Legacy(second) = &source.rows[1].payload;
+        assert!(second.task_ref.is_some());
+        assert_eq!(second.nulled_fields, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_read_artifact_without_a_size_and_audit_without_a_report() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    tree.edit_row("ledger/artifact.jsonl", 2, |row| {
+        row["payload"]["payload"]["size_bytes"] = Value::Null;
+    })?;
+    tree.edit_row("ledger/audit.jsonl", 2, |row| {
+        row["payload"]["payload"]["report_artifact_id"] = Value::Null;
+    })?;
+    let read = tree.read()??;
+    let artifact = &read.ledgers.artifact.sources[0].rows[1].payload;
+    assert!(
+        matches!(artifact, ArtifactPayload::Artifact(wrapped) if wrapped.payload.size_bytes.is_none()),
+        "{artifact:?}"
+    );
+    let audit = &read.ledgers.audit.sources[0].rows[1].payload;
+    assert!(
+        matches!(audit, AuditPayload::Audit(wrapped) if wrapped.payload.report_artifact_id.is_none()),
+        "{audit:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_read_planned_batch_without_a_target_branch() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    tree.edit_generation_document(|document| {
+        document["batch"]["BAT-0201"]["target_branch"] = Value::Null;
+    })?;
+    let read = tree.read()??;
+    assert_eq!(read.document.batch["BAT-0201"].target_branch, None);
+    assert_eq!(
+        read.document.batch["BAT-0202"].target_branch.as_deref(),
+        Some("main")
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_read_carried_over_project_row_without_track_ids() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    tree.edit_generation_document(|document| {
+        if let Some(row) = document["project"]["EAWF"]["payload"]["payload"].as_object_mut() {
+            row.remove("track_ids");
+        }
+    })?;
+    let read = tree.read()??;
+    assert_eq!(read.project.code, "EAWF");
+    assert!(matches!(
+        &read.document.project["EAWF"],
+        StateProject::Enveloped(envelope) if envelope.payload.payload.track_ids.is_none()
+    ));
+    Ok(())
+}
+
+#[test]
+fn legacy_read_track_outcomes_of_the_generation_document() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    tree.edit_generation_document(|document| {
+        document["track_outcome"] = serde_json::json!({
+            "G01": {
+                "payload": {
+                    "origin": {"kind": "legacy", "source_id": "G01"},
+                    "payload": {"id": "G01", "status": "open", "title": "Ship the widget"},
+                    "payload_digest": "sha256:0000",
+                    "record_key": "G01",
+                    "source_collection": "goals",
+                    "target": "track_outcome",
+                    "urn": null
+                },
+                "recorded_at": "2026-10-01T00:00:00Z",
+                "status": "imported"
+            }
+        });
+    })?;
+    let read = tree.read()??;
+    let outcomes = &read.document.track_outcome;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes["G01"].payload.source_collection, "goals");
+    assert!(
+        Tree::unpack("F2")?
+            .read()??
+            .document
+            .track_outcome
+            .is_empty()
+    );
+
+    tree.edit_generation_document(|document| {
+        document["track_outcome"]["G01"]["note"] = Value::from("x");
+    })?;
+    assert!(matches!(tree.read()?, Err(LegacyError::Document { .. })));
+    Ok(())
+}
+
+#[test]
+fn legacy_read_enveloped_task_with_a_continuation() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    let continuation = serde_json::json!([{
+        "actor": "OPERATOR",
+        "at": "2026-10-01T00:00:00Z",
+        "evidence_refs": [],
+        "from_status": "DRAFT",
+        "gate_receipts": [],
+        "reason": "Replaced by a later Task",
+        "to_status": "DROPPED"
+    }]);
+    tree.edit_generation_document(|document| {
+        document["task"]["B029"]["continuation"] = continuation.clone();
+    })?;
+    let read = tree.read()??;
+    let tasks = &read.document.task;
+    assert!(
+        matches!(&tasks["B029"], StateTask::Continued(task)
+            if task.continuation == continuation && task.status == "DROPPED"),
+        "{:?}",
+        tasks["B029"]
+    );
+    assert!(matches!(&tasks["B047"], StateTask::Enveloped(_)));
+    Ok(())
+}
+
+#[test]
+fn legacy_read_document_without_a_project_row_names_the_repository() -> TestResult {
+    let remove_project = |document: &mut Value| {
+        if let Some(document) = document.as_object_mut() {
+            document.remove("project");
+        }
+    };
+    let tree = Tree::unpack("F4")?;
+    tree.edit_generation_document(remove_project)?;
+    let read = tree.read()??;
+    assert!(read.document.project.is_empty());
+    assert_eq!(read.project.code, "PRFD");
+    assert_eq!(read.project.name, "PRFD");
+
+    tree.edit_generation_document(|document| {
+        document["repository"] = serde_json::json!({});
+    })?;
+    let error = tree
+        .read()?
+        .err()
+        .ok_or("a document naming no project was read")?;
+    assert!(matches!(error, LegacyError::ProjectRows { found: 0, .. }));
+    assert_eq!(error.code(), ErrorCode::SchemaValidationFailed);
+
+    let two_repositories = Tree::unpack("F2")?;
+    two_repositories.edit_generation_document(remove_project)?;
+    assert!(matches!(
+        two_repositories.read()?,
+        Err(LegacyError::ProjectRows { found: 0, .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn legacy_read_artifact_without_a_digest() -> TestResult {
+    let tree = Tree::unpack("F5")?;
+    tree.edit_row("ledger/artifact.jsonl", 2, |row| {
+        if let Some(artifact) = row["payload"]["payload"].as_object_mut() {
+            artifact.remove("sha256");
+        }
+    })?;
+    let read = tree.read()??;
+    let artifact = &read.ledgers.artifact.sources[0].rows[1].payload;
+    assert!(
+        matches!(artifact, ArtifactPayload::Artifact(wrapped) if wrapped.payload.sha256.is_none()),
+        "{artifact:?}"
+    );
+    Ok(())
+}
+
+/// The PRFB-0001 entry of F2's status projection, as the projection
+/// `projection` holds it.
+fn in_flight<'a>(projection: &'a Value, key: &str) -> &'a Value {
+    &projection["status"]["task"][key]
+}
+
+#[test]
+fn legacy_read_status_projection_lays_in_flight_task_fields_over_the_document() -> TestResult {
+    let tree = Tree::unpack("F2")?;
+    let read = tree.read()??;
+    let StateTask::Bare(task) = &read.document.task["PRFB-0001"] else {
+        return Err("PRFB-0001 is a bare Task".into());
+    };
+    assert_eq!(task.status, "READY_TO_INTEGRATE");
+    assert_eq!(task.revision, 5);
+    assert_eq!(task.claimed_by.as_deref(), Some("OPERATOR"));
+    assert_eq!(
+        task.active_run_ref.as_deref(),
+        Some("eawf://PRFB/PRFB/PRFB/run/RUN-00000001")
+    );
+    assert!(!task.intent.is_empty(), "the definition stays");
+    assert_eq!(read.document.canonical_sequence, 51);
+    let StateTask::Bare(draft) = &read.document.task["PRFB-0004"] else {
+        return Err("PRFB-0004 is a bare Task".into());
+    };
+    assert_eq!(draft.status, "DRAFT");
+    Ok(())
+}
+
+#[test]
+fn legacy_read_status_projection_reads_its_previous_half_when_that_matches() -> TestResult {
+    let tree = Tree::unpack("F2")?;
+    let projection = tree.generation_file("local/status.json");
+    let rel = projection.strip_prefix(&tree.root)?.to_path_buf();
+    tree.edit_document(&rel, |projection| {
+        let base = projection["base"].clone();
+        projection["base"] = Value::from("1".repeat(64));
+        projection["previous"]["base"] = base.clone();
+        projection["previous"]["projection"]["base"] = base;
+        projection["previous"]["projection"]["status"]["task"]["PRFB-0001"]["status"] =
+            Value::from("RUNNING");
+        projection["previous"]["projection"]["status"]["task"]["PRFB-0001"]["revision"] =
+            Value::from(4);
+    })?;
+    let read = tree.read()??;
+    let StateTask::Bare(task) = &read.document.task["PRFB-0001"] else {
+        return Err("PRFB-0001 is a bare Task".into());
+    };
+    assert_eq!((task.status.as_str(), task.revision), ("RUNNING", 4));
+    Ok(())
+}
+
+#[test]
+fn legacy_read_status_projection_of_another_document_skips_terminal_and_absent_rows() -> TestResult
+{
+    let tree = Tree::unpack("F2")?;
+    let projection = tree.generation_file("local/status.json");
+    let rel = projection.strip_prefix(&tree.root)?.to_path_buf();
+    tree.edit_document(&rel, |projection| {
+        let entry = in_flight(projection, "PRFB-0001").clone();
+        projection["status"]["task"]["PRFB-0004"] = entry.clone();
+        projection["status"]["task"]["PRFB-0099"] = entry;
+    })?;
+    tree.edit_generation_document(|document| {
+        document["task"]["PRFB-0004"]["status"] = Value::from("COMPLETED");
+    })?;
+    let read = tree.read()??;
+    let status = |key: &str| match &read.document.task[key] {
+        StateTask::Bare(task) => (task.status.clone(), task.revision),
+        other @ (StateTask::Enveloped(_) | StateTask::Continued(_)) => (format!("{other:?}"), 0),
+    };
+    // The edited document matches neither digest, so the projection is laid
+    // over it as it stands.
+    assert_eq!(status("PRFB-0001"), ("READY_TO_INTEGRATE".to_owned(), 5));
+    assert_eq!(status("PRFB-0004"), ("COMPLETED".to_owned(), 1));
+    assert!(!read.document.task.contains_key("PRFB-0099"));
+
+    tree.edit_document(&rel, |projection| {
+        projection["status"]["task"]["PRFB-0001"]["extra"] = Value::from(1);
+    })?;
+    assert!(matches!(
+        tree.read()?,
+        Err(LegacyError::Document { file, .. }) if file == rel
+    ));
+    fs::remove_file(&projection)?;
+    let read = tree.read()??;
+    assert!(matches!(
+        &read.document.task["PRFB-0001"],
+        StateTask::Bare(task) if task.status == "PLANNED"
+    ));
+    Ok(())
+}
+
+#[test]
+fn legacy_read_status_projection_with_an_empty_previous_half() -> TestResult {
+    let tree = Tree::unpack("F2")?;
+    let committed = tree.read()??.document.canonical_sequence;
+    let projection = tree.generation_file("local/status.json");
+    let rel = projection.strip_prefix(&tree.root)?.to_path_buf();
+    tree.edit_document(&rel, |projection| {
+        let base = projection["base"].clone();
+        projection["base"] = Value::from("1".repeat(64));
+        projection["previous"]["base"] = base.clone();
+        projection["previous"]["projection"]["base"] = base;
+        projection["previous"]["projection"]["status"] = serde_json::json!({});
+    })?;
+    let read = tree.read()??;
+    assert!(matches!(
+        &read.document.task["PRFB-0001"],
+        StateTask::Bare(task) if task.status == "PLANNED" && task.revision == 2
+    ));
+    assert!(read.document.canonical_sequence <= committed);
+    Ok(())
+}
+
+#[test]
+fn legacy_read_status_file_without_a_base_replaces_the_task_rows() -> TestResult {
+    let tree = Tree::unpack("F2")?;
+    let projection = tree.generation_file("local/status.json");
+    let document: Value =
+        serde_json::from_str(&fs::read_to_string(tree.generation_file("state.json"))?)?;
+    let mut row = document["task"]["PRFB-0001"].clone();
+    row["status"] = Value::from("RUNNING");
+    row["revision"] = Value::from(7);
+    let unbound = serde_json::json!({
+        "canonical_sequence": 99,
+        "run": {},
+        "task": {"PRFB-0001": row},
+    });
+    fs::write(&projection, serde_json::to_vec_pretty(&unbound)?)?;
+    let read = tree.read()??;
+    let tasks = &read.document.task;
+    assert_eq!(tasks.keys().collect::<Vec<_>>(), ["PRFB-0001"]);
+    assert!(matches!(
+        &tasks["PRFB-0001"],
+        StateTask::Bare(task) if task.status == "RUNNING" && task.revision == 7
+    ));
+    assert_eq!(read.document.canonical_sequence, 99);
     Ok(())
 }

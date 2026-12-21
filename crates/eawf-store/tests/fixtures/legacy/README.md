@@ -55,3 +55,4 @@ Each tree was seeded with the installed eawf 0.7.4 from a parity fixture recipe,
 - Every tree is consistent: a test edits an unpacked copy to make the marker name another generation or to change the selected digest.
 - F5 has no local tier: tests use F2 or F4 for `local/`.
 - `.ea/local/release-pipeline/0.7.4/journal.jsonl` in F5 is not an importer source and is not read.
+- No tree holds the row shapes other 0.7.4 repositories wrote: a PlanRevision without `provider_tuple`, calibration rows with a null `task_ref` or a `nulled_fields` list, an artifact without `sha256` or `size_bytes`, an audit without `report_artifact_id`, a PLANNED Batch without `target_branch`, a carried-over project row without `track_ids`, `track_outcome` rows, an enveloped Task with a `continuation`, a generation document without a project row, and a Decision title over 72 characters. Tests write each, with invented values, into an unpacked copy.

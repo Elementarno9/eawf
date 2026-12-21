@@ -837,3 +837,83 @@ fn import_config_rules_copy_refuses_an_empty_branches_folder() -> TestResult {
     assert!(!tree.out(".ea/config.toml").exists());
     Ok(())
 }
+
+#[test]
+fn import_config_convert_reports_every_key_against_a_config_it_keeps() -> TestResult {
+    let tree = Fixture::with_fixture_files()?;
+    let existing = "schema_version = \"2.0\"\n\n[project]\ncode = \"ABC\"\n\n\
+        [research]\nagent_count = 6\n";
+    fs::write(tree.out(".ea/config.toml"), existing)?;
+
+    let rows = tree.import()?;
+
+    assert_eq!(tree.read_out(".ea/config.toml")?, existing);
+    let repository: Vec<&ReportRow> = rows
+        .iter()
+        .filter(|row| row.file == REPOSITORY_SOURCE)
+        .collect();
+    assert!(!repository.is_empty(), "{rows:#?}");
+    assert!(
+        repository.iter().all(|row| row.action != Action::Applied),
+        "{rows:#?}"
+    );
+    let absent = row(&rows, REPOSITORY_SOURCE, "preferences.auto_choose")?;
+    assert_eq!(absent.action, Action::Reported);
+    assert!(
+        absent
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("absent from .ea/config.toml"))
+    );
+    assert_eq!(
+        row(&rows, REPOSITORY_SOURCE, "research.default_depth")?.action,
+        Action::Dropped
+    );
+    // The local file had no target, so it is converted as before.
+    assert!(tree.out(".ea/local/config.toml").is_file());
+    let report: Vec<ReportRow> = serde_json::from_str(&tree.read_out(REPORT)?)?;
+    assert_eq!(report, rows);
+
+    // A rerun finds every file reported before and reports nothing.
+    assert_eq!(tree.import()?, Vec::<ReportRow>::new());
+    let report: Vec<ReportRow> = serde_json::from_str(&tree.read_out(REPORT)?)?;
+    assert_eq!(report, rows);
+    Ok(())
+}
+
+#[test]
+fn import_config_convert_reports_a_kept_file_beside_one_it_converts() -> TestResult {
+    let tree = Fixture::with_fixture_files()?;
+    assert!(!tree.import()?.is_empty());
+    let first: Vec<ReportRow> = serde_json::from_str(&tree.read_out(REPORT)?)?;
+    // A new 0.7.4 local file meets the local file the first run wrote,
+    // which is kept; the earlier rows of the other files stay listed.
+    fs::remove_file(tree.out(REPORT))?;
+    fs::write(
+        tree.out(REPORT),
+        serde_json::to_vec(
+            &first
+                .iter()
+                .filter(|row| row.file != LOCAL_SOURCE)
+                .cloned()
+                .collect::<Vec<_>>(),
+        )?,
+    )?;
+    let rows = tree.import()?;
+    assert!(!rows.is_empty(), "the kept local file is compared");
+    assert!(rows.iter().all(|row| row.file == LOCAL_SOURCE), "{rows:#?}");
+    assert!(
+        rows.iter().all(|row| row.action != Action::Applied),
+        "{rows:#?}"
+    );
+    assert!(report_lists(&tree, LOCAL_SOURCE)?);
+    assert!(report_lists(&tree, REPOSITORY_SOURCE)?);
+    assert!(report_lists(&tree, USER_SOURCE)?);
+    Ok(())
+}
+
+/// Whether the written report holds a row read from `file`.
+fn report_lists(tree: &Fixture, file: &str) -> Result<bool, Box<dyn Error>> {
+    let report: Vec<ReportRow> = serde_json::from_str(&tree.read_out(REPORT)?)?;
+    Ok(report.iter().any(|row| row.file == file))
+}

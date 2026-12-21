@@ -8,10 +8,12 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use eawf_layout::{Class, LocalKind, Repo};
+use eawf_model::entity_read::EntityGroup;
 use eawf_model::error::ErrorCode;
 use eawf_model::release::{ReleaseCacheFile, ReleaseShowParams, ReleaseView};
 use eawf_model::seal::Version;
 
+use super::read::collection;
 use super::{Call, Method, Reply, params};
 use crate::registry::Refusal;
 use crate::routes::aggregate::answer_read;
@@ -30,16 +32,28 @@ const CACHE_EXTENSION: &str = "json";
 fn show(call: Call) -> Reply {
     Box::pin(async move {
         let request: ReleaseShowParams = params(call.params)?;
-        answer_read(&call.hub, "release.show", &request.cwd, move |_, root| {
-            let repo = Repo {
-                main_root: root.to_path_buf(),
-                class: Class::Managed,
-            };
-            let folder = repo
-                .local(LocalKind::Release)
-                .map_err(|error| Refusal::internal("cannot open", root, error))?;
-            read_release(&folder, request.version.as_ref())
-        })
+        answer_read(
+            &call.hub,
+            "release.show",
+            &request.cwd,
+            move |state, root| {
+                let repo = Repo {
+                    main_root: root.to_path_buf(),
+                    class: Class::Managed,
+                };
+                let folder = repo
+                    .local(LocalKind::Release)
+                    .map_err(|error| Refusal::internal("cannot open", root, error))?;
+                let legacy: Vec<String> = state.read(|index| {
+                    index
+                        .entities(collection(EntityGroup::Release))
+                        .map(|(version, _)| version.to_owned())
+                        .collect()
+                });
+                read_release(&folder, request.version.as_ref())
+                    .map_err(|refusal| kept_as_legacy(refusal, request.version.as_ref(), &legacy))
+            },
+        )
         .await
     })
 }
@@ -80,6 +94,31 @@ fn read_release(folder: &Path, version: Option<&Version>) -> Result<ReleaseView,
     let file: ReleaseCacheFile = serde_json::from_str(&text)
         .map_err(|error| Refusal::internal("cannot parse", &path, error))?;
     Ok(file.into())
+}
+
+/// Returns `refusal`, a release the cache does not hold, as the refusal of
+/// a release the import kept as a legacy record: `version`, or the newest
+/// of `legacy` when none is named. A legacy record states no gate run,
+/// approval or targets, so it is no release cache and answers no view.
+fn kept_as_legacy(refusal: Refusal, version: Option<&Version>, legacy: &[String]) -> Refusal {
+    let named = match version {
+        Some(version) => legacy.iter().find(|kept| *kept == version.as_str()),
+        None => legacy.iter().max_by(|left, right| precedence(left, right)),
+    };
+    match (&refusal, named) {
+        (Refusal::Domain(error), Some(kept)) if error.code == ErrorCode::IdentityNotFound => {
+            Refusal::Domain(eawf_model::error::DomainError {
+                code: ErrorCode::IdentityNotFound,
+                message: format!(
+                    "release {kept} is a 0.7.4 release the import kept as a legacy record; it has no release cache"
+                ),
+                entity_ref: Some(kept.clone()),
+                guard: None,
+                remediation: "run eawf release list to read the legacy record".to_owned(),
+            })
+        }
+        _ => refusal,
+    }
 }
 
 /// Returns the version of the newest cache file in `folder` by version

@@ -2,7 +2,9 @@
 //! `daemon.status` answers, shared by the hub that sends them and every
 //! client that checks them.
 
+use std::fs::Metadata;
 use std::path::PathBuf;
+use std::time::UNIX_EPOCH;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,10 @@ pub struct PingResult {
     pub protocol: String,
     /// Whether the hub still recovers a repository.
     pub state: HubState,
+    /// The executable file the hub was started from, as it was when the
+    /// hub started; absent for a hub served inside another process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<HubExecutable>,
 }
 
 /// The readiness `daemon.ping` reports.
@@ -72,6 +78,35 @@ pub struct StatusResult {
     pub native: Option<NativeStatus>,
 }
 
+/// The identity of the executable file a hub was started from: a client
+/// that finds another length or modification time at the same path knows
+/// the hub runs an older build than the file now installed there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubExecutable {
+    /// The canonical path of the file.
+    pub path: PathBuf,
+    /// The file's length in bytes.
+    pub len: u64,
+    /// The file's modification time, in nanoseconds after 1970-01-01 UTC.
+    pub modified_ns: u64,
+}
+
+impl HubExecutable {
+    /// Returns the identity of the file at `path` whose metadata is
+    /// `metadata`, or `None` when the platform reports no modification
+    /// time or one outside 1970 to 2554.
+    #[must_use]
+    pub fn from_metadata(path: PathBuf, metadata: &Metadata) -> Option<Self> {
+        let since = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some(Self {
+            path,
+            len: metadata.len(),
+            modified_ns: u64::try_from(since.as_nanos()).ok()?,
+        })
+    }
+}
+
 /// Where a repository stands: its active Milestone and its open Tasks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -88,7 +123,7 @@ pub struct NativeStatus {
 mod tests {
     use serde_json::json;
 
-    use super::{HubState, PingResult};
+    use super::{HubExecutable, HubState, PingResult};
 
     #[test]
     fn ping_result_reads_exactly_protocol_and_state() {
@@ -102,5 +137,26 @@ mod tests {
         assert!(serde_json::from_value::<PingResult>(extra).is_err());
         let unknown = json!({ "protocol": "1.0", "state": "starting" });
         assert!(serde_json::from_value::<PingResult>(unknown).is_err());
+    }
+
+    #[test]
+    fn ping_result_reads_the_hubs_executable_with_its_closed_fields() {
+        let started = json!({ "path": "/opt/eawf/bin/eawfd", "len": 7, "modified_ns": 9 });
+        let ping: PingResult = serde_json::from_value(
+            json!({ "protocol": "1.0", "state": "ready", "executable": started }),
+        )
+        .unwrap();
+        assert_eq!(
+            ping.executable,
+            Some(HubExecutable {
+                path: "/opt/eawf/bin/eawfd".into(),
+                len: 7,
+                modified_ns: 9,
+            })
+        );
+        let mut extra = started;
+        extra["inode"] = json!(3);
+        let ping = json!({ "protocol": "1.0", "state": "ready", "executable": extra });
+        assert!(serde_json::from_value::<PingResult>(ping).is_err());
     }
 }

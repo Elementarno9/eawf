@@ -124,6 +124,9 @@ struct TestRef<'a> {
     /// A test under `tests/` is listed by its own name; one under `src/` is
     /// listed by its module path, so only its last segments must match.
     exact: bool,
+    /// The file is a module of a folder test target such as `tests/e2e/`,
+    /// so the test name starts with the file's module.
+    in_folder_target: bool,
 }
 
 impl TestRef<'_> {
@@ -148,10 +151,23 @@ struct Lookup<'a> {
     test: TestRef<'a>,
 }
 
+/// What one stage check found.
+struct Outcome {
+    /// The number of rows of the stage.
+    checked: usize,
+    /// The rows proved only by a `cfg(windows)` test's source, because
+    /// this host builds no such test.
+    unverified: Vec<String>,
+    /// The rows that lack their proof; empty when every row is proved.
+    findings: Vec<String>,
+}
+
 /// Runs `cargo xtask ledger`.
 ///
-/// Prints each finding on standard error, naming the failing row by its
-/// source and line, or a one-line pass summary on standard output.
+/// Prints one note per row proved only by a `cfg(windows)` test's source
+/// on standard output, then each finding on standard error, naming the
+/// failing row by its source and line, or a one-line pass summary on
+/// standard output that also counts the rows unverified on this host.
 ///
 /// Returns exit status 0 when every row of the stage is proved, 1 when the
 /// file breaks the row schema, repeats a source or a stage row lacks its
@@ -159,15 +175,26 @@ struct Lookup<'a> {
 pub fn run(args: Args) -> ExitCode {
     let LedgerCommand::Check(check) = args.command;
     match check_stage(&check) {
-        Ok((checked, findings)) if findings.is_empty() => {
-            println!("ledger: stage {:?}: {checked} rows proved", check.stage);
-            ExitCode::SUCCESS
-        }
-        Ok((_, findings)) => {
-            for finding in findings {
-                eprintln!("ledger: {finding}");
+        Ok(outcome) => {
+            for note in &outcome.unverified {
+                println!("ledger: {note}");
             }
-            ExitCode::from(1)
+            if outcome.findings.is_empty() {
+                let unverified = match outcome.unverified.len() {
+                    0 => String::new(),
+                    count => format!(", {count} unverified on this host"),
+                };
+                println!(
+                    "ledger: stage {:?}: {} rows proved{unverified}",
+                    check.stage, outcome.checked
+                );
+                ExitCode::SUCCESS
+            } else {
+                for finding in outcome.findings {
+                    eprintln!("ledger: {finding}");
+                }
+                ExitCode::from(1)
+            }
         }
         Err(message) => {
             eprintln!("ledger: {message}");
@@ -178,14 +205,11 @@ pub fn run(args: Args) -> ExitCode {
 
 /// Checks the ledger named by `check` for its stage.
 ///
-/// Returns the number of rows of the stage and the findings, empty when
-/// every row is proved.
-///
 /// # Errors
 ///
 /// Returns a message when the ledger or the nextest list cannot be read or
 /// the list is not nextest's JSON output.
-fn check_stage(check: &CheckArgs) -> Result<(usize, Vec<String>), String> {
+fn check_stage(check: &CheckArgs) -> Result<Outcome, String> {
     let root = workspace_root();
     let ledger = check
         .ledger
@@ -203,7 +227,7 @@ fn check_stage(check: &CheckArgs) -> Result<(usize, Vec<String>), String> {
         if row.proof.is_empty() {
             findings.push(format!("{source} (line {line}): empty proof"));
         } else if row.disposition == Disposition::CoveredByTest {
-            match parse_test_proof(&row.proof) {
+            match parse_test_proof(&row.proof, &root) {
                 None => findings.push(format!(
                     "{source} (line {line}): proof {:?} is not <repo-relative .rs path>::<test name>",
                     row.proof
@@ -223,19 +247,33 @@ fn check_stage(check: &CheckArgs) -> Result<(usize, Vec<String>), String> {
 
     // Listing the workspace's tests builds every test binary, so it runs
     // only when a row still needs it.
+    let mut unverified = Vec::new();
     if !lookups.is_empty() {
         let list = nextest_list(check.nextest_list.as_deref(), &root)?;
         for lookup in lookups
             .iter()
             .filter(|lookup| !lookup.test.is_listed_in(&list))
         {
-            findings.push(format!(
-                "{} (line {}): nextest list shows no test {} in binary {}",
-                lookup.source, lookup.line, lookup.test.test, lookup.test.binary_id
-            ));
+            // Another host does not build a Windows-only test, so off
+            // Windows its source is the most that can be checked.
+            if !cfg!(windows) && lookup.test.is_windows_only(&root) {
+                unverified.push(format!(
+                    "{} (line {}): {} is cfg(windows); found in {}, unverified on this host",
+                    lookup.source, lookup.line, lookup.test.test, lookup.test.path
+                ));
+            } else {
+                findings.push(format!(
+                    "{} (line {}): nextest list shows no test {} in binary {}",
+                    lookup.source, lookup.line, lookup.test.test, lookup.test.binary_id
+                ));
+            }
         }
     }
-    Ok((checked, findings))
+    Ok(Outcome {
+        checked,
+        unverified,
+        findings,
+    })
 }
 
 /// The workspace this xtask was built from; proof paths are relative to it.
@@ -330,12 +368,15 @@ fn is_positive(text: &str) -> bool {
     !text.starts_with('0') && !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())
 }
 
-/// Reads a `covered_by_test` proof `<repo-relative .rs path>::<test name>`.
+/// Reads a `covered_by_test` proof `<repo-relative .rs path>::<test name>`
+/// of the workspace at `root`.
 ///
-/// Returns `None` when the proof has another shape, or its path is neither
-/// `crates/<crate>/tests/<stem>.rs` (binary id `<crate>::<stem>`) nor a file
-/// under `crates/<crate>/src/` (binary id `<crate>`).
-fn parse_test_proof(proof: &str) -> Option<TestRef<'_>> {
+/// Returns `None` when the proof has another shape, or its path is none
+/// of `crates/<crate>/tests/<stem>.rs` (binary id `<crate>::<stem>`),
+/// `crates/<crate>/tests/<target>/<module>.rs` with a test named
+/// `<module>::...` (binary id `<crate>::<target>`), or a file under
+/// `crates/<crate>/src/` (see [`src_binary_id`]).
+fn parse_test_proof<'a>(proof: &'a str, root: &Path) -> Option<TestRef<'a>> {
     let split = proof.find(".rs::")? + ".rs".len();
     let (path, test) = (&proof[..split], &proof[split + "::".len()..]);
     if test.is_empty()
@@ -349,25 +390,149 @@ fn parse_test_proof(proof: &str) -> Option<TestRef<'_>> {
     let (krate, inside) = path.strip_prefix("crates/")?.split_once('/')?;
     if let Some(file) = inside.strip_prefix("tests/") {
         let stem = file.strip_suffix(".rs")?;
-        if stem.contains('/') {
-            return None;
-        }
+        let (binary_id, in_folder_target) = match stem.split_once('/') {
+            None => (format!("{krate}::{stem}"), false),
+            Some((target, module)) => {
+                // `main.rs` is the target's root and `mod.rs` a shared
+                // helper module; neither is a module file of the target.
+                if module.contains('/')
+                    || module == "main"
+                    || module == "mod"
+                    || !test
+                        .strip_prefix(module)
+                        .is_some_and(|rest| rest.starts_with("::"))
+                {
+                    return None;
+                }
+                (format!("{krate}::{target}"), true)
+            }
+        };
         Some(TestRef {
             path,
-            binary_id: format!("{krate}::{stem}"),
+            binary_id,
             test,
             exact: true,
-        })
-    } else if inside.starts_with("src/") {
-        Some(TestRef {
-            path,
-            binary_id: krate.to_owned(),
-            test,
-            exact: false,
+            in_folder_target,
         })
     } else {
-        None
+        inside.strip_prefix("src/").map(|file| TestRef {
+            path,
+            binary_id: src_binary_id(root, krate, file),
+            test,
+            exact: false,
+            in_folder_target: false,
+        })
     }
+}
+
+/// The binary nextest lists the unit tests of `file`, a path under
+/// `crates/<krate>/src/`, in: the crate's `src/main.rs` binary target for
+/// `main.rs` itself and for the files of every module `main.rs` declares,
+/// the library `<krate>` for any other file.
+fn src_binary_id(root: &Path, krate: &str, file: &str) -> String {
+    let manifest_dir = root.join("crates").join(krate);
+    let top = file.split('/').next().unwrap_or(file);
+    let module = top.strip_suffix(".rs").unwrap_or(top);
+    let in_main = module == "main"
+        || fs::read_to_string(manifest_dir.join("src/main.rs")).is_ok_and(|text| {
+            let declaration = format!("mod {module};");
+            text.lines().any(|line| {
+                let line = line.trim();
+                line.strip_prefix("pub(crate) ")
+                    .or_else(|| line.strip_prefix("pub "))
+                    .unwrap_or(line)
+                    == declaration
+            })
+        });
+    if !in_main {
+        return krate.to_owned();
+    }
+    // Cargo names the binary of `src/main.rs` after the package unless a
+    // `[[bin]]` entry with that path names it.
+    let named = fs::read_to_string(manifest_dir.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|manifest| {
+            manifest
+                .get("bin")?
+                .as_array()?
+                .iter()
+                .find(|bin| bin.get("path").and_then(toml::Value::as_str) == Some("src/main.rs"))?
+                .get("name")?
+                .as_str()
+                .map(str::to_owned)
+        });
+    format!("{krate}::bin/{}", named.as_deref().unwrap_or(krate))
+}
+
+impl TestRef<'_> {
+    /// Whether the proof's file at `root` holds the named test function
+    /// inside a `cfg(windows)` item: the file's own `#![cfg(windows)]` or
+    /// an inline `#[cfg(windows)]` module the test name passes through.
+    ///
+    /// Items are found by their rustfmt layout: an inline module ends at
+    /// the first closing brace at its own indent.
+    fn is_windows_only(&self, root: &Path) -> bool {
+        const CFG: &str = "#[cfg(windows)]";
+        let Ok(text) = fs::read_to_string(root.join(self.path)) else {
+            return false;
+        };
+        let mut windows = text.lines().any(|line| line == "#![cfg(windows)]");
+        let mut segments: Vec<&str> = self.test.split("::").collect();
+        // A folder target's file is its module; the name passes through it
+        // before any inline module.
+        if self.in_folder_target {
+            segments.remove(0);
+        }
+        let Some((function, modules)) = segments.split_last() else {
+            return false;
+        };
+        let all: Vec<&str> = text.lines().collect();
+        let mut lines = all.as_slice();
+        let mut indent = String::new();
+        for module in modules {
+            let opening = format!("{indent}mod {module} {{");
+            let closing = format!("{indent}}}");
+            let Some(start) = lines.iter().position(|line| *line == opening) else {
+                return false;
+            };
+            windows |= attributes(lines, start).any(|line| line == CFG);
+            let Some(length) = lines[start + 1..].iter().position(|line| *line == closing) else {
+                return false;
+            };
+            lines = &lines[start + 1..start + 1 + length];
+            indent.push_str("    ");
+        }
+        let heads = [
+            format!("{indent}fn {function}("),
+            format!("{indent}async fn {function}("),
+        ];
+        lines.iter().enumerate().any(|(at, line)| {
+            windows
+                && heads.iter().any(|head| line.starts_with(head.as_str()))
+                && attributes(lines, at).any(is_test_attribute)
+        })
+    }
+}
+
+/// The trimmed attribute lines directly above the item on line `at`,
+/// passing over its doc comments.
+fn attributes<'a>(lines: &'a [&'a str], at: usize) -> impl Iterator<Item = &'a str> {
+    lines[..at]
+        .iter()
+        .rev()
+        .map(|line| line.trim())
+        .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
+        .filter(|line| line.starts_with("#["))
+}
+
+/// Whether `attribute`, one trimmed attribute line, marks a test:
+/// `#[test]` or a runtime's `#[<path>::test]`, with or without arguments.
+fn is_test_attribute(attribute: &str) -> bool {
+    attribute
+        .strip_prefix("#[")
+        .and_then(|rest| rest.split(['(', ']']).next())
+        .is_some_and(|path| path == "test" || path.ends_with("::test"))
 }
 
 /// Loads the test list from `saved`, or runs `cargo nextest list` over the
