@@ -143,8 +143,8 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
         Some(4)
     );
     assert_eq!(replay_timeout.len(), 2, "period and terminate-after only");
-    // The every-edge mutation walk alone gets a longer timeout, on Windows
-    // only.
+    // The five tests slowed by synced store writes or process starts get a
+    // longer timeout, on Windows only.
     let walk = overrides[2]
         .1
         .as_table()
@@ -155,7 +155,13 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
     );
     assert_eq!(
         walk.get("filter").and_then(toml::Value::as_str),
-        Some("test(=lifecycle_mutations_apply_every_edge_of_each_entity)")
+        Some(
+            "test(=lifecycle_mutations_apply_every_edge_of_each_entity) \
+             | test(=entity_reads_show_and_list_every_group_with_typed_refusals) \
+             | test(=preflight_z5_seal_p3_refuses_each_legacy_state_path_naming_the_first_commit) \
+             | test(=import_git_convert_stopped_after_step_8_resumes_and_finishes_steps_9_to_11) \
+             | test(=affected_selection_selects_every_crate_for_a_build_configuration_change)"
+        )
     );
     assert_eq!(
         walk.get("platform").and_then(toml::Value::as_str),

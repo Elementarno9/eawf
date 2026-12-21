@@ -22,11 +22,15 @@ filter = "test(=log_append_replay_prop)"
 platform = "cfg(windows)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
-# The every-edge mutation walk makes a few hundred sequential synced
-# mutations: 2 s on Linux, 10 s on macOS and about 30 s on Windows, so it
-# gets 120 s there only.
+# These tests make many sequential synced store writes, which are slow on
+# Windows: the every-edge mutation walk takes 2 s on Linux, 10 s on macOS
+# and about 30 s on Windows, and the entity reads, legacy state path and
+# resumed conversion tests take 15 s to 20 s there. The affected-selection
+# test builds three fixture repositories and runs git and cargo metadata
+# in each, and process starts are slow there too: 14 s to 17 s. They get
+# 120 s there only.
 [[profile.default.overrides]]
-filter = "test(=lifecycle_mutations_apply_every_edge_of_each_entity)"
+filter = "test(=lifecycle_mutations_apply_every_edge_of_each_entity) | test(=entity_reads_show_and_list_every_group_with_typed_refusals) | test(=preflight_z5_seal_p3_refuses_each_legacy_state_path_naming_the_first_commit) | test(=import_git_convert_stopped_after_step_8_resumes_and_finishes_steps_9_to_11) | test(=affected_selection_selects_every_crate_for_a_build_configuration_change)"
 platform = "cfg(windows)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
