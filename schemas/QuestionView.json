@@ -1,0 +1,50 @@
+{
+  "$defs": {
+    "LegacyQuestion": {
+      "additionalProperties": false,
+      "description": "One legacy question.",
+      "properties": {
+        "done": {
+          "description": "Whether it no longer waits for an answer.",
+          "type": "boolean"
+        },
+        "legacy": {
+          "description": "The pending action or open question row as the importer stored it."
+        }
+      },
+      "required": [
+        "legacy",
+        "done"
+      ],
+      "type": "object"
+    },
+    "LegacyQuestions": {
+      "additionalProperties": false,
+      "description": "The legacy questions of a list.",
+      "properties": {
+        "legacy": {
+          "description": "The rows as the importer stored them: the pending actions, then\nthe open questions, each by key.",
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "legacy"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/LegacyQuestion",
+      "description": "One question, read by key."
+    },
+    {
+      "$ref": "#/$defs/LegacyQuestions",
+      "description": "The questions of a list, read without a key."
+    }
+  ],
+  "description": "The answer of `question.read`.",
+  "title": "QuestionView"
+}

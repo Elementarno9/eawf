@@ -1,0 +1,83 @@
+{
+  "$defs": {
+    "EntityGroup": {
+      "description": "An entity group the entity reads serve.",
+      "oneOf": [
+        {
+          "const": "milestone",
+          "description": "Milestones, with the display status of their seal.",
+          "type": "string"
+        },
+        {
+          "const": "plan",
+          "description": "PlanRevisions.",
+          "type": "string"
+        },
+        {
+          "const": "batch",
+          "description": "Batches.",
+          "type": "string"
+        },
+        {
+          "const": "task",
+          "description": "Tasks, with their effective status.",
+          "type": "string"
+        },
+        {
+          "const": "run",
+          "description": "Runs whose status moved since the repository's writer started.",
+          "type": "string"
+        },
+        {
+          "const": "track",
+          "description": "Tracks.",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "Decisions of the committed Decision file.",
+          "type": "string"
+        },
+        {
+          "const": "action",
+          "description": "Pending actions.",
+          "type": "string"
+        },
+        {
+          "const": "release",
+          "description": "Released versions, as the imported seals name them.",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "Open questions.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `entity.show`: one record of one group.",
+  "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client.",
+      "type": "string"
+    },
+    "group": {
+      "$ref": "#/$defs/EntityGroup",
+      "description": "The group the key belongs to."
+    },
+    "key": {
+      "description": "The record's key.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "cwd",
+    "group",
+    "key"
+  ],
+  "title": "EntityShowParams",
+  "type": "object"
+}

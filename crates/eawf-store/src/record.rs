@@ -10,10 +10,16 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use eawf_layout::Instance;
-use eawf_model::keys::{CriterionKey, Digest, MilestoneKey, ProjectCode, RunKey, TaskKey};
-use eawf_model::rows::BlobRef;
+use eawf_model::domain::AppendKind;
+use eawf_model::keys::{
+    BatchKey, CriterionKey, Digest, MilestoneKey, ProjectCode, RunKey, TaskKey, TrackKey,
+};
+use eawf_model::plan::{EvidenceKind, PlanRevisionProposal};
+use eawf_model::rows::{BatchRow, BlobRef, MilestoneRow, StoredMilestoneStatus, TaskRow, TrackRow};
+use eawf_model::run::RunRecord;
 use eawf_model::seal::{FormError, Version};
-use eawf_model::status::{RunStatus, TaskStatus};
+use eawf_model::status::{BatchStatus, PlanRevisionStatus, RunStatus, TaskStatus, TrackStatus};
+use eawf_model::urn::Urn;
 use schemars::JsonSchema;
 use serde::de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -178,6 +184,10 @@ pub struct TaskStatusSet {
     pub task: TaskKey,
     /// Its new status.
     pub status: TaskStatus,
+    /// The request a transition sent; absent on a record no client
+    /// request wrote, such as an imported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestStamp>,
 }
 
 /// `run.status`: a Run moved to a status; a `run` record.
@@ -188,6 +198,10 @@ pub struct RunStatusSet {
     pub run: RunKey,
     /// Its new status.
     pub status: RunStatus,
+    /// The request a transition sent; absent on a record no client
+    /// request wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestStamp>,
 }
 
 /// The key kinds the importer renumbers, named by an `import.alias` record.
@@ -302,6 +316,222 @@ pub struct MemoryNoteRecord {
     pub row: Value,
 }
 
+/// The request a mutation record answers: the operation, the client's
+/// idempotency key and the digest of the request's parameters, so a retry
+/// of the request is told apart from a reuse of its key for another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestStamp {
+    /// The hub operation, such as `domain.transition.apply`.
+    pub operation: String,
+    /// The client's name for the request.
+    pub idempotency_key: String,
+    /// The SHA-256 of the canonical JSON of the request's parameters.
+    pub digest: Digest,
+}
+
+impl RequestStamp {
+    /// Stamps `request`, the parameters of `operation`, under
+    /// `idempotency_key`; the digest covers the canonical JSON of
+    /// `request` (keys sorted, separators `,` and `:`), so two spellings
+    /// of one request get one digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Encode`] when the digest does not form, which
+    /// a SHA-256 written as hex never causes.
+    pub fn new(
+        operation: &str,
+        idempotency_key: &str,
+        request: &Value,
+    ) -> Result<Self, StoreError> {
+        let mut text = String::new();
+        write_canonical(request, &mut text);
+        let hex: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let digest =
+            Digest::try_from(format!("sha256:{hex}")).map_err(|error| StoreError::Encode {
+                kind: "request",
+                reason: error.to_string(),
+            })?;
+        Ok(Self {
+            operation: operation.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+            digest,
+        })
+    }
+}
+
+/// The row of an entity a create admitted, tagged by its kind:
+/// `{"kind": "task", "row": {...}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    content = "row",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum EntityRow {
+    /// A Track.
+    Track(TrackRow),
+    /// A Milestone.
+    Milestone(MilestoneRow),
+    /// A Batch.
+    Batch(BatchRow),
+    /// A Task.
+    Task(TaskRow),
+    /// A Run.
+    Run(RunRecord),
+}
+
+/// `entity.created`: a create admitted one entity in its first status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EntityCreated {
+    /// The request the record answers.
+    pub request: RequestStamp,
+    /// The admitted row.
+    pub entity: EntityRow,
+}
+
+/// The fields of a Milestone an edit sets; an absent one stays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MilestoneEdit {
+    /// The Milestone.
+    pub key: MilestoneKey,
+    /// Its new title.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub title: Option<String>,
+    /// Its new long-form purpose.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub description: Option<String>,
+}
+
+/// The fields of a Track an edit sets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrackEdit {
+    /// The Track.
+    pub key: TrackKey,
+    /// Its new name.
+    pub name: String,
+}
+
+/// An edit, tagged by the kind of the entity it changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    content = "set",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum EntityEdit {
+    /// A Milestone's title or description.
+    Milestone(MilestoneEdit),
+    /// A Track's name.
+    Track(TrackEdit),
+}
+
+/// `entity.edited`: an edit changed fields of one entity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EntityEdited {
+    /// The request the record answers.
+    pub request: RequestStamp,
+    /// The change.
+    pub edit: EntityEdit,
+}
+
+/// One move of an entity from its status to another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Moved<K, S> {
+    /// The entity.
+    pub key: K,
+    /// Its status before.
+    pub from: S,
+    /// Its status after.
+    pub to: S,
+}
+
+/// A move, tagged by the kind of the entity it moves. A Milestone moves
+/// only between stored statuses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    content = "move",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum StatusMove {
+    /// A Track.
+    Track(Moved<TrackKey, TrackStatus>),
+    /// A Milestone.
+    Milestone(Moved<MilestoneKey, StoredMilestoneStatus>),
+    /// A Batch.
+    Batch(Moved<BatchKey, BatchStatus>),
+}
+
+/// `entity.status`: a transition moved a Track, Milestone or Batch, the
+/// kinds without a status record of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EntityStatusSet {
+    /// The request the record answers.
+    pub request: RequestStamp,
+    /// The move.
+    pub entity: StatusMove,
+}
+
+/// `plan.submitted`: a PlanRevision filed with the status its plan check
+/// gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanSubmitted {
+    /// The request the record answers.
+    pub request: RequestStamp,
+    /// The revision's status.
+    pub status: PlanRevisionStatus,
+    /// The proposal as submitted; it names the revision's key and its
+    /// Milestone.
+    pub proposal: Box<PlanRevisionProposal>,
+}
+
+/// `record.appended`: an audit, Decision or artifact record filed by a
+/// client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecordAppended {
+    /// The request the record answers.
+    pub request: RequestStamp,
+    /// Which record it is.
+    pub kind: AppendKind,
+    /// The record as the client sent it; client content, so its shape
+    /// stays open.
+    #[schemars(with = "Map<String, Value>")]
+    pub record: Value,
+}
+
+/// `evidence.recorded`: an evidence row filed about an entity under the
+/// next free `EVD-<NNNN>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceRecorded {
+    /// The request the record answers.
+    pub request: RequestStamp,
+    /// The entity the evidence is about.
+    pub subject: Urn,
+    /// What kind of record the evidence is.
+    pub kind: EvidenceKind,
+    /// What it shows.
+    pub summary: String,
+}
+
 /// Declares [`Kind`] and [`Body`] from one row per kind, so a kind's wire
 /// name, stream and payload type cannot drift apart.
 macro_rules! kinds {
@@ -391,6 +621,18 @@ kinds! {
     LegacyRef(LegacyRef) = "legacy.ref", Some(StreamName::State);
     /// `memory.note`.
     MemoryNote(MemoryNoteRecord) = "memory.note", Some(StreamName::State);
+    /// `entity.created`.
+    EntityCreated(EntityCreated) = "entity.created", Some(StreamName::State);
+    /// `entity.edited`.
+    EntityEdited(EntityEdited) = "entity.edited", Some(StreamName::State);
+    /// `entity.status`.
+    EntityStatus(EntityStatusSet) = "entity.status", Some(StreamName::State);
+    /// `plan.submitted`.
+    PlanSubmitted(PlanSubmitted) = "plan.submitted", Some(StreamName::State);
+    /// `record.appended`.
+    RecordAppended(RecordAppended) = "record.appended", Some(StreamName::State);
+    /// `evidence.recorded`.
+    EvidenceRecorded(EvidenceRecorded) = "evidence.recorded", Some(StreamName::State);
 }
 
 impl fmt::Display for Kind {
@@ -787,13 +1029,19 @@ mod tests {
         BTreeMap::from([
             ("BlobRef", root::<BlobRef>()),
             ("CriterionEvidence", root::<CriterionEvidence>()),
+            ("EntityCreated", root::<EntityCreated>()),
+            ("EntityEdited", root::<EntityEdited>()),
+            ("EntityStatusSet", root::<EntityStatusSet>()),
             ("Envelope", root::<Envelope<Value>>()),
+            ("EvidenceRecorded", root::<EvidenceRecorded>()),
             ("ImportAlias", root::<ImportAlias>()),
             ("LegacyDecisionRecord", root::<LegacyDecisionRecord>()),
             ("LegacyEntity", root::<LegacyEntity>()),
             ("LegacyRef", root::<LegacyRef>()),
             ("MemoryNoteRecord", root::<MemoryNoteRecord>()),
             ("MilestoneSealed", root::<MilestoneSealed>()),
+            ("PlanSubmitted", root::<PlanSubmitted>()),
+            ("RecordAppended", root::<RecordAppended>()),
             ("RunStatusSet", root::<RunStatusSet>()),
             ("SegmentOpen", root::<SegmentOpen>()),
             ("TaskStatusSet", root::<TaskStatusSet>()),
@@ -886,6 +1134,144 @@ mod tests {
             lock_mismatch(&stale, &payload_schemas()),
             Some(LockMismatch::Format { locked: 1 })
         );
+    }
+
+    fn stamp(key: &str) -> RequestStamp {
+        RequestStamp::new("domain.track.create", key, &json!({"b": 1, "a": [true]})).unwrap()
+    }
+
+    fn line(body: Body) -> Record {
+        Record {
+            seq: 7,
+            prev: None,
+            at: UtcMillis::try_from("2027-01-14T09:12:40.118Z".to_owned()).unwrap(),
+            actor: "hub".to_owned(),
+            repo: "ABC".parse().unwrap(),
+            payload: Payload::Inline(body),
+        }
+    }
+
+    #[test]
+    fn mutation_kinds_round_trip_byte_for_byte() {
+        let bodies = [
+            Body::EntityCreated(EntityCreated {
+                request: stamp("k-1"),
+                entity: EntityRow::Track(TrackRow {
+                    key: "TRK-CORE".parse().unwrap(),
+                    name: "Core".to_owned(),
+                    status: TrackStatus::Active,
+                }),
+            }),
+            Body::EntityEdited(EntityEdited {
+                request: stamp("k-2"),
+                edit: EntityEdit::Milestone(MilestoneEdit {
+                    key: "MLS-0001".parse().unwrap(),
+                    title: Some("New".to_owned()),
+                    description: None,
+                }),
+            }),
+            Body::EntityStatus(EntityStatusSet {
+                request: stamp("k-3"),
+                entity: StatusMove::Batch(Moved {
+                    key: "BAT-0001".parse().unwrap(),
+                    from: BatchStatus::Planned,
+                    to: BatchStatus::Active,
+                }),
+            }),
+            Body::TaskStatus(TaskStatusSet {
+                task: "ABC-0001".parse().unwrap(),
+                status: TaskStatus::Planned,
+                request: Some(stamp("k-6")),
+            }),
+            Body::RecordAppended(RecordAppended {
+                request: stamp("k-4"),
+                kind: AppendKind::Audit,
+                record: json!({"note": "n"}),
+            }),
+            Body::EvidenceRecorded(EvidenceRecorded {
+                request: stamp("k-5"),
+                subject: ["eawf", "://ABC/task/ABC-0001"].concat().parse().unwrap(),
+                kind: EvidenceKind::StoreRecord,
+                summary: "s".to_owned(),
+            }),
+        ];
+        for body in bodies {
+            let kind = body.kind();
+            assert_eq!(kind.stream(), Some(StreamName::State));
+            let record = line(body);
+            let text = record.to_line().unwrap();
+            let parsed = Record::parse_line(&text).unwrap();
+            assert_eq!(parsed, record, "{kind}");
+            assert_eq!(parsed.to_line().unwrap(), text, "{kind}");
+        }
+    }
+
+    #[test]
+    fn status_records_without_a_request_keep_their_shape() {
+        let record = line(Body::RunStatus(RunStatusSet {
+            run: "RUN-00000001".parse().unwrap(),
+            status: RunStatus::Running,
+            request: None,
+        }));
+        let text = record.to_line().unwrap();
+        assert!(!text.contains("request"), "{text}");
+        assert_eq!(Record::parse_line(&text).unwrap(), record);
+
+        let stamped = line(Body::RunStatus(RunStatusSet {
+            run: "RUN-00000001".parse().unwrap(),
+            status: RunStatus::Running,
+            request: Some(stamp("k")),
+        }));
+        let text = stamped.to_line().unwrap();
+        assert_eq!(Record::parse_line(&text).unwrap(), stamped);
+    }
+
+    #[test]
+    fn mutation_kinds_refuse_an_unknown_field_and_an_absent_null() {
+        let record = line(Body::EntityEdited(EntityEdited {
+            request: stamp("k"),
+            edit: EntityEdit::Track(TrackEdit {
+                key: "TRK-CORE".parse().unwrap(),
+                name: "Core".to_owned(),
+            }),
+        }));
+        let mut value: Value = serde_json::from_str(&record.to_line().unwrap()).unwrap();
+        value["data"]["request"]["extra"] = json!(1);
+        let error = Record::parse_line(&value.to_string()).unwrap_err();
+        assert!(
+            matches!(&error, StoreError::Record { field: Some(field), .. } if field == "data.request.extra"),
+            "{error:?}"
+        );
+
+        let milestone = line(Body::EntityEdited(EntityEdited {
+            request: stamp("k"),
+            edit: EntityEdit::Milestone(MilestoneEdit {
+                key: "MLS-0001".parse().unwrap(),
+                title: None,
+                description: None,
+            }),
+        }));
+        let mut value: Value = serde_json::from_str(&milestone.to_line().unwrap()).unwrap();
+        value["data"]["edit"]["set"]
+            .as_object_mut()
+            .unwrap()
+            .remove("title");
+        assert!(
+            Record::parse_line(&value.to_string()).is_err(),
+            "title is present, null or not"
+        );
+    }
+
+    #[test]
+    fn request_stamp_digest_ignores_key_order_and_tells_requests_apart() {
+        let one = RequestStamp::new("op", "k", &json!({"a": 1, "b": [1, 2]})).unwrap();
+        let reordered = RequestStamp::new("op", "k", &json!({"b": [1, 2], "a": 1})).unwrap();
+        let other = RequestStamp::new("op", "k", &json!({"a": 2, "b": [1, 2]})).unwrap();
+        let empty = RequestStamp::new("op", "k", &json!({})).unwrap();
+        assert_eq!(one.digest, reordered.digest);
+        assert_ne!(one.digest, other.digest);
+        assert_ne!(one.digest, empty.digest);
+        assert!(one.digest.as_str().starts_with("sha256:"));
     }
 
     #[test]

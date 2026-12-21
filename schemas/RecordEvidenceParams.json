@@ -1,0 +1,87 @@
+{
+  "$defs": {
+    "EvidenceKind": {
+      "description": "A kind of proof an [`AcceptanceStep`] yields.",
+      "oneOf": [
+        {
+          "const": "audit",
+          "description": "An audit.",
+          "type": "string"
+        },
+        {
+          "const": "artifact",
+          "description": "An artifact.",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "A Decision.",
+          "type": "string"
+        },
+        {
+          "const": "store_record",
+          "description": "A store record.",
+          "type": "string"
+        },
+        {
+          "const": "external_url",
+          "description": "An external http(s) URL.",
+          "type": "string"
+        }
+      ]
+    },
+    "Urn": {
+      "description": "A parsed URN. Equality and hashing use the parsed value, so the\ncollapsed and the five-slot spelling of one entity are equal.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `runtime.delivery.record_evidence`.",
+  "properties": {
+    "actor": {
+      "description": "Who asked, as a principal key; the record's actor.",
+      "type": "string"
+    },
+    "cwd": {
+      "description": "The absolute working directory of the client: the repository\nselector.",
+      "type": "string"
+    },
+    "expected_revision": {
+      "default": null,
+      "description": "The subject's revision the sender read; `None` sends no anchor.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "idempotency_key": {
+      "description": "The client's name for the request.",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/EvidenceKind",
+      "description": "What kind of record the evidence is."
+    },
+    "summary": {
+      "description": "What it shows; not blank.",
+      "type": "string"
+    },
+    "urn": {
+      "$ref": "#/$defs/Urn",
+      "description": "The entity the evidence is about; it must exist."
+    }
+  },
+  "required": [
+    "cwd",
+    "urn",
+    "actor",
+    "idempotency_key",
+    "kind",
+    "summary"
+  ],
+  "title": "RecordEvidenceParams",
+  "type": "object"
+}

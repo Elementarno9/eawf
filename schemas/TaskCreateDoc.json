@@ -1,0 +1,83 @@
+{
+  "$defs": {
+    "CriterionKey": {
+      "description": "A Criterion id, `c<N>`, unique only inside its Task.",
+      "type": "string"
+    },
+    "RepoPath": {
+      "description": "A repository-relative path with `/` separators; a directory ends with\n`/`. It cannot leave the repository, so a write claim or an evidence\ncitation names the same file on every platform.",
+      "type": "string"
+    },
+    "TaskCriterion": {
+      "additionalProperties": false,
+      "description": "One declared criterion of a Task.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/CriterionKey",
+          "description": "The criterion's id, unique inside its Task."
+        },
+        "text": {
+          "description": "What the criterion requires.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ],
+      "type": "object"
+    },
+    "TaskKey": {
+      "description": "A Task key, `<PROJECT>-<NNNN>`, prefixed by its project's code.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The create document of a Task.",
+  "properties": {
+    "criteria": {
+      "default": [],
+      "description": "The Task's criteria.",
+      "items": {
+        "$ref": "#/$defs/TaskCriterion"
+      },
+      "type": "array"
+    },
+    "intent": {
+      "description": "Why the Task exists.",
+      "type": "string"
+    },
+    "key": {
+      "$ref": "#/$defs/TaskKey",
+      "description": "The Task's key."
+    },
+    "kind": {
+      "default": null,
+      "description": "The Task kind; the default kind when absent.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "title": {
+      "description": "The Task's title.",
+      "type": "string"
+    },
+    "write_claims": {
+      "default": [],
+      "description": "The paths the Task may write.",
+      "items": {
+        "$ref": "#/$defs/RepoPath"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "key",
+    "title",
+    "intent"
+  ],
+  "title": "TaskCreateDoc",
+  "type": "object"
+}

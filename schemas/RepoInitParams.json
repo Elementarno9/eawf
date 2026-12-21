@@ -1,0 +1,111 @@
+{
+  "$defs": {
+    "InitWorkspace": {
+      "description": "The workspace choice of `repo.init`.",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No workspace: the project code is the workspace key.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Join the existing workspace of this key.",
+          "properties": {
+            "join": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "join"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Create a workspace of this key with this repository as its member.",
+          "properties": {
+            "create": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "create"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `repo.init`.",
+  "properties": {
+    "code": {
+      "default": null,
+      "description": "The project code; derived from the folder name when absent.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "commit": {
+      "default": false,
+      "description": "Whether to commit the two committed files after staging them.",
+      "type": "boolean"
+    },
+    "cwd": {
+      "description": "The client's working directory, absolute; any directory of the\nrepository's main checkout.",
+      "type": "string"
+    },
+    "dry_run": {
+      "default": false,
+      "description": "Whether to answer what would be written without writing.",
+      "type": "boolean"
+    },
+    "idempotency_key": {
+      "description": "The key a retried request repeats.",
+      "type": "string"
+    },
+    "integration_branch": {
+      "default": null,
+      "description": "The integration branch; when absent the branch `origin/HEAD` names,\nelse `main`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "name": {
+      "default": null,
+      "description": "The project name; the folder name when absent.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "plan_only": {
+      "default": false,
+      "description": "Whether to answer only the questions and their defaults.",
+      "type": "boolean"
+    },
+    "profiles": {
+      "default": [],
+      "description": "The rule profiles; `core` is always among them.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "workspace": {
+      "$ref": "#/$defs/InitWorkspace",
+      "default": "none",
+      "description": "The workspace to join or create."
+    }
+  },
+  "required": [
+    "idempotency_key",
+    "cwd"
+  ],
+  "title": "RepoInitParams",
+  "type": "object"
+}

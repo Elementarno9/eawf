@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `daemon.shutdown`.",
+  "properties": {
+    "idempotency_key": {
+      "description": "The key a retried request repeats.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "idempotency_key"
+  ],
+  "title": "ShutdownParams",
+  "type": "object"
+}

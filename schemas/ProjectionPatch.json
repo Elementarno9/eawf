@@ -1,0 +1,53 @@
+{
+  "$defs": {
+    "KeyedPatch": {
+      "additionalProperties": false,
+      "description": "What one committed record changes in one route's view.",
+      "properties": {
+        "data": {
+          "description": "The record's payload: the facts it sets."
+        },
+        "key": {
+          "description": "The key of the entity the record changed, which the view replaces\nunder; `None` for a record about no single entity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "The record's kind, such as `task.status`.",
+          "type": "string"
+        },
+        "route": {
+          "description": "The route the patch applies to.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "route",
+        "kind",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of a `projection.patch` frame, sent for each selected\nrecord to a subscription with a route.",
+  "properties": {
+    "event_id": {
+      "description": "The cursor of the record.",
+      "type": "string"
+    },
+    "patch": {
+      "$ref": "#/$defs/KeyedPatch",
+      "description": "What the record changed in the route's view."
+    }
+  },
+  "required": [
+    "patch",
+    "event_id"
+  ],
+  "title": "ProjectionPatch",
+  "type": "object"
+}

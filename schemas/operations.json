@@ -128,6 +128,20 @@
   {
     "idempotency": "none",
     "mutating": false,
+    "name": "entity.list",
+    "request_type": "EntityListParams",
+    "result_type": "EntityListResult"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
+    "name": "entity.show",
+    "request_type": "EntityShowParams",
+    "result_type": "EntityShowResult"
+  },
+  {
+    "idempotency": "none",
+    "mutating": false,
     "name": "event.list",
     "request_type": "ListParams",
     "result_type": "ListResult"

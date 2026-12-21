@@ -1,0 +1,53 @@
+{
+  "$defs": {
+    "WorkspaceRecord": {
+      "additionalProperties": false,
+      "description": "A workspace as a request names it; the key and the members are checked\nby the operation, so each failure gets its own refusal code.",
+      "properties": {
+        "key": {
+          "description": "The workspace key, of the project-code shape.",
+          "type": "string"
+        },
+        "members": {
+          "description": "The project codes of the members, at least one.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "default": null,
+          "description": "The display title, at most 72 characters.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "members"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `workspace.add`.",
+  "properties": {
+    "idempotency_key": {
+      "description": "The key a retried request repeats.",
+      "type": "string"
+    },
+    "record": {
+      "$ref": "#/$defs/WorkspaceRecord",
+      "description": "The workspace to create."
+    }
+  },
+  "required": [
+    "idempotency_key",
+    "record"
+  ],
+  "title": "WorkspaceCreateParams",
+  "type": "object"
+}

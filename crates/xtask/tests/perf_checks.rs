@@ -121,7 +121,7 @@ fn parse_rows(text: &str) -> Result<Vec<Row>> {
 
 /// The checks this workspace has a probe binary for; a binary test that
 /// selected one would build it and run its full measurement.
-const PROBED: [u8; 1] = [5];
+const PROBED: [u8; 6] = [1, 2, 3, 5, 6, 7];
 
 /// The `--check` arguments of every check without a probe binary.
 fn unprobed_check_args() -> Vec<String> {

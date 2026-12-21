@@ -4,9 +4,10 @@
 use std::fmt;
 use std::fs;
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::Env;
+use crate::process::command;
 
 /// The variable that names the main checkout before the cwd is looked at.
 const ROOT_VAR: &str = "EAWF_ROOT";
@@ -194,7 +195,7 @@ impl RevParse {
 /// Runs the one `git rev-parse` of a discovery in `dir`; `None` when `dir`
 /// lies in no repository.
 fn rev_parse(dir: &Path) -> Result<Option<RevParse>, DiscoverError> {
-    let output = Command::new("git")
+    let output = command("git")
         .arg("-C")
         .arg(dir)
         .args([

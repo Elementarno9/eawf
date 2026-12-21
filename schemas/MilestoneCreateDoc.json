@@ -1,0 +1,41 @@
+{
+  "$defs": {
+    "MilestoneKey": {
+      "description": "A Milestone key, `MLS-<NNNN>`.",
+      "type": "string"
+    },
+    "TrackKey": {
+      "description": "A Track key, `TRK-<NAME>`, chosen by the operator.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The create document of a Milestone.",
+  "properties": {
+    "description": {
+      "description": "The long-form purpose.",
+      "type": "string"
+    },
+    "key": {
+      "$ref": "#/$defs/MilestoneKey",
+      "description": "The Milestone's key."
+    },
+    "title": {
+      "description": "The Milestone's title.",
+      "type": "string"
+    },
+    "track": {
+      "$ref": "#/$defs/TrackKey",
+      "description": "The Track it belongs to; it must exist."
+    }
+  },
+  "required": [
+    "key",
+    "track",
+    "title",
+    "description"
+  ],
+  "title": "MilestoneCreateDoc",
+  "type": "object"
+}

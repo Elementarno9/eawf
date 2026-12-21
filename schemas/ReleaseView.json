@@ -1,0 +1,290 @@
+{
+  "$defs": {
+    "ApprovalClass": {
+      "description": "How a release approval was given.",
+      "oneOf": [
+        {
+          "const": "asked",
+          "description": "The operator answered the release question.",
+          "type": "string"
+        },
+        {
+          "const": "with_accept",
+          "description": "The operator approved it together with the acceptance.",
+          "type": "string"
+        },
+        {
+          "const": "setting",
+          "description": "A setting pre-approved it.",
+          "type": "string"
+        }
+      ]
+    },
+    "GateRun": {
+      "additionalProperties": false,
+      "description": "The gate run of a release.",
+      "properties": {
+        "conclusion": {
+          "description": "The run's conclusion, such as `success`.",
+          "type": "string"
+        },
+        "run_id": {
+          "description": "The CI run id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "conclusion"
+      ],
+      "type": "object"
+    },
+    "Release": {
+      "additionalProperties": false,
+      "description": "One release as its cache file records it, the targets aside.",
+      "properties": {
+        "approval": {
+          "$ref": "#/$defs/ReleaseApproval",
+          "description": "The approval the release was published under."
+        },
+        "gate": {
+          "$ref": "#/$defs/GateRun",
+          "description": "The gate run that tested the commit."
+        },
+        "manifest_digest": {
+          "description": "The digest of the release manifest; `None` for target `tag`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha": {
+          "description": "The landed commit the release was built from.",
+          "type": "string"
+        },
+        "steps": {
+          "description": "The release steps run so far, in order.",
+          "items": {
+            "$ref": "#/$defs/ReleaseStep"
+          },
+          "type": "array"
+        },
+        "tag": {
+          "description": "The release tag, such as `v0.1.0`.",
+          "type": "string"
+        },
+        "version": {
+          "$ref": "#/$defs/Version",
+          "description": "The released version."
+        },
+        "windows_jail": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WindowsJail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Windows jail run; `None` when none ran."
+        }
+      },
+      "required": [
+        "version",
+        "sha",
+        "tag",
+        "gate",
+        "approval",
+        "steps"
+      ],
+      "type": "object"
+    },
+    "ReleaseApproval": {
+      "additionalProperties": false,
+      "description": "The approval of a release.",
+      "properties": {
+        "approval_digest": {
+          "description": "The digest of the approved inputs.",
+          "type": "string"
+        },
+        "approved_at": {
+          "description": "When, RFC 3339.",
+          "type": "string"
+        },
+        "class": {
+          "$ref": "#/$defs/ApprovalClass",
+          "description": "`asked`, `with_accept` or `setting`."
+        },
+        "principal": {
+          "description": "Who approved.",
+          "type": "string"
+        },
+        "question_id": {
+          "description": "The question the approval answered.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "principal",
+        "question_id",
+        "approved_at",
+        "class",
+        "approval_digest"
+      ],
+      "type": "object"
+    },
+    "ReleaseStep": {
+      "additionalProperties": false,
+      "description": "One step of a release.",
+      "properties": {
+        "at": {
+          "description": "When it reached that status, RFC 3339.",
+          "type": "string"
+        },
+        "status": {
+          "description": "Where it stands.",
+          "type": "string"
+        },
+        "step": {
+          "description": "The step, such as `preflight` or `publish`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "step",
+        "status",
+        "at"
+      ],
+      "type": "object"
+    },
+    "TargetObservation": {
+      "additionalProperties": false,
+      "description": "Where one release target stands.",
+      "properties": {
+        "name": {
+          "description": "The target's name, such as `github` or `npm`.",
+          "type": "string"
+        },
+        "observed_at": {
+          "description": "When it was last observed, RFC 3339; `None` before any observation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/TargetStatus",
+          "description": "Where it stands."
+        },
+        "url": {
+          "description": "Where it serves the release; `None` before it does.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "status"
+      ],
+      "type": "object"
+    },
+    "TargetStatus": {
+      "description": "The publication state of one release target.",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Nothing published yet.",
+          "type": "string"
+        },
+        {
+          "const": "draft",
+          "description": "A draft is prepared.",
+          "type": "string"
+        },
+        {
+          "const": "staged",
+          "description": "Staged for publication.",
+          "type": "string"
+        },
+        {
+          "const": "published",
+          "description": "Published, not yet seen serving.",
+          "type": "string"
+        },
+        {
+          "const": "observed",
+          "description": "Seen serving the release.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The publication failed.",
+          "type": "string"
+        }
+      ]
+    },
+    "Version": {
+      "description": "A release version, `MAJOR.MINOR.PATCH` with an optional\n`-<pre-release>`, such as `0.3.0` or `0.1.0-dev.1`.",
+      "type": "string"
+    },
+    "WindowsJail": {
+      "additionalProperties": false,
+      "description": "The Windows jail run of a release.",
+      "properties": {
+        "at": {
+          "description": "When it ran, RFC 3339.",
+          "type": "string"
+        },
+        "exit": {
+          "description": "The run's exit status.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "sha": {
+          "description": "The commit the run tested.",
+          "type": "string"
+        },
+        "windows_build": {
+          "description": "The Windows build it ran on.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sha",
+        "windows_build",
+        "exit",
+        "at"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `release.show`.",
+  "properties": {
+    "release": {
+      "$ref": "#/$defs/Release",
+      "description": "The release, its targets aside."
+    },
+    "release_record_id": {
+      "description": "The release's record key, `REL-<version>`.",
+      "type": "string"
+    },
+    "targets": {
+      "description": "Where each release target stands.",
+      "items": {
+        "$ref": "#/$defs/TargetObservation"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "release",
+    "release_record_id",
+    "targets"
+  ],
+  "title": "ReleaseView",
+  "type": "object"
+}

@@ -230,6 +230,10 @@
   "additionalProperties": false,
   "description": "The request of `domain.transition.apply`: move one entity to `to`.",
   "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client: the repository\nselector.",
+      "type": "string"
+    },
     "entity": {
       "$ref": "#/$defs/EntityRef",
       "description": "The entity to move."
@@ -257,6 +261,7 @@
     }
   },
   "required": [
+    "cwd",
     "entity",
     "to",
     "expected_revision",

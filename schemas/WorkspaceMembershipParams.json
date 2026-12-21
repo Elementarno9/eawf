@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `workspace.member`: members to add and to remove.",
+  "properties": {
+    "add": {
+      "default": [],
+      "description": "Project codes to add.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "idempotency_key": {
+      "description": "The key a retried request repeats.",
+      "type": "string"
+    },
+    "key": {
+      "description": "The workspace to change.",
+      "type": "string"
+    },
+    "remove": {
+      "default": [],
+      "description": "Project codes to remove.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "idempotency_key",
+    "key"
+  ],
+  "title": "WorkspaceMembershipParams",
+  "type": "object"
+}

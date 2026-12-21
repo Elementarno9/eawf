@@ -1,0 +1,92 @@
+{
+  "$defs": {
+    "EditFields": {
+      "additionalProperties": false,
+      "description": "The fields `domain.edit` sets; which ones a kind takes is checked by\nthe operation.",
+      "properties": {
+        "description": {
+          "default": null,
+          "description": "A Milestone's new long-form purpose.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "default": null,
+          "description": "A Track's new name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "default": null,
+          "description": "A Milestone's new title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "EditTarget": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MilestoneKey",
+          "description": "A Milestone."
+        },
+        {
+          "$ref": "#/$defs/TrackKey",
+          "description": "A Track."
+        }
+      ],
+      "description": "The entity `domain.edit` changes, by its key."
+    },
+    "MilestoneKey": {
+      "description": "A Milestone key, `MLS-<NNNN>`.",
+      "type": "string"
+    },
+    "TrackKey": {
+      "description": "A Track key, `TRK-<NAME>`, chosen by the operator.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `domain.edit`.",
+  "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client: the repository\nselector.",
+      "type": "string"
+    },
+    "entity": {
+      "$ref": "#/$defs/EditTarget",
+      "description": "The Milestone or Track to edit."
+    },
+    "expected_revision": {
+      "description": "The revision of the entity the sender read.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "idempotency_key": {
+      "description": "The client's name for the request.",
+      "type": "string"
+    },
+    "set": {
+      "$ref": "#/$defs/EditFields",
+      "description": "The fields to set, at least one: a Milestone takes `title` and\n`description`, a Track takes `name`."
+    }
+  },
+  "required": [
+    "cwd",
+    "entity",
+    "set",
+    "expected_revision",
+    "idempotency_key"
+  ],
+  "title": "EditRequest",
+  "type": "object"
+}

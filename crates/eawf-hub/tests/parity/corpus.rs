@@ -1,6 +1,17 @@
 //! One recording of the parity corpus: `index.jsonl`, one row per
-//! exchange, and one record file per exchange. Every row and record is checked before any exchange is
-//! classed, so a damaged corpus never yields a partial replay.
+//! exchange, and one record file per exchange; beside the recordings, the
+//! pre-exchange trees the RPC reads replay against. Every row and record is
+//! checked before any exchange is classed, so a damaged corpus never yields
+//! a partial replay.
+//!
+//! A record's `fixture.tree_sha256` is the digest of the tree before the
+//! exchange, but a tree rebuilt from the seed log with eawf 0.7.4 cannot
+//! match it: 0.7.4 writes wall-clock times into about nine of its state
+//! files on `eawf init` and names an archive folder by the date. So each
+//! tree archive is checked against the digest of the rebuilt tree that
+//! its row in `trees/index.jsonl` names, computed the same way (sorted
+//! pairs of path and file digest, `.git` and lock files left out), never
+//! against the record's.
 
 use std::fs;
 use std::io;
@@ -14,13 +25,16 @@ use crate::sha256;
 /// The only record format this harness reads.
 const RECORD_FORMAT: u32 = 1;
 
-/// A recording's file of index rows.
+/// A recording's file of index rows, and the trees folder's.
 const INDEX: &str = "index.jsonl";
+
+/// The folder of pre-exchange tree archives in a corpus folder.
+const TREES: &str = "trees";
 
 /// One row of `index.jsonl`.
 #[expect(
     dead_code,
-    reason = "the field comparison reads via and kind once the hub answers"
+    reason = "via is checked for its shape; the replay sends no tapped frame through its verb"
 )]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,10 +62,11 @@ pub enum Surface {
     Rpc,
 }
 
-/// One exchange record file.
+/// One exchange record file, parsed to check its shape; the normaliser and
+/// the comparison read the record as JSON.
 #[expect(
     dead_code,
-    reason = "the normaliser and the field comparison read the record body"
+    reason = "the shape is checked here and the fields are read from the JSON value"
 )]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,7 +90,7 @@ pub struct ExchangeRecord {
 }
 
 /// The fixture tree an exchange ran against.
-#[expect(dead_code, reason = "the normaliser reads the record body")]
+#[expect(dead_code, reason = "the normaliser reads the record as JSON")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fixture {
@@ -85,7 +100,7 @@ pub struct Fixture {
 }
 
 /// The recording binary.
-#[expect(dead_code, reason = "the normaliser reads the record body")]
+#[expect(dead_code, reason = "the normaliser reads the record as JSON")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Eawf {
@@ -93,7 +108,7 @@ pub struct Eawf {
 }
 
 /// The absolute folders of the recording that the path rule replaces.
-#[expect(dead_code, reason = "the normaliser reads the record body")]
+#[expect(dead_code, reason = "the normaliser reads the record as JSON")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordContext {
@@ -104,7 +119,7 @@ pub struct RecordContext {
 }
 
 /// A CLI exchange.
-#[expect(dead_code, reason = "the field comparison reads the record body")]
+#[expect(dead_code, reason = "the comparison reads the record as JSON")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cli {
@@ -120,7 +135,7 @@ pub struct Cli {
 }
 
 /// An RPC exchange: JSON-RPC 2.0 frames exactly as on the socket.
-#[expect(dead_code, reason = "the field comparison reads the record body")]
+#[expect(dead_code, reason = "the comparison reads the record as JSON")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rpc {
@@ -132,7 +147,7 @@ pub struct Rpc {
 }
 
 /// The request as the fixture script wrote it, placeholders unfilled.
-#[expect(dead_code, reason = "the normaliser compares the template")]
+#[expect(dead_code, reason = "the normaliser reads the template as JSON")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Template {
@@ -152,11 +167,36 @@ pub struct Template {
 #[derive(Debug)]
 pub struct Exchange {
     pub row: IndexRow,
-    #[expect(
-        dead_code,
-        reason = "the field comparison reads the record once the hub answers"
-    )]
-    pub record: ExchangeRecord,
+    /// The record file as JSON.
+    pub record: Value,
+}
+
+/// One row of `trees/index.jsonl`: the archive of the tree an exchange ran
+/// against.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeRow {
+    pub exchange: String,
+    /// The archive file, relative to the trees folder: a gzipped tar of
+    /// the repository root without `.git`.
+    pub archive: String,
+    /// The digest of the rebuilt tree the archive holds.
+    pub tree_sha256: String,
+}
+
+/// The pre-exchange trees of a corpus folder, by exchange.
+#[derive(Debug)]
+pub struct Trees {
+    /// The trees folder.
+    pub folder: PathBuf,
+    pub rows: Vec<TreeRow>,
+}
+
+impl Trees {
+    /// The row of `exchange`, if the corpus holds its tree.
+    pub fn of(&self, exchange: &str) -> Option<&TreeRow> {
+        self.rows.iter().find(|row| row.exchange == exchange)
+    }
 }
 
 /// A defect of the corpus, reported before any exchange is classed.
@@ -187,6 +227,38 @@ pub enum CorpusError {
     RecordFormat { path: PathBuf, found: u32 },
     #[error("{} disagrees with its index row on {field}", path.display())]
     Inconsistent { path: PathBuf, field: &'static str },
+    #[error("{}: {source}", path.display())]
+    Mapping {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[error("two mapping entries name {operation}")]
+    DuplicateEntry { operation: String },
+    #[error("row {line} of {}: {source}", path.display())]
+    Intended {
+        path: PathBuf,
+        line: usize,
+        source: serde_json::Error,
+    },
+    #[error("row {line} of {} names no spec row or Decision in ref", path.display())]
+    IntendedWithoutRef { path: PathBuf, line: usize },
+    #[error("row {line} of {} names neither an operation nor an exchange", path.display())]
+    IntendedUnscoped { path: PathBuf, line: usize },
+    #[error("{exchange}: {operation} is neither an operation of the index nor mapped")]
+    Unmapped { exchange: String, operation: String },
+    #[error("{exchange}: the mapping names {rust_operation}, which the index lacks")]
+    UnknownTarget {
+        exchange: String,
+        rust_operation: String,
+    },
+    #[error("{exchange} reads the tree, and the corpus holds no archive of it")]
+    NoTree { exchange: String },
+    #[error("row {line} of {}: {source}", index.display())]
+    TreeRow {
+        index: PathBuf,
+        line: usize,
+        source: serde_json::Error,
+    },
 }
 
 /// Picks the recording a replay reads by default.
@@ -298,7 +370,7 @@ pub fn load(recording: &Path) -> Result<Vec<Exchange>, Vec<CorpusError>> {
 }
 
 /// Reads the record `row` names and checks it against the row.
-fn read_record(recording: &Path, row: &IndexRow) -> Result<ExchangeRecord, CorpusError> {
+fn read_record(recording: &Path, row: &IndexRow) -> Result<Value, CorpusError> {
     let path = recording.join(&row.path);
     let bytes = fs::read(&path).map_err(|source| CorpusError::Read {
         path: path.clone(),
@@ -339,6 +411,45 @@ fn read_record(recording: &Path, row: &IndexRow) -> Result<ExchangeRecord, Corpu
     };
     match disagreement {
         Some(field) => Err(CorpusError::Inconsistent { path, field }),
-        None => Ok(record),
+        None => serde_json::from_slice(&bytes).map_err(parse_error),
+    }
+}
+
+/// Loads the tree rows of the corpus folder `corpus`; a corpus without a
+/// trees folder holds no tree.
+///
+/// # Errors
+///
+/// Returns every corpus error found: an unreadable index and a row that
+/// does not parse into its closed type.
+pub fn trees(corpus: &Path) -> Result<Trees, Vec<CorpusError>> {
+    let folder = corpus.join(TREES);
+    let index = folder.join(INDEX);
+    let text = match fs::read_to_string(&index) {
+        Ok(text) => text,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(source) => {
+            return Err(vec![CorpusError::Read {
+                path: index,
+                source,
+            }]);
+        }
+    };
+    let mut rows = Vec::new();
+    let mut errors = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        match serde_json::from_str(line) {
+            Ok(row) => rows.push(row),
+            Err(source) => errors.push(CorpusError::TreeRow {
+                index: index.clone(),
+                line: number + 1,
+                source,
+            }),
+        }
+    }
+    if errors.is_empty() {
+        Ok(Trees { folder, rows })
+    } else {
+        Err(errors)
     }
 }

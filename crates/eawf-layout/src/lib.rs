@@ -7,6 +7,7 @@ mod env;
 mod instance;
 pub mod lint;
 mod paths;
+pub mod process;
 mod repo;
 mod token;
 mod user;

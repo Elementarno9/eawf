@@ -1,0 +1,500 @@
+{
+  "$defs": {
+    "ActionDetail": {
+      "additionalProperties": false,
+      "description": "The fields of a pending action.",
+      "properties": {
+        "assignee": {
+          "description": "The one principal the action is addressed to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "The action's kind, as stored.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subject": {
+          "description": "The address of the record the action is about.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "BatchDetail": {
+      "additionalProperties": false,
+      "description": "The fields of a Batch.",
+      "properties": {
+        "tasks": {
+          "description": "The Tasks of the Batch, by key.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "BlobRef": {
+      "additionalProperties": false,
+      "description": "A body kept in the blob store, cited by its digest.",
+      "properties": {
+        "blob": {
+          "$ref": "#/$defs/Digest",
+          "description": "The digest of the body, which names its blob file."
+        },
+        "bytes": {
+          "description": "The body's length in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "blob",
+        "bytes"
+      ],
+      "type": "object"
+    },
+    "CriterionText": {
+      "additionalProperties": false,
+      "description": "One declared criterion of a Task.",
+      "properties": {
+        "id": {
+          "description": "The criterion's id, as stored.",
+          "type": "string"
+        },
+        "text": {
+          "description": "What the criterion requires.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ],
+      "type": "object"
+    },
+    "DecisionBy": {
+      "description": "Who decided.",
+      "type": "string"
+    },
+    "DecisionKey": {
+      "description": "A Decision key, `D<N>`.",
+      "type": "string"
+    },
+    "DecisionRow": {
+      "additionalProperties": false,
+      "description": "One Decision. A key named in `supersedes` is superseded; no status is\nstored.",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/UtcTimestamp",
+          "description": "When it was ratified."
+        },
+        "by": {
+          "$ref": "#/$defs/DecisionBy",
+          "description": "Who decided."
+        },
+        "key": {
+          "$ref": "#/$defs/DecisionKey",
+          "description": "The Decision's key."
+        },
+        "ruling": {
+          "description": "The decision itself, at most 1,000 characters.",
+          "type": "string"
+        },
+        "supersedes": {
+          "description": "The Decisions this one supersedes.",
+          "items": {
+            "$ref": "#/$defs/DecisionKey"
+          },
+          "type": "array"
+        },
+        "title": {
+          "description": "An imperative noun phrase of at most 72 characters.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "at",
+        "title",
+        "ruling",
+        "supersedes",
+        "by"
+      ],
+      "type": "object"
+    },
+    "Digest": {
+      "description": "A digest, `sha256:` plus 64 lowercase hex.",
+      "type": "string"
+    },
+    "EntityDetail": {
+      "description": "The fields one group's record carries beyond the common ones; the\nvariant names the group.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A Milestone.",
+          "properties": {
+            "milestone": {
+              "$ref": "#/$defs/MilestoneDetail"
+            }
+          },
+          "required": [
+            "milestone"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A PlanRevision.",
+          "properties": {
+            "plan": {
+              "$ref": "#/$defs/PlanDetail"
+            }
+          },
+          "required": [
+            "plan"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A Batch.",
+          "properties": {
+            "batch": {
+              "$ref": "#/$defs/BatchDetail"
+            }
+          },
+          "required": [
+            "batch"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A Task.",
+          "properties": {
+            "task": {
+              "$ref": "#/$defs/TaskDetail"
+            }
+          },
+          "required": [
+            "task"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A Run.",
+          "properties": {
+            "run": {
+              "$ref": "#/$defs/RunDetail"
+            }
+          },
+          "required": [
+            "run"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A Track.",
+          "properties": {
+            "track": {
+              "$ref": "#/$defs/TrackDetail"
+            }
+          },
+          "required": [
+            "track"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A Decision row of the committed Decision file.",
+          "properties": {
+            "decision": {
+              "$ref": "#/$defs/DecisionRow"
+            }
+          },
+          "required": [
+            "decision"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A pending action.",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/ActionDetail"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A release.",
+          "properties": {
+            "release": {
+              "$ref": "#/$defs/ReleaseDetail"
+            }
+          },
+          "required": [
+            "release"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An open question.",
+          "properties": {
+            "question": {
+              "$ref": "#/$defs/QuestionDetail"
+            }
+          },
+          "required": [
+            "question"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EntityRecord": {
+      "additionalProperties": false,
+      "description": "One record of an entity group.",
+      "properties": {
+        "detail": {
+          "$ref": "#/$defs/EntityDetail",
+          "description": "The fields of the record's group."
+        },
+        "key": {
+          "description": "The record's key; a release's is its version.",
+          "type": "string"
+        },
+        "parent": {
+          "description": "The key of the record this one is filed under: a Milestone's\nTrack, a Batch's or PlanRevision's Milestone, a Task's Batch.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "description": "The record's revision: its own, else one plus each continuation\nmove of an imported record.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "description": "The effective status: a Task's last status record, a sealed\nMilestone's display status, else the stored one. An imported\nrecord keeps a legacy status the current model lacks as written.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "The record's title; an open question's or pending action's is its\nquestion.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "urn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Urn"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The record's address; `None` for a group no URN kind spells."
+        }
+      },
+      "required": [
+        "key",
+        "revision",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "MilestoneDetail": {
+      "additionalProperties": false,
+      "description": "The fields of a Milestone.",
+      "properties": {
+        "batches": {
+          "description": "The Batches cut under it, by key.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "description": {
+          "description": "The long-form purpose.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "imported_version": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Version"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The released version an imported seal names."
+        },
+        "sealed": {
+          "description": "Whether a seal of it is committed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "batches",
+        "sealed"
+      ],
+      "type": "object"
+    },
+    "PlanDetail": {
+      "additionalProperties": false,
+      "description": "The fields of a PlanRevision.",
+      "properties": {
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlobRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The revision's body in the blob store."
+        }
+      },
+      "type": "object"
+    },
+    "QuestionDetail": {
+      "additionalProperties": false,
+      "description": "The fields of an open question.",
+      "properties": {
+        "chosen_option": {
+          "description": "The key of the option chosen, once answered.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ReleaseDetail": {
+      "additionalProperties": false,
+      "description": "The fields of a release.",
+      "properties": {
+        "milestones": {
+          "description": "The Milestones the release shipped, by key.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "milestones"
+      ],
+      "type": "object"
+    },
+    "RunDetail": {
+      "additionalProperties": false,
+      "description": "The fields of a Run: none beyond the common ones yet.",
+      "type": "object"
+    },
+    "TaskDetail": {
+      "additionalProperties": false,
+      "description": "The fields of a Task.",
+      "properties": {
+        "criteria": {
+          "description": "The criteria the Task declares.",
+          "items": {
+            "$ref": "#/$defs/CriterionText"
+          },
+          "type": "array"
+        },
+        "intent": {
+          "description": "Why the Task exists.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "priority": {
+          "description": "The Task's priority, as stored.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "write_claims": {
+          "description": "The paths the Task may write.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "criteria",
+        "write_claims"
+      ],
+      "type": "object"
+    },
+    "TrackDetail": {
+      "additionalProperties": false,
+      "description": "The fields of a Track: none beyond the common ones.",
+      "type": "object"
+    },
+    "Urn": {
+      "description": "A parsed URN. Equality and hashing use the parsed value, so the\ncollapsed and the five-slot spelling of one entity are equal.",
+      "type": "string"
+    },
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    },
+    "Version": {
+      "description": "A release version, `MAJOR.MINOR.PATCH` with an optional\n`-<pre-release>`, such as `0.3.0` or `0.1.0-dev.1`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `entity.show`.",
+  "properties": {
+    "record": {
+      "$ref": "#/$defs/EntityRecord",
+      "description": "The record."
+    }
+  },
+  "required": [
+    "record"
+  ],
+  "title": "EntityShowResult",
+  "type": "object"
+}

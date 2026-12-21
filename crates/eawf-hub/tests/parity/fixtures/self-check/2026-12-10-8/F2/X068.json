@@ -1,0 +1,72 @@
+{
+ "record_format": 1,
+ "exchange": "F2-X068",
+ "fixture": {
+  "id": "F2",
+  "seed_sha256": "sha256:aedcd492fba803e8c78753a58f4051e4c6a78fc7acdf5d6708a77e5f54725efa",
+  "tree_sha256": "sha256:981aae44d360ca7f45f67a6e4b63416506bfc6a4bd92d881ca89cd993a9a8488"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:29:00.074Z",
+ "surface": "rpc",
+ "context": {
+  "root": "/parity/F2/repo",
+  "runtime": "/parity/F2-runtime",
+  "home": "/parity/F2-scratch-home",
+  "base": "/parity/F2"
+ },
+ "template": {
+  "of": "F2-X067",
+  "method": "domain.task.release",
+  "params": {
+   "urn": "eawf://PRFB/PRFB/PRFB/task/PRFB-0002",
+   "expected_revision": "{rev:PRFB-0002}",
+   "idempotency_key": "release-2",
+   "actor": "OPERATOR",
+   "reason_code": "fixture-release"
+  }
+ },
+ "operation": "domain.task.release",
+ "rpc": {
+  "request": {
+   "jsonrpc": "2.0",
+   "id": "s07-F2-369-replay",
+   "method": "domain.task.release",
+   "params": {
+    "urn": "eawf://PRFB/PRFB/PRFB/task/PRFB-0002",
+    "expected_revision": 3,
+    "idempotency_key": "release-2",
+    "actor": "OPERATOR",
+    "reason_code": "fixture-release",
+    "agent_session": "claude"
+   }
+  },
+  "response": {
+   "jsonrpc": "2.0",
+   "id": "s07-F2-369-replay",
+   "result": {
+    "schema_version": "1",
+    "status": "ok",
+    "operation": "domain.task.release",
+    "revision_before": 3,
+    "revision_after": 4,
+    "result": {
+     "event_name": "domain.task.lease_released",
+     "entity_ref": "eawf://PRFB/PRFB/PRFB/task/PRFB-0002",
+     "revision_before": 3,
+     "revision_after": 4,
+     "canonical_sequence": 29,
+     "event_id": "evt-33d1bfe4b8a44746b887a8e797f12fe8",
+     "idempotency_key": "release-2",
+     "occurred_at": "2026-12-10T19:28:59.813165Z",
+     "wal_record_id": "7dc9a3b433e34b6897978c27ad1a6474"
+    },
+    "warnings": [],
+    "errors": [],
+    "links": {}
+   }
+  }
+ }
+}

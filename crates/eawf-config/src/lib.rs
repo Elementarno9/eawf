@@ -2,6 +2,7 @@
 //! merge and the guarded-key rule.
 
 pub mod catalogue;
+pub mod edit;
 pub mod load;
 pub mod merge;
 pub mod model;

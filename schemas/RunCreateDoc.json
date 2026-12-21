@@ -1,0 +1,66 @@
+{
+  "$defs": {
+    "JobKey": {
+      "description": "A skill job key, `JOB-<NNNN>`.",
+      "type": "string"
+    },
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    },
+    "TaskKey": {
+      "description": "A Task key, `<PROJECT>-<NNNN>`, prefixed by its project's code.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The create document of a Run.",
+  "properties": {
+    "job_key": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/JobKey"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The skill job the Run works for."
+    },
+    "key": {
+      "$ref": "#/$defs/RunKey",
+      "description": "The Run's key."
+    },
+    "retry_of": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunKey"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The Run this one retries; it must exist."
+    },
+    "task_key": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskKey"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The Task the Run works for; it must exist."
+    }
+  },
+  "required": [
+    "key"
+  ],
+  "title": "RunCreateDoc",
+  "type": "object"
+}

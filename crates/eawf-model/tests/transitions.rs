@@ -616,6 +616,7 @@ fn transition_actor_guards_activate_a_milestone_only_once_its_plan_is_applied() 
 }
 
 const REQUEST: &str = r#"{
+    "cwd": "/repo",
     "entity": {"kind": "task", "key": "ABC-0001"},
     "to": "CLAIMED",
     "reason": "picked up",
@@ -629,6 +630,7 @@ fn transition_request_shape_has_exactly_the_contract_fields() {
     assert_eq!(
         request,
         TransitionRequest {
+            cwd: "/repo".into(),
             entity: EntityRef::Task("ABC-0001".parse().unwrap()),
             to: Status::Claimed,
             reason: Some("picked up".to_owned()),
@@ -643,9 +645,11 @@ fn transition_request_shape_has_exactly_the_contract_fields() {
         .keys()
         .map(String::as_str)
         .collect();
+    // The contract fields and `cwd`, the repository selector.
     assert_eq!(
         fields,
         BTreeSet::from([
+            "cwd",
             "entity",
             "expected_revision",
             "idempotency_key",
@@ -656,13 +660,13 @@ fn transition_request_shape_has_exactly_the_contract_fields() {
     let back: TransitionRequest = serde_json::from_value(value).unwrap();
     assert_eq!(back, request);
 
-    let no_reason = r#"{"entity": {"kind": "run", "key": "RUN-00000001"}, "to": "RUNNING", "expected_revision": 0, "idempotency_key": "k"}"#;
+    let no_reason = r#"{"cwd": "/repo", "entity": {"kind": "run", "key": "RUN-00000001"}, "to": "RUNNING", "expected_revision": 0, "idempotency_key": "k"}"#;
     let parsed: TransitionRequest = serde_json::from_str(no_reason).unwrap();
     assert_eq!(parsed.reason, None);
     assert_eq!(parsed.expected_revision, 0);
 
     let max = format!(
-        r#"{{"entity": {{"kind": "track", "key": "TRK-CORE"}}, "to": "RETIRED", "expected_revision": {}, "idempotency_key": "k"}}"#,
+        r#"{{"cwd": "/repo", "entity": {{"kind": "track", "key": "TRK-CORE"}}, "to": "RETIRED", "expected_revision": {}, "idempotency_key": "k"}}"#,
         u64::MAX
     );
     assert_eq!(

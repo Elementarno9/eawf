@@ -9,6 +9,8 @@
 //! the hub step; a failing guard is `transition_guard_failed` naming the
 //! guard.
 
+use std::path::PathBuf;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -518,6 +520,9 @@ pub enum EntityRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TransitionRequest {
+    /// The absolute working directory of the client: the repository
+    /// selector.
+    pub cwd: PathBuf,
     /// The entity to move.
     pub entity: EntityRef,
     /// The target status; [`check_transition`] judges it against the

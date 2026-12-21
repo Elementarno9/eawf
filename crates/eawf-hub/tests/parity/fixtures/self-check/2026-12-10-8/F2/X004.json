@@ -1,0 +1,80 @@
+{
+ "record_format": 1,
+ "exchange": "F2-X004",
+ "fixture": {
+  "id": "F2",
+  "seed_sha256": "sha256:aedcd492fba803e8c78753a58f4051e4c6a78fc7acdf5d6708a77e5f54725efa",
+  "tree_sha256": "sha256:d6d7c77a280dd632a95fb75af79e456453d9897a87d3aa8fbcc0366c837e40bc"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:27:31.261Z",
+ "surface": "cli",
+ "context": {
+  "root": "/parity/F2/repo",
+  "runtime": "/parity/F2-runtime",
+  "home": "/parity/F2-scratch-home",
+  "base": "/parity/F2"
+ },
+ "template": {
+  "of": "F2-X001",
+  "argv": [
+   "eawf",
+   "--json",
+   "track",
+   "create",
+   "eawf://PRFB/PRFB/PRFB/track/TRK-PRFB",
+   "--expected-revision",
+   "{seq}",
+   "--idempotency-key",
+   "create-TRK-PRFB-stale",
+   "--actor",
+   "OPERATOR",
+   "--from-spec",
+   ".ea/local/s07/track.json",
+   "--yes"
+  ]
+ },
+ "operation": "eawf track create",
+ "cli": {
+  "argv": [
+   "eawf",
+   "--json",
+   "track",
+   "create",
+   "eawf://PRFB/PRFB/PRFB/track/TRK-PRFB",
+   "--expected-revision",
+   "1",
+   "--idempotency-key",
+   "create-TRK-PRFB-stale",
+   "--actor",
+   "OPERATOR",
+   "--from-spec",
+   ".ea/local/s07/track.json",
+   "--yes"
+  ],
+  "exit": 3,
+  "stdout": {
+   "errors": [
+    {
+     "code": "revision_conflict",
+     "entity_ref": "eawf://PRFB/PRFB/PRFB/track/TRK-PRFB",
+     "guard": "tree_cursor_current",
+     "message": "the tree is at canonical sequence 2 but the create expects 1",
+     "remediation": "Re-read the tree and retry against its current canonical sequence."
+    }
+   ],
+   "links": {},
+   "operation": "domain.track.create",
+   "result": null,
+   "revision_after": null,
+   "revision_before": null,
+   "schema_version": "1",
+   "status": "error",
+   "warnings": []
+  },
+  "stdout_raw": null,
+  "stderr": "consequence: domain.track.create eawf://PRFB/PRFB/PRFB/track/TRK-PRFB at revision 1 · exact\n  effect: a new track record is admitted from the create document\n  not: no existing record moves\n  not: nothing is dispatched or started by it\n  if stale: if revision 1 moves before you confirm, this card reloads at the current revision and the authorization is withdrawn, never re-targeted\n"
+ }
+}

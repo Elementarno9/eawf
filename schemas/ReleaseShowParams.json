@@ -1,0 +1,34 @@
+{
+  "$defs": {
+    "Version": {
+      "description": "A release version, `MAJOR.MINOR.PATCH` with an optional\n`-<pre-release>`, such as `0.3.0` or `0.1.0-dev.1`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The request of `release.show`.",
+  "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client, which selects the\nrepository.",
+      "type": "string"
+    },
+    "version": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Version"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The release to show; `None` shows the newest by version precedence."
+    }
+  },
+  "required": [
+    "cwd"
+  ],
+  "title": "ReleaseShowParams",
+  "type": "object"
+}

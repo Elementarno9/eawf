@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `repo.add`.",
+  "properties": {
+    "idempotency_key": {
+      "description": "The key a retried request repeats.",
+      "type": "string"
+    },
+    "path": {
+      "description": "Any directory of the repository, absolute; its main checkout is\nregistered.",
+      "type": "string"
+    },
+    "workspace": {
+      "default": null,
+      "description": "The workspace to join.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "idempotency_key",
+    "path"
+  ],
+  "title": "RepoAddParams",
+  "type": "object"
+}

@@ -14,7 +14,7 @@ use std::path::Path;
 
 use eawf_config::catalogue::CATALOGUE;
 use eawf_config::load::{self, LayerInputs, LayerText};
-use eawf_layout::Repo;
+use eawf_layout::{Repo, RuntimeKind};
 use eawf_model::format::{FORMAT_READ_MIN, FORMAT_WRITE};
 use eawf_model::keys::{MilestoneKey, ProjectCode, QuestionKey};
 use eawf_model::seal::Seal;
@@ -187,6 +187,30 @@ pub(crate) fn check_readable(
     } else {
         StoreError::FormatOlder(refusal)
     })
+}
+
+/// Refuses the store of `repo`, named `project`, when its found format
+/// lies outside this binary's built policy. Only reads: it takes no lock
+/// and cuts nothing, so a store served read-only, such as a shadow
+/// import, is checked as a writer's recovery checks it.
+///
+/// `this` names the running binary in the refusal.
+///
+/// # Errors
+///
+/// Returns [`StoreError::FormatNewer`] or [`StoreError::FormatOlder`] for
+/// a format outside the policy, and the errors of the format scan:
+/// [`StoreError::Seal`], [`StoreError::Config`] and [`StoreError::Io`].
+pub fn check_store(
+    repo: &Repo,
+    project: &ProjectCode,
+    this: &WriterInfo,
+) -> Result<(), StoreError> {
+    let log_dir = repo
+        .runtime(RuntimeKind::Log)
+        .map_err(|e| StoreError::io(&repo.main_root, &e))?;
+    let scan = scan(repo, &log_dir)?;
+    check_readable(scan.found.as_ref(), FormatPolicy::BUILT, project, this)
 }
 
 /// Raises `found` by every header of the segment file at `path` and

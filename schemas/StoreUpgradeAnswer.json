@@ -1,0 +1,58 @@
+{
+  "$defs": {
+    "ProjectCode": {
+      "description": "A project code: one capital, then 1 to 15 capitals, digits, `_` or\n`-`. It names a repository and fills the container slots of a URN.",
+      "type": "string"
+    },
+    "QuestionKey": {
+      "description": "A question key, `ACT-<NNNN>`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The result of `store.upgrade`.",
+  "properties": {
+    "code": {
+      "$ref": "#/$defs/ProjectCode",
+      "description": "The repository."
+    },
+    "from_format": {
+      "description": "The store's format before the upgrade.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "question": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/QuestionKey"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The operator approval an upgrade waits for; `None` when none is\nasked."
+    },
+    "segment": {
+      "description": "The log segment the upgrade opened; `None` when it wrote nothing.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "to_format": {
+      "description": "The store's format after it; equal to `from_format` when there was\nnothing to upgrade.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "code",
+    "from_format",
+    "to_format"
+  ],
+  "title": "StoreUpgradeAnswer",
+  "type": "object"
+}

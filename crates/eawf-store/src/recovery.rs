@@ -97,6 +97,54 @@ pub(crate) fn replay_state(log_dir: &Path, mut sink: impl FnMut(Record)) -> Resu
     Ok(())
 }
 
+/// Feeds every whole line of the `run` stream to `sink`: each
+/// `run-YYYY-MM.jsonl` segment of `log_dir` oldest month first, each in
+/// file order, refusing the first line whose `seq` is not one above the
+/// line before it in the stream, counting from 0 across segments. Nothing
+/// past a refused line reaches `sink`. A stream with no segment feeds
+/// nothing. A segment's last line without its LF is skipped and the file
+/// is left as it is, as [`replay_state`] does. Every segment is read in
+/// full; only the chain link of each segment's last line is checked, by
+/// [`repair_ends`] when the writer opens the log.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Chain`] with [`ChainDefect::SeqGap`] for a gap or
+/// a repeat and [`ChainDefect::Unreadable`] for a line that fails its
+/// record shape, each naming the line's file, segment and `seq`, and
+/// [`StoreError::Io`] when the folder or a segment cannot be read.
+pub fn replay_runs(log_dir: &Path, mut sink: impl FnMut(Record)) -> Result<(), StoreError> {
+    if !log_dir.is_dir() {
+        return Ok(());
+    }
+    let mut expected = 0_u64;
+    for file in run_files(log_dir)? {
+        let bytes = fs::read(&file.path).map_err(|e| StoreError::io(&file.path, &e))?;
+        let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
+            continue;
+        };
+        let mut segment: Option<String> = None;
+        for raw in bytes[..end].split(|byte| *byte == b'\n') {
+            let fail = |segment: &Option<String>, seq: u64, defect| StoreError::Chain {
+                file: file.name.clone(),
+                segment: segment.clone(),
+                seq: Some(seq),
+                defect,
+            };
+            let (_, record) = parse(raw).map_err(|defect| fail(&segment, expected, defect))?;
+            if let Payload::Inline(Body::SegmentOpen(open)) = &record.payload {
+                segment = Some(open.segment.clone());
+            }
+            if record.seq != expected {
+                return Err(fail(&segment, record.seq, ChainDefect::SeqGap { expected }));
+            }
+            expected += 1;
+            sink(record);
+        }
+    }
+    Ok(())
+}
+
 /// Checks the last line of the segment `file` against the line before it
 /// and returns the chain position after it, or `None` for an absent or
 /// empty file. `before` is the digest of the previous segment's last line,
@@ -286,6 +334,7 @@ mod tests {
             body: Body::TaskStatus(TaskStatusSet {
                 task: "ABC-0001".parse()?,
                 status: TaskStatus::Planned,
+                request: None,
             }),
         })?;
         let run = log.append(NewRecord {
@@ -293,6 +342,7 @@ mod tests {
             body: Body::RunStatus(RunStatusSet {
                 run: "RUN-00000001".parse::<RunKey>()?,
                 status: RunStatus::ALL[0],
+                request: None,
             }),
         })?;
         drop(log);

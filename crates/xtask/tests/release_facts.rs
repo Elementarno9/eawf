@@ -7,7 +7,9 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use common::TempRepo;
 use eawf_release::ReleaseVersion;
 use eawf_release::facts::{CheckRun, Facts, FactsError, GateManifest, Release};

@@ -1,0 +1,114 @@
+{
+  "$defs": {
+    "ProjectCode": {
+      "description": "A project code: one capital, then 1 to 15 capitals, digits, `_` or\n`-`. It names a repository and fills the container slots of a URN.",
+      "type": "string"
+    },
+    "ProposalLayer": {
+      "description": "A layer a proposal names explicitly.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "The user file of the instance.",
+          "type": "string"
+        },
+        {
+          "const": "local",
+          "description": "The repository's local file.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProposalOp": {
+      "description": "The change a proposal makes to its key.",
+      "oneOf": [
+        {
+          "const": "set",
+          "description": "Sets the key to the value.",
+          "type": "string"
+        },
+        {
+          "const": "unset",
+          "description": "Removes the key from the layer.",
+          "type": "string"
+        },
+        {
+          "const": "add",
+          "description": "Adds the value to the key's list.",
+          "type": "string"
+        },
+        {
+          "const": "remove",
+          "description": "Removes the value from the key's list.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `config.propose`: one change to one key of one\nconfiguration layer file.",
+  "properties": {
+    "cwd": {
+      "description": "The client's working directory, absolute; selects the repository\nwhose repository or local file is written.",
+      "type": "string"
+    },
+    "dry_run": {
+      "default": false,
+      "description": "Whether to answer what would happen without writing.",
+      "type": "boolean"
+    },
+    "idempotency_key": {
+      "description": "The key a retried request repeats; it also names the proposal.",
+      "type": "string"
+    },
+    "key": {
+      "description": "The dotted catalogue key, `<p>` spelled out, such as\n`approvals.accept`.",
+      "type": "string"
+    },
+    "layer": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProposalLayer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The layer to write; absent means the key's natural layer: the\nrepository file for a repository key, the user file otherwise."
+    },
+    "op": {
+      "$ref": "#/$defs/ProposalOp",
+      "description": "What to do to the key."
+    },
+    "project": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProjectCode"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Writes the user file's `projects.<CODE>` table instead."
+    },
+    "value": {
+      "default": null,
+      "description": "The value as a TOML literal, such as `3`, `\"ask\"` or `[\"a\"]`; the\nitem to add or remove for `add` and `remove`; absent for `unset`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "idempotency_key",
+    "cwd",
+    "key",
+    "op"
+  ],
+  "title": "ConfigProposal",
+  "type": "object"
+}

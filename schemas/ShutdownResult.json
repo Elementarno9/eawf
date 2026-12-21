@@ -1,0 +1,27 @@
+{
+  "$defs": {
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The result of `daemon.shutdown`.",
+  "properties": {
+    "drained": {
+      "description": "Whether every live Run ended before the shutdown, so none is left\nfor the next hub to reap.",
+      "type": "boolean"
+    },
+    "shutdown_at": {
+      "$ref": "#/$defs/UtcTimestamp",
+      "description": "When every writer was stopped."
+    }
+  },
+  "required": [
+    "shutdown_at",
+    "drained"
+  ],
+  "title": "ShutdownResult",
+  "type": "object"
+}

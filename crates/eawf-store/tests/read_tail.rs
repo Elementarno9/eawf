@@ -143,6 +143,7 @@ fn task(number: u32) -> Result<NewRecord, Box<dyn Error>> {
         body: Body::TaskStatus(TaskStatusSet {
             task: format!("ABC-{number:04}").parse::<TaskKey>()?,
             status: TaskStatus::ALL[number as usize % TaskStatus::ALL.len()],
+            request: None,
         }),
     })
 }
@@ -153,6 +154,7 @@ fn run(number: u32) -> Result<NewRecord, Box<dyn Error>> {
         body: Body::RunStatus(RunStatusSet {
             run: format!("RUN-{number:08}").parse::<RunKey>()?,
             status: RunStatus::ALL[number as usize % RunStatus::ALL.len()],
+            request: None,
         }),
     })
 }

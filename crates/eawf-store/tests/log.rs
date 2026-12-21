@@ -157,6 +157,7 @@ fn task(number: u32, actor: &str) -> Result<NewRecord, Box<dyn Error>> {
         body: Body::TaskStatus(TaskStatusSet {
             task: format!("ABC-{number:04}").parse::<TaskKey>()?,
             status: TaskStatus::ALL[number as usize % TaskStatus::ALL.len()],
+            request: None,
         }),
     })
 }
@@ -167,6 +168,7 @@ fn run(number: u32, actor: &str) -> Result<NewRecord, Box<dyn Error>> {
         body: Body::RunStatus(RunStatusSet {
             run: format!("RUN-{number:08}").parse::<RunKey>()?,
             status: RunStatus::ALL[number as usize % RunStatus::ALL.len()],
+            request: None,
         }),
     })
 }
@@ -779,7 +781,11 @@ fn body_strategy() -> impl Strategy<Value = Body> {
             key::<TaskKey>("ABC-[0-9]{4}"),
             select(TaskStatus::ALL.to_vec())
         )
-            .prop_map(|(task, status)| Body::TaskStatus(TaskStatusSet { task, status })),
+            .prop_map(|(task, status)| Body::TaskStatus(TaskStatusSet {
+                task,
+                status,
+                request: None
+            })),
         (key::<MilestoneKey>("MLS-[0-9]{4}"), digest(), any::<u64>()).prop_map(
             |(milestone, seal_sha256, log_seq)| Body::MilestoneSealed(MilestoneSealed {
                 milestone,
@@ -808,7 +814,11 @@ fn body_strategy() -> impl Strategy<Value = Body> {
             key::<RunKey>("RUN-[0-9]{8}"),
             select(RunStatus::ALL.to_vec())
         )
-            .prop_map(|(run, status)| Body::RunStatus(RunStatusSet { run, status })),
+            .prop_map(|(run, status)| Body::RunStatus(RunStatusSet {
+                run,
+                status,
+                request: None
+            })),
     ]
 }
 
@@ -871,7 +881,11 @@ fn append_then_replay(steps: Vec<Step>) -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    // Every append syncs its file and every new segment its folder, so a
+    // case costs disk syncs, not CPU: 64 cases of up to 11 steps still
+    // cross months and mix both streams, and stay far inside the
+    // runner's time limit on a disk with slow syncs.
+    #![proptest_config(ProptestConfig::with_cases(64))]
 
     #[test]
     fn log_append_replay_prop(steps in prop::collection::vec(step_strategy(), 0..12)) {

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `runtime.delivery.record_evidence`.",
+  "properties": {
+    "created": {
+      "description": "Whether this call filed the row; `false` on a replay.",
+      "type": "boolean"
+    },
+    "evidence_ref": {
+      "description": "The key of the evidence row, such as `EVD-0001`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "evidence_ref",
+    "created"
+  ],
+  "title": "RecordEvidenceAnswer",
+  "type": "object"
+}

@@ -26,6 +26,8 @@ use crate::recovery;
 
 pub use eawf_model::format::FORMAT_WRITE;
 
+pub use crate::recovery::replay_runs;
+
 /// The largest `state` body kept inline, in bytes of its JSON; a larger
 /// body moves to the blob store.
 pub const STATE_BODY_CAP: usize = 262_144;
@@ -926,6 +928,7 @@ mod tests {
             body: Body::TaskStatus(TaskStatusSet {
                 task: format!("ABC-{number:04}").parse()?,
                 status: TaskStatus::Planned,
+                request: None,
             }),
         })
     }
@@ -951,6 +954,7 @@ mod tests {
             body: Body::RunStatus(RunStatusSet {
                 run: "RUN-00000001".parse::<RunKey>()?,
                 status: RunStatus::ALL[0],
+                request: None,
             }),
         })?;
         let run_path = run.path.clone();

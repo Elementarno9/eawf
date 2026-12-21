@@ -1,0 +1,31 @@
+{
+  "$defs": {
+    "BatchKey": {
+      "description": "A Batch key, `BAT-<NNNN>`.",
+      "type": "string"
+    },
+    "MilestoneKey": {
+      "description": "A Milestone key, `MLS-<NNNN>`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The create document of a Batch.",
+  "properties": {
+    "key": {
+      "$ref": "#/$defs/BatchKey",
+      "description": "The Batch's key."
+    },
+    "milestone": {
+      "$ref": "#/$defs/MilestoneKey",
+      "description": "The Milestone it belongs to; it must exist."
+    }
+  },
+  "required": [
+    "key",
+    "milestone"
+  ],
+  "title": "BatchCreateDoc",
+  "type": "object"
+}

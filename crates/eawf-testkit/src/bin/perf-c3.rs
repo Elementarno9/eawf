@@ -1,0 +1,21 @@
+//! The probe of perf check 3: ping p99 over 1,000 pings during a 4 s
+//! write flood.
+//!
+//! Usage: `perf-c3 --json`, as `cargo xtask perf` runs it, with
+//! `EAWF_PERF_BIN_DIR` naming the folder that holds `eawfd`. It prints
+//! exactly one JSON row; the exit status is that of
+//! [`eawf_testkit::perf::main`].
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    use eawf_testkit::perf::{self, c3};
+    perf::main(c3::CHECK, c3::THRESHOLD, || {
+        c3::measure(c3::WINDOW, c3::PINGS).map(|measured| c3::row(&measured))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("perf-c3: the hub probes measure on Linux only");
+    std::process::ExitCode::from(2)
+}

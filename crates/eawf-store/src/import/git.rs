@@ -3,7 +3,9 @@
 
 use std::ffi::OsStr;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+
+use eawf_layout::process::command;
 
 use super::run::ImportError;
 
@@ -28,7 +30,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output = Command::new("git")
+    let output = command("git")
         .arg("-C")
         .arg(root)
         .args(args)

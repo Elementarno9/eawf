@@ -1,0 +1,37 @@
+{
+  "$defs": {
+    "ProjectCode": {
+      "description": "A project code: one capital, then 1 to 15 capitals, digits, `_` or\n`-`. It names a repository and fills the container slots of a URN.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `repo.handover`.",
+  "properties": {
+    "code": {
+      "$ref": "#/$defs/ProjectCode",
+      "description": "The registered project code."
+    },
+    "force_orphan": {
+      "default": false,
+      "description": "Whether to claim a repository whose owner is gone.",
+      "type": "boolean"
+    },
+    "idempotency_key": {
+      "description": "The key a retried request repeats.",
+      "type": "string"
+    },
+    "to_instance": {
+      "description": "The instance to hand the repository to.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "idempotency_key",
+    "code",
+    "to_instance"
+  ],
+  "title": "RepoHandoverParams",
+  "type": "object"
+}

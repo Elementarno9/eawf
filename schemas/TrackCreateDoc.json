@@ -1,0 +1,27 @@
+{
+  "$defs": {
+    "TrackKey": {
+      "description": "A Track key, `TRK-<NAME>`, chosen by the operator.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The create document of a Track.",
+  "properties": {
+    "key": {
+      "$ref": "#/$defs/TrackKey",
+      "description": "The Track's key."
+    },
+    "name": {
+      "description": "The Track's name.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "key",
+    "name"
+  ],
+  "title": "TrackCreateDoc",
+  "type": "object"
+}

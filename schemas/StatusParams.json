@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `daemon.status`.",
+  "properties": {
+    "cwd": {
+      "default": null,
+      "description": "The absolute working directory of the client; with it the answer\nadds where the repository it lies in stands.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "StatusParams",
+  "type": "object"
+}

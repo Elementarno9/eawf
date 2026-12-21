@@ -1,0 +1,164 @@
+[
+ {
+  "operation_074": "domain.transition.apply",
+  "rust_operation": "domain.transition.apply",
+  "ref": "spec 23 tables RPC row 1",
+  "fields": [
+   {
+    "path": "rpc.request.params.urn",
+    "rule": "rename",
+    "to": "entity"
+   },
+   {
+    "path": "rpc.request.params.to_status",
+    "rule": "rename",
+    "to": "to"
+   },
+   {
+    "path": "rpc.request.params.reason_code",
+    "rule": "rename",
+    "to": "reason"
+   },
+   {
+    "path": "rpc.request.params.actor",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.observations",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.updates",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.binding_refs",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.correlation_id",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.agent_session",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.entity",
+    "rule": "equivalent"
+   }
+  ]
+ },
+ {
+  "operation_074": "domain.task.release",
+  "rust_operation": "domain.transition.apply",
+  "ref": "spec 23 tables RPC row 179",
+  "fields": [
+   {
+    "path": "rpc.request.params.to",
+    "rule": "set",
+    "value": "PLANNED"
+   },
+   {
+    "path": "rpc.request.params.urn",
+    "rule": "rename",
+    "to": "entity"
+   },
+   {
+    "path": "rpc.request.params.reason_code",
+    "rule": "rename",
+    "to": "reason"
+   },
+   {
+    "path": "rpc.request.params.actor",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.observations",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.updates",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.binding_refs",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.correlation_id",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.agent_session",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.integrated_commit",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.assessment",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.request.params.entity",
+    "rule": "equivalent"
+   }
+  ]
+ },
+ {
+  "operation_074": "registry.update",
+  "rust_operation": "repo.add",
+  "ref": "spec 23 tables RPC row 232",
+  "fields": [
+   {
+    "path": "rpc.request.params",
+    "rule": "equivalent"
+   },
+   {
+    "path": "rpc.response.result",
+    "rule": "equivalent"
+   }
+  ]
+ },
+ {
+  "operation_074": "registry.workspace.create",
+  "rust_operation": "workspace.add",
+  "ref": "spec 23 tables RPC row 233",
+  "fields": [
+   {
+    "path": "rpc.response.result.registry_path",
+    "rule": "drop"
+   },
+   {
+    "path": "rpc.response.result.replayed",
+    "rule": "added"
+   },
+   {
+    "path": "rpc.request.params.idempotency_key",
+    "rule": "set",
+    "value": "parity-{exchange}"
+   }
+  ]
+ },
+ {
+  "operation_074": "eawf daemon ping",
+  "rust_operation": "eawf hub ping",
+  "ref": "spec 23 tables CLI row 121",
+  "fields": [
+   {
+    "path": "cli.argv",
+    "rule": "argv",
+    "from": [
+     "daemon",
+     "ping"
+    ],
+    "to": [
+     "hub",
+     "ping"
+    ]
+   }
+  ]
+ }
+]

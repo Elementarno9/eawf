@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `projection.read`.",
+  "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client.",
+      "type": "string"
+    },
+    "filter": {
+      "default": null,
+      "description": "The filter of the route's rows.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "key": {
+      "default": null,
+      "description": "The entity a detail route shows.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "limit": {
+      "default": null,
+      "description": "The most rows to answer.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "repo": {
+      "default": null,
+      "description": "The project to read instead of the one `cwd` lies in.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "route": {
+      "description": "The route, one of the closed set of 25.",
+      "type": "string"
+    },
+    "window": {
+      "default": null,
+      "description": "The window of a windowed route, read by that route's own type."
+    }
+  },
+  "required": [
+    "route",
+    "cwd"
+  ],
+  "title": "RouteReadParams",
+  "type": "object"
+}

@@ -46,14 +46,14 @@ fn compare_with_fixture(index: &[Operation], fixture: &str) -> Result<(), String
 #[test]
 fn operation_index_matches_contract() {
     assert_eq!(compare_with_fixture(&OPERATIONS, FIXTURE), Ok(()));
-    assert_eq!(FIXTURE.lines().count(), 79);
+    assert_eq!(FIXTURE.lines().count(), 81);
     let fixture_names: BTreeSet<&str> = FIXTURE
         .lines()
         .filter_map(|line| line.split(' ').next())
         .collect();
     assert_eq!(
         fixture_names.len(),
-        79,
+        81,
         "the fixture names each operation once"
     );
 
@@ -126,7 +126,7 @@ fn is_type_name(name: &str) -> bool {
 
 #[test]
 fn operation_index_counts() {
-    assert_eq!(counts(&OPERATIONS), (79, 64, 55));
+    assert_eq!(counts(&OPERATIONS), (81, 64, 55));
     let exempt = [Idempotency::ExemptHostEvent, Idempotency::ExemptLocalSetup];
     assert_eq!(
         names_of(&OPERATIONS, &exempt),
@@ -172,9 +172,9 @@ fn operation_index_counts() {
         .find(|operation| operation.name == "hub.drain")
         .unwrap();
     drain.idempotency = Idempotency::KeyRequired;
-    assert_eq!(counts(&keyed_drain), (79, 64, 56));
+    assert_eq!(counts(&keyed_drain), (81, 64, 56));
     assert!(!names_of(&keyed_drain, &exempt).contains("hub.drain"));
-    assert_eq!(counts(&keyed_drain[1..]), (78, 63, 55));
+    assert_eq!(counts(&keyed_drain[1..]), (80, 63, 55));
     assert_eq!(counts(&[]), (0, 0, 0));
 }
 
@@ -190,7 +190,7 @@ fn operation_index_counts_match_checked_in_dump() {
 
     let value: Value = serde_json::from_str(&rendered).unwrap();
     let rows = value.as_array().unwrap();
-    assert_eq!(rows.len(), 79);
+    assert_eq!(rows.len(), 81);
     let job_start = rows.iter().find(|row| row["name"] == "job.start").unwrap();
     assert_eq!(
         job_start,

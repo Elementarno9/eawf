@@ -689,3 +689,45 @@ fn convert_scrub_replaces_personal_data_in_imported_rows() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn convert_reads_a_fresh_tree_whose_state_holds_no_unused_kind() -> TestResult {
+    // A tree straight after `eawf init` holds only these four keys in its
+    // generation document; every kind it never used is absent.
+    let tree = Tree::unpack("F2")?;
+    let generations = tree.root.join(".ea").join("generations");
+    let mut documents = 0;
+    for entry in fs::read_dir(&generations)? {
+        let path = entry?.path().join("state.json");
+        if !path.is_file() {
+            continue;
+        }
+        let document: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+        let fresh: serde_json::Map<String, Value> = document
+            .as_object()
+            .ok_or("the document is an object")?
+            .iter()
+            .filter(|(key, _)| {
+                [
+                    "canonical_sequence",
+                    "project",
+                    "repository",
+                    "schema_version",
+                ]
+                .contains(&key.as_str())
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        assert_eq!(fresh.len(), 4, "{}", path.display());
+        fs::write(&path, serde_json::to_vec_pretty(&fresh)?)?;
+        documents += 1;
+    }
+    assert_eq!(documents, 1);
+
+    let legacy = tree.read()?;
+    assert_eq!(legacy.project.code, "PRFB");
+    convert_alone(&tree)?;
+    assert!(seal_files(&tree.root)?.is_empty());
+    assert!(decision_lines(&tree.root)?.is_empty());
+    Ok(())
+}

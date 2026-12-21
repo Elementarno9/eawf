@@ -402,7 +402,11 @@ fn task_status() -> impl Strategy<Value = Payload> {
         key::<TaskKey>("[A-Z]{2,4}-[0-9]{4}"),
         select(TaskStatus::ALL.to_vec()),
     )
-        .prop_map(|(task, status)| TaskStatusSet { task, status });
+        .prop_map(|(task, status)| TaskStatusSet {
+            task,
+            status,
+            request: None,
+        });
     inline(body, Body::TaskStatus)
 }
 
@@ -411,7 +415,11 @@ fn run_status() -> impl Strategy<Value = Payload> {
         key::<RunKey>("RUN-[0-9]{8}"),
         select(RunStatus::ALL.to_vec()),
     )
-        .prop_map(|(run, status)| RunStatusSet { run, status });
+        .prop_map(|(run, status)| RunStatusSet {
+            run,
+            status,
+            request: None,
+        });
     inline(body, Body::RunStatus)
 }
 

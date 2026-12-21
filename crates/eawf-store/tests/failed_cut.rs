@@ -106,6 +106,7 @@ fn task(number: u32, actor: &str) -> Result<NewRecord, Box<dyn Error>> {
         body: Body::TaskStatus(TaskStatusSet {
             task: format!("ABC-{number:04}").parse()?,
             status: TaskStatus::Planned,
+            request: None,
         }),
     })
 }

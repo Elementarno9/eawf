@@ -18,7 +18,7 @@ use eawf_model::keys::{CriterionKey, Digest, ProjectCode, RunKey, TaskKey};
 use eawf_model::seal::Version;
 use eawf_model::status::{Lifecycle as _, RunStatus, TaskStatus};
 use eawf_store::error::{ChainDefect, StoreError};
-use eawf_store::log::{Clock, Log, NewRecord, verify_chain};
+use eawf_store::log::{Clock, Log, NewRecord, replay_runs, verify_chain};
 use eawf_store::record::{
     Body, CriterionEvidence, Record, RunStatusSet, TaskStatusSet, WriterInfo,
 };
@@ -173,6 +173,7 @@ fn task(number: u32) -> Result<NewRecord, Box<dyn Error>> {
         body: Body::TaskStatus(TaskStatusSet {
             task: format!("ABC-{number:04}").parse::<TaskKey>()?,
             status: TaskStatus::ALL[number as usize % TaskStatus::ALL.len()],
+            request: None,
         }),
     })
 }
@@ -183,6 +184,7 @@ fn run(number: u32) -> Result<NewRecord, Box<dyn Error>> {
         body: Body::RunStatus(RunStatusSet {
             run: format!("RUN-{number:08}").parse::<RunKey>()?,
             status: RunStatus::ALL[number as usize % RunStatus::ALL.len()],
+            request: None,
         }),
     })
 }
@@ -635,5 +637,56 @@ fn recovery_replay_order_refuses_a_stream_that_does_not_start_at_seq_0() -> Test
     );
     assert_eq!(refused, Err(expected));
     assert!(replayed.is_empty());
+    Ok(())
+}
+
+// The run stream's replay.
+
+#[test]
+fn replay_runs_feeds_every_segment_skips_a_torn_tail_and_refuses_a_seq_gap() -> TestResult {
+    let fixture = Fixture::new()?;
+    let log_dir = fixture.repo.runtime(RuntimeKind::Log)?;
+    let replay = || {
+        let mut seen = Vec::new();
+        let replayed = replay_runs(&log_dir, |record| seen.push(record));
+        (seen, replayed)
+    };
+    let (seen, replayed) = replay();
+    assert!(seen.is_empty());
+    replayed?;
+
+    {
+        let mut log = fixture.log()?;
+        log.append(run(1)?)?;
+        log.append(run(2)?)?;
+        fixture.clock.set_millis(FEB_1_MS);
+        log.append(run(3)?)?;
+    }
+    // Headers count in the stream's `seq`, which runs on across months.
+    let (seen, replayed) = replay();
+    replayed?;
+    assert_eq!(seqs(&seen), [0, 1, 2, 3, 4]);
+
+    let mut torn = fs::OpenOptions::new()
+        .append(true)
+        .open(fixture.path(FEB_FILE)?)?;
+    torn.write_all(b"{\"seq\": 5, \"prev\": ")?;
+    let (seen, replayed) = replay();
+    replayed?;
+    assert_eq!(seqs(&seen), [0, 1, 2, 3, 4]);
+
+    let feb = fixture.lines(FEB_FILE)?;
+    fixture.write_lines(FEB_FILE, &rechain(&feb[..2], &[3, 5])?)?;
+    let (seen, replayed) = replay();
+    assert_eq!(seqs(&seen), [0, 1, 2, 3]);
+    assert_eq!(
+        replayed,
+        Err(chain_error(
+            FEB_FILE,
+            "2027-02",
+            Some(5),
+            ChainDefect::SeqGap { expected: 4 }
+        ))
+    );
     Ok(())
 }

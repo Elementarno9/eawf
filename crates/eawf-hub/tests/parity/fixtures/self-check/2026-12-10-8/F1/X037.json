@@ -1,0 +1,41 @@
+{
+ "record_format": 1,
+ "exchange": "F1-X037",
+ "fixture": {
+  "id": "F1",
+  "seed_sha256": "sha256:eb45004906dee31fab5a36933e58dec0a8de9a9a4c9d123ddfd5566ae0c08a89",
+  "tree_sha256": "sha256:5ede8d4b572d43d67e8b2a176c28a8e85dd690d00ec2d78ef121f222caf8b888"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:26:41.963Z",
+ "surface": "cli",
+ "context": {
+  "root": "/parity/F1/repo",
+  "runtime": "/parity/F1-runtime",
+  "home": "/parity/F1-scratch-home",
+  "base": "/parity/F1"
+ },
+ "template": {
+  "argv": [
+   "eawf",
+   "cc",
+   "statusline"
+  ],
+  "stdin": "{\"session_id\": \"s07-session\", \"cwd\": \"{root}\", \"model\": {\"display_name\": \"Fixture\"}, \"workspace\": {\"current_dir\": \"{root}\"}}"
+ },
+ "operation": "eawf cc statusline",
+ "cli": {
+  "argv": [
+   "eawf",
+   "cc",
+   "statusline"
+  ],
+  "exit": 0,
+  "stdout": null,
+  "stdout_raw": "Fixture\n",
+  "stderr": "",
+  "stdin": "{\"session_id\": \"s07-session\", \"cwd\": \"/parity/F1/repo\", \"model\": {\"display_name\": \"Fixture\"}, \"workspace\": {\"current_dir\": \"/parity/F1/repo\"}}"
+ }
+}

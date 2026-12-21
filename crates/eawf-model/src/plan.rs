@@ -2,15 +2,17 @@
 //! that reports every plan-time refusal of a proposal.
 //!
 //! The models are the 0.7.4 submission ported field for field, so a 0.7.4
-//! proposal parses and serialises back unchanged. Three fields are added:
-//! `dry_run` on [`SubmitPlanParams`], and `kind` and `gates` on
+//! proposal parses and serialises back unchanged. Four fields are added:
+//! `cwd` and `dry_run` on [`SubmitPlanParams`], and `kind` and `gates` on
 //! [`PlannedTask`]. Every object refuses a field it does not declare.
 //!
 //! A field 0.7.4 leaves out of its dump while unset is skipped the same way
 //! here, and every other field is always written, `null` included, so the
 //! serialised body matches the 0.7.4 dump key for key.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -26,10 +28,24 @@ pub const UNGATED_CRITERION: &str = "ungated_criterion";
 /// The guard name of the refusal of a gate id no gate of the Task declares.
 pub const UNRESOLVED_GATE: &str = "unresolved_gate";
 
+/// The guard name of the refusal of a criterion that names a Batch, or a
+/// Task of another Batch, of the same plan.
+pub const SCOPE_MISMATCH: &str = "scope_mismatch";
+
+/// The guard name of the refusal of a Task with more criteria than
+/// [`MAX_CRITERIA_PER_TASK`].
+pub const COMPLEXITY_CEILING: &str = "complexity_ceiling";
+
+/// The most criteria one Task may carry; a Task over it is split.
+pub const MAX_CRITERIA_PER_TASK: usize = 8;
+
 /// The parameters of `planning.plan_revision.submit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitPlanParams {
+    /// The absolute working directory of the client: the repository
+    /// selector.
+    pub cwd: PathBuf,
     /// The proposal the planner emitted.
     pub proposal: PlanRevisionProposal,
     /// Who asked, as a principal key such as `EAWF-PLANNER`.
@@ -40,6 +56,37 @@ pub struct SubmitPlanParams {
     /// idempotency entry.
     #[serde(default)]
     pub dry_run: bool,
+}
+
+/// The parameters of `planning.plan_revision.approve`. The digest is
+/// absent by construction: the hub computes it from the stored body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovePlanParams {
+    /// The absolute working directory of the client: the repository
+    /// selector.
+    pub cwd: PathBuf,
+    /// The PlanRevision to approve.
+    pub key: PlanRevisionKey,
+    /// The revision of the PlanRevision the sender read.
+    pub expected_revision: u64,
+    /// The client's name for this request.
+    pub idempotency_key: String,
+}
+
+/// The parameters of `planning.plan_revision.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyPlanParams {
+    /// The absolute working directory of the client: the repository
+    /// selector.
+    pub cwd: PathBuf,
+    /// The PlanRevision to apply.
+    pub key: PlanRevisionKey,
+    /// The revision of the PlanRevision the sender read.
+    pub expected_revision: u64,
+    /// The client's name for this request.
+    pub idempotency_key: String,
 }
 
 /// The create document one planner submits. Status, digest, bindings and
@@ -769,17 +816,23 @@ impl From<TaskUrn> for String {
 }
 
 /// Returns every plan-time refusal of `proposal`, in Task order and, inside
-/// a Task, its kind first and then its criteria in order; an empty list
-/// means the proposal passes. No rule stops the others.
+/// a Task, its kind first, then its criterion count, then its criteria in
+/// order; an empty list means the proposal passes. No rule stops the
+/// others.
 ///
 /// The rules: a Task kind outside the closed set (`task_kind_unknown`); a
-/// criterion that binds no gate and is not attested (guard
-/// [`UNGATED_CRITERION`]); a gate id no gate of the criterion's Task
-/// declares, one refusal per id (guard [`UNRESOLVED_GATE`]). The two
-/// criterion refusals carry `schema_validation_failed` and the entity ref
-/// `<TASK>/<criterion id>`.
+/// Task with more than [`MAX_CRITERIA_PER_TASK`] criteria (guard
+/// [`COMPLEXITY_CEILING`], entity ref the Task key); a criterion that binds
+/// no gate and is not attested (guard [`UNGATED_CRITERION`]); a gate id no
+/// gate of the criterion's Task declares, one refusal per id (guard
+/// [`UNRESOLVED_GATE`]); a criterion whose text or measurable signal names,
+/// as a word, a Batch of the plan other than its Task's or a Task of the
+/// plan in another Batch, one refusal per key (guard [`SCOPE_MISMATCH`]).
+/// Every rule but the kind carries `schema_validation_failed`, and the
+/// criterion rules the entity ref `<TASK>/<criterion id>`.
 #[must_use]
 pub fn check(proposal: &PlanRevisionProposal) -> Vec<DomainError> {
+    let owners = scope_owners(&proposal.body);
     let mut refusals = Vec::new();
     for task in &proposal.body.tasks {
         let key = task.urn.key();
@@ -787,7 +840,23 @@ pub fn check(proposal: &PlanRevisionProposal) -> Vec<DomainError> {
         if let Err(refusal) = DeclaredKind::resolve(key, task.kind.as_deref(), None) {
             refusals.push(refusal);
         }
+        if task.criteria.len() > MAX_CRITERIA_PER_TASK {
+            refusals.push(DomainError {
+                code: ErrorCode::SchemaValidationFailed,
+                message: format!(
+                    "{key} carries {} criteria, over the ceiling of {MAX_CRITERIA_PER_TASK}",
+                    task.criteria.len()
+                ),
+                entity_ref: Some(key.to_string()),
+                guard: Some(COMPLEXITY_CEILING.to_owned()),
+                remediation: format!(
+                    "split {key} into Tasks of at most {MAX_CRITERIA_PER_TASK} criteria each"
+                ),
+            });
+        }
         for criterion in &task.criteria {
+            let entity_ref = format!("{key}/{}", criterion.id);
+            refusals.extend(scope_refusals(task, criterion, &entity_ref, &owners));
             let entity_ref = format!("{key}/{}", criterion.id);
             match criterion.gate_coverage(&task.gates) {
                 GateCoverage::Resolved => {}
@@ -825,6 +894,66 @@ pub fn check(proposal: &PlanRevisionProposal) -> Vec<DomainError> {
         }
     }
     refusals
+}
+
+/// Each Batch and Task key of `body` with the Batch that owns it: a Batch
+/// owns itself and a Task belongs to its `batch_ref`.
+fn scope_owners(body: &PlanBody) -> BTreeMap<String, &Urn> {
+    let batches = body
+        .batches
+        .iter()
+        .map(|batch| (last_segment(&batch.urn), &batch.urn));
+    let tasks = body
+        .tasks
+        .iter()
+        .map(|task| (task.urn.key().to_string(), &task.batch_ref));
+    batches.chain(tasks).collect()
+}
+
+/// The key an entity URN addresses: the last segment of its canonical
+/// spelling, the only form `Urn` exposes.
+fn last_segment(urn: &Urn) -> String {
+    let canonical = urn.to_string();
+    canonical.rsplit('/').next().unwrap_or_default().to_owned()
+}
+
+/// The refusals of a criterion of `task` that names a scope its Batch does
+/// not own: a key of `owners` owned by another Batch, found as a word of
+/// the criterion's text or measurable signal, each key once.
+fn scope_refusals(
+    task: &PlannedTask,
+    criterion: &CriterionSpec,
+    entity_ref: &str,
+    owners: &BTreeMap<String, &Urn>,
+) -> Vec<DomainError> {
+    let is_key_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let mut named: Vec<&str> = Vec::new();
+    for word in [&criterion.text, &criterion.measurable_signal]
+        .into_iter()
+        .flat_map(|text| text.split(|c: char| !is_key_char(c)))
+    {
+        let foreign = owners
+            .get(word)
+            .is_some_and(|owner| **owner != task.batch_ref);
+        if foreign && !named.contains(&word) {
+            named.push(word);
+        }
+    }
+    named
+        .into_iter()
+        .map(|scope| DomainError {
+            code: ErrorCode::SchemaValidationFailed,
+            message: format!(
+                "{entity_ref}: the criterion names {scope}, which the Batch of {} does not own",
+                task.urn.key()
+            ),
+            entity_ref: Some(entity_ref.to_owned()),
+            guard: Some(SCOPE_MISMATCH.to_owned()),
+            remediation: format!(
+                "move the claim about {scope} to a criterion of a Task in the Batch that owns it"
+            ),
+        })
+        .collect()
 }
 
 const fn yes() -> bool {

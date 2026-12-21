@@ -5,8 +5,8 @@
 use eawf_model::error::{DomainError, ErrorCode, ExitCode};
 use eawf_model::kind::{DeclaredKind, TaskKind};
 use eawf_model::plan::{
-    self, GateCoverage, OracleTier, PlannedGate, SubmitPlanParams, TaskUrn, UNGATED_CRITERION,
-    UNRESOLVED_GATE,
+    self, COMPLEXITY_CEILING, GateCoverage, MAX_CRITERIA_PER_TASK, OracleTier, PlannedGate,
+    SCOPE_MISMATCH, SubmitPlanParams, TaskUrn, UNGATED_CRITERION, UNRESOLVED_GATE,
 };
 use serde_json::{Value, json};
 
@@ -19,7 +19,10 @@ const FIXTURE: &str = include_str!("fixtures/plan/submit-plan-0.7.4.json");
     reason = "a fixture that does not parse fails the test"
 )]
 fn fixture() -> Value {
-    serde_json::from_str(FIXTURE).unwrap()
+    let mut value: Value = serde_json::from_str(FIXTURE).unwrap();
+    // The 0.7.4 body plus `cwd`, the repository selector.
+    value["cwd"] = json!("/repo");
+    value
 }
 
 #[expect(
@@ -142,13 +145,16 @@ fn plan_body_closed_has_the_0_7_4_fields_plus_dry_run() {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["actor", "dry_run", "idempotency_key", "proposal"]);
+    assert_eq!(
+        keys,
+        ["actor", "cwd", "dry_run", "idempotency_key", "proposal"]
+    );
 
     let mut value = fixture();
     value["dry_run"] = json!(true);
     assert!(parse(&value).dry_run);
 
-    for field in ["proposal", "actor", "idempotency_key"] {
+    for field in ["cwd", "proposal", "actor", "idempotency_key"] {
         let mut value = fixture();
         value.as_object_mut().unwrap().remove(field);
         assert_refused(&value, field);
@@ -414,4 +420,96 @@ fn plan_check_task_kind_reports_two_broken_rules_together() {
         guards(&refusals),
         [None, Some(UNGATED_CRITERION), Some(UNRESOLVED_GATE)]
     );
+}
+
+/// The first criterion of the first Task of `value`, copied under a
+/// new id, so a Task can carry any number of passing criteria.
+fn criterion_copy(value: &Value, id: &str) -> Value {
+    let mut criterion = value["proposal"]["body"]["tasks"][0]["criteria"][0].clone();
+    criterion["id"] = json!(id);
+    criterion
+}
+
+#[test]
+fn plan_check_complexity_ceiling_admits_eight_criteria_and_refuses_nine() {
+    for (count, refused) in [
+        (1, false),
+        (MAX_CRITERIA_PER_TASK, false),
+        (MAX_CRITERIA_PER_TASK + 1, true),
+    ] {
+        let mut value = passing();
+        let criteria: Vec<Value> = (0..count)
+            .map(|n| criterion_copy(&value, &format!("CR-{n}")))
+            .collect();
+        task_at(&mut value, 0)["criteria"] = json!(criteria);
+        let refusals = check(&value);
+        if refused {
+            assert_eq!(guards(&refusals), [Some(COMPLEXITY_CEILING)], "{count}");
+            assert_eq!(refusals[0].code, ErrorCode::SchemaValidationFailed);
+            assert_eq!(refusals[0].entity_ref.as_deref(), Some("EAWF-0767"));
+        } else {
+            assert_eq!(refusals, [], "{count}");
+        }
+    }
+}
+
+#[test]
+fn plan_check_complexity_ceiling_comes_after_the_kind_and_before_the_criteria() {
+    let mut value = passing();
+    let mut criteria: Vec<Value> = (0..=MAX_CRITERIA_PER_TASK)
+        .map(|n| criterion_copy(&value, &format!("CR-{n}")))
+        .collect();
+    criteria[0]["gate_ids"] = json!([]);
+    let task = task_at(&mut value, 0);
+    task["criteria"] = json!(criteria);
+    task["kind"] = json!("bugfix");
+    assert_eq!(
+        guards(&check(&value)),
+        [None, Some(COMPLEXITY_CEILING), Some(UNGATED_CRITERION)]
+    );
+}
+
+#[test]
+fn plan_check_scope_mismatch_refuses_a_scope_another_batch_owns() {
+    // EAWF-0767 is in BAT-0405; EAWF-0769 is in BAT-0406.
+    let cases = [
+        ("EAWF-0769 lands first", Some("EAWF-0769")),
+        ("after BAT-0406 merges", Some("BAT-0406")),
+        ("see eawf://EAWF/task/EAWF-0769.", Some("EAWF-0769")),
+        ("EAWF-0767 and BAT-0405 are its own", None),
+        ("EAWF-07690 and BAT-0500 are no keys of this plan", None),
+    ];
+    for (text, foreign) in cases {
+        let mut value = passing();
+        task_at(&mut value, 0)["criteria"][0]["text"] = json!(text);
+        let refusals = check(&value);
+        match foreign {
+            Some(scope) => {
+                assert_eq!(guards(&refusals), [Some(SCOPE_MISMATCH)], "{text}");
+                assert_eq!(refusals[0].code, ErrorCode::SchemaValidationFailed);
+                assert_eq!(refusals[0].entity_ref.as_deref(), Some("EAWF-0767/CR-1018"));
+                assert!(refusals[0].message.contains(scope), "{text}");
+            }
+            None => assert_eq!(refusals, [], "{text}"),
+        }
+    }
+}
+
+#[test]
+fn plan_check_scope_mismatch_reads_the_signal_and_names_each_scope_once() {
+    let mut value = passing();
+    let criterion = &mut task_at(&mut value, 1)["criteria"][0];
+    criterion["text"] = json!("EAWF-0767 and BAT-0405, then EAWF-0767 again");
+    criterion["measurable_signal"] = json!("BAT-0405 exits zero");
+    let refusals = check(&value);
+    assert_eq!(
+        guards(&refusals),
+        [Some(SCOPE_MISMATCH), Some(SCOPE_MISMATCH)]
+    );
+    let scopes: Vec<bool> = ["EAWF-0767", "BAT-0405"]
+        .iter()
+        .zip(&refusals)
+        .map(|(scope, refusal)| refusal.message.contains(scope))
+        .collect();
+    assert_eq!(scopes, [true, true]);
 }

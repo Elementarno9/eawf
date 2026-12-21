@@ -627,6 +627,7 @@ dependencies = [
  "eawf-hub",
  "eawf-layout",
  "eawf-model",
+ "eawf-platform",
  "eawf-store",
  "serde_json",
  "tempfile",

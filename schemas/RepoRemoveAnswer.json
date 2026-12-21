@@ -1,0 +1,69 @@
+{
+  "$defs": {
+    "Blocker": {
+      "additionalProperties": false,
+      "description": "A live Run or an open question that blocks a removal or a hand-over.",
+      "properties": {
+        "key": {
+          "description": "Its key.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/BlockerKind",
+          "description": "What blocks."
+        }
+      },
+      "required": [
+        "kind",
+        "key"
+      ],
+      "type": "object"
+    },
+    "BlockerKind": {
+      "description": "The kind of a [`Blocker`].",
+      "oneOf": [
+        {
+          "const": "run",
+          "description": "A Run that is not terminal.",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "An open question.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectCode": {
+      "description": "A project code: one capital, then 1 to 15 capitals, digits, `_` or\n`-`. It names a repository and fills the container slots of a URN.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `repo.remove`.",
+  "properties": {
+    "blockers": {
+      "description": "The live Runs and open questions that kept it.",
+      "items": {
+        "$ref": "#/$defs/Blocker"
+      },
+      "type": "array"
+    },
+    "code": {
+      "$ref": "#/$defs/ProjectCode",
+      "description": "The project code."
+    },
+    "removed": {
+      "description": "Whether the entry was removed.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "code",
+    "removed",
+    "blockers"
+  ],
+  "title": "RepoRemoveAnswer",
+  "type": "object"
+}

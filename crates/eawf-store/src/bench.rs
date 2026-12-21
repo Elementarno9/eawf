@@ -496,6 +496,7 @@ fn state_record(index: u64) -> Result<NewRecord, String> {
         body: Body::TaskStatus(TaskStatusSet {
             task,
             status: TaskStatus::Completed,
+            request: None,
         }),
     })
 }

@@ -14,6 +14,8 @@ host.subagent.stop yes exempt_host_event
 runtime.run.stalls.read no none
 daemon.ping no none
 daemon.status no none
+entity.list no none
+entity.show no none
 daemon.shutdown yes key_required
 runtime.delivery.assemble yes key_required
 runtime.delivery.close_landed yes key_required

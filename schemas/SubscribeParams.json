@@ -1,0 +1,54 @@
+{
+  "$defs": {
+    "EventKindName": {
+      "description": "The wire name of a record kind, such as `task.status`. The set of\nnames is the store's; the hub refuses a name it does not know.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `projection.subscribe`.",
+  "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client, which selects the\nrepository.",
+      "type": "string"
+    },
+    "key": {
+      "default": null,
+      "description": "The entity key the route is about, such as a Task key for\n`task.detail`; needs `route`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kinds": {
+      "default": [],
+      "description": "The kinds of the records to receive; empty for every kind.",
+      "items": {
+        "$ref": "#/$defs/EventKindName"
+      },
+      "type": "array"
+    },
+    "route": {
+      "default": null,
+      "description": "The route whose patches to receive, one of the closed route set;\nabsent for every committed record as `event.push`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "since_event_id": {
+      "default": null,
+      "description": "The `event_id` of the last frame the client read; the kept records\nafter it arrive before the live ones.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "cwd"
+  ],
+  "title": "SubscribeParams",
+  "type": "object"
+}

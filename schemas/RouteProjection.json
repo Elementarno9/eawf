@@ -1,0 +1,237 @@
+{
+  "$defs": {
+    "Freshness": {
+      "description": "How current a value is.",
+      "oneOf": [
+        {
+          "const": "live",
+          "description": "Read from the live index.",
+          "type": "string"
+        }
+      ]
+    },
+    "Precision": {
+      "description": "How exactly a value is stated, and the quality of its measurement.",
+      "oneOf": [
+        {
+          "const": "exact",
+          "description": "Exactly as stored.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "No value to measure.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectionRow": {
+      "additionalProperties": false,
+      "description": "One record a route renders.",
+      "properties": {
+        "assignee_ref": {
+          "description": "The one principal a pending action is addressed to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "collection": {
+          "description": "The collection the record sits in.",
+          "type": "string"
+        },
+        "facts": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Further facts about the record, by name.",
+          "type": "object"
+        },
+        "key": {
+          "description": "The record's key.",
+          "type": "string"
+        },
+        "parent_key": {
+          "description": "The key of the record this one is filed under.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "description": "The record's revision: its own, else one plus each continuation\nmove of an imported record.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/TruthField",
+          "description": "The record's status, known or honestly missing."
+        },
+        "suspension_reason": {
+          "description": "Why a suspended Run waits.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "The record's title; `None` when it states none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "urn": {
+          "description": "The record's address; `None` for a key no URN kind spells.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "collection",
+        "revision",
+        "status",
+        "facts"
+      ],
+      "type": "object"
+    },
+    "TruthField": {
+      "additionalProperties": false,
+      "description": "One displayed value with the facts that make its rendering honest.",
+      "properties": {
+        "freshness": {
+          "$ref": "#/$defs/Freshness",
+          "description": "How current the value is."
+        },
+        "measurement_quality": {
+          "$ref": "#/$defs/Precision",
+          "description": "The quality of the measurement behind the value."
+        },
+        "missing_reason": {
+          "description": "Why the value is missing; set exactly when it is not known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "occurred_at": {
+          "description": "When the fact happened, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "precision": {
+          "$ref": "#/$defs/Precision",
+          "description": "How exactly the value is stated."
+        },
+        "producer": {
+          "description": "The component that stated the value.",
+          "type": "string"
+        },
+        "producer_revision": {
+          "description": "The record revision the value was read at.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "provenance_refs": {
+          "description": "The records the value rests on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "received_at": {
+          "description": "When the projection received the fact, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/TruthState",
+          "description": "Whether the value is known."
+        },
+        "truth_kind": {
+          "$ref": "#/$defs/TruthKind",
+          "description": "How the value came to exist."
+        },
+        "value": {
+          "description": "The value; `None` unless `state` is known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "state",
+        "truth_kind",
+        "producer",
+        "producer_revision",
+        "precision",
+        "measurement_quality",
+        "freshness",
+        "provenance_refs"
+      ],
+      "type": "object"
+    },
+    "TruthKind": {
+      "description": "How a value came to exist.",
+      "oneOf": [
+        {
+          "const": "stored",
+          "description": "Read as the record stores it.",
+          "type": "string"
+        }
+      ]
+    },
+    "TruthState": {
+      "description": "Whether a value is known.",
+      "oneOf": [
+        {
+          "const": "known",
+          "description": "Stated by the record.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Not stated by the record.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One route's rows at one cursor.",
+  "properties": {
+    "cursor": {
+      "description": "The `seq` of the last `state` record the rows were read through,\n`\"0\"` for a repository with none.",
+      "type": "string"
+    },
+    "route": {
+      "description": "The route the rows were gathered for.",
+      "type": "string"
+    },
+    "rows": {
+      "description": "The rows, by collection in render order, then by key.",
+      "items": {
+        "$ref": "#/$defs/ProjectionRow"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "route",
+    "cursor",
+    "rows"
+  ],
+  "title": "RouteProjection",
+  "type": "object"
+}

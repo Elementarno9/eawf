@@ -77,7 +77,7 @@ const fn op(
 
 /// Every operation the hub serves, in name order.
 #[rustfmt::skip]
-pub const OPERATIONS: [Operation; 79] = [
+pub const OPERATIONS: [Operation; 81] = [
     op("config.propose", "ConfigProposal", "ConfigProposeAnswer", true, Idempotency::KeyRequired),
     op("conformance.certify", "CertificationRequest", "CertifyStageResult", true, Idempotency::KeyRequired),
     op("daemon.ping", "PingParams", "PingResult", false, Idempotency::None),
@@ -96,6 +96,8 @@ pub const OPERATIONS: [Operation; 79] = [
     op("domain.track.create", "CreateRequest", "DomainEnvelope", true, Idempotency::KeyRequiredRev),
     op("domain.transition.apply", "TransitionRequest", "DomainEnvelope", true, Idempotency::KeyRequiredRev),
     op("egress.request", "EgressRequestParams", "GrantAnswer", true, Idempotency::NaturalKey),
+    op("entity.list", "EntityListParams", "EntityListResult", false, Idempotency::None),
+    op("entity.show", "EntityShowParams", "EntityShowResult", false, Idempotency::None),
     op("event.list", "ListParams", "ListResult", false, Idempotency::None),
     op("event.show", "ShowParams", "ShowResult", false, Idempotency::None),
     op("guard.judge", "GuardJudgeParams", "GuardVerdict", true, Idempotency::NaturalKey),

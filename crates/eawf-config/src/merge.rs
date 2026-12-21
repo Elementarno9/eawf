@@ -348,6 +348,14 @@ impl Resolved {
     }
 }
 
+/// Whether `candidate` is looser than `current` for the guarded key
+/// `key`, by its strictness order; values the order cannot compare count
+/// as looser. For a key that is not guarded any change counts as looser.
+#[must_use]
+pub fn loosens(key: &str, current: &Value, candidate: &Value) -> bool {
+    !no_looser(strictness(key), candidate, current)
+}
+
 /// Whether `candidate` is the same as or stricter than `current`. Values
 /// the order cannot compare, such as a list that is not a subset, count as
 /// looser.

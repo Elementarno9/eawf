@@ -10,18 +10,38 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde_json::{Map, Value};
 
 use crate::decision::DecisionRow;
+use crate::domain::{
+    BatchCreateDoc, CreateRequest, EditRequest, MilestoneCreateDoc, MutationResult,
+    RecordAppendRequest, RecordEvidenceAnswer, RecordEvidenceParams, RunCreateDoc, TaskCreateDoc,
+    TrackCreateDoc,
+};
+use crate::entity_read::{EntityListParams, EntityListResult, EntityShowParams, EntityShowResult};
 use crate::error::{DomainError, RefusalEnvelope, SuccessEnvelope};
 use crate::finding::Finding;
+use crate::hub_control::{
+    ConfigProposal, ConfigProposeAnswer, HubDrainAnswer, HubDrainParams, ShutdownParams,
+    ShutdownResult, StoreUpgradeAnswer,
+};
 use crate::job::{
     JobControlAnswer, JobControlParams, JobRecord, JobRef, JobStartAnswer, JobStartParams, JobStep,
 };
 use crate::operations;
-use crate::plan::SubmitPlanParams;
+use crate::plan::{ApplyPlanParams, ApprovePlanParams, SubmitPlanParams};
+use crate::projection::{RouteProjection, RouteReadParams};
+use crate::protocol::{StatusParams, StatusResult};
 use crate::question::{Question, QuestionSet, Resolution};
+use crate::question_read::{QuestionReadParams, QuestionView};
+use crate::release::{ReleaseShowParams, ReleaseView};
+use crate::repo_ops::{
+    RepoAddParams, RepoCodeParams, RepoHandoverAnswer, RepoHandoverParams, RepoInitAnswer,
+    RepoInitParams, RepoMoveParams, RepoPruneAnswer, RepoPruneParams, RepoRemoveAnswer,
+    WorkspaceCreateParams, WorkspaceMembershipParams, WorkspaceResult,
+};
 use crate::rows::{BatchRow, CriterionEvidence, MilestoneRow, PlanRevisionRow, TaskRow, TrackRow};
 use crate::run::RunRecord;
 use crate::seal::Seal;
 use crate::status::TransitionRequest;
+use crate::subscribe::{EventPush, ProjectionPatch, SubscribeAck, SubscribeParams};
 
 /// The keywords whose value maps names to subschemas.
 const SCHEMA_MAPS: [&str; 5] = [
@@ -62,11 +82,25 @@ fn root<T: JsonSchema>() -> Schema {
 #[must_use]
 pub fn schemas() -> BTreeMap<&'static str, Schema> {
     BTreeMap::from([
+        ("ApplyPlanParams", root::<ApplyPlanParams>()),
+        ("ApprovePlanParams", root::<ApprovePlanParams>()),
+        ("BatchCreateDoc", root::<BatchCreateDoc>()),
         ("BatchRow", root::<BatchRow>()),
+        ("ConfigProposal", root::<ConfigProposal>()),
+        ("ConfigProposeAnswer", root::<ConfigProposeAnswer>()),
+        ("CreateRequest", root::<CreateRequest>()),
         ("CriterionEvidence", root::<CriterionEvidence>()),
         ("DecisionRow", root::<DecisionRow>()),
         ("DomainError", root::<DomainError>()),
+        ("EditRequest", root::<EditRequest>()),
+        ("EntityListParams", root::<EntityListParams>()),
+        ("EntityListResult", root::<EntityListResult>()),
+        ("EntityShowParams", root::<EntityShowParams>()),
+        ("EntityShowResult", root::<EntityShowResult>()),
+        ("EventPush", root::<EventPush>()),
         ("Finding", root::<Finding>()),
+        ("HubDrainAnswer", root::<HubDrainAnswer>()),
+        ("HubDrainParams", root::<HubDrainParams>()),
         ("JobControlAnswer", root::<JobControlAnswer>()),
         ("JobControlParams", root::<JobControlParams>()),
         ("JobRecord", root::<JobRecord>()),
@@ -74,19 +108,57 @@ pub fn schemas() -> BTreeMap<&'static str, Schema> {
         ("JobStartAnswer", root::<JobStartAnswer>()),
         ("JobStartParams", root::<JobStartParams>()),
         ("JobStep", root::<JobStep>()),
+        ("MilestoneCreateDoc", root::<MilestoneCreateDoc>()),
         ("MilestoneRow", root::<MilestoneRow>()),
+        ("MutationResult", root::<MutationResult>()),
         ("PlanRevisionRow", root::<PlanRevisionRow>()),
+        ("ProjectionPatch", root::<ProjectionPatch>()),
         ("Question", root::<Question>()),
+        ("QuestionReadParams", root::<QuestionReadParams>()),
         ("QuestionSet", root::<QuestionSet>()),
+        ("QuestionView", root::<QuestionView>()),
+        ("RecordAppendRequest", root::<RecordAppendRequest>()),
+        ("RecordEvidenceAnswer", root::<RecordEvidenceAnswer>()),
+        ("RecordEvidenceParams", root::<RecordEvidenceParams>()),
         ("RefusalEnvelope", root::<RefusalEnvelope>()),
+        ("ReleaseShowParams", root::<ReleaseShowParams>()),
+        ("ReleaseView", root::<ReleaseView>()),
+        ("RepoAddParams", root::<RepoAddParams>()),
+        ("RepoCodeParams", root::<RepoCodeParams>()),
+        ("RepoHandoverAnswer", root::<RepoHandoverAnswer>()),
+        ("RepoHandoverParams", root::<RepoHandoverParams>()),
+        ("RepoInitAnswer", root::<RepoInitAnswer>()),
+        ("RepoInitParams", root::<RepoInitParams>()),
+        ("RepoMoveParams", root::<RepoMoveParams>()),
+        ("RepoPruneAnswer", root::<RepoPruneAnswer>()),
+        ("RepoPruneParams", root::<RepoPruneParams>()),
+        ("RepoRemoveAnswer", root::<RepoRemoveAnswer>()),
         ("Resolution", root::<Resolution>()),
+        ("RouteProjection", root::<RouteProjection>()),
+        ("RouteReadParams", root::<RouteReadParams>()),
+        ("RunCreateDoc", root::<RunCreateDoc>()),
         ("RunRecord", root::<RunRecord>()),
         ("Seal", root::<Seal>()),
+        ("ShutdownParams", root::<ShutdownParams>()),
+        ("ShutdownResult", root::<ShutdownResult>()),
+        ("StatusParams", root::<StatusParams>()),
+        ("StatusResult", root::<StatusResult>()),
+        ("StoreUpgradeAnswer", root::<StoreUpgradeAnswer>()),
         ("SubmitPlanParams", root::<SubmitPlanParams>()),
+        ("SubscribeAck", root::<SubscribeAck>()),
+        ("SubscribeParams", root::<SubscribeParams>()),
         ("SuccessEnvelope", root::<SuccessEnvelope<Value>>()),
+        ("TaskCreateDoc", root::<TaskCreateDoc>()),
         ("TaskRow", root::<TaskRow>()),
+        ("TrackCreateDoc", root::<TrackCreateDoc>()),
         ("TrackRow", root::<TrackRow>()),
         ("TransitionRequest", root::<TransitionRequest>()),
+        ("WorkspaceCreateParams", root::<WorkspaceCreateParams>()),
+        (
+            "WorkspaceMembershipParams",
+            root::<WorkspaceMembershipParams>(),
+        ),
+        ("WorkspaceResult", root::<WorkspaceResult>()),
     ])
 }
 

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `repo.prune`.",
+  "properties": {
+    "idempotency_key": {
+      "description": "The key a retried request repeats.",
+      "type": "string"
+    },
+    "yes": {
+      "default": false,
+      "description": "Whether to remove the missing entries, not only list them.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "idempotency_key"
+  ],
+  "title": "RepoPruneParams",
+  "type": "object"
+}

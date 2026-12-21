@@ -16,10 +16,12 @@ use super::rows::{BatchRecord, ImportedRecord, MigratedRecord, MilestoneRecord, 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateDocument {
+    #[serde(default)]
     pub batch: BTreeMap<String, BatchRecord>,
     #[serde(default)]
     pub campaign: BTreeMap<String, CampaignRecord>,
     pub canonical_sequence: u64,
+    #[serde(default)]
     pub milestone: BTreeMap<String, MilestoneRecord>,
     #[serde(default)]
     pub open_question: BTreeMap<String, OpenQuestion>,
@@ -32,7 +34,9 @@ pub struct StateDocument {
     #[serde(default)]
     pub sandbox_policy: BTreeMap<String, Enveloped<ImportedRecord<Value>>>,
     pub schema_version: String,
+    #[serde(default)]
     pub task: BTreeMap<String, StateTask>,
+    #[serde(default)]
     pub track: BTreeMap<String, TrackRecord>,
 }
 

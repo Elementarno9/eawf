@@ -1,0 +1,57 @@
+{
+ "record_format": 1,
+ "exchange": "F1-X004",
+ "fixture": {
+  "id": "F1",
+  "seed_sha256": "sha256:eb45004906dee31fab5a36933e58dec0a8de9a9a4c9d123ddfd5566ae0c08a89",
+  "tree_sha256": "sha256:4f947f0c01ae020f60cbf11e0c2ff5263344aa3375dd5a4ebf2a74f0a14f2855"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:25:59.804Z",
+ "surface": "cli",
+ "context": {
+  "root": "/parity/F1/repo",
+  "runtime": "/parity/F1-runtime",
+  "home": "/parity/F1-scratch-home",
+  "base": "/parity/F1"
+ },
+ "template": {
+  "argv": [
+   "eawf",
+   "--json",
+   "daemon",
+   "ping"
+  ]
+ },
+ "operation": "eawf daemon ping",
+ "cli": {
+  "argv": [
+   "eawf",
+   "--json",
+   "daemon",
+   "ping"
+  ],
+  "exit": 0,
+  "stdout": {
+   "errors": [],
+   "links": {},
+   "operation": "daemon ping",
+   "result": {
+    "pid": 1577135,
+    "protocol_version": "2",
+    "started_at": "2026-12-10T19:25:56.484115+00:00",
+    "uptime_seconds": 3.709662599954754,
+    "version": "0.7.4"
+   },
+   "revision_after": null,
+   "revision_before": null,
+   "schema_version": "1",
+   "status": "ok",
+   "warnings": []
+  },
+  "stdout_raw": null,
+  "stderr": ""
+ }
+}

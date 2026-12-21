@@ -1,0 +1,54 @@
+{
+  "$defs": {
+    "AppendKind": {
+      "description": "The kinds of record `domain.record.append` files.",
+      "oneOf": [
+        {
+          "const": "audit",
+          "description": "An audit.",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "A Decision.",
+          "type": "string"
+        },
+        {
+          "const": "artifact",
+          "description": "An artifact.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `domain.record.append`.",
+  "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client: the repository\nselector.",
+      "type": "string"
+    },
+    "idempotency_key": {
+      "description": "The client's name for the request.",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/AppendKind",
+      "description": "Which record it is."
+    },
+    "record": {
+      "additionalProperties": true,
+      "description": "The record; client content, so its shape stays open.",
+      "type": "object"
+    }
+  },
+  "required": [
+    "cwd",
+    "kind",
+    "record",
+    "idempotency_key"
+  ],
+  "title": "RecordAppendRequest",
+  "type": "object"
+}

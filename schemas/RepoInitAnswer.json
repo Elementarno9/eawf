@@ -1,0 +1,173 @@
+{
+  "$defs": {
+    "Classified": {
+      "description": "The class of a tree `repo.init` was asked about.",
+      "oneOf": [
+        {
+          "const": "NotManaged",
+          "description": "No `.ea/` of a known class: the call creates the project.",
+          "type": "string"
+        },
+        {
+          "const": "Managed",
+          "description": "A managed tree: the call registers it.",
+          "type": "string"
+        }
+      ]
+    },
+    "InitQuestion": {
+      "additionalProperties": false,
+      "description": "One question of `eawf init` with the default the hub computed.",
+      "properties": {
+        "default": {
+          "description": "The default answer.",
+          "type": "string"
+        },
+        "id": {
+          "description": "The parameter the answer fills, such as `code`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "default"
+      ],
+      "type": "object"
+    },
+    "ProjectCode": {
+      "description": "A project code: one capital, then 1 to 15 capitals, digits, `_` or\n`-`. It names a repository and fills the container slots of a URN.",
+      "type": "string"
+    },
+    "RepoEntry": {
+      "additionalProperties": false,
+      "description": "A registration as the hub answers it. The paths are machine-local:\nthey go only to a client on this machine and are never exported.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ProjectCode",
+          "description": "The project code."
+        },
+        "common_dir": {
+          "description": "Git's common directory; `None` for a tree outside git.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "main_root": {
+          "description": "The main checkout.",
+          "type": "string"
+        },
+        "registered_at": {
+          "$ref": "#/$defs/UtcTimestamp",
+          "description": "The first registration on this instance."
+        },
+        "repo_id": {
+          "description": "The machine identity of the repository: 16 lowercase hex digits\nof the sha256 of its common directory's canonical form.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/RepoState",
+          "description": "The state computed for this answer."
+        },
+        "workspace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The workspace; `None` means the project code is the workspace key."
+        }
+      },
+      "required": [
+        "code",
+        "repo_id",
+        "state",
+        "registered_at",
+        "main_root"
+      ],
+      "type": "object"
+    },
+    "RepoState": {
+      "description": "The state of a registration, computed on each answer; the registry\nstores none.",
+      "oneOf": [
+        {
+          "const": "ready",
+          "description": "The writer runs and recovery is done.",
+          "type": "string"
+        },
+        {
+          "const": "recovering",
+          "description": "The writer's recovery runs.",
+          "type": "string"
+        },
+        {
+          "const": "idle",
+          "description": "No writer runs: no request has touched the repository yet.",
+          "type": "string"
+        },
+        {
+          "const": "missing",
+          "description": "The main checkout is gone.",
+          "type": "string"
+        }
+      ]
+    },
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `repo.init`.",
+  "properties": {
+    "classified": {
+      "$ref": "#/$defs/Classified",
+      "description": "The class the tree had before the call."
+    },
+    "commit": {
+      "description": "The commit made, when one was asked for.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "entry": {
+      "$ref": "#/$defs/RepoEntry",
+      "description": "The registration, as written or as it would be."
+    },
+    "files_written": {
+      "description": "The files written, relative to the main checkout, `/`-separated.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "questions": {
+      "description": "The questions and their defaults; only with `plan_only`.",
+      "items": {
+        "$ref": "#/$defs/InitQuestion"
+      },
+      "type": "array"
+    },
+    "staged": {
+      "description": "The files staged, relative to the main checkout, `/`-separated.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "entry",
+    "classified",
+    "files_written",
+    "staged",
+    "questions"
+  ],
+  "title": "RepoInitAnswer",
+  "type": "object"
+}

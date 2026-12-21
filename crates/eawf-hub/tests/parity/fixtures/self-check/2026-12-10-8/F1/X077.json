@@ -1,0 +1,46 @@
+{
+ "record_format": 1,
+ "exchange": "F1-X077",
+ "fixture": {
+  "id": "F1",
+  "seed_sha256": "sha256:eb45004906dee31fab5a36933e58dec0a8de9a9a4c9d123ddfd5566ae0c08a89",
+  "tree_sha256": "sha256:7dc8ff9a5098ac5346173fe2099075d1c46139ddd16535e2c926b228bfcf259f"
+ },
+ "eawf": {
+  "version": "0.7.4"
+ },
+ "recorded_at": "2026-12-10T19:27:13.498Z",
+ "surface": "rpc",
+ "context": {
+  "root": "/parity/F1/repo",
+  "runtime": "/parity/F1-runtime",
+  "home": "/parity/F1-scratch-home",
+  "base": "/parity/F1"
+ },
+ "template": {
+  "method": "daemon.ping",
+  "params": {}
+ },
+ "operation": "daemon.ping",
+ "rpc": {
+  "request": {
+   "jsonrpc": "2.0",
+   "id": "s07-F1-82",
+   "method": "daemon.ping",
+   "params": {
+    "agent_session": "claude"
+   }
+  },
+  "response": {
+   "jsonrpc": "2.0",
+   "id": "s07-F1-82",
+   "result": {
+    "pid": 1577135,
+    "version": "0.7.4",
+    "protocol_version": "2",
+    "started_at": "2026-12-10T19:25:56.484115+00:00",
+    "uptime_seconds": 77.23487391101662
+   }
+  }
+ }
+}

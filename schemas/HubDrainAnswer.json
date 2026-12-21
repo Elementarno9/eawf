@@ -1,0 +1,35 @@
+{
+  "$defs": {
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The result of `hub.drain`.",
+  "properties": {
+    "drained_at": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "When every writer was stopped; `None` while the drain waits."
+    },
+    "live_runs": {
+      "description": "The Runs still live when the drain began.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "live_runs"
+  ],
+  "title": "HubDrainAnswer",
+  "type": "object"
+}

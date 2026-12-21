@@ -1,0 +1,98 @@
+{
+  "$defs": {
+    "QuestionFilter": {
+      "description": "Which questions a list holds.",
+      "oneOf": [
+        {
+          "const": "waiting",
+          "description": "Questions that wait for an answer.",
+          "type": "string"
+        },
+        {
+          "const": "sealed",
+          "description": "Questions already answered.",
+          "type": "string"
+        }
+      ]
+    },
+    "Render": {
+      "description": "The surface a question page is rendered for.",
+      "oneOf": [
+        {
+          "const": "text",
+          "description": "Plain text.",
+          "type": "string"
+        },
+        {
+          "const": "json",
+          "description": "JSON.",
+          "type": "string"
+        },
+        {
+          "const": "md",
+          "description": "Markdown.",
+          "type": "string"
+        },
+        {
+          "const": "html",
+          "description": "An HTML page.",
+          "type": "string"
+        },
+        {
+          "const": "claude-ask",
+          "description": "The Claude Code question dialog.",
+          "type": "string"
+        },
+        {
+          "const": "mcp-form",
+          "description": "The Codex MCP form.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The request of `question.read`.",
+  "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client, which selects the\nrepository.",
+      "type": "string"
+    },
+    "explain": {
+      "default": false,
+      "description": "Whether a question page carries the explanations of its terms.",
+      "type": "boolean"
+    },
+    "key": {
+      "default": null,
+      "description": "The question to read; `None` lists the questions.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "render": {
+      "$ref": "#/$defs/Render",
+      "default": "json",
+      "description": "The surface a question page is rendered for; no page is rendered\nfor a legacy question."
+    },
+    "status": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/QuestionFilter"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The questions a list holds: `waiting`, the default, those that wait\nfor an answer; `sealed` the answered ones."
+    }
+  },
+  "required": [
+    "cwd"
+  ],
+  "title": "QuestionReadParams",
+  "type": "object"
+}

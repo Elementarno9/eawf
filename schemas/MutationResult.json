@@ -1,0 +1,88 @@
+{
+  "$defs": {
+    "Receipt": {
+      "additionalProperties": false,
+      "description": "What a committed mutation left behind; a replay of its request answers\nthe same receipt.",
+      "properties": {
+        "at": {
+          "description": "The write time of the record.",
+          "type": "string"
+        },
+        "entity_ref": {
+          "description": "The entity or record it wrote, such as `ABC-0001`, `EVD-0001` or\n`audit@4812` for an appended record and its `seq`.",
+          "type": "string"
+        },
+        "idempotency_key": {
+          "description": "The client's name for the request.",
+          "type": "string"
+        },
+        "operation": {
+          "description": "The hub operation that committed it.",
+          "type": "string"
+        },
+        "revision_after": {
+          "description": "The entity's revision after; `None` for an appended record.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "revision_before": {
+          "description": "The entity's revision before; `None` for a create and for an\nappended record.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "seq": {
+          "description": "The `seq` of the record in its log stream.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "operation",
+        "entity_ref",
+        "seq",
+        "at",
+        "idempotency_key"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The `result` of the envelope a domain mutation answers with.",
+  "properties": {
+    "dry_run": {
+      "description": "Whether the request was a dry run.",
+      "type": "boolean"
+    },
+    "receipt": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Receipt"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What the mutation wrote; `None` for a dry run, which writes nothing."
+    },
+    "replayed": {
+      "description": "Whether this answer repeats the first answer to the same key.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "replayed",
+    "dry_run"
+  ],
+  "title": "MutationResult",
+  "type": "object"
+}

@@ -1,0 +1,39 @@
+{
+  "$defs": {
+    "PlanRevisionKey": {
+      "description": "A PlanRevision key, `PRV-<NNNN>`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `planning.plan_revision.approve`. The digest is\nabsent by construction: the hub computes it from the stored body.",
+  "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client: the repository\nselector.",
+      "type": "string"
+    },
+    "expected_revision": {
+      "description": "The revision of the PlanRevision the sender read.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "idempotency_key": {
+      "description": "The client's name for this request.",
+      "type": "string"
+    },
+    "key": {
+      "$ref": "#/$defs/PlanRevisionKey",
+      "description": "The PlanRevision to approve."
+    }
+  },
+  "required": [
+    "cwd",
+    "key",
+    "expected_revision",
+    "idempotency_key"
+  ],
+  "title": "ApprovePlanParams",
+  "type": "object"
+}

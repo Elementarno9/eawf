@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `projection.subscribe`, written before any frame.",
+  "properties": {
+    "backlog_count": {
+      "description": "How many frames of missed records follow before the live ones.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "ok": {
+      "description": "Always true: a refused subscription is answered as an error.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "ok",
+    "backlog_count"
+  ],
+  "title": "SubscribeAck",
+  "type": "object"
+}

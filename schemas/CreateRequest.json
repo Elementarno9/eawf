@@ -1,0 +1,48 @@
+{
+  "$defs": {
+    "Urn": {
+      "description": "A parsed URN. Equality and hashing use the parsed value, so the\ncollapsed and the five-slot spelling of one entity are equal.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of every `domain.<entity>.create`.",
+  "properties": {
+    "actor": {
+      "description": "Who asked, as a principal key; the record's actor.",
+      "type": "string"
+    },
+    "cwd": {
+      "description": "The absolute working directory of the client: the repository\nselector.",
+      "type": "string"
+    },
+    "expected_revision": {
+      "description": "The entity's revision the sender read: 0, as it does not exist yet.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "idempotency_key": {
+      "description": "The client's name for the request.",
+      "type": "string"
+    },
+    "spec": {
+      "description": "The entity's create document: a [`TrackCreateDoc`],\n[`MilestoneCreateDoc`], [`BatchCreateDoc`], [`TaskCreateDoc`] or\n[`RunCreateDoc`], as the operation's kind selects."
+    },
+    "urn": {
+      "$ref": "#/$defs/Urn",
+      "description": "The entity to admit; it addresses the key its `spec` names in the\nselected repository."
+    }
+  },
+  "required": [
+    "cwd",
+    "urn",
+    "expected_revision",
+    "idempotency_key",
+    "actor",
+    "spec"
+  ],
+  "title": "CreateRequest",
+  "type": "object"
+}

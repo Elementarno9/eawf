@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `hub.drain`.",
+  "properties": {
+    "now": {
+      "default": false,
+      "description": "Whether to drain at once; refused while a Run is live.",
+      "type": "boolean"
+    }
+  },
+  "title": "HubDrainParams",
+  "type": "object"
+}

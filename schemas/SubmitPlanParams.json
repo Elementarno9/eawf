@@ -1268,6 +1268,10 @@
       "description": "Who asked, as a principal key such as `EAWF-PLANNER`.",
       "type": "string"
     },
+    "cwd": {
+      "description": "The absolute working directory of the client: the repository\nselector.",
+      "type": "string"
+    },
     "dry_run": {
       "default": false,
       "description": "Run every plan rule and write nothing: no record, no event and no\nidempotency entry.",
@@ -1283,6 +1287,7 @@
     }
   },
   "required": [
+    "cwd",
     "proposal",
     "actor",
     "idempotency_key"

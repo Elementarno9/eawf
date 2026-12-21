@@ -1,0 +1,79 @@
+{
+  "$defs": {
+    "Blocker": {
+      "additionalProperties": false,
+      "description": "A live Run or an open question that blocks a removal or a hand-over.",
+      "properties": {
+        "key": {
+          "description": "Its key.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/BlockerKind",
+          "description": "What blocks."
+        }
+      },
+      "required": [
+        "kind",
+        "key"
+      ],
+      "type": "object"
+    },
+    "BlockerKind": {
+      "description": "The kind of a [`Blocker`].",
+      "oneOf": [
+        {
+          "const": "run",
+          "description": "A Run that is not terminal.",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "An open question.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectCode": {
+      "description": "A project code: one capital, then 1 to 15 capitals, digits, `_` or\n`-`. It names a repository and fills the container slots of a URN.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `repo.handover`.",
+  "properties": {
+    "blockers": {
+      "description": "The live Runs and open questions that kept it.",
+      "items": {
+        "$ref": "#/$defs/Blocker"
+      },
+      "type": "array"
+    },
+    "code": {
+      "$ref": "#/$defs/ProjectCode",
+      "description": "The project code."
+    },
+    "done": {
+      "description": "Whether `owner.json` names the target.",
+      "type": "boolean"
+    },
+    "from_instance": {
+      "description": "The instance that owned the repository.",
+      "type": "string"
+    },
+    "to_instance": {
+      "description": "The instance that owns it once the hand-over is done.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "code",
+    "from_instance",
+    "to_instance",
+    "done",
+    "blockers"
+  ],
+  "title": "RepoHandoverAnswer",
+  "type": "object"
+}

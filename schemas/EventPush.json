@@ -1,0 +1,36 @@
+{
+  "$defs": {
+    "EventEnvelope": {
+      "additionalProperties": false,
+      "description": "One committed record as a frame carries it.",
+      "properties": {
+        "event_id": {
+          "description": "The cursor of the record: its stream and `seq`, such as `state:42`.",
+          "type": "string"
+        },
+        "record": {
+          "description": "The record as its log line holds it."
+        }
+      },
+      "required": [
+        "event_id",
+        "record"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of an `event.push` frame, sent for each selected record\nto a subscription without a route.",
+  "properties": {
+    "event": {
+      "$ref": "#/$defs/EventEnvelope",
+      "description": "The committed record."
+    }
+  },
+  "required": [
+    "event"
+  ],
+  "title": "EventPush",
+  "type": "object"
+}

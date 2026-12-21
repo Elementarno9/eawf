@@ -1,0 +1,92 @@
+{
+  "$defs": {
+    "NativeStatus": {
+      "additionalProperties": false,
+      "description": "Where a repository stands: its active Milestone and its open Tasks.",
+      "properties": {
+        "active_milestone": {
+          "description": "The first ACTIVE Milestone by key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "open_task_count": {
+          "description": "How many Tasks are open: in no terminal status and not dropped.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "open_tasks": {
+          "description": "Every open Task, by key.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "open_task_count",
+        "open_tasks"
+      ],
+      "type": "object"
+    },
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer to `daemon.status`: the hub's identity and uptime, and with\na `cwd` the repository's status.",
+  "properties": {
+    "last_event_id": {
+      "description": "The `seq` of the repository's last `state` record; empty without\n`cwd`, `\"0\"` for a repository with none.",
+      "type": "string"
+    },
+    "native": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NativeStatus"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Where the repository stands; absent without `cwd`."
+    },
+    "pid": {
+      "description": "The hub's process id.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "protocol_version": {
+      "description": "The wire protocol version, `<major>.<minor>`.",
+      "type": "string"
+    },
+    "started_at": {
+      "$ref": "#/$defs/UtcTimestamp",
+      "description": "When the hub started."
+    },
+    "uptime_seconds": {
+      "description": "How long the hub has run, in seconds.",
+      "format": "double",
+      "type": "number"
+    },
+    "version": {
+      "description": "The hub's package version.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "pid",
+    "version",
+    "protocol_version",
+    "started_at",
+    "uptime_seconds",
+    "last_event_id"
+  ],
+  "title": "StatusResult",
+  "type": "object"
+}

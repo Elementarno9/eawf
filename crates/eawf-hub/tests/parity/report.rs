@@ -2,6 +2,7 @@
 //! the totals per exchange class and the count of unexplained differences
 //! the parity trip condition reads.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::corpus::Exchange;
+use crate::mapping::{Declared, Rules};
 
 /// One replay's report, as written to `report.json`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -28,10 +30,13 @@ pub struct ExchangeReport {
     pub exchange: String,
     /// The 0.7.4 name the exchange was recorded under.
     pub operation: String,
-    /// The name the exchange is replayed through once a mapping entry
-    /// applies; null while no mapping is applied.
+    /// The name the exchange is replayed through when a mapping entry
+    /// names one; null otherwise.
     pub rust_operation: Option<String>,
     pub class: ExchangeClass,
+    /// The rules of the mapping entry applied before the comparison;
+    /// empty when no entry applied or the exchange was not compared.
+    pub mapped: Vec<Declared>,
     pub differences: Vec<Difference>,
 }
 
@@ -45,7 +50,9 @@ pub enum ExchangeClass {
     Intended,
     /// At least one difference unexplained.
     Unexplained,
-    /// The hub has no answer for the operation yet; not a difference.
+    /// The hub does not answer the exchange: a CLI exchange, a mutating
+    /// one, which a shadow refuses, or an operation the hub answers with
+    /// -32601; not a difference.
     NotServed,
 }
 
@@ -77,7 +84,7 @@ pub struct Difference {
 }
 
 /// How a path differs.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Change {
     Changed,
@@ -86,41 +93,81 @@ pub enum Change {
 }
 
 /// Whether a rule covers a difference.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DifferenceClass {
     Intended,
     Unexplained,
 }
 
+impl Difference {
+    /// A difference at `path` that no rule covers yet.
+    pub const fn new(
+        path: String,
+        change: Change,
+        baseline: Option<Value>,
+        replay: Option<Value>,
+    ) -> Self {
+        Self {
+            path,
+            change,
+            baseline,
+            replay,
+            class: DifferenceClass::Unexplained,
+            reference: None,
+        }
+    }
+}
+
+impl ExchangeReport {
+    /// The report of an exchange the hub does not answer, with the Rust
+    /// name its mapping entry gives it.
+    pub fn not_served(exchange: &Exchange, rules: &Rules) -> Self {
+        Self {
+            exchange: exchange.row.exchange.clone(),
+            operation: exchange.row.operation.clone(),
+            rust_operation: rules
+                .mapping
+                .get(&exchange.row.operation)
+                .map(|entry| entry.rust_operation.clone()),
+            class: ExchangeClass::NotServed,
+            mapped: Vec::new(),
+            differences: Vec::new(),
+        }
+    }
+}
+
 impl Report {
-    /// Classes every exchange `not_served`, because no hub answers yet.
-    ///
-    /// # Returns
-    ///
-    /// A report with one `not_served` entry per exchange, in corpus order,
-    /// and no difference.
-    pub fn not_served(exchanges: &[Exchange]) -> Self {
-        let exchanges: Vec<ExchangeReport> = exchanges
+    /// Builds the report of `exchanges`, in the order given, with the
+    /// totals and the count of unexplained differences they add up to.
+    pub fn new(exchanges: Vec<ExchangeReport>) -> Self {
+        let count = |class| {
+            exchanges
+                .iter()
+                .filter(|exchange| exchange.class == class)
+                .count() as u64
+        };
+        let totals = Totals {
+            equal: count(ExchangeClass::Equal),
+            intended: count(ExchangeClass::Intended),
+            unexplained: count(ExchangeClass::Unexplained),
+            not_served: count(ExchangeClass::NotServed),
+        };
+        let unexplained: BTreeSet<(&str, &str)> = exchanges
             .iter()
-            .map(|exchange| ExchangeReport {
-                exchange: exchange.row.exchange.clone(),
-                operation: exchange.row.operation.clone(),
-                rust_operation: None,
-                class: ExchangeClass::NotServed,
-                differences: Vec::new(),
+            .flat_map(|exchange| {
+                exchange
+                    .differences
+                    .iter()
+                    .filter(|difference| difference.class == DifferenceClass::Unexplained)
+                    .map(|difference| (exchange.exchange.as_str(), difference.path.as_str()))
             })
             .collect();
-        let totals = Totals {
-            equal: 0,
-            intended: 0,
-            unexplained: 0,
-            not_served: exchanges.len() as u64,
-        };
+        let unexplained_differences = unexplained.len() as u64;
         Self {
             exchanges,
             totals,
-            unexplained_differences: 0,
+            unexplained_differences,
         }
     }
 

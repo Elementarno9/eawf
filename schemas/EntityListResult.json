@@ -1,0 +1,138 @@
+{
+  "$defs": {
+    "EntityGroup": {
+      "description": "An entity group the entity reads serve.",
+      "oneOf": [
+        {
+          "const": "milestone",
+          "description": "Milestones, with the display status of their seal.",
+          "type": "string"
+        },
+        {
+          "const": "plan",
+          "description": "PlanRevisions.",
+          "type": "string"
+        },
+        {
+          "const": "batch",
+          "description": "Batches.",
+          "type": "string"
+        },
+        {
+          "const": "task",
+          "description": "Tasks, with their effective status.",
+          "type": "string"
+        },
+        {
+          "const": "run",
+          "description": "Runs whose status moved since the repository's writer started.",
+          "type": "string"
+        },
+        {
+          "const": "track",
+          "description": "Tracks.",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "Decisions of the committed Decision file.",
+          "type": "string"
+        },
+        {
+          "const": "action",
+          "description": "Pending actions.",
+          "type": "string"
+        },
+        {
+          "const": "release",
+          "description": "Released versions, as the imported seals name them.",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "Open questions.",
+          "type": "string"
+        }
+      ]
+    },
+    "EntitySummary": {
+      "additionalProperties": false,
+      "description": "One record as a list row: the common fields of [`EntityRecord`].",
+      "properties": {
+        "key": {
+          "description": "The record's key.",
+          "type": "string"
+        },
+        "parent": {
+          "description": "The key of the record this one is filed under.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "description": "The record's revision.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "description": "The effective status.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "The record's title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "urn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Urn"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The record's address."
+        }
+      },
+      "required": [
+        "key",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "Urn": {
+      "description": "A parsed URN. Equality and hashing use the parsed value, so the\ncollapsed and the five-slot spelling of one entity are equal.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `entity.list`: one row per record, in key order.",
+  "properties": {
+    "group": {
+      "$ref": "#/$defs/EntityGroup",
+      "description": "The group listed."
+    },
+    "rows": {
+      "description": "The rows.",
+      "items": {
+        "$ref": "#/$defs/EntitySummary"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "group",
+    "rows"
+  ],
+  "title": "EntityListResult",
+  "type": "object"
+}
