@@ -1,7 +1,7 @@
 //! The committed tier and the guard in front of it: the configuration and
 //! rule files, the seals and the Decision file, written only behind a
-//! [`CommittedWriter`] token, and the one reader over the committed files
-//! and the local `state` stream.
+//! [`CommittedWriter`] token, and the readers of the committed files and
+//! the local `state` stream.
 //!
 //! Seals and whole files are written by temporary file and rename, so a
 //! reader or a crash never sees half a file; the Decision file is only
@@ -66,6 +66,16 @@ pub struct Tiers {
     /// Every line of the local `state` stream, segment headers included,
     /// in `seq` order.
     pub state: Vec<Record>,
+}
+
+/// The seals and Decision rows of the committed tier, which [`replay`] and
+/// [`read_committed`] return beside a `state` stream they do not hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Committed {
+    /// Every seal, in Milestone key order.
+    pub seals: Vec<Seal>,
+    /// Every Decision row, in file order.
+    pub decisions: Vec<DecisionRow>,
 }
 
 /// Writes `bytes` as the whole file at `rel`, a path relative to the main
@@ -248,7 +258,25 @@ fn ready_end(path: &Path) -> io::Result<&'static str> {
 }
 
 /// Reads every seal, every Decision row and every line of the local
-/// `state` stream of `repo`.
+/// `state` stream of `repo`, as [`replay`] does, holding every line.
+///
+/// # Errors
+///
+/// As [`replay`].
+pub fn read(repo: &Repo) -> Result<Tiers, StoreError> {
+    let mut state = Vec::new();
+    let committed = replay(repo, |record| state.push(record))?;
+    Ok(Tiers {
+        seals: committed.seals,
+        decisions: committed.decisions,
+        state,
+    })
+}
+
+/// Feeds every line of the local `state` stream of `repo`, segment
+/// headers included, to `sink` in `seq` order, then reads every seal and
+/// every Decision row. No line is kept once `sink` has it, so a caller
+/// that projects each line holds the stream only once.
 /// A missing log folder reads as an empty stream and is not created.
 ///
 /// Decision rows are read under the importer's rules, the wider of the
@@ -258,20 +286,29 @@ fn ready_end(path: &Path) -> io::Result<&'static str> {
 ///
 /// # Errors
 ///
-/// Returns [`StoreError::Seal`] for a seal that fails its model or whose
+/// Returns [`StoreError::Chain`] for a `state` line that breaks the chain,
+/// after `sink` has received the lines before it only;
+/// [`StoreError::Seal`] for a seal that fails its model or whose
 /// `milestone` differs from its file name, [`StoreError::Decision`] for a
-/// Decision line that fails its model, [`StoreError::Chain`] for a `state`
-/// line that breaks the chain, and [`StoreError::Io`] when a file or
-/// folder cannot be read.
-pub fn read(repo: &Repo) -> Result<Tiers, StoreError> {
-    let mut state = Vec::new();
-    replay_state(&repo.runtime_path(RuntimeKind::Log), |record| {
-        state.push(record);
-    })?;
-    Ok(Tiers {
+/// Decision line that fails its model, both after `sink` has received
+/// every line; and [`StoreError::Io`] when a file or folder cannot be
+/// read.
+pub fn replay(repo: &Repo, sink: impl FnMut(Record)) -> Result<Committed, StoreError> {
+    replay_state(&repo.runtime_path(RuntimeKind::Log), sink)?;
+    read_committed(repo)
+}
+
+/// Reads every seal and every Decision row of `repo`, leaving the `state`
+/// stream unread, for a caller that replays the stream itself.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Seal`], [`StoreError::Decision`] and
+/// [`StoreError::Io`] as [`replay`] does.
+pub fn read_committed(repo: &Repo) -> Result<Committed, StoreError> {
+    Ok(Committed {
         seals: read_seals(repo)?,
         decisions: read_decisions(repo)?,
-        state,
     })
 }
 
@@ -385,10 +422,169 @@ fn sync_folder(_dir: &Path) -> std::io::Result<()> {
 mod tests {
     use std::error::Error;
 
-    use eawf_layout::Class;
+    use eawf_layout::{Class, Instance};
+    use eawf_model::status::TaskStatus;
 
     use super::*;
+    use crate::error::ChainDefect;
+    use crate::log::{Log, NewRecord, STATE_FILE};
+    use crate::record::{Body, TaskStatusSet, WriterInfo};
     use crate::recovery::CUT_SYNCS;
+
+    /// A Decision row as the Decision file holds it.
+    const DECISION: &str = r#"{"key": "D17", "at": "2027-01-10T16:40:02Z", "title": "Keep one cache", "ruling": "One cache per repository.", "supersedes": [], "by": "operator:OP-0001"}"#;
+
+    /// A managed repository in `dir` whose `state` stream holds a header
+    /// and `tasks` Task status lines and whose Decision file holds one
+    /// row.
+    fn repository(dir: &Path, tasks: u32) -> Result<Repo, Box<dyn Error>> {
+        let repo = Repo {
+            main_root: dir.to_path_buf(),
+            class: Class::Managed,
+        };
+        let writer = WriterInfo {
+            version: "0.1.0-dev.1".parse()?,
+            instance: Instance::parse("default")?,
+        };
+        let mut log = Log::open(&repo, "ABC".parse()?, writer, |_| ())?;
+        for number in 1..=tasks {
+            log.append(NewRecord {
+                actor: "hub".to_owned(),
+                body: Body::TaskStatus(TaskStatusSet {
+                    task: format!("ABC-{number:04}").parse()?,
+                    status: TaskStatus::Planned,
+                    request: None,
+                }),
+            })?;
+        }
+        create_parent(&repo.decisions())?;
+        fs::write(repo.decisions(), format!("{DECISION}\n"))?;
+        Ok(repo)
+    }
+
+    fn state_stream(repo: &Repo) -> PathBuf {
+        repo.runtime_path(RuntimeKind::Log).join(STATE_FILE)
+    }
+
+    #[test]
+    fn replay_feeds_the_lines_read_holds_and_returns_its_committed_tier()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = repository(dir.path(), 3)?;
+
+        let mut fed = Vec::new();
+        let committed = replay(&repo, |record| fed.push(record))?;
+        let tiers = read(&repo)?;
+        assert_eq!(fed.len(), 4, "the header and three lines");
+        assert_eq!(fed, tiers.state);
+        assert_eq!(committed.seals, tiers.seals);
+        assert_eq!(committed.decisions, tiers.decisions);
+        assert_eq!(committed.decisions.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_of_a_missing_log_feeds_nothing_and_creates_no_log_folder()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = Repo {
+            main_root: dir.path().to_path_buf(),
+            class: Class::Managed,
+        };
+
+        let mut fed = 0;
+        let committed = replay(&repo, |_| fed += 1)?;
+        assert_eq!(fed, 0);
+        assert_eq!(
+            committed,
+            Committed {
+                seals: Vec::new(),
+                decisions: Vec::new(),
+            }
+        );
+        assert!(!repo.runtime_path(RuntimeKind::Log).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_refuses_a_seq_gap_after_feeding_only_the_lines_before_it()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = repository(dir.path(), 3)?;
+        let path = state_stream(&repo);
+        let mut lines: Vec<String> = fs::read_to_string(&path)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.remove(2);
+        fs::write(&path, format!("{}\n", lines.join("\n")))?;
+
+        let mut fed = Vec::new();
+        let refused = replay(&repo, |record| fed.push(record.seq));
+        assert!(
+            matches!(
+                refused,
+                Err(StoreError::Chain {
+                    defect: ChainDefect::SeqGap { expected: 2 },
+                    seq: Some(3),
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(fed, [0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_skips_a_torn_last_line() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = repository(dir.path(), 1)?;
+        let path = state_stream(&repo);
+        let mut file = OpenOptions::new().append(true).open(&path)?;
+        file.write_all(br#"{"seq": 2, "kind": "task.st"#)?;
+
+        let mut fed = Vec::new();
+        replay(&repo, |record| fed.push(record.seq))?;
+        assert_eq!(fed, [0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_refuses_a_bad_decision_line_after_feeding_every_line() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = repository(dir.path(), 2)?;
+        fs::write(repo.decisions(), "{\"key\": \n")?;
+
+        let mut fed = 0;
+        let refused = replay(&repo, |_| fed += 1);
+        assert!(
+            matches!(refused, Err(StoreError::Decision { line: 1, .. })),
+            "{refused:?}"
+        );
+        assert_eq!(fed, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn read_committed_reads_the_seals_and_decisions_and_leaves_the_stream_unread()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo = repository(dir.path(), 1)?;
+        fs::write(state_stream(&repo), "not a record\n")?;
+
+        assert!(matches!(
+            read(&repo),
+            Err(StoreError::Chain {
+                defect: ChainDefect::Unreadable(_),
+                ..
+            })
+        ));
+        let committed = read_committed(&repo)?;
+        assert!(committed.seals.is_empty());
+        assert_eq!(committed.decisions.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn cut_syncs_the_partial_row_cut_before_an_append() -> Result<(), Box<dyn Error>> {

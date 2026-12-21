@@ -252,11 +252,10 @@ fn load(shadow: &Shadow, identity: &Identity) -> Result<Index, Refusal> {
         instance: identity.instance.clone(),
     };
     format::check_store(&repo, &shadow.code, &this).map_err(refused)?;
-    let tiers = committed::read(&repo).map_err(refused)?;
     let mut index = Index::default();
-    for record in &tiers.state {
-        index.apply(record);
-    }
-    index.load_committed(tiers.seals, tiers.decisions);
+    // Each line goes into the index as it is read, so the stream is never
+    // held beside the index built from it.
+    let committed = committed::replay(&repo, |record| index.apply(&record)).map_err(refused)?;
+    index.load_committed(committed.seals, committed.decisions);
     Ok(index)
 }

@@ -3,6 +3,7 @@
 //! single item opt out of the workspace ban on unchecked code.
 
 pub mod activation;
+pub mod alloc;
 pub mod evict;
 pub mod pipe;
 #[cfg(unix)]
