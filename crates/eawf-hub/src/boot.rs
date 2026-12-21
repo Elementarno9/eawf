@@ -10,8 +10,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use eawf_layout::{
-    BUILD_INSTANCE, Endpoint, HomeNotFound, Instance, InstanceError, Selection, TEST_INSTANCE,
-    User, UserRoots,
+    BUILD_INSTANCE, Endpoint, HomeNotFound, Instance, InstanceError, Repo, Selection,
+    TEST_INSTANCE, User, UserRoots,
 };
 use eawf_model::error::ExitCode;
 use eawf_model::protocol::HubExecutable;
@@ -38,6 +38,7 @@ fn record_executable() -> Option<&'static HubExecutable> {
         .get_or_init(|| {
             let read = env::current_exe()
                 .and_then(fs::canonicalize)
+                .map(Repo::without_verbatim_prefix)
                 .and_then(|path| fs::metadata(&path).map(|metadata| (path, metadata)));
             match read {
                 Ok((path, metadata)) => HubExecutable::from_metadata(path, &metadata),
@@ -197,6 +198,9 @@ pub enum BootError {
         /// The system's error.
         source: io::Error,
     },
+    /// The short-root socket folder is not private to this user.
+    #[error(transparent)]
+    SocketFolder(#[from] eawf_layout::SocketFolderError),
     /// This build cannot listen on the endpoint.
     #[error("this build has no listener for {0}")]
     NoTransport(String),
@@ -235,6 +239,10 @@ pub fn run(args: &Args) -> Result<(), BootError> {
     let user = User::host()?;
     let (instance, record) = select_instance(args, &user)?;
     let roots = user.roots(&instance);
+    #[cfg(unix)]
+    if let Endpoint::Socket(socket) = &roots.endpoint {
+        eawf_layout::private_socket_folder(socket, eawf_layout::SocketAccess::Bind)?;
+    }
     if let Some(folder) = roots.hub_json.parent() {
         private_folder(folder).map_err(|source| BootError::Io {
             what: "cannot create the endpoint folder",

@@ -108,27 +108,6 @@ fn systemd_count(
 #[allow(unsafe_code)]
 fn adopt(fd: RawFd) -> Result<OwnedFd, ActivationError> {
     let io_error = |source| ActivationError::Io { fd, source };
-    let mut listening: libc::c_int = 0;
-    let mut length = libc::socklen_t::try_from(mem::size_of::<libc::c_int>()).unwrap_or(0);
-    // SAFETY: getsockopt writes at most `length` bytes into `listening`,
-    // which this frame owns, and the new length into `length`.
-    let status = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_ACCEPTCONN,
-            (&raw mut listening).cast(),
-            &raw mut length,
-        )
-    };
-    if status != 0 {
-        let error = io::Error::last_os_error();
-        return Err(if error.raw_os_error() == Some(libc::ENOTSOCK) {
-            ActivationError::NotUnixListener(fd)
-        } else {
-            io_error(error)
-        });
-    }
     // SAFETY: sockaddr_storage is plain data for which all zero bytes are
     // a valid value.
     let mut address: libc::sockaddr_storage = unsafe { mem::zeroed() };
@@ -137,9 +116,21 @@ fn adopt(fd: RawFd) -> Result<OwnedFd, ActivationError> {
     // SAFETY: getsockname writes at most `length` bytes into `address`,
     // which this frame owns and which is large enough for any family.
     if unsafe { libc::getsockname(fd, (&raw mut address).cast(), &raw mut length) } != 0 {
-        return Err(io_error(io::Error::last_os_error()));
+        let error = io::Error::last_os_error();
+        return Err(if error.raw_os_error() == Some(libc::ENOTSOCK) {
+            ActivationError::NotUnixListener(fd)
+        } else {
+            io_error(error)
+        });
     }
-    if listening == 0 || libc::c_int::from(address.ss_family) != libc::AF_UNIX {
+    if libc::c_int::from(address.ss_family) != libc::AF_UNIX {
+        return Err(ActivationError::NotUnixListener(fd));
+    }
+    #[cfg(target_os = "macos")]
+    let listening = unconnected_stream(fd);
+    #[cfg(not(target_os = "macos"))]
+    let listening = accepts_connections(fd);
+    if !listening.map_err(io_error)? {
         return Err(ActivationError::NotUnixListener(fd));
     }
     // SAFETY: F_SETFD only changes the descriptor flags of `fd`.
@@ -150,6 +141,66 @@ fn adopt(fd: RawFd) -> Result<OwnedFd, ActivationError> {
     // service manager's descriptor taken once per process, owned by
     // nothing else here.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Reads one `SOL_SOCKET` option of the socket `fd` as an integer.
+#[allow(unsafe_code)]
+fn socket_option(fd: RawFd, option: libc::c_int) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut length = libc::socklen_t::try_from(mem::size_of::<libc::c_int>()).unwrap_or(0);
+    // SAFETY: getsockopt writes at most `length` bytes into `value`, which
+    // this frame owns, and the new length into `length`.
+    let status = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            option,
+            (&raw mut value).cast(),
+            &raw mut length,
+        )
+    };
+    if status == 0 {
+        Ok(value)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether the socket `fd` has had `listen` called, as `SO_ACCEPTCONN`
+/// reports it. macOS defines the constant but its `getsockopt` refuses
+/// it with `ENOPROTOOPT`, so it uses [`unconnected_stream`] instead.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn accepts_connections(fd: RawFd) -> io::Result<bool> {
+    socket_option(fd, libc::SO_ACCEPTCONN).map(|listening| listening != 0)
+}
+
+/// Whether the socket `fd` is a stream socket with no peer, the state of
+/// a listening socket; the macOS stand-in for [`accepts_connections`].
+/// It also holds for a stream socket bound but not yet listening, which
+/// no service manager passes: launchd listens on every socket of a
+/// `Sockets` entry before it starts the job.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(unsafe_code)]
+fn unconnected_stream(fd: RawFd) -> io::Result<bool> {
+    if socket_option(fd, libc::SO_TYPE)? != libc::SOCK_STREAM {
+        return Ok(false);
+    }
+    // SAFETY: sockaddr_storage is plain data for which all zero bytes are
+    // a valid value.
+    let mut peer: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let mut length =
+        libc::socklen_t::try_from(mem::size_of::<libc::sockaddr_storage>()).unwrap_or(0);
+    // SAFETY: getpeername writes at most `length` bytes into `peer`, which
+    // this frame owns and which is large enough for any family.
+    if unsafe { libc::getpeername(fd, (&raw mut peer).cast(), &raw mut length) } == 0 {
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENOTCONN) {
+        Ok(true)
+    } else {
+        Err(error)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -221,9 +272,9 @@ mod tests {
     use std::mem;
     use std::net::{Ipv4Addr, TcpListener};
     use std::os::fd::{AsRawFd as _, IntoRawFd as _, RawFd};
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 
-    use super::{ActivationError, adopt, systemd_count};
+    use super::{ActivationError, accepts_connections, adopt, systemd_count, unconnected_stream};
 
     /// Runs [`adopt`] on a descriptor another owner keeps, expecting a
     /// refusal; a wrong success is forgotten so the owner closes it once.
@@ -332,5 +383,61 @@ mod tests {
             refusal(-1),
             Some(ActivationError::Io { fd: -1, .. })
         ));
+    }
+
+    #[test]
+    fn adopt_refuses_a_unix_datagram_socket() -> io::Result<()> {
+        let socket = UnixDatagram::unbound()?;
+        assert!(matches!(
+            refusal(socket.as_raw_fd()),
+            Some(ActivationError::NotUnixListener(_))
+        ));
+        Ok(())
+    }
+
+    /// A predicate deciding whether a socket listens.
+    type Predicate = fn(RawFd) -> io::Result<bool>;
+
+    /// The listening predicates the host can run: the macOS one on every
+    /// Unix, and `SO_ACCEPTCONN` off macOS, whose `getsockopt` refuses it.
+    fn predicates() -> Vec<Predicate> {
+        let mut host: Vec<Predicate> = vec![unconnected_stream];
+        #[cfg(not(target_os = "macos"))]
+        host.push(accepts_connections);
+        host
+    }
+
+    #[test]
+    fn listening_predicates_hold_for_a_listening_unix_socket() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("eawf-listen-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path)?;
+        fs::remove_file(&path)?;
+        for listening in predicates() {
+            assert!(listening(listener.as_raw_fd())?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn listening_predicates_fail_for_connected_and_datagram_sockets() -> io::Result<()> {
+        let (one, _other) = UnixStream::pair()?;
+        let datagram = UnixDatagram::unbound()?;
+        for listening in predicates() {
+            for fd in [one.as_raw_fd(), datagram.as_raw_fd()] {
+                assert!(!listening(fd)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn listening_predicates_report_a_closed_descriptor() {
+        for listening in predicates() {
+            assert_eq!(
+                listening(-1).map_err(|error| error.raw_os_error()),
+                Err(Some(libc::EBADF))
+            );
+        }
     }
 }

@@ -6,19 +6,27 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::io;
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
 
 use crate::env::Env;
 use crate::instance::Instance;
 
 /// The size of `sun_path` on macOS, counting its terminating NUL, so a
-/// bindable socket path is at most 103 bytes long.
+/// bindable socket path is at most 103 bytes long. Linux allows 108; the
+/// smaller size applies on every Unix, so one rule places the socket on
+/// both and the Linux tests exercise the fallback macOS needs.
 const SUN_PATH_MAX: usize = 104;
 
-/// The short root a macOS socket falls back to when the path under the home
-/// folder is too long. `/tmp` rather than `TMPDIR`, which macOS points at a
+/// The short root a socket folder falls back to when the socket path in it
+/// is too long. `/tmp` rather than `TMPDIR`, which macOS points at a
 /// per-user folder about 50 bytes deep.
 const SHORT_TEMP_ROOT: &str = "/tmp";
+
+/// The name of a short-root socket folder before its 16 hex digits.
+const SHORT_FOLDER_PREFIX: &str = "eawf-";
 
 /// The instance whose Windows pipe name carries no instance part.
 const DEFAULT_INSTANCE: &str = "default";
@@ -98,7 +106,9 @@ impl User {
     /// empty or not absolute counts as unset, as the XDG base directory
     /// specification asks. On Windows an unset `APPDATA` or `LOCALAPPDATA`
     /// falls back to the default location of that known folder under the
-    /// home folder.
+    /// home folder. On Linux and macOS, with or without `EAWF_HOME`, a
+    /// socket path of 104 bytes or more moves the socket and `hub.json` to
+    /// a folder under `/tmp`, so the socket stays bindable.
     ///
     /// Every returned path names a folder or a file without a trailing
     /// separator, joined with the separator of [`User::system`].
@@ -115,7 +125,7 @@ impl User {
     }
 
     fn test_home_roots(&self, eawf_home: &OsStr) -> UserRoots {
-        let run = self.join(eawf_home, &["run"]);
+        let run = self.bindable(self.join(eawf_home, &["run"]));
         UserRoots {
             config: self.join(eawf_home, &["config"]),
             hub_home: PathBuf::from(eawf_home),
@@ -135,10 +145,10 @@ impl User {
             base("XDG_STATE_HOME", &[".local", "state"]).as_os_str(),
             &["eawf", name],
         );
-        let run = match self.xdg("XDG_RUNTIME_DIR") {
+        let run = self.bindable(match self.xdg("XDG_RUNTIME_DIR") {
             Some(runtime) => self.join(runtime, &["eawf", name]),
             None => self.join(hub_home.as_os_str(), &["run"]),
-        };
+        });
         UserRoots {
             config: self.join(
                 base("XDG_CONFIG_HOME", &[".config"]).as_os_str(),
@@ -157,13 +167,7 @@ impl User {
     fn macos_roots(&self, instance: &Instance) -> UserRoots {
         let name = instance.as_str();
         let home = self.home.as_os_str();
-        let mut run = self.join(home, &[".eawf-run", name]);
-        if self.join(run.as_os_str(), &["hub.sock"]).as_os_str().len() >= SUN_PATH_MAX {
-            // The short root is shared by every user of the machine, so the
-            // folder is keyed by the home folder, which differs per user.
-            let user_key = format!("eawf-{:016x}", fnv1a64(home.as_encoded_bytes()));
-            run = self.join(OsStr::new(SHORT_TEMP_ROOT), &[&user_key, name]);
-        }
+        let run = self.bindable(self.join(home, &[".eawf-run", name]));
         UserRoots {
             config: self.join(home, &[".config", "eawf", name]),
             hub_home: self.join(home, &["Library", "Application Support", "eawf", name]),
@@ -194,6 +198,31 @@ impl User {
         }
     }
 
+    /// Returns `run`, the folder of a Unix hub socket, when the socket path
+    /// in it is shorter than [`SUN_PATH_MAX`], else the folder
+    /// `/tmp/eawf-<16 hex>` keyed by `run`. The short root is shared by
+    /// every user of the machine; `run` differs per user, instance and
+    /// `EAWF_HOME`, so its hash keeps them apart. The hub and every client
+    /// resolve the endpoint here, so they agree on the fallback. A Windows
+    /// `run` is returned unchanged: `/tmp` names no Windows folder.
+    ///
+    /// `run` is first written in [`lexical_form`], so spellings of one
+    /// folder such as `/x/` and `//x` pick one socket.
+    fn bindable(&self, run: PathBuf) -> PathBuf {
+        if self.system == System::Windows {
+            return run;
+        }
+        let run = lexical_form(run);
+        if self.join(run.as_os_str(), &["hub.sock"]).as_os_str().len() < SUN_PATH_MAX {
+            return run;
+        }
+        let key = format!(
+            "{SHORT_FOLDER_PREFIX}{:016x}",
+            fnv1a64(run.as_os_str().as_encoded_bytes())
+        );
+        self.join(OsStr::new(SHORT_TEMP_ROOT), &[&key])
+    }
+
     /// Returns an XDG base directory variable when it is set to an
     /// absolute path.
     fn xdg(&self, variable: &str) -> Option<&OsStr> {
@@ -212,6 +241,254 @@ impl User {
         }
         PathBuf::from(path)
     }
+}
+
+/// What a caller is about to do through a hub socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketAccess {
+    /// The hub binds: a missing short-root folder is created owner-only.
+    Bind,
+    /// A client is about to connect: a missing folder stays missing, so
+    /// the connect fails as it does for any absent hub.
+    Connect,
+    /// A client has connected: the folder must exist and still pass. A
+    /// folder another user made after the [`SocketAccess::Connect`] check
+    /// stays theirs in the sticky `/tmp`, so this check catches it.
+    Connected,
+}
+
+/// Why a short-root socket folder is not trusted.
+#[derive(Debug)]
+pub enum SocketFolderFault {
+    /// The path is a symbolic link, which another user may have planted.
+    Symlink,
+    /// The path names something other than a folder.
+    NotFolder,
+    /// Another user owns the folder.
+    ForeignOwner {
+        /// The uid that owns the folder.
+        owner: u32,
+        /// The effective uid of this process.
+        uid: u32,
+    },
+    /// The folder grants its group or other users access.
+    OpenMode {
+        /// The folder's permission bits.
+        mode: u32,
+    },
+    /// The folder cannot be inspected or created.
+    Io(io::Error),
+}
+
+/// A short-root socket folder the hub must not bind in and a client must
+/// not connect through.
+#[derive(Debug)]
+pub struct SocketFolderError {
+    /// The folder.
+    pub folder: PathBuf,
+    /// What is wrong with it.
+    pub fault: SocketFolderFault,
+}
+
+impl fmt::Display for SocketFolderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let folder = self.folder.display();
+        match &self.fault {
+            SocketFolderFault::Symlink => write!(f, "socket folder {folder} is a symbolic link"),
+            SocketFolderFault::NotFolder => write!(f, "socket folder {folder} is not a folder"),
+            SocketFolderFault::ForeignOwner { owner, uid } => write!(
+                f,
+                "socket folder {folder} is owned by uid {owner}, not by uid {uid}"
+            ),
+            SocketFolderFault::OpenMode { mode } => write!(
+                f,
+                "socket folder {folder} has mode {mode:03o}; its group and others must have no access"
+            ),
+            SocketFolderFault::Io(error) => write!(f, "socket folder {folder}: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SocketFolderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.fault {
+            SocketFolderFault::Io(error) => Some(error),
+            SocketFolderFault::Symlink
+            | SocketFolderFault::NotFolder
+            | SocketFolderFault::ForeignOwner { .. }
+            | SocketFolderFault::OpenMode { .. } => None,
+        }
+    }
+}
+
+/// Checks the folder of the hub socket at `socket` before the hub binds
+/// it or a client connects through it. Only a short-root folder
+/// (`/tmp/eawf-<16 hex>`, see [`User::roots`]) is checked: its name is
+/// predictable, so another local user may have made it first to keep the
+/// hub out or to serve a socket of their own. Every other socket folder
+/// lies under a root of the user, or is made by the service manager.
+///
+/// For [`SocketAccess::Bind`] a missing folder is created with mode 0700.
+/// For [`SocketAccess::Connect`] a missing folder passes; for
+/// [`SocketAccess::Connected`] it is refused. Then the folder
+/// must be a real folder, not a symbolic link, owned by the effective uid
+/// of this process, with no group or other permission bits.
+///
+/// # Errors
+///
+/// Returns [`SocketFolderError`] naming the folder and its
+/// [`SocketFolderFault`]: a symbolic link, no folder, another owner, an
+/// open mode, or the system error of the inspection or creation.
+#[cfg(unix)]
+pub fn private_socket_folder(socket: &Path, access: SocketAccess) -> Result<(), SocketFolderError> {
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    let Some(folder) = short_root_folder(socket) else {
+        return Ok(());
+    };
+    let refuse = |fault| SocketFolderError {
+        folder: folder.to_path_buf(),
+        fault,
+    };
+    if access == SocketAccess::Bind {
+        // Not recursive: the short root exists, and a folder another user
+        // made first must fail the checks below, not be adopted.
+        match fs::DirBuilder::new().mode(0o700).create(folder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(refuse(SocketFolderFault::Io(error))),
+        }
+    }
+    let metadata = match fs::symlink_metadata(folder) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && access == SocketAccess::Connect =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(refuse(SocketFolderFault::Io(error))),
+    };
+    let kind = metadata.file_type();
+    if kind.is_symlink() {
+        return Err(refuse(SocketFolderFault::Symlink));
+    }
+    if !kind.is_dir() {
+        return Err(refuse(SocketFolderFault::NotFolder));
+    }
+    let uid = effective_uid().map_err(|error| refuse(SocketFolderFault::Io(error)))?;
+    if metadata.uid() != uid {
+        return Err(refuse(SocketFolderFault::ForeignOwner {
+            owner: metadata.uid(),
+            uid,
+        }));
+    }
+    let mode = metadata.mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(refuse(SocketFolderFault::OpenMode { mode }));
+    }
+    Ok(())
+}
+
+/// Why a client has no stream to the hub socket.
+#[derive(Debug)]
+pub enum SocketConnectError {
+    /// The short-root socket folder failed its check before or after the
+    /// connect; nothing was sent.
+    Folder(SocketFolderError),
+    /// The connect failed, such as `NotFound` when no socket exists or
+    /// `ConnectionRefused` when no hub listens on it.
+    Connect(io::Error),
+}
+
+impl fmt::Display for SocketConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Folder(error) => error.fmt(f),
+            Self::Connect(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SocketConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Folder(error) => Some(error),
+            Self::Connect(error) => Some(error),
+        }
+    }
+}
+
+/// Connects to the hub socket at `socket`, the one connect every client
+/// uses: [`private_socket_folder`] runs with [`SocketAccess::Connect`]
+/// before the connect and with [`SocketAccess::Connected`] after it, and
+/// the stream is dropped when the second check fails. The second check
+/// closes the gap in which another user creates the missing short-root
+/// folder and a socket in it.
+///
+/// # Errors
+///
+/// Returns [`SocketConnectError::Folder`] when either check fails and
+/// [`SocketConnectError::Connect`] with the system error of the connect.
+#[cfg(unix)]
+pub fn connect_socket(socket: &Path) -> Result<std::os::unix::net::UnixStream, SocketConnectError> {
+    private_socket_folder(socket, SocketAccess::Connect).map_err(SocketConnectError::Folder)?;
+    let stream =
+        std::os::unix::net::UnixStream::connect(socket).map_err(SocketConnectError::Connect)?;
+    private_socket_folder(socket, SocketAccess::Connected).map_err(SocketConnectError::Folder)?;
+    Ok(stream)
+}
+
+/// Returns the folder of `socket` when it is a short-root folder that
+/// [`User::bindable`] names: `/tmp/eawf-` and 16 lowercase hex digits.
+#[cfg(unix)]
+fn short_root_folder(socket: &Path) -> Option<&Path> {
+    let folder = socket.parent()?;
+    let key = folder
+        .file_name()?
+        .to_str()?
+        .strip_prefix(SHORT_FOLDER_PREFIX)?;
+    let hex = key.len() == 16
+        && key
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    (hex && folder.parent() == Some(Path::new(SHORT_TEMP_ROOT))).then_some(folder)
+}
+
+/// Returns the effective uid of this process as the owner of a fresh
+/// pipe: Linux and macOS give a pipe the uid of the process that opens
+/// it, and the standard library, the only dependency here, has no
+/// `geteuid`.
+#[cfg(unix)]
+fn effective_uid() -> io::Result<u32> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (reader, _writer) = io::pipe()?;
+    std::fs::File::from(OwnedFd::from(reader))
+        .metadata()
+        .map(|metadata| metadata.uid())
+}
+
+/// Returns the Unix path `path` without repeated separators, a trailing
+/// separator or `.` segments, by text alone: `..` and symbolic links stay,
+/// as only the file system could resolve them. A path that is not UTF-8
+/// is returned unchanged: the standard library offers no safe split of
+/// any other `OsStr` on every host.
+fn lexical_form(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    let segments: Vec<&str> = text
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    let joined = segments.join("/");
+    PathBuf::from(if text.starts_with('/') {
+        format!("/{joined}")
+    } else {
+        joined
+    })
 }
 
 /// The 64-bit FNV-1a hash. Written out rather than taken from the standard

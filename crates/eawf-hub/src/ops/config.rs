@@ -33,6 +33,7 @@ use eawf_store::committed;
 use eawf_store::record::RequestStamp;
 use serde::{Deserialize, Serialize};
 
+use super::repo::slashed;
 use super::{Call, Method, Reply, params, result};
 use crate::idempotency;
 use crate::jsonrpc::RpcError;
@@ -612,21 +613,21 @@ fn local_file(repo: &Repo) -> PathBuf {
     repo.main_root.join(Repo::LOCAL_CONFIG_REL)
 }
 
-/// Labels a repository file by its path below the main checkout.
+/// Labels a repository file by its path below the main checkout, with
+/// `/` separators on every platform.
 fn repo_label(repo: &Repo, path: &Path) -> String {
     path.strip_prefix(&repo.main_root)
-        .unwrap_or(path)
-        .display()
-        .to_string()
+        .map_or_else(|_| path.display().to_string(), slashed)
 }
 
-/// Labels the user file under `~` when it lies below the home folder.
+/// Labels the user file under `~`, with `/` separators, when it lies
+/// below the home folder.
 fn user_label(path: &Path) -> String {
     std::env::home_dir()
         .and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf))
         .map_or_else(
             || path.display().to_string(),
-            |below| format!("~/{}", below.display()),
+            |below| format!("~/{}", slashed(&below)),
         )
 }
 

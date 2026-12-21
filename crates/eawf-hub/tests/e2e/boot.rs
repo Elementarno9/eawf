@@ -503,3 +503,151 @@ fn boot_without_repository_anchor_answers_ready_with_a_missing_repository() -> T
     );
     Ok(())
 }
+
+/// A test home whose `run/hub.sock` is past every platform's `sun_path`,
+/// the short-root socket a client resolves for it, and the `eawfd` run
+/// there, killed on drop with the short-root folder removed.
+struct DeepHome {
+    _parent: tempfile::TempDir,
+    home: std::path::PathBuf,
+    eawfd: std::path::PathBuf,
+    socket: std::path::PathBuf,
+    hub_json: std::path::PathBuf,
+    child: Option<std::process::Child>,
+}
+
+impl DeepHome {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        use eawf_layout::{Endpoint, System, User};
+        use eawf_model::format::{FORMAT_READ_MIN, FORMAT_WRITE};
+
+        let parent = tempfile::Builder::new()
+            .prefix("eawf-deep-")
+            .tempdir_in("/tmp")?;
+        // Past the 108 bytes of Linux `sun_path` with `run/hub.sock` added.
+        let home = parent.path().join("d".repeat(100));
+        fs::create_dir(&home)?;
+        let eawfd = eawf_testkit::binary::eawfd()?;
+        let record = json!({
+            "instance": "test-0000beef",
+            "version": env!("CARGO_PKG_VERSION"),
+            "bin_dir": eawfd.parent(),
+            "store_format": { "read_min": FORMAT_READ_MIN, "write": FORMAT_WRITE },
+            "protocol": 1,
+            "installed_at": "2026-01-01T00:00:00Z",
+        });
+        fs::write(home.join("instance.json"), record.to_string())?;
+        assert!(home.join("run").join("hub.sock").as_os_str().len() > 108);
+        let roots = User {
+            system: System::host(),
+            env: [("EAWF_HOME", &home)].into_iter().collect(),
+            home: parent.path().to_path_buf(),
+        }
+        .roots(&Instance::parse("test-0000beef")?);
+        let Endpoint::Socket(socket) = roots.endpoint else {
+            return Err("a Unix test home has no socket endpoint".into());
+        };
+        Ok(Self {
+            _parent: parent,
+            home,
+            eawfd,
+            socket,
+            hub_json: roots.hub_json,
+            child: None,
+        })
+    }
+
+    fn run(&self) -> &Path {
+        self.socket.parent().unwrap_or(&self.socket)
+    }
+
+    /// Starts `eawfd hub run --foreground` in the home, its stderr piped.
+    fn start(&mut self) -> io::Result<&mut std::process::Child> {
+        let child = eawf_layout::process::command(&self.eawfd)
+            .args(["hub", "run", "--foreground"])
+            .current_dir(&self.home)
+            .env("EAWF_HOME", &self.home)
+            .env_remove("EAWF_INSTANCE")
+            .env_remove("EAWF_ROOT")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        Ok(self.child.insert(child))
+    }
+}
+
+impl Drop for DeepHome {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(self.run());
+    }
+}
+
+#[test]
+fn boot_in_a_home_too_deep_for_its_socket_serves_from_the_short_root() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut deep = DeepHome::new()?;
+    assert!(deep.socket.starts_with("/tmp"), "{:?}", deep.socket);
+    assert!(deep.socket.as_os_str().len() < 104, "{:?}", deep.socket);
+    let socket = deep.socket.clone();
+    let child = deep.start()?;
+    let deadline = Instant::now() + BOOT_BUDGET;
+    let ping = loop {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("eawfd exited with {status}").into());
+        }
+        if let Ok(mut client) = eawf_testkit::Client::connect(&socket)
+            && let Ok(answer) = client.call("daemon.ping", &json!({}))
+        {
+            break answer;
+        }
+        if Instant::now() > deadline {
+            return Err("eawfd did not answer within the boot budget".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(ping["result"]["state"], "ready");
+    assert!(deep.hub_json.is_file(), "no hub.json beside the socket");
+    let mode = fs::metadata(deep.run())?.permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    Ok(())
+}
+
+#[test]
+fn boot_refuses_a_short_root_socket_folder_open_to_other_users() -> TestResult {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut deep = DeepHome::new()?;
+    let run = deep.run().to_path_buf();
+    fs::create_dir(&run)?;
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o777))?;
+    let child = deep.start()?;
+    let deadline = Instant::now() + BOOT_BUDGET;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() > deadline {
+            return Err("eawfd served from a folder open to others".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr)?;
+    }
+    assert_eq!(status.code(), Some(5), "{stderr}");
+    assert!(
+        stderr.contains(&format!("socket folder {} has mode 777", run.display())),
+        "{stderr}"
+    );
+    assert!(!deep.socket.exists(), "a socket was bound");
+    assert_eq!(fs::metadata(&run)?.permissions().mode() & 0o777, 0o777);
+    Ok(())
+}

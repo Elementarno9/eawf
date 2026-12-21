@@ -88,6 +88,14 @@ fn refusal(command: &str, error: &ClientError) -> RefusalEnvelope {
                 "run eawf hub install",
             ),
         ),
+        ClientError::SocketFolder(folder) => (
+            ExitCode::DaemonUnreachable,
+            hub(
+                ErrorCode::HubUnreachable,
+                folder.to_string(),
+                "remove the folder, or give it to this user with mode 0700",
+            ),
+        ),
         ClientError::Unreachable(_) => (
             ExitCode::DaemonUnreachable,
             hub(

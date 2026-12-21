@@ -27,4 +27,9 @@ pub use route::{
     TEST_INSTANCE, read_owner, route, select,
 };
 pub use token::{CommittedWriter, Verb};
-pub use user::{Endpoint, HomeNotFound, Pipe, System, User, UserRoots};
+pub use user::{
+    Endpoint, HomeNotFound, Pipe, SocketAccess, SocketConnectError, SocketFolderError,
+    SocketFolderFault, System, User, UserRoots,
+};
+#[cfg(unix)]
+pub use user::{connect_socket, private_socket_folder};

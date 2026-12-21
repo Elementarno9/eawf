@@ -766,7 +766,12 @@ mod tests {
             .map_err(|refusal| format!("{refusal:?}"))?;
         assert_eq!(state.project().as_str(), "ABC");
         let registry = Registry::read(&home.join(REGISTRY_FILE))?;
-        assert_eq!(registry.repos["ABC"].main_root, main);
+        // The hub registers the main checkout git names, which on Windows
+        // lacks the verbatim prefix `fs::canonicalize` gives the fixture.
+        assert_eq!(
+            registry.repos["ABC"].main_root,
+            Repo::without_verbatim_prefix(main)
+        );
         Ok(())
     }
 }

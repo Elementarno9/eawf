@@ -542,7 +542,12 @@ async fn shadow_registration_leaves_the_registry_alone_and_lets_the_clone_regist
     assert_ne!(added["status"], "refused", "{added}");
     let registry = Registry::read(&registry_file)?;
     assert_eq!(registry.repos.len(), 1);
-    assert_eq!(registry.repos[CODE].main_root, fixture.clone);
+    // The hub registers the main checkout git names, which on Windows
+    // lacks the verbatim prefix `fs::canonicalize` gives the fixture.
+    assert_eq!(
+        registry.repos[CODE].main_root,
+        Repo::without_verbatim_prefix(fixture.clone.clone())
+    );
     assert_eq!(fixture.milestones(&fixture.shadow).await?, milestone_set());
     Ok(())
 }

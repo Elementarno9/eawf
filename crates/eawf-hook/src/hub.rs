@@ -134,25 +134,28 @@ fn check_answer(line: &str) -> Result<(), Failure> {
 #[cfg(unix)]
 mod socket {
     use std::io::ErrorKind;
-    use std::os::unix::net::UnixStream;
     use std::path::Path;
 
-    use eawf_layout::Instance;
+    use eawf_layout::{Instance, SocketConnectError};
 
     use super::{failure, ping_over};
     use crate::health::{Code, Failure};
 
     /// Connects to the socket of `instance` at `path` and pings. A missing
-    /// socket or one nobody listens on means no supervisor holds it.
+    /// socket or one nobody listens on means no supervisor holds it; a
+    /// short-root socket folder not private to this user is never used.
     pub fn ping(path: &Path, instance: &Instance) -> Result<(), Failure> {
-        let stream = UnixStream::connect(path).map_err(|error| {
+        let stream = eawf_layout::connect_socket(path).map_err(|error| {
+            let detail = format!("hub socket of instance {}: {error}", instance.as_str());
+            let SocketConnectError::Connect(error) = error else {
+                return failure(Code::HubUnreachable, "PermissionDenied", detail);
+            };
             let kind = error.kind();
             let code = if matches!(kind, ErrorKind::NotFound | ErrorKind::ConnectionRefused) {
                 Code::HubUnsupervised
             } else {
                 Code::HubUnreachable
             };
-            let detail = format!("hub socket of instance {}: {error}", instance.as_str());
             failure(code, &format!("{kind:?}"), detail)
         })?;
         ping_over(stream)

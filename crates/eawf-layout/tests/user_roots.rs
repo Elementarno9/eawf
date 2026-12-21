@@ -1,6 +1,7 @@
 //! The per-instance user roots on Linux, macOS and Windows, checked on every
 //! host through the pure resolver, and the instance name grammar.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use eawf_layout::{Endpoint, Env, Instance, InstanceError, System, User, UserRoots};
@@ -254,11 +255,17 @@ fn user_roots_socket_macos_falls_back_to_the_short_root_at_104_bytes() {
 }
 
 #[test]
-fn user_roots_socket_macos_short_root_names_the_instance_and_is_stable() {
+fn user_roots_socket_macos_short_root_differs_per_instance_and_is_stable() {
     let home = format!("/h/{}", "a".repeat(120));
-    for name in EVERY_INSTANCE {
+    let keys = [
+        ("default", "748381e948105573"),
+        ("dev", "4dacaf128cd82455"),
+        ("test-0a1b2c3d", "dc1764b5f4db2e75"),
+        ("abcdefghijklmnop", "f928080ec3017cde"),
+    ];
+    for (name, key) in keys {
         let roots = user(System::MacOs, &home, &[]).roots(&Instance::parse(name).unwrap());
-        let run = format!("/tmp/eawf-e3cb4e278f42896f/{name}");
+        let run = format!("/tmp/eawf-{key}");
         let path = socket(&roots).unwrap();
         assert_eq!(path, Path::new(&format!("{run}/hub.sock")));
         assert!(path.as_os_str().len() < 104);
@@ -267,10 +274,110 @@ fn user_roots_socket_macos_short_root_names_the_instance_and_is_stable() {
 }
 
 #[test]
+fn user_roots_socket_linux_keeps_a_103_byte_path_in_the_hub_home() {
+    // 68 bytes of home plus "/.local/state/eawf/dev/run/hub.sock" is 103.
+    let home = format!("/h/{}", "a".repeat(65));
+    let roots = user(System::Linux, &home, &[]).roots(&Instance::parse("dev").unwrap());
+    let path = socket(&roots).unwrap();
+    assert_eq!(
+        path,
+        Path::new(&format!("{home}/.local/state/eawf/dev/run/hub.sock"))
+    );
+    assert_eq!(path.as_os_str().len(), 103);
+}
+
+#[test]
+fn user_roots_socket_linux_falls_back_to_the_short_root_at_104_bytes() {
+    let long_home = format!("/h/{}", "a".repeat(66));
+    let long_runtime = format!("/r/{}", "a".repeat(90));
+    let cases = [
+        user(System::Linux, &long_home, &[]),
+        user(
+            System::Linux,
+            LINUX_HOME,
+            &[("XDG_RUNTIME_DIR", long_runtime.as_str())],
+        ),
+    ];
+    for case in cases {
+        let roots = case.roots(&Instance::parse("dev").unwrap());
+        let path = socket(&roots).unwrap();
+        assert!(
+            path.starts_with("/tmp"),
+            "{path:?} is not under the short root"
+        );
+        assert!(path.as_os_str().len() < 104);
+        assert_eq!(roots.hub_json, path.with_file_name("hub.json"));
+    }
+}
+
+#[test]
+fn user_roots_socket_eawf_home_keeps_a_103_byte_path_under_it() {
+    // 90 bytes of home plus "/run/hub.sock" is 103 bytes.
+    let eawf_home = format!("/t/{}", "e".repeat(87));
+    for system in [System::Linux, System::MacOs] {
+        let roots = user(system, LINUX_HOME, &[("EAWF_HOME", eawf_home.as_str())])
+            .roots(&Instance::parse("dev").unwrap());
+        let path = socket(&roots).unwrap();
+        assert_eq!(path, Path::new(&format!("{eawf_home}/run/hub.sock")));
+        assert_eq!(path.as_os_str().len(), 103);
+    }
+}
+
+#[test]
+fn user_roots_socket_eawf_home_falls_back_to_a_short_root_keyed_by_the_home() {
+    let eawf_home = format!("/t/{}", "e".repeat(120));
+    for system in [System::Linux, System::MacOs] {
+        for name in EVERY_INSTANCE {
+            let roots = user(system, LINUX_HOME, &[("EAWF_HOME", eawf_home.as_str())])
+                .roots(&Instance::parse(name).unwrap());
+            assert_eq!(
+                socket(&roots),
+                Some(Path::new("/tmp/eawf-c0d4aa8c39c7c539/hub.sock"))
+            );
+            assert_eq!(
+                roots.hub_json,
+                PathBuf::from("/tmp/eawf-c0d4aa8c39c7c539/hub.json")
+            );
+            assert_eq!(roots.hub_home, PathBuf::from(&eawf_home));
+        }
+    }
+}
+
+#[test]
+fn user_roots_socket_eawf_home_on_windows_stays_under_a_long_home() {
+    let eawf_home = format!(r"D:\t\{}", "e".repeat(120));
+    let roots = user(
+        System::Windows,
+        WINDOWS_HOME,
+        &[("EAWF_HOME", eawf_home.as_str())],
+    )
+    .roots(&Instance::parse("dev").unwrap());
+    assert_eq!(
+        socket(&roots),
+        Some(Path::new(&format!(r"{eawf_home}\run\hub.sock")))
+    );
+}
+
+#[test]
 fn user_roots_socket_macos_short_root_differs_per_home() {
     let instance = Instance::parse("dev").unwrap();
     let first = user(System::MacOs, &format!("/h/{}", "a".repeat(120)), &[]).roots(&instance);
     let second = user(System::MacOs, &format!("/h/{}", "b".repeat(120)), &[]).roots(&instance);
+    assert_ne!(socket(&first), socket(&second));
+}
+
+#[test]
+fn user_roots_socket_eawf_home_short_root_differs_per_home() {
+    let instance = Instance::parse("dev").unwrap();
+    let [first, second] = ["e", "f"].map(|letter| {
+        let eawf_home = format!("/t/{}", letter.repeat(120));
+        user(
+            System::Linux,
+            LINUX_HOME,
+            &[("EAWF_HOME", eawf_home.as_str())],
+        )
+        .roots(&instance)
+    });
     assert_ne!(socket(&first), socket(&second));
 }
 
@@ -471,4 +578,46 @@ fn user_roots_eawf_home_set_twice_takes_the_last_value() {
     }
     .roots(&Instance::parse("dev").unwrap());
     assert_eq!(roots.hub_home, PathBuf::from("/second"));
+}
+
+#[test]
+fn user_roots_socket_short_root_is_one_folder_for_every_spelling_of_the_home() {
+    let long = "e".repeat(120);
+    let spellings = [
+        format!("/t/{long}"),
+        format!("/t/{long}/"),
+        format!("//t//{long}//"),
+        format!("/t/./{long}/."),
+    ];
+    for system in [System::Linux, System::MacOs] {
+        for eawf_home in &spellings {
+            let roots = user(system, LINUX_HOME, &[("EAWF_HOME", eawf_home.as_str())])
+                .roots(&Instance::parse("dev").unwrap());
+            assert_eq!(
+                socket(&roots),
+                Some(Path::new("/tmp/eawf-c0d4aa8c39c7c539/hub.sock")),
+                "{eawf_home}"
+            );
+        }
+    }
+}
+
+#[test]
+fn user_roots_socket_under_a_short_home_drops_redundant_separators() {
+    for eawf_home in ["/t/home/", "//t/./home"] {
+        let roots = user(System::Linux, LINUX_HOME, &[("EAWF_HOME", eawf_home)])
+            .roots(&Instance::parse("dev").unwrap());
+        // `Path` equality ignores repeated separators; the bytes do not.
+        let path = socket(&roots).map(Path::as_os_str);
+        assert_eq!(path, Some(OsStr::new("/t/home/run/hub.sock")));
+        assert_eq!(roots.hub_json.as_os_str(), "/t/home/run/hub.json");
+    }
+}
+
+#[test]
+fn user_roots_socket_keeps_parent_segments_it_cannot_resolve() {
+    let roots = user(System::Linux, LINUX_HOME, &[("EAWF_HOME", "/t/a/../home")])
+        .roots(&Instance::parse("dev").unwrap());
+    let path = socket(&roots).map(Path::as_os_str);
+    assert_eq!(path, Some(OsStr::new("/t/a/../home/run/hub.sock")));
 }

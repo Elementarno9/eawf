@@ -133,17 +133,19 @@ impl Fixture {
     /// Runs PreToolUse with `payload` as given on standard input in
     /// `cwd`, with the environment of [`Fixture::pre_tool`].
     fn pre_tool_bytes(&self, cwd: &Path, payload: &[u8]) -> io::Result<Output> {
-        let mut child = command(HOOK)
-            .arg("PreToolUse")
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", &self.home)
-            .env("EAWF_HOME", &self.eawf_home)
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut child = crate::coverage_profile(
+            command(HOOK)
+                .arg("PreToolUse")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &self.home)
+                .env("EAWF_HOME", &self.eawf_home)
+                .current_dir(cwd),
+        )?
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
             // A hook that stands down before reading may close its end first.
             let _ = stdin.write_all(payload);

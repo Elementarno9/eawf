@@ -120,6 +120,7 @@ impl Fixture {
             .env("EAWF_HOME", &self.eawf_home)
             .envs(vars.iter().copied())
             .current_dir(cwd);
+        crate::coverage_profile(&mut command)?;
         Ok(command)
     }
 

@@ -66,6 +66,9 @@ pub struct Answered {
 pub enum ClientError {
     /// Nothing listens on the hub's endpoint, so no supervisor runs it.
     Unsupervised(io::Error),
+    /// The short-root folder of the hub socket is not private to this
+    /// user, so nothing was sent through it.
+    SocketFolder(eawf_layout::SocketFolderError),
     /// The hub took no frame or sent no answer within [`ANSWER_TIMEOUT`],
     /// or closed the connection first.
     Unreachable(io::Error),
@@ -122,6 +125,7 @@ impl ClientError {
             | Self::Decode { id, .. } => Some(*id),
             Self::Rpc { id, .. } => *id,
             Self::Unsupervised(_)
+            | Self::SocketFolder(_)
             | Self::Unreachable(_)
             | Self::Unauthorized(_)
             | Self::UnknownOperation(_)
@@ -141,6 +145,7 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupervised(error) => write!(f, "hub not supervised: {error}"),
+            Self::SocketFolder(error) => write!(f, "cannot trust the hub socket: {error}"),
             Self::Unreachable(error) => write!(f, "hub did not answer: {error}"),
             Self::Unauthorized(message) => write!(f, "cannot attach to the hub: {message}"),
             Self::ProtocolMismatch { hub, .. } => write!(
@@ -169,6 +174,7 @@ impl std::error::Error for ClientError {
         match self {
             Self::Unsupervised(error) | Self::Unreachable(error) => Some(error),
             Self::Decode { source, .. } => Some(source),
+            Self::SocketFolder(error) => Some(error),
             Self::Unauthorized(_)
             | Self::ProtocolMismatch { .. }
             | Self::UnknownOperation(_)
@@ -376,7 +382,12 @@ fn open(endpoint: &Endpoint) -> Result<Stream, ClientError> {
     match endpoint {
         #[cfg(unix)]
         Endpoint::Socket(path) => {
-            let stream = Stream::connect(path).map_err(unconnected)?;
+            let stream = eawf_layout::connect_socket(path).map_err(|error| match error {
+                eawf_layout::SocketConnectError::Folder(folder) => {
+                    ClientError::SocketFolder(folder)
+                }
+                eawf_layout::SocketConnectError::Connect(error) => unconnected(error),
+            })?;
             stream
                 .set_read_timeout(Some(ANSWER_TIMEOUT))
                 .and_then(|()| stream.set_write_timeout(Some(ANSWER_TIMEOUT)))

@@ -9,12 +9,12 @@
 //! substitutions included, far enough to find each simple command's
 //! program and the files it writes or removes. A line that ends inside a
 //! quote or a substitution, or nests too deep, cannot be judged and is
-//! denied.
+//! denied. Paths are judged by their spelling, so a Windows 8.3 short
+//! name of a protected folder (`EA~1`) is not recognised.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use eawf_layout::{Repo, UserRoots};
 use serde_json::{Value, json};
@@ -171,18 +171,18 @@ pub fn check(repo: &Repo, roots: &UserRoots, health: &Health<'_>, payload: &Payl
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     /// The session's current folder, through its symlinks.
-    pub cwd: PathBuf,
+    pub cwd: NormalPath,
     /// The folder the session started in; a drifted commit leaves its work
     /// tree.
-    pub anchor: PathBuf,
+    pub anchor: NormalPath,
     /// The main checkout of the managed repository.
-    pub main_root: PathBuf,
+    pub main_root: NormalPath,
     /// The user's home folder, for `~`.
     pub home: Option<PathBuf>,
     /// The user configuration file.
-    pub user_file: PathBuf,
+    pub user_file: NormalPath,
     /// The hub home.
-    pub hub_home: PathBuf,
+    pub hub_home: NormalPath,
     /// The integration branch and the release branch when set.
     pub branches: Vec<String>,
 }
@@ -198,30 +198,31 @@ impl Scope {
             .map(|cwd| process_dir.join(cwd))
             .filter(|cwd| cwd.is_dir())
             .unwrap_or(process_dir);
-        let cwd = real(&cwd);
+        let cwd = NormalPath::of_host(&cwd);
         let anchor = std::env::var_os(PROJECT_DIR_VAR)
             .map(PathBuf::from)
             .filter(|dir| dir.is_dir())
-            .map_or_else(|| cwd.clone(), |dir| real(&dir));
+            .map_or_else(|| cwd.clone(), |dir| NormalPath::of_host(&dir));
+        let as_given = |path: &Path| NormalPath::parse(Flavour::HOST, &path.to_string_lossy());
         Self {
             cwd,
             anchor,
-            main_root: real(&repo.main_root),
+            main_root: NormalPath::of_host(&repo.main_root),
             home: std::env::home_dir(),
-            user_file: roots.config.join(USER_FILE),
-            hub_home: roots.hub_home.clone(),
+            user_file: as_given(&roots.config.join(USER_FILE)),
+            hub_home: as_given(&roots.hub_home),
             branches: protected_branches(repo),
         }
     }
 
     /// The folders of the hub's state under the main checkout.
-    fn store_roots(&self) -> [PathBuf; 2] {
-        [Repo::SEAL_DIR_REL, Repo::RUNTIME_DIR_REL].map(|rel| self.main_root.join(rel_path(rel)))
+    fn store_roots(&self) -> [NormalPath; 2] {
+        [Repo::SEAL_DIR_REL, Repo::RUNTIME_DIR_REL].map(|rel| self.main_root.join(rel))
     }
 
     /// The folder of the managed worktrees.
-    fn worktrees_root(&self) -> PathBuf {
-        self.main_root.join(rel_path(Repo::WORKTREES_DIR_REL))
+    fn worktrees_root(&self) -> NormalPath {
+        self.main_root.join(Repo::WORKTREES_DIR_REL)
     }
 }
 
@@ -261,7 +262,7 @@ pub fn judge(tool: &str, input: &Value, scope: &Scope) -> Option<Refusal> {
                 "file_path"
             };
             let raw = input.get(key).and_then(Value::as_str)?;
-            write_refusal(&resolve(&scope.cwd, raw), &format!("a {tool} of"), scope)
+            write_refusal(&scope.cwd.join(raw), &format!("a {tool} of"), scope)
         }
         "apply_patch" => judge_patch(input, scope),
         "Bash" | "shell" | "exec_command" | "local_shell" => judge_shell(input, scope),
@@ -271,35 +272,275 @@ pub fn judge(tool: &str, input: &Value, scope: &Scope) -> Option<Refusal> {
 
 // ------------------------------------------------------------- paths
 
-/// Resolves `raw` against `base` as a shell would, without the disk: `.`
-/// and `..` are folded lexically. On Windows a POSIX shell's drive
-/// spelling (`/c/x`, `/cygdrive/c/x` and the WSL `mnt` form) names that
-/// drive, as the host's Bash tool there is Git Bash.
-fn resolve(base: &Path, raw: &str) -> PathBuf {
-    let mapped = if cfg!(windows) {
-        posix_drive(raw)
+/// The rules a path is spelled by. The guard reads every path by the
+/// host's rules, but by its own code rather than [`Path`]'s, so a Windows
+/// judgement is reproducible on any host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flavour {
+    /// `/` separates names and starts the root; names keep their case.
+    Posix,
+    /// `/` and `\` both separate names; a root is a drive `C:` or a share
+    /// `\\server\share`, also behind a `\\?\` or `\\.\` prefix; a POSIX
+    /// shell's drive spelling (`/c/x`, `/cygdrive/c/x`, the WSL `mnt` form)
+    /// names that drive, as the host's Bash tool there is Git Bash; names
+    /// compare without case and lose their trailing dots and spaces.
+    Windows,
+}
+
+impl Flavour {
+    /// The rules of the host the guard runs on.
+    const HOST: Self = if cfg!(windows) {
+        Self::Windows
     } else {
-        None
+        Self::Posix
     };
-    let path = PathBuf::from(mapped.as_deref().unwrap_or(raw));
-    let joined = if path.is_absolute() {
-        path
-    } else {
-        base.join(path)
-    };
-    let mut folded = PathBuf::new();
-    for component in joined.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                folded.pop();
-            }
-            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => {
-                folded.push(component);
+
+    /// Whether `a` and `b` name one file.
+    fn same(self, a: &str, b: &str) -> bool {
+        match self {
+            Self::Posix => a == b,
+            Self::Windows => a.chars().map(upper).eq(b.chars().map(upper)),
+        }
+    }
+
+    /// Whether `c` separates names.
+    const fn separates(self, c: char) -> bool {
+        match self {
+            Self::Posix => c == '/',
+            Self::Windows => matches!(c, '/' | '\\'),
+        }
+    }
+
+    /// `name` as the file system stores it: Windows reads `x:stream` and
+    /// `x::$DATA` as streams of `x` and drops trailing dots and spaces, so
+    /// `x.` names `x`; a name of nothing else stays whole.
+    fn trimmed(self, name: &str) -> &str {
+        match self {
+            Self::Posix => name,
+            Self::Windows => {
+                let file = name.split_once(':').map_or(name, |(file, _)| file);
+                Some(file.trim_end_matches(['.', ' ']))
+                    .filter(|trimmed| !trimmed.is_empty())
+                    .unwrap_or(name)
             }
         }
     }
-    folded
+}
+
+/// `c` by its one-character upper case, as Windows compares names; a
+/// character whose upper case is longer stays as it is.
+fn upper(c: char) -> char {
+    let mut cased = c.to_uppercase();
+    match (cased.next(), cased.next()) {
+        (Some(single), None) => single,
+        _ => c,
+    }
+}
+
+/// A path in the guard's normal form: a root and its names, with `.` and
+/// `..` folded and every separator dropped, compared by its flavour's
+/// rules.
+#[derive(Debug, Clone)]
+pub struct NormalPath {
+    flavour: Flavour,
+    /// `/` under POSIX; under Windows `C:`, `\\server\share`, or a device
+    /// root such as `\\?\Volume{...}`; empty for a relative path.
+    root: String,
+    names: Vec<String>,
+    /// Whether the names sit below the root at an unknown depth: `D:x`
+    /// names `x` in drive `D:`'s current folder, which only the current
+    /// drive's is known.
+    floating: bool,
+}
+
+impl NormalPath {
+    /// Reads `raw` by `flavour`'s rules; a relative `raw` stays relative.
+    fn parse(flavour: Flavour, raw: &str) -> Self {
+        Self {
+            flavour,
+            root: String::new(),
+            names: Vec::new(),
+            floating: false,
+        }
+        .join(raw)
+    }
+
+    /// Reads a path of the host, through its symlinks when it exists.
+    fn of_host(path: &Path) -> Self {
+        Self::parse(Flavour::HOST, &real(path).to_string_lossy())
+    }
+
+    /// Resolves `raw` against this folder as a shell would, without the
+    /// disk.
+    fn join(&self, raw: &str) -> Self {
+        let mut path = self.clone();
+        let rest = match self.flavour {
+            Flavour::Posix => match raw.strip_prefix('/') {
+                Some(rest) => {
+                    path.set_root("/".to_owned(), false);
+                    rest.to_owned()
+                }
+                None => raw.to_owned(),
+            },
+            Flavour::Windows => path.take_windows_root(raw),
+        };
+        for name in rest.split(|c| self.flavour.separates(c)) {
+            match name {
+                "" | "." => {}
+                ".." => {
+                    path.names.pop();
+                }
+                _ => path.names.push(self.flavour.trimmed(name).to_owned()),
+            }
+        }
+        path
+    }
+
+    /// Moves this path to `root` with no names.
+    fn set_root(&mut self, root: String, floating: bool) {
+        self.root = root;
+        self.names.clear();
+        self.floating = floating;
+    }
+
+    /// Sets the root `raw` names, if any, and returns the rest of `raw`.
+    fn take_windows_root(&mut self, raw: &str) -> String {
+        let raw = posix_drive(raw).unwrap_or_else(|| raw.to_owned());
+        let sep = |c: char| Flavour::Windows.separates(c);
+        let mut chars = raw.chars();
+        // `\\?\`, `\\.\` and the NT `\??\` prefix the object namespace.
+        let prefixed = match (chars.next(), chars.next(), chars.next(), chars.next()) {
+            (Some(a), Some(b), Some(c), Some(d))
+                if sep(a)
+                    && sep(d)
+                    && ((sep(b) && matches!(c, '?' | '.')) || (b == '?' && c == '?')) =>
+            {
+                Some(chars.as_str().to_owned())
+            }
+            _ => None,
+        };
+        let raw = match prefixed {
+            Some(rest) => {
+                let drive =
+                    matches!(rest.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+                let share = rest
+                    .get(..3)
+                    .filter(|unc| unc.eq_ignore_ascii_case("UNC"))
+                    .and_then(|_| rest[3..].strip_prefix(sep));
+                match share {
+                    Some(share) => format!(r"\\{share}"),
+                    None if drive => rest,
+                    // A volume or device root, which is no drive.
+                    None => {
+                        let (device, names) = rest.split_once(sep).unwrap_or((rest.as_str(), ""));
+                        self.set_root(format!(r"\\?\{device}"), false);
+                        return names.to_owned();
+                    }
+                }
+            }
+            None => raw,
+        };
+        let rest = match raw.as_bytes() {
+            [a, b, ..] if sep(char::from(*a)) && sep(char::from(*b)) => {
+                let mut parts = raw[2..].splitn(3, sep);
+                let server = parts.next().unwrap_or_default();
+                let share = parts.next().unwrap_or_default();
+                self.set_root(format!(r"\\{server}\{share}"), false);
+                parts.next().unwrap_or_default()
+            }
+            [letter, b':', after @ ..] if letter.is_ascii_alphabetic() => {
+                let drive = &raw[..2];
+                let relative = !after.first().is_some_and(|c| sep(char::from(*c)));
+                // `D:x` names `x` in the drive's current folder: this
+                // folder on its own drive, an unknown one on another.
+                if !(relative && self.flavour.same(&self.root, drive)) {
+                    self.set_root(drive.to_owned(), relative);
+                }
+                &raw[2..]
+            }
+            [first, ..] if sep(char::from(*first)) => {
+                self.set_root(self.root.clone(), false);
+                &raw[1..]
+            }
+            _ => raw.as_str(),
+        };
+        rest.to_owned()
+    }
+
+    /// Whether this path is `base` or lies below it.
+    fn starts_with(&self, base: &Self) -> bool {
+        self.below(base).is_some()
+    }
+
+    /// How many of this path's names lie below `base`, or `None` when the
+    /// path is neither `base` nor below it. A floating path may sit at any
+    /// depth, so it lies below `base` wherever its first names continue
+    /// `base`'s last ones, taking the placement that leaves the fewest
+    /// names below but at least one when any does; a floating `base` lies
+    /// wherever its names run inside this path, taking the deepest.
+    fn below(&self, base: &Self) -> Option<usize> {
+        if !self.flavour.same(&self.root, &base.root) {
+            return None;
+        }
+        let same = |a: &[String], b: &[String]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| self.flavour.same(x, y))
+        };
+        let (names, base_names) = (self.names.as_slice(), base.names.as_slice());
+        match (self.floating, base.floating) {
+            (true, false) if !base_names.is_empty() => (1..=names.len().min(base_names.len()))
+                .filter(|&k| same(&names[..k], &base_names[base_names.len() - k..]))
+                .map(|k| names.len() - k)
+                .min_by_key(|&left| (left == 0, left)),
+            (false, true) => (0..=names.len().checked_sub(base_names.len())?)
+                .rev()
+                .find(|&at| same(&names[at..at + base_names.len()], base_names))
+                .map(|at| names.len() - at - base_names.len()),
+            _ => (names.len() >= base_names.len() && same(&names[..base_names.len()], base_names))
+                .then(|| names.len() - base_names.len()),
+        }
+    }
+
+    /// This path cut to its first `len` names.
+    fn truncated(&self, len: usize) -> Self {
+        let mut path = self.clone();
+        path.names.truncate(len);
+        path
+    }
+
+    /// The path as the host's file system names it.
+    fn to_host(&self) -> PathBuf {
+        PathBuf::from(self.to_string())
+    }
+}
+
+impl PartialEq for NormalPath {
+    /// Whether the paths can name one file: a floating path equals a fixed
+    /// one that ends in its names.
+    fn eq(&self, other: &Self) -> bool {
+        if self.floating && !other.floating {
+            other.below(self) == Some(0)
+        } else {
+            self.below(other) == Some(0)
+        }
+    }
+}
+
+impl Eq for NormalPath {}
+
+impl std::fmt::Display for NormalPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let separator = match self.flavour {
+            Flavour::Posix => "/",
+            Flavour::Windows => "\\",
+        };
+        let names = self.names.join(separator);
+        match self.flavour {
+            Flavour::Windows if !self.root.is_empty() && !self.floating => {
+                write!(f, "{}\\{names}", self.root)
+            }
+            Flavour::Posix | Flavour::Windows => write!(f, "{}{names}", self.root),
+        }
+    }
 }
 
 /// `X:/rest` for a POSIX shell's spelling of drive `X`, or `None`.
@@ -322,20 +563,25 @@ fn posix_drive(raw: &str) -> Option<String> {
 }
 
 /// The fixed folder a glob expands under: `path` cut before its first
-/// component holding `*`, `?` or `[`.
-fn glob_base(path: &Path) -> PathBuf {
-    path.components()
-        .take_while(|part| !part.as_os_str().to_string_lossy().contains(['*', '?', '[']))
-        .collect()
+/// name holding `*`, `?` or `[`.
+fn glob_base(path: &NormalPath) -> NormalPath {
+    let fixed = path
+        .names
+        .iter()
+        .take_while(|name| !name.contains(['*', '?', '[']))
+        .count();
+    path.truncated(fixed)
 }
 
-/// The components of `path` after its last `.ea` component, or `None`
-/// when it has none.
-fn after_ea(path: &Path) -> Option<Vec<&OsStr>> {
-    let ea = rel_path(Repo::EA_DIR_REL);
-    let parts: Vec<&OsStr> = path.iter().collect();
-    let last = parts.iter().rposition(|part| Path::new(part) == ea)?;
-    Some(parts[last + 1..].to_vec())
+/// The names of `path` after its last `.ea` name, or `None` when it has
+/// none.
+fn after_ea(path: &NormalPath) -> Option<&[String]> {
+    let ea = Repo::EA_DIR_REL.trim_end_matches('/');
+    let last = path
+        .names
+        .iter()
+        .rposition(|name| path.flavour.same(name, ea))?;
+    Some(&path.names[last + 1..])
 }
 
 /// The tails, below `.ea`, of the folders that hold the hub's state.
@@ -348,28 +594,30 @@ fn store_tails() -> [Vec<&'static str>; 2] {
     })
 }
 
-/// Whether `rest` and `tail` agree on every component both have.
-fn agree(rest: &[&OsStr], tail: &[&str]) -> bool {
-    rest.iter().zip(tail).all(|(part, name)| **part == **name)
+/// Whether `rest` and `tail` agree on every name both have.
+fn agree(flavour: Flavour, rest: &[String], tail: &[&str]) -> bool {
+    rest.iter()
+        .zip(tail)
+        .all(|(name, tail_name)| flavour.same(name, tail_name))
 }
 
 /// Whether `path` lies in a state folder of any repository's `.ea`.
-fn in_store(path: &Path) -> bool {
+fn in_store(path: &NormalPath) -> bool {
     after_ea(path).is_some_and(|rest| {
         store_tails()
             .iter()
-            .any(|tail| rest.len() >= tail.len() && agree(&rest, tail))
+            .any(|tail| rest.len() >= tail.len() && agree(path.flavour, rest, tail))
     })
 }
 
 /// Whether removing `path` takes state with it: it lies in a state
 /// folder, is an `.ea` folder or a folder above a state folder in one, or
 /// holds the managed repository's state folders.
-fn holds_store(path: &Path, scope: &Scope) -> bool {
+fn holds_store(path: &NormalPath, scope: &Scope) -> bool {
     let above_tail = after_ea(path).is_some_and(|rest| {
         store_tails()
             .iter()
-            .any(|tail| rest.len() < tail.len() && agree(&rest, tail))
+            .any(|tail| rest.len() < tail.len() && agree(path.flavour, rest, tail))
     });
     above_tail
         || in_store(path)
@@ -380,19 +628,20 @@ fn holds_store(path: &Path, scope: &Scope) -> bool {
 }
 
 /// Whether a write to `path` changes the user file or the hub home.
-fn is_config(path: &Path, scope: &Scope) -> bool {
-    path == scope.user_file || path.starts_with(&scope.hub_home)
+fn is_config(path: &NormalPath, scope: &Scope) -> bool {
+    *path == scope.user_file || path.starts_with(&scope.hub_home)
 }
 
 /// The managed worktree `path` lies in, if any.
-fn managed_worktree(path: &Path, scope: &Scope) -> Option<PathBuf> {
-    let root = scope.worktrees_root();
-    let name = path.strip_prefix(&root).ok()?.iter().next()?;
-    Some(root.join(name))
+fn managed_worktree(path: &NormalPath, scope: &Scope) -> Option<NormalPath> {
+    let below = path
+        .below(&scope.worktrees_root())
+        .filter(|&below| below > 0)?;
+    Some(path.truncated(path.names.len() - below + 1))
 }
 
 /// The refusal a write to `path` earns; `action` names the writer.
-fn write_refusal(path: &Path, action: &str, scope: &Scope) -> Option<Refusal> {
+fn write_refusal(path: &NormalPath, action: &str, scope: &Scope) -> Option<Refusal> {
     let base = glob_base(path);
     if in_store(&base) {
         return Some(Refusal::store(action));
@@ -402,7 +651,7 @@ fn write_refusal(path: &Path, action: &str, scope: &Scope) -> Option<Refusal> {
 
 /// The refusal a removal or move of `path` earns: state, the user file or
 /// hub home, or a whole managed worktree.
-fn removal_refusal(path: &Path, action: &str, scope: &Scope) -> Option<Refusal> {
+fn removal_refusal(path: &NormalPath, action: &str, scope: &Scope) -> Option<Refusal> {
     let base = glob_base(path);
     if holds_store(&base, scope) {
         return Some(Refusal::store(action));
@@ -419,20 +668,24 @@ fn removal_refusal(path: &Path, action: &str, scope: &Scope) -> Option<Refusal> 
 
 /// The top of the git work tree holding `path`: the nearest folder at or
 /// above it with a `.git` entry.
-fn work_tree(path: &Path) -> Option<&Path> {
-    path.ancestors().find(|dir| dir.join(".git").exists())
+fn work_tree(path: &NormalPath) -> Option<NormalPath> {
+    (0..=path.names.len())
+        .rev()
+        .map(|len| path.truncated(len))
+        .find(|dir| dir.to_host().join(".git").exists())
 }
 
 /// The branch checked out in the work tree holding `path`, read from its
 /// `HEAD`; `None` for a detached head or an unreadable tree.
-fn current_branch(path: &Path) -> Option<String> {
+fn current_branch(path: &NormalPath) -> Option<String> {
     let tree = work_tree(path)?;
-    let marker = tree.join(".git");
+    let marker = tree.to_host().join(".git");
     let git_dir = if marker.is_dir() {
         marker
     } else {
         let text = fs::read_to_string(&marker).ok()?;
-        resolve(tree, text.trim().strip_prefix("gitdir:")?.trim())
+        tree.join(text.trim().strip_prefix("gitdir:")?.trim())
+            .to_host()
     };
     let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
     head.trim()
@@ -523,7 +776,7 @@ fn judge_patch(input: &Value, scope: &Scope) -> Option<Refusal> {
         ]
         .iter()
         .find_map(|prefix| line.strip_prefix(prefix))?;
-        write_refusal(&resolve(&scope.cwd, target.trim()), "a patch to", scope)
+        write_refusal(&scope.cwd.join(target.trim()), "a patch to", scope)
     })
 }
 
@@ -827,7 +1080,7 @@ fn segments(tokens: Vec<Token>) -> Vec<Segment> {
 /// Where a line runs, as the line itself moves it.
 #[derive(Debug, Clone)]
 struct Shell {
-    cwd: PathBuf,
+    cwd: NormalPath,
     /// Whether the line named its folder: a `cd`, an `env -C` or the
     /// tool's own working folder.
     moved: bool,
@@ -973,7 +1226,7 @@ fn judge_shell(input: &Value, scope: &Scope) -> Option<Refusal> {
         .and_then(Value::as_str)
         .filter(|dir| !dir.is_empty());
     if let Some(dir) = workdir {
-        shell.cwd = resolve(&scope.cwd, dir);
+        shell.cwd = scope.cwd.join(dir);
         shell.moved = true;
     }
     judge_line(&line, &mut shell, scope, 0)
@@ -1021,7 +1274,7 @@ fn judge_line(line: &str, shell: &mut Shell, scope: &Scope, depth: usize) -> Opt
                 && target != "-"
                 && !target.bytes().all(|b| b.is_ascii_digit())
             {
-                let refusal = write_refusal(&resolve(&shell.cwd, &target), "a redirect to", scope);
+                let refusal = write_refusal(&shell.cwd.join(&target), "a redirect to", scope);
                 if refusal.is_some() {
                     return refusal;
                 }
@@ -1085,7 +1338,7 @@ fn expand(word: &str, shell: &Shell, scope: &Scope) -> String {
         };
         let value = match name {
             "" => None,
-            "PWD" => Some(shell.cwd.to_string_lossy().into_owned()),
+            "PWD" => Some(shell.cwd.to_string()),
             _ => shell
                 .vars
                 .get(name)
@@ -1204,7 +1457,7 @@ fn judge_words(
         // `env -C` moves only the command it runs.
         Some(dir) => {
             moved = Shell {
-                cwd: resolve(&shell.cwd, dir),
+                cwd: shell.cwd.join(dir),
                 moved: true,
                 vars: shell.vars.clone(),
             };
@@ -1221,7 +1474,7 @@ fn judge_words(
                 .map(String::as_str)
                 .or_else(|| scope.home.as_deref().and_then(Path::to_str));
             if let Some(target) = target {
-                shell.cwd = resolve(&shell.cwd, target);
+                shell.cwd = shell.cwd.join(target);
             }
             shell.moved = true;
             None
@@ -1278,7 +1531,7 @@ fn judge_file_command(
         (Vec::new(), "removing")
     };
     for operand in removed {
-        let refusal = removal_refusal(&resolve(&shell.cwd, operand), action, scope);
+        let refusal = removal_refusal(&shell.cwd.join(operand), action, scope);
         if refusal.is_some() {
             return refusal;
         }
@@ -1286,7 +1539,7 @@ fn judge_file_command(
     let action = format!("{name} writing");
     written_files(name, args)
         .into_iter()
-        .find_map(|target| write_refusal(&resolve(&shell.cwd, target), &action, scope))
+        .find_map(|target| write_refusal(&shell.cwd.join(target), &action, scope))
 }
 
 /// The files a writing command names as its targets.
@@ -1364,12 +1617,12 @@ fn judge_git(args: &[String], shell: &Shell, scope: &Scope) -> Option<Refusal> {
             index += 1;
         } else if matches!(arg.as_str(), "-C" | "--work-tree") {
             if let Some(dir) = args.get(index) {
-                place = resolve(&place, dir);
+                place = place.join(dir);
             }
             explicit = true;
             index += 1;
         } else if let Some(dir) = arg.strip_prefix("--work-tree=") {
-            place = resolve(&place, dir);
+            place = place.join(dir);
             explicit = true;
         } else if arg == "--git-dir" {
             explicit = true;
@@ -1412,7 +1665,7 @@ fn judge_git(args: &[String], shell: &Shell, scope: &Scope) -> Option<Refusal> {
 
 /// Where a git command runs and whether the line named that folder.
 struct Place<'a> {
-    dir: &'a Path,
+    dir: &'a NormalPath,
     explicit: bool,
 }
 
@@ -1513,7 +1766,7 @@ fn drifted(subcommand: &str, at: &Place<'_>, scope: &Scope) -> Option<Refusal> {
 
 /// The refusal a `git push` earns: a force form, a delete form, or a
 /// destination that is a protected branch.
-fn push_refusal(args: &[String], place: &Path, scope: &Scope) -> Option<Refusal> {
+fn push_refusal(args: &[String], place: &NormalPath, scope: &Scope) -> Option<Refusal> {
     let mut positionals = Vec::new();
     let (mut force, mut delete, mut all, mut tags) = (false, false, false, false);
     let mut index = 0;
@@ -1613,7 +1866,7 @@ fn push_refusal(args: &[String], place: &Path, scope: &Scope) -> Option<Refusal>
 
 /// Judges a raw `git worktree` action: every `add` is refused, and a
 /// `remove` or `move` of a managed worktree.
-fn judge_git_worktree(args: &[String], place: &Path, scope: &Scope) -> Option<Refusal> {
+fn judge_git_worktree(args: &[String], place: &NormalPath, scope: &Scope) -> Option<Refusal> {
     let (action, rest) = args.split_first()?;
     let mut operands = Vec::new();
     let mut skip = false;
@@ -1626,7 +1879,7 @@ fn judge_git_worktree(args: &[String], place: &Path, scope: &Scope) -> Option<Re
             operands.push(arg.as_str());
         }
     }
-    let target = resolve(place, operands.first()?);
+    let target = place.join(operands.first()?);
     match action.as_str() {
         "add" => {
             let root = scope.worktrees_root();
@@ -1668,7 +1921,7 @@ fn judge_git_worktree(args: &[String], place: &Path, scope: &Scope) -> Option<Re
 fn judge_discard(
     subcommand: &str,
     args: &[String],
-    place: &Path,
+    place: &NormalPath,
     scope: &Scope,
 ) -> Option<Refusal> {
     let restores = subcommand == "restore" || args.iter().any(|arg| arg == "--");
@@ -1678,7 +1931,7 @@ fn judge_discard(
             None => operands(args),
         };
         let refusal = paths.into_iter().find_map(|raw| {
-            in_store(&glob_base(&resolve(place, raw)))
+            in_store(&glob_base(&place.join(raw)))
                 .then(|| Refusal::store(&format!("git {subcommand} of")))
         });
         if refusal.is_some() {
@@ -1736,15 +1989,15 @@ fn discards(subcommand: &str, args: &[String]) -> bool {
 #[cfg(test)]
 mod guard_patterns {
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use eawf_layout::Repo;
     use serde_json::{Value, json};
 
     use super::{
-        Pattern, Scope, Segment, Token, commit_bypass, expand, judge, lex, posix_drive, resolve,
-        segments, toml_string, vcs_branches,
+        Flavour, NormalPath, Pattern, Scope, Segment, Token, commit_bypass, expand, judge, lex,
+        posix_drive, segments, toml_string, vcs_branches,
     };
 
     /// A main checkout in a temporary folder with a `.git` folder whose
@@ -1767,13 +2020,15 @@ mod guard_patterns {
         /// The scope of a session started and standing in the checkout,
         /// with a home, user file and hub home that need not exist.
         fn scope(&self) -> Scope {
+            let at = |raw: &str| NormalPath::parse(Flavour::HOST, raw);
+            let root = NormalPath::of_host(&self.0);
             Scope {
-                cwd: self.0.clone(),
-                anchor: self.0.clone(),
-                main_root: self.0.clone(),
+                cwd: root.clone(),
+                anchor: root.clone(),
+                main_root: root,
                 home: Some(PathBuf::from("/u")),
-                user_file: PathBuf::from("/u/.config/eawf/dev/config.toml"),
-                hub_home: PathBuf::from("/u/.local/state/eawf/dev"),
+                user_file: at("/u/.config/eawf/dev/config.toml"),
+                hub_home: at("/u/.local/state/eawf/dev"),
                 branches: vec!["dev".to_owned(), "main".to_owned()],
             }
         }
@@ -1906,15 +2161,6 @@ mod guard_patterns {
     }
 
     #[test]
-    fn resolve_folds_dots_and_keeps_absolute_paths() {
-        let base = Path::new("/w/r");
-        assert_eq!(resolve(base, "x/../y/./z"), PathBuf::from("/w/r/y/z"));
-        assert_eq!(resolve(base, "/a/b"), PathBuf::from("/a/b"));
-        assert_eq!(resolve(base, "../../../.."), PathBuf::from("/"));
-        assert_eq!(resolve(base, ""), PathBuf::from("/w/r"));
-    }
-
-    #[test]
     fn posix_drive_maps_git_bash_cygwin_and_wsl_spellings() {
         assert_eq!(posix_drive("/c/w/x").as_deref(), Some("C:/w/x"));
         assert_eq!(posix_drive("/d").as_deref(), Some("D:/"));
@@ -1926,12 +2172,238 @@ mod guard_patterns {
         assert_eq!(posix_drive(""), None);
     }
 
+    /// `raw` joined to `base` by `flavour`'s rules, in normal form.
+    fn normal(flavour: Flavour, base: &str, raw: &str) -> String {
+        NormalPath::parse(flavour, base).join(raw).to_string()
+    }
+
+    /// A session standing in the main checkout `C:\Repo` of a Windows
+    /// host, its user folders under `C:\Home\U`.
+    fn windows_scope() -> Scope {
+        let at = |raw: &str| NormalPath::parse(Flavour::Windows, raw);
+        Scope {
+            cwd: at(r"C:\Repo"),
+            anchor: at(r"C:\Repo"),
+            main_root: at(r"C:\Repo"),
+            home: Some(PathBuf::from(r"C:\Home\U")),
+            user_file: at(r"C:\Home\U\AppData\Roaming\eawf\dev\config.toml"),
+            hub_home: at(r"C:\Home\U\AppData\Local\eawf\dev"),
+            branches: vec!["dev".to_owned(), "main".to_owned()],
+        }
+    }
+
+    /// The cases of `table` whose `raw`, joined to `base` by `flavour`,
+    /// misses its normal form.
+    fn misjoined(flavour: Flavour, base: &str, table: &[(&str, &str)]) -> Vec<String> {
+        table
+            .iter()
+            .filter_map(|(raw, want)| {
+                let got = normal(flavour, base, raw);
+                (got != *want).then(|| format!("{raw}: {got}, want {want}"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn join_folds_dots_and_keeps_absolute_posix_paths() {
+        let table = [
+            ("x/../y/./z", "/w/r/y/z"),
+            ("/a/b", "/a/b"),
+            ("/c/x", "/c/x"),
+            (r"a\b", r"/w/r/a\b"),
+            ("a//b/", "/w/r/a/b"),
+            ("../../../..", "/"),
+            ("", "/w/r"),
+        ];
+        let wrong = misjoined(Flavour::Posix, "/w/r", &table);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn join_reads_every_windows_spelling_on_every_host() {
+        let table = [
+            ("x/../y/./z", r"C:\w\r\y\z"),
+            (r"x\..\y\.\z", r"C:\w\r\y\z"),
+            ("/a/b", r"A:\b"),
+            ("/c/w/x", r"C:\w\x"),
+            ("/cygdrive/d/x", r"D:\x"),
+            (r"D:\x\", r"D:\x"),
+            ("d:/x", r"d:\x"),
+            ("C:x", r"C:\w\r\x"),
+            ("c:x/../y", r"C:\w\r\y"),
+            ("D:x", "D:x"),
+            (r"\x", r"C:\x"),
+            (r"\\?\C:\x", r"C:\x"),
+            ("//?/C:/x", r"C:\x"),
+            (r"\??\C:\x", r"C:\x"),
+            (r"\\?\Volume{1}\x", r"\\?\Volume{1}\x"),
+            (r"\\?\GLOBALROOT\Device\x", r"\\?\GLOBALROOT\Device\x"),
+            (r"x\config.toml::$DATA", r"C:\w\r\x\config.toml"),
+            (r"x\a:s\b.:s", r"C:\w\r\x\a\b"),
+            (r"\\?\UNC\host\share\x", r"\\host\share\x"),
+            (r"\\host\share\x\..\..", r"\\host\share\"),
+            ("//host/share/x", r"\\host\share\x"),
+            (r"..\..\..\..", r"C:\"),
+            ("", r"C:\w\r"),
+            (r"a.\b. ", r"C:\w\r\a\b"),
+            ("...", r"C:\w\r\..."),
+        ];
+        let wrong = misjoined(Flavour::Windows, r"C:\w\r", &table);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn windows_paths_compare_without_case_and_posix_paths_with_it() {
+        let windows = |raw: &str| NormalPath::parse(Flavour::Windows, raw);
+        assert_eq!(windows(r"C:\Repo\x"), windows("c:/REPO/x/"));
+        assert_eq!(windows(r"\\?\C:\Repo"), windows("/c/repo"));
+        assert_eq!(windows(r"\\?\UNC\Host\Share\x"), windows("//host/share/X"));
+        assert!(windows(r"C:\Repo\x\y").starts_with(&windows("c:/repo")));
+        assert!(windows(r"C:\Repo").starts_with(&windows(r"C:\Repo")));
+        assert!(!windows(r"C:\Repository").starts_with(&windows(r"C:\Repo")));
+        assert!(!windows(r"D:\Repo\x").starts_with(&windows(r"C:\Repo")));
+        assert!(!windows(r"C:\Repo").starts_with(&windows(r"C:\Repo\x")));
+        assert_eq!(windows(r"C:\Repo\x::$DATA"), windows(r"C:\Repo\x"));
+        assert!(!windows(r"\\?\Volume{1}\x").starts_with(&windows(r"C:\")));
+        let floating = windows("D:b/c");
+        assert!(floating.starts_with(&windows(r"D:\a\b")));
+        assert!(!floating.starts_with(&windows(r"D:\a\c")));
+        assert!(windows(r"D:\a\b\c\d").starts_with(&floating));
+        assert!(!windows(r"D:\a\c\b").starts_with(&floating));
+        assert_eq!(floating, windows(r"D:\a\b\c"));
+        assert_ne!(floating, windows(r"D:\a\b\c\d"));
+        assert!(!floating.starts_with(&windows(r"C:\a\b")));
+        let posix = |raw: &str| NormalPath::parse(Flavour::Posix, raw);
+        assert_eq!(posix("/repo/x/"), posix("/repo//x"));
+        assert_ne!(posix("/Repo"), posix("/repo"));
+        assert!(posix("/repo/x").starts_with(&posix("/repo")));
+        assert!(!posix("/repository").starts_with(&posix("/repo")));
+        assert!(!posix(r"/repo\x").starts_with(&posix("/repo")));
+    }
+
+    #[test]
+    fn windows_spellings_of_protected_paths_are_refused_on_every_host() {
+        let scope = windows_scope();
+        let store = Some("guard.canonical_store_edit");
+        let config = Some("guard.eawf_config_edit");
+        let foreign = Some("guard.foreign_worktree_mutation");
+        let upper = ea("@").to_uppercase();
+        let shouted = format!(r"C:\REPO\{upper}\STATE\x");
+        let cases = [
+            ("Write", r"C:\Repo\@\state\MLS-0001.json", store),
+            ("Write", "c:/repo/@/local/runtime/log/state.jsonl", store),
+            ("Write", "/c/Repo/@/state/x", store),
+            ("Write", r"\\?\C:\Repo\@\state\x", store),
+            ("Write", r"@\state\x", store),
+            ("Write", r"\Repo\@\state\x", store),
+            ("Write", &shouted, store),
+            ("Write", r"C:\Repo\@.\state\x", store),
+            (
+                "Edit",
+                r"C:\Home\U\AppData\Roaming\eawf\dev\config.toml",
+                config,
+            ),
+            (
+                "Edit",
+                "/c/home/u/appdata/roaming/eawf/dev/CONFIG.TOML",
+                config,
+            ),
+            (
+                "Write",
+                r"C:\Home\U\AppData\Local\eawf\dev\registry.json",
+                config,
+            ),
+            ("Write", r"C:\Repo\@\local\research\x.md", None),
+            (
+                "Write",
+                r"C:\Home\U\AppData\Roaming\eawf\dev\rules.yaml",
+                None,
+            ),
+            ("Bash", r"echo x > 'C:\Repo\@\state\x'", store),
+            ("Bash", "echo x >> /c/repo/@/state/decisions.jsonl", store),
+            (
+                "Bash",
+                r"cd /c/repo/@ && echo x > 'local\runtime\owner.json'",
+                store,
+            ),
+            ("Bash", r"rm -rf 'C:\Repo'", store),
+            (
+                "Bash",
+                "echo a=1 >> ~/AppData/Roaming/eawf/dev/config.toml",
+                config,
+            ),
+            ("Bash", "rm -rf /c/home/u/appdata/local/eawf", config),
+            ("Bash", r"rm -rf 'C:\Repo\@\worktrees\x'", foreign),
+            ("Bash", "git worktree remove c:/repo/@/worktrees/x", foreign),
+            ("Bash", r"rm -rf 'C:\Repo\@\worktrees\x\target'", None),
+            ("Bash", r"echo x > 'D:\Other\notes.md'", None),
+            ("Bash", "rm -rf C:@/worktrees/x", foreign),
+            ("Bash", "echo x > C:@/state/x", store),
+            (
+                "Write",
+                r"C:\Home\U\AppData\Roaming\eawf\dev\config.toml::$DATA",
+                config,
+            ),
+            ("Write", r"C:\Repo\@::$INDEX_ALLOCATION\state\x", store),
+            ("Bash", r"rm -rf 'C:\Repo\@::$INDEX_ALLOCATION'", store),
+            ("Write", r"C:\Repo\@\state:x", store),
+            ("Write", r"\\?\Volume{1}\Repo\@\local\research\x.md", None),
+        ];
+        let wrong = misjudged(&scope, &cases);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn drive_relative_paths_on_another_drive_match_where_their_names_can_overlap() {
+        let mut scope = windows_scope();
+        scope.cwd = NormalPath::parse(Flavour::Windows, r"D:\Work");
+        scope.anchor = scope.cwd.clone();
+        let store = Some("guard.canonical_store_edit");
+        let config = Some("guard.eawf_config_edit");
+        let foreign = Some("guard.foreign_worktree_mutation");
+        let cases = [
+            ("Bash", "rm -rf C:@/worktrees/x", foreign),
+            ("Bash", "git worktree remove C:@/worktrees/x", foreign),
+            ("Bash", "rm -rf C:Repo", store),
+            ("Bash", r"echo x > 'C:@\state\x'", store),
+            ("Bash", r"echo a=1 >> 'C:eawf\dev\config.toml'", config),
+            (
+                "Bash",
+                r"echo x > 'C:AppData\Local\eawf\dev\registry.json'",
+                config,
+            ),
+            ("Bash", "rm -rf C:x", None),
+            ("Bash", "echo x > C:notes.md", None),
+            ("Bash", "rm -rf C:@/worktrees/x/target", None),
+            ("Bash", "echo x > D:@/worktrees/x", None),
+        ];
+        let wrong = misjudged(&scope, &cases);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The cases of `cases`, each a tool, its path or command line and the
+    /// rule it should earn, that `scope` judges otherwise.
+    fn misjudged(scope: &Scope, cases: &[(&str, &str, Option<&str>)]) -> Vec<String> {
+        cases
+            .iter()
+            .filter_map(|(tool, text, want)| {
+                let input = if *tool == "Bash" {
+                    bash(text)
+                } else {
+                    json!({ "file_path": ea(text), "content": "" })
+                };
+                let got = judge(tool, &input, scope).map(|refusal| refusal.pattern.rule_id());
+                (got != *want).then(|| format!("{tool} {text}: {got:?}, want {want:?}"))
+            })
+            .collect()
+    }
+
     #[test]
     fn expand_fills_home_pwd_and_known_variables_only() {
         let tree = Tree::new("dev");
         let scope = tree.scope();
         let mut shell = super::Shell {
-            cwd: PathBuf::from("/w"),
+            cwd: NormalPath::parse(Flavour::Posix, "/w"),
             moved: false,
             vars: [("F".to_owned(), "v".to_owned())].into(),
         };
@@ -2034,14 +2506,15 @@ mod guard_patterns {
         assert_eq!(shell_rule("mv @/worktrees/x /tmp/x", &scope), foreign);
         assert_eq!(shell_rule("rm -rf @/worktrees/x/target", &scope), None);
         assert_eq!(shell_rule("git worktree remove ../elsewhere", &scope), None);
-        let inside = tree.0.join(ea("@/worktrees/x"));
-        let outside = format!("git -C {} reset --hard", inside.display());
+        // Quoted, as a Windows path holds backslashes.
+        let inside = scope.main_root.join(&ea("@/worktrees/x"));
+        let outside = format!("git -C '{inside}' reset --hard");
         assert_eq!(shell_rule(&outside, &scope), foreign);
         let mut session = tree.scope();
         session.cwd.clone_from(&inside);
         assert_eq!(shell_rule("git reset --hard", &session), None);
         assert_eq!(
-            shell_rule(&format!("git -C {} status", inside.display()), &scope),
+            shell_rule(&format!("git -C '{inside}' status"), &scope),
             None
         );
     }
@@ -2218,15 +2691,17 @@ mod guard_patterns {
         let home = Tree::new("dev");
         let other = Tree::new("feature");
         let mut scope = home.scope();
-        scope.cwd.clone_from(&other.0);
+        let there = other.scope().cwd;
+        scope.cwd.clone_from(&there);
         let drifted = Some("guard.drifted_commit");
         assert_eq!(shell_rule("git commit -m x", &scope), drifted);
         assert_eq!(shell_rule("git push origin feature", &scope), drifted);
-        let named = format!("git -C {} commit -m x", other.0.display());
+        // Quoted, as a Windows path holds backslashes.
+        let named = format!("git -C '{there}' commit -m x");
         assert_eq!(shell_rule(&named, &scope), None);
-        let moved = format!("cd {} && git commit -m x", other.0.display());
+        let moved = format!("cd '{there}' && git commit -m x");
         assert_eq!(shell_rule(&moved, &scope), None);
-        let workdir = json!({ "command": "git commit -m x", "workdir": other.0 });
+        let workdir = json!({ "command": "git commit -m x", "workdir": there.to_string() });
         assert_eq!(judge("shell", &workdir, &scope), None);
         assert_eq!(shell_rule("git commit -m x", &home.scope()), None);
     }

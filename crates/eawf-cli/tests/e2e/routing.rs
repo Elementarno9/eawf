@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use eawf_layout::{Class, Repo, RuntimeFile, RuntimeKind};
+use eawf_layout::{Class, Endpoint, Instance, Repo, RuntimeFile, RuntimeKind, System, User};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -539,11 +539,26 @@ impl TwoHubs {
         self.path("state").join("eawf").join(instance)
     }
 
-    fn socket(&self, instance: &str) -> PathBuf {
-        self.path("run")
-            .join("eawf")
-            .join(instance)
-            .join("hub.sock")
+    /// The socket of `instance` as eawf-layout places it on this host for
+    /// the roots [`TwoHubs::roots`] sets: under the runtime folder on
+    /// Linux, under the home on macOS.
+    fn socket(&self, instance: &str) -> Result<PathBuf, Box<dyn Error>> {
+        let user = User {
+            system: System::host(),
+            env: [
+                ("XDG_CONFIG_HOME", self.path("config")),
+                ("XDG_STATE_HOME", self.path("state")),
+                ("XDG_CACHE_HOME", self.path("cache")),
+                ("XDG_RUNTIME_DIR", self.path("run")),
+            ]
+            .into_iter()
+            .collect(),
+            home: self.path("home"),
+        };
+        match user.roots(&Instance::parse(instance)?).endpoint {
+            Endpoint::Socket(path) => Ok(path),
+            Endpoint::Pipe(_) => Err(format!("the {instance} hub listens on a pipe").into()),
+        }
     }
 
     fn pid(&self, instance: &str) -> Option<u32> {
@@ -569,9 +584,10 @@ impl TwoHubs {
     }
 
     fn wait_ready(&self, instance: &str) -> Result<(), Box<dyn Error>> {
+        let socket = self.socket(instance)?;
         let deadline = Instant::now() + READY_WAIT;
         while Instant::now() < deadline {
-            if let Ok(mut client) = eawf_testkit::Client::connect(&self.socket(instance))
+            if let Ok(mut client) = eawf_testkit::Client::connect(&socket)
                 && let Ok(answer) = client.call("daemon.ping", &json!({}))
                 && answer["result"]["state"] == "ready"
             {
@@ -586,7 +602,7 @@ impl TwoHubs {
     /// registry of `owner`, which claims it.
     fn repo(&self, name: &str, code: &str, owner: &str) -> Result<PathBuf, Box<dyn Error>> {
         let dir = managed_at(&self.path(name), code)?;
-        let mut client = eawf_testkit::Client::connect(&self.socket(owner))?;
+        let mut client = eawf_testkit::Client::connect(&self.socket(owner)?)?;
         let added = client.call(
             "repo.add",
             &json!({ "idempotency_key": format!("add-{code}"), "path": dir }),

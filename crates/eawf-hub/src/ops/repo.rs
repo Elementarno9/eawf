@@ -1014,7 +1014,7 @@ fn committed_paths(repo: &Repo) -> Vec<PathBuf> {
 
 /// Returns a relative path with `/` separators, as git and the answer
 /// spell repository paths on every platform.
-fn slashed(path: &Path) -> String {
+pub(crate) fn slashed(path: &Path) -> String {
     path.components()
         .map(|part| part.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()

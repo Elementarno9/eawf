@@ -281,9 +281,17 @@ mod unix {
         ///
         /// # Errors
         ///
-        /// Returns the operating system error of the connect.
+        /// Returns an error of kind `PermissionDenied` wrapping the
+        /// [`eawf_layout::SocketFolderError`] when `path` lies in a
+        /// short-root folder not private to this user, before or after
+        /// the connect, and the operating system error of the connect.
         pub fn connect(path: &Path) -> io::Result<Self> {
-            let writer = UnixStream::connect(path)?;
+            let writer = eawf_layout::connect_socket(path).map_err(|error| match error {
+                eawf_layout::SocketConnectError::Folder(folder) => {
+                    io::Error::new(io::ErrorKind::PermissionDenied, folder)
+                }
+                eawf_layout::SocketConnectError::Connect(error) => error,
+            })?;
             writer.set_read_timeout(Some(ANSWER_WAIT))?;
             Ok(Self {
                 reader: BufReader::new(writer.try_clone()?),
