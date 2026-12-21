@@ -52,13 +52,36 @@ pub async fn connect(path: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(path).await
 }
 
+/// Accepts the next client of `listener` that is still connected, with
+/// the user id the operating system reports for it.
+///
+/// macOS cannot read the credentials of a client that closed before its
+/// accept and reports it as not connected; such a client is dropped and
+/// the next accepted at once, as a pause per stale client would leave the
+/// live clients queued behind them unanswered.
+///
+/// # Errors
+///
+/// Returns the operating system error of a failed accept or of any other
+/// unreadable peer credential; the listener stays usable.
+pub(super) async fn accept_connected(
+    listener: &UnixListener,
+) -> io::Result<(UnixStream, PeerIdentity)> {
+    loop {
+        let (stream, _) = listener.accept().await?;
+        match stream.peer_cred() {
+            Ok(credential) => return Ok((stream, PeerIdentity::Uid(credential.uid()))),
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl Listener for SocketListener {
     type Stream = UnixStream;
 
     async fn accept(&mut self) -> io::Result<(UnixStream, PeerIdentity)> {
-        let (stream, _) = self.inner.accept().await?;
-        let uid = stream.peer_cred()?.uid();
-        Ok((stream, PeerIdentity::Uid(uid)))
+        accept_connected(&self.inner).await
     }
 }
 

@@ -298,6 +298,9 @@ fn statusline_goldens_match_both_entry_points() -> TestResult {
     for _ in 0..GOLDEN_HOOKS {
         fixture.hook_event("NoSuchEvent", &repo, "session-1")?;
     }
+    // The cases move each reset by the clock; a build after that would
+    // shift the countdown the entry points print.
+    eawf()?;
     let cases = cases()?;
     assert_eq!(cases.len(), 10);
     for case in &cases {
@@ -341,6 +344,7 @@ fn statusline_goldens_fit_columns_less_the_settings_padding() -> TestResult {
         fixture.home.join(".claude/settings.json"),
         settings.to_string(),
     )?;
+    eawf()?;
     let cases = cases()?;
     let case = cases
         .iter()

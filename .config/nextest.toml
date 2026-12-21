@@ -22,6 +22,21 @@ filter = "test(=log_append_replay_prop)"
 platform = "cfg(windows)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
+# The every-edge mutation walk makes a few hundred sequential synced
+# mutations: 2 s on Linux, 10 s on macOS and about 30 s on Windows, so it
+# gets 120 s there only.
+[[profile.default.overrides]]
+filter = "test(=lifecycle_mutations_apply_every_edge_of_each_entity)"
+platform = "cfg(windows)"
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+# Two hook tests hold a time budget that a loaded runner breaks: the cold
+# hub must start within the hook's deadline, and the stand-down p99 must
+# stay within the OS budget. They run with no other test beside them.
+[[profile.default.overrides]]
+filter = "binary(e2e) & (test(=contract::cold_hub_hook_events_add_no_unreachable_row) | test(=contract::hook_startup_unmanaged_stand_down_p99_is_within_the_os_budget))"
+threads-required = "num-test-threads"
+
 # The first end-to-end test of a run that needs eawfd builds it with
 # Cargo: 17 s cold on two cores here, against the 20 s kill above, and
 # Windows runners compile and link slower. 30 s still reports a test slow

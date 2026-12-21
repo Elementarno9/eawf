@@ -12,6 +12,9 @@ use crate::process::command;
 /// The variable that names the main checkout before the cwd is looked at.
 const ROOT_VAR: &str = "EAWF_ROOT";
 
+/// The variables that point git at a repository from outside its folders.
+const GIT_PLACING_VARS: [&str; 2] = ["GIT_DIR", "GIT_WORK_TREE"];
+
 /// The exit status `git` gives when the directory is in no repository.
 const NOT_A_REPOSITORY: i32 = 128;
 
@@ -76,7 +79,10 @@ impl Repo {
     /// never used.
     ///
     /// `cwd` is the absolute directory the caller runs in; `env` supplies
-    /// `EAWF_ROOT`. Runs `git` once.
+    /// `EAWF_ROOT`. Runs `git` at most once, and not at all when `EAWF_ROOT`
+    /// is unset, the process has neither `GIT_DIR` nor `GIT_WORK_TREE` set
+    /// and no folder at or above `cwd` holds `.git` or `.ea/` or is a git
+    /// directory: such a cwd is outside git and holds no `.ea/` to find.
     ///
     /// # Errors
     ///
@@ -265,7 +271,14 @@ fn named_root(root: &Path) -> Result<PathBuf, DiscoverError> {
 /// Finds the main checkout from the cwd through git, or by the upward walk
 /// outside git.
 fn found_root(cwd: &Path) -> Result<PathBuf, DiscoverError> {
-    let Some(probe) = rev_parse(cwd)? else {
+    // The hook stands down in every unmanaged folder; skipping the git
+    // process there keeps that within its startup budget.
+    let probe = if git_may_place(cwd) {
+        rev_parse(cwd)?
+    } else {
+        None
+    };
+    let Some(probe) = probe else {
         let holder = cwd.ancestors().find(|dir| dir.join(".ea").is_dir());
         return Ok(holder.unwrap_or(cwd).to_path_buf());
     };
@@ -297,6 +310,45 @@ fn found_root(cwd: &Path) -> Result<PathBuf, DiscoverError> {
     // exists stays as joined and is then refused as not managed.
     let joined = probe.common_dir.join(native_path(&worktree));
     Ok(fs::canonicalize(&joined).map_or(joined, Repo::without_verbatim_prefix))
+}
+
+/// Whether git could place `cwd` in a repository, or an `.ea/` lies above
+/// it: a git variable is set, or a folder at or above `cwd` holds a `.git`
+/// entry or an `.ea/` folder or is itself a git directory. The folders
+/// are those of the resolved cwd, and a cwd that cannot be resolved asks
+/// git.
+fn git_may_place(cwd: &Path) -> bool {
+    if GIT_PLACING_VARS.iter().any(|name| process_var_set(name)) {
+        return true;
+    }
+    // Git walks up from the folder a symlinked cwd names, not from the
+    // link; an `.ea/` above the link alone is still found by the walk
+    // outside git.
+    let Ok(resolved) = fs::canonicalize(cwd) else {
+        return true;
+    };
+    resolved
+        .ancestors()
+        .any(|dir| dir.join(".git").exists() || dir.join(".ea").is_dir() || is_git_directory(dir))
+}
+
+/// Whether git takes `dir` itself as a git directory, as a bare repository
+/// or a separate git directory: it holds a `HEAD` file and either a
+/// `commondir` entry or `refs/` with `objects/`, for which a set
+/// `GIT_OBJECT_DIRECTORY` stands in. Git also reads `HEAD`; a folder that
+/// only looks like a git directory costs one git run, not a wrong answer.
+fn is_git_directory(dir: &Path) -> bool {
+    dir.join("HEAD").is_file()
+        && (dir.join("commondir").exists()
+            || dir.join("refs").is_dir()
+                && (dir.join("objects").is_dir() || process_var_set("GIT_OBJECT_DIRECTORY")))
+}
+
+/// Whether the process environment sets `name` to a value that is not
+/// empty; git inherits the process environment, not the Env of the
+/// discovery.
+fn process_var_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
 /// The main checkout of a common directory named `.git` is its parent.

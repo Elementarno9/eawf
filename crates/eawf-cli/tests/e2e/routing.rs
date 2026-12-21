@@ -505,7 +505,7 @@ impl TwoHubs {
             let bin = two.path(&format!("bin-{instance}"));
             fs::create_dir(&bin)?;
             std::os::unix::fs::symlink(EAWF, bin.join("eawf"))?;
-            let hub_home = two.hub_home(instance);
+            let hub_home = two.hub_home(instance)?;
             fs::create_dir_all(&hub_home)?;
             let record = json!({
                 "instance": instance,
@@ -535,15 +535,10 @@ impl TwoHubs {
         self.root.0.join(name)
     }
 
-    fn hub_home(&self, instance: &str) -> PathBuf {
-        self.path("state").join("eawf").join(instance)
-    }
-
-    /// The socket of `instance` as eawf-layout places it on this host for
-    /// the roots [`TwoHubs::roots`] sets: under the runtime folder on
-    /// Linux, under the home on macOS.
-    fn socket(&self, instance: &str) -> Result<PathBuf, Box<dyn Error>> {
-        let user = User {
+    /// The user eawf-layout sees on this host for the roots
+    /// [`TwoHubs::roots`] sets.
+    fn user(&self) -> User {
+        User {
             system: System::host(),
             env: [
                 ("XDG_CONFIG_HOME", self.path("config")),
@@ -554,8 +549,20 @@ impl TwoHubs {
             .into_iter()
             .collect(),
             home: self.path("home"),
-        };
-        match user.roots(&Instance::parse(instance)?).endpoint {
+        }
+    }
+
+    /// The hub home of `instance` as eawf-layout places it on this host:
+    /// under the state folder on Linux, under the home on macOS.
+    fn hub_home(&self, instance: &str) -> Result<PathBuf, Box<dyn Error>> {
+        Ok(self.user().roots(&Instance::parse(instance)?).hub_home)
+    }
+
+    /// The socket of `instance` as eawf-layout places it on this host for
+    /// the roots [`TwoHubs::roots`] sets: under the runtime folder on
+    /// Linux, under the home on macOS.
+    fn socket(&self, instance: &str) -> Result<PathBuf, Box<dyn Error>> {
+        match self.user().roots(&Instance::parse(instance)?).endpoint {
             Endpoint::Socket(path) => Ok(path),
             Endpoint::Pipe(_) => Err(format!("the {instance} hub listens on a pipe").into()),
         }

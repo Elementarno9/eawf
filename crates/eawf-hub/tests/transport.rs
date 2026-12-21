@@ -3,7 +3,8 @@
 //! trait. The named pipe's own checks (bind and ping, a single instance,
 //! the peer SID, a name another user took first, the readiness wait, a
 //! subscription that ends with its pipe) are Windows-only and run on the
-//! gate's Windows leg.
+//! gate's Windows leg. The Unix socket's own check, clients that hung up
+//! before the hub accepted them, runs on the bound and the adopted socket.
 
 use std::error::Error;
 use std::io;
@@ -97,7 +98,7 @@ fn hub(owner: PeerIdentity) -> Result<Arc<Hub>, Box<dyn Error>> {
 #[cfg(unix)]
 mod host {
     use std::io;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use eawf_hub::transport::PeerIdentity;
     use eawf_hub::transport::unix::{self, SocketListener};
@@ -123,6 +124,10 @@ mod host {
 
         pub async fn connect(&self) -> io::Result<UnixStream> {
             unix::connect(&self.path).await
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
         }
     }
 
@@ -268,6 +273,77 @@ async fn transport_conformance_over_the_host_endpoint() -> TestResult {
     );
     served.abort();
     Ok(())
+}
+
+#[cfg(unix)]
+mod unix_socket {
+    use std::os::unix::net::{UnixListener as StdListener, UnixStream as StdStream};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use eawf_hub::server::serve;
+    use eawf_hub::transport::Listener;
+    use eawf_hub::transport::activated::HubSocket;
+    use serde_json::json;
+    use tokio::net::{UnixListener, UnixStream};
+
+    use super::{Client, TestResult, host, hub, ping};
+
+    /// How many clients hang up before the hub accepts any. Paused for
+    /// 50 ms each, as a failed accept is, they would hold the live client
+    /// back for two seconds.
+    const STALE_CLIENTS: usize = 40;
+
+    /// How soon the live client queued behind them must be answered: well
+    /// under the stall a pause per stale client makes, with margin for a
+    /// loaded runner.
+    const ANSWER_BUDGET: Duration = Duration::from_secs(1);
+
+    /// Queues [`STALE_CLIENTS`] closed clients and then a live one that
+    /// already sent ping on the socket at `path`, serves `listener`, and
+    /// fails unless the live client is answered within [`ANSWER_BUDGET`].
+    async fn answers_the_live_client_behind_stale_ones<L: Listener>(
+        listener: L,
+        path: &Path,
+    ) -> TestResult {
+        for _ in 0..STALE_CLIENTS {
+            drop(StdStream::connect(path)?);
+        }
+        let mut live = Client::new(UnixStream::connect(path).await?);
+        live.send(&ping(&json!("live"))).await?;
+
+        let started = Instant::now();
+        let served = tokio::spawn(serve(listener, hub(host::owner()?)?));
+        let answer = live.read().await;
+        let elapsed = started.elapsed();
+        served.abort();
+        let answer = answer?.ok_or("the live client: no answer")?;
+        assert_eq!(answer["id"], "live");
+        assert_eq!(answer["result"]["state"], "ready");
+        assert!(
+            elapsed < ANSWER_BUDGET,
+            "the live client was answered {elapsed:?} after the hub started serving"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transport_answers_a_live_client_queued_behind_hung_up_ones_on_the_bound_socket()
+    -> TestResult {
+        let endpoint = host::Endpoint::new()?;
+        let listener = endpoint.bind().await?;
+        answers_the_live_client_behind_stale_ones(listener, endpoint.path()).await
+    }
+
+    #[tokio::test]
+    async fn transport_answers_a_live_client_queued_behind_hung_up_ones_on_the_adopted_socket()
+    -> TestResult {
+        let endpoint = host::Endpoint::new()?;
+        let passed = StdListener::bind(endpoint.path())?;
+        passed.set_nonblocking(true)?;
+        let listener = HubSocket::Inherited(UnixListener::from_std(passed)?);
+        answers_the_live_client_behind_stale_ones(listener, endpoint.path()).await
+    }
 }
 
 #[cfg(windows)]

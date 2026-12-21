@@ -97,6 +97,213 @@ fn root_env(root: impl Into<std::ffi::OsString>) -> Env {
     [("EAWF_ROOT", root.into())].into_iter().collect()
 }
 
+/// The variable that marks a run of this test binary whose `PATH` names
+/// only an empty folder, where every git spawn of a discovery fails.
+const NO_GIT_RUN: &str = "EAWF_LAYOUT_TEST_NO_GIT";
+
+/// Runs `check` where no git can be started: in a child of this test
+/// binary that runs only `test`, with `PATH` naming an empty folder, the
+/// git variables discovery reads unset and then `vars` set. A discovery that spawns git
+/// there returns [`DiscoverError::Git`], so the outcome shows whether git
+/// was asked.
+fn without_git(
+    test: &str,
+    vars: &[(&str, &str)],
+    check: impl FnOnce() -> TestResult,
+) -> TestResult {
+    if std::env::var_os(NO_GIT_RUN).is_some() {
+        return check();
+    }
+    let scratch = Scratch::new(&format!("{test}-path"))?;
+    let output = Command::new(std::env::current_exe()?)
+        .args([test, "--exact", "--nocapture"])
+        .env("PATH", &scratch.0)
+        .env(NO_GIT_RUN, "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .envs(vars.iter().copied())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // A filter that matches no test also exits 0.
+    if output.status.success() && stdout.contains("1 passed") {
+        return Ok(());
+    }
+    Err(format!(
+        "{test} without git: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .into())
+}
+
+#[test]
+fn repo_discover_outside_git_resolves_without_running_git() -> TestResult {
+    without_git(
+        "repo_discover_outside_git_resolves_without_running_git",
+        &[],
+        || {
+            let scratch = Scratch::new("outside-no-git")?;
+            let cwd = scratch.path("a/b");
+            mkdir(&cwd)?;
+
+            assert_eq!(
+                Repo::discover(&cwd, &no_env()),
+                Err(DiscoverError::NotManaged { main_root: cwd })
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn repo_discover_outside_git_with_a_git_variable_still_asks_git() -> TestResult {
+    // Git reads these from the process, so they are set there, not in
+    // the Env discovery takes.
+    for name in ["GIT_DIR", "GIT_WORK_TREE"] {
+        without_git(
+            "repo_discover_outside_git_with_a_git_variable_still_asks_git",
+            &[(name, "elsewhere")],
+            || {
+                let scratch = Scratch::new("outside-git-var")?;
+                let cwd = scratch.path("cwd");
+                mkdir(&cwd)?;
+                let found = Repo::discover(&cwd, &no_env());
+                assert!(matches!(found, Err(DiscoverError::Git { .. })), "{found:?}");
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Builds by hand, as git is not runnable where it is called, the three
+/// entries that make `dir` a git directory to git: `HEAD`, `objects/` and
+/// `refs/`; `objects` is left out when `objects` is false.
+fn git_directory(dir: &Path, objects: bool) -> io::Result<()> {
+    mkdir(&dir.join("refs/heads"))?;
+    if objects {
+        mkdir(&dir.join("objects"))?;
+    }
+    fs::write(dir.join("HEAD"), "ref: refs/heads/main\n")
+}
+
+#[test]
+fn repo_discover_outside_git_inside_a_bare_repository_still_asks_git() -> TestResult {
+    without_git(
+        "repo_discover_outside_git_inside_a_bare_repository_still_asks_git",
+        &[],
+        || {
+            let scratch = Scratch::new("outside-bare")?;
+            let bare = scratch.path("bare.git");
+            git_directory(&bare, true)?;
+            fs::write(bare.join("config"), "[core]\n\tbare = true\n")?;
+            for cwd in [bare.clone(), bare.join("refs/heads")] {
+                let found = Repo::discover(&cwd, &no_env());
+                assert!(
+                    matches!(found, Err(DiscoverError::Git { .. })),
+                    "{}: {found:?}",
+                    cwd.display()
+                );
+            }
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn repo_discover_outside_git_inside_a_separate_git_dir_still_asks_git() -> TestResult {
+    without_git(
+        "repo_discover_outside_git_inside_a_separate_git_dir_still_asks_git",
+        &[],
+        || {
+            let scratch = Scratch::new("outside-separate")?;
+            let gitdir = scratch.path("modules/tree");
+            git_directory(&gitdir, true)?;
+            fs::write(gitdir.join("config"), "[core]\n\tworktree = ../../tree\n")?;
+            let found = Repo::discover(&gitdir.join("objects"), &no_env());
+            assert!(matches!(found, Err(DiscoverError::Git { .. })), "{found:?}");
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn repo_discover_outside_git_a_folder_without_objects_is_a_git_directory_only_by_variable()
+-> TestResult {
+    let test =
+        "repo_discover_outside_git_a_folder_without_objects_is_a_git_directory_only_by_variable";
+    // Git takes GIT_OBJECT_DIRECTORY in place of the folder's `objects/`;
+    // each child sees one of the two environments.
+    for vars in [&[][..], &[("GIT_OBJECT_DIRECTORY", "elsewhere")][..]] {
+        without_git(test, vars, || {
+            let scratch = Scratch::new("outside-no-objects")?;
+            let dir = scratch.path("half");
+            git_directory(&dir, false)?;
+            let found = Repo::discover(&dir, &no_env());
+            if std::env::var_os("GIT_OBJECT_DIRECTORY").is_some() {
+                assert!(matches!(found, Err(DiscoverError::Git { .. })), "{found:?}");
+            } else {
+                assert_eq!(found, Err(DiscoverError::NotManaged { main_root: dir }));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_discover_outside_git_a_symlinked_or_unresolvable_cwd_still_asks_git() -> TestResult {
+    without_git(
+        "repo_discover_outside_git_a_symlinked_or_unresolvable_cwd_still_asks_git",
+        &[],
+        || {
+            let scratch = Scratch::new("outside-symlink")?;
+            let deep = scratch.path("main/src/deep");
+            mkdir(&deep)?;
+            mkdir(&scratch.path("main/.git"))?;
+            let link = scratch.path("link");
+            std::os::unix::fs::symlink(&deep, &link)?;
+            // The link's own ancestors hold no `.git`; the folder it names
+            // does, and git walks from there.
+            for cwd in [link, scratch.path("missing")] {
+                let found = Repo::discover(&cwd, &no_env());
+                assert!(
+                    matches!(found, Err(DiscoverError::Git { .. })),
+                    "{}: {found:?}",
+                    cwd.display()
+                );
+            }
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn repo_discover_outside_git_under_a_git_or_ea_holder_still_asks_git() -> TestResult {
+    without_git(
+        "repo_discover_outside_git_under_a_git_or_ea_holder_still_asks_git",
+        &[],
+        || {
+            let scratch = Scratch::new("outside-holder")?;
+            touch(&scratch.path("git-file/.git"))?;
+            mkdir(&scratch.path("git-folder/.git"))?;
+            mkdir(&scratch.path("ea-folder/.ea"))?;
+            for holder in ["git-file", "git-folder", "ea-folder"] {
+                let cwd = scratch.path(holder).join("sub");
+                mkdir(&cwd)?;
+                let found = Repo::discover(&cwd, &no_env());
+                assert!(
+                    matches!(found, Err(DiscoverError::Git { .. })),
+                    "{holder}: {found:?}"
+                );
+            }
+            Ok(())
+        },
+    )
+}
+
 #[test]
 fn repo_discover_classes_four_trees_give_the_four_classes() -> TestResult {
     let scratch = Scratch::new("classes")?;

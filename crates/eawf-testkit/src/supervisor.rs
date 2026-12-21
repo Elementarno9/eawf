@@ -40,8 +40,11 @@ const READY_WAIT: Duration = Duration::from_secs(10);
 
 /// How long one ping attempt waits for its answer. A connection made
 /// before the hub serves sits unanswered in a socket backlog, so the
-/// supervisor gives up on it soon and connects again.
-const ATTEMPT_WAIT: Duration = Duration::from_millis(5);
+/// supervisor gives up on it and connects again; each attempt it gives up
+/// leaves a closed client in that backlog, so the wait is long enough
+/// that a hub slowed by a loaded runner answers before the backlog fills
+/// with them.
+const ATTEMPT_WAIT: Duration = Duration::from_millis(100);
 
 /// The pause between two ping attempts.
 const ATTEMPT_PAUSE: Duration = Duration::from_millis(1);

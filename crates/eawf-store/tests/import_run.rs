@@ -161,10 +161,13 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The sha256 of every file under `dir`.
+/// The sha256 of every file under `dir` but its lock files, which are
+/// empty and which a test may hold locked, and Windows refuses to read a
+/// locked file.
 fn digests(dir: &Path) -> Result<BTreeMap<PathBuf, String>, Box<dyn Error>> {
     files(dir)?
         .into_iter()
+        .filter(|path| path.extension() != Some(OsStr::new("lock")))
         .map(|path| Ok((sha256(&fs::read(&path)?), path)))
         .map(|pair: Result<_, Box<dyn Error>>| pair.map(|(digest, path)| (path, digest)))
         .collect()

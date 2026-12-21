@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -304,6 +304,11 @@ fn record(stamp: &RequestStamp, answer: &ConfigProposeAnswer, path: &Path) -> Re
             .set_len(whole)
             .map_err(|error| failed("cut", path, &error))?;
     }
+    // The cursor stays where the read left it, past the end after a cut,
+    // and a write there would leave a gap of NUL bytes.
+    receipts
+        .seek(SeekFrom::End(0))
+        .map_err(|error| failed("seek", path, &error))?;
     let mut line = serde_json::to_string(&Receipt {
         stamp: stamp.clone(),
         answer: answer.clone(),
@@ -316,17 +321,21 @@ fn record(stamp: &RequestStamp, answer: &ConfigProposeAnswer, path: &Path) -> Re
         .map_err(|error| failed("write", path, &error))
 }
 
-/// Opens the file at `path` for reading and appending, creating it and
+/// Opens the file at `path` for reading and writing, creating it and
 /// its folder, and waits for its exclusive lock, which lasts until the
 /// returned file is dropped.
+///
+/// Not in append mode: on Windows an append handle lacks the write-data
+/// access that cutting a torn tail needs.
 fn locked(path: &Path) -> Result<File, RpcError> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder).map_err(|error| failed("create", folder, &error))?;
     }
     let file = OpenOptions::new()
         .read(true)
-        .append(true)
+        .write(true)
         .create(true)
+        .truncate(false)
         .open(path)
         .map_err(|error| failed("open", path, &error))?;
     file.lock().map_err(|error| failed("lock", path, &error))?;

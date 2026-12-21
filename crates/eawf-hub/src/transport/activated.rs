@@ -52,11 +52,7 @@ impl Listener for HubSocket {
 
     async fn accept(&mut self) -> io::Result<(UnixStream, PeerIdentity)> {
         match self {
-            Self::Inherited(listener) => {
-                let (stream, _) = listener.accept().await?;
-                let uid = stream.peer_cred()?.uid();
-                Ok((stream, PeerIdentity::Uid(uid)))
-            }
+            Self::Inherited(listener) => unix::accept_connected(listener).await,
             Self::Bound(listener) => listener.accept().await,
         }
     }

@@ -97,7 +97,7 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
             overrides.push((name.as_str(), entry));
         }
     }
-    assert_eq!(overrides.len(), 3, "three overrides in every profile");
+    assert_eq!(overrides.len(), 5, "five overrides in every profile");
     assert!(overrides.iter().all(|(profile, _)| *profile == "default"));
     let slow = overrides[0]
         .1
@@ -143,9 +143,62 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
         Some(4)
     );
     assert_eq!(replay_timeout.len(), 2, "period and terminate-after only");
+    // The every-edge mutation walk alone gets a longer timeout, on Windows
+    // only.
+    let walk = overrides[2]
+        .1
+        .as_table()
+        .context("an override is a table")?;
+    assert_eq!(
+        walk.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["filter", "platform", "slow-timeout"]
+    );
+    assert_eq!(
+        walk.get("filter").and_then(toml::Value::as_str),
+        Some("test(=lifecycle_mutations_apply_every_edge_of_each_entity)")
+    );
+    assert_eq!(
+        walk.get("platform").and_then(toml::Value::as_str),
+        Some("cfg(windows)")
+    );
+    let walk_timeout = walk
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .context("the walk override's slow-timeout is a table")?;
+    assert_eq!(
+        walk_timeout.get("period").and_then(toml::Value::as_str),
+        Some("30s")
+    );
+    assert_eq!(
+        walk_timeout
+            .get("terminate-after")
+            .and_then(toml::Value::as_integer),
+        Some(4)
+    );
+    assert_eq!(walk_timeout.len(), 2, "period and terminate-after only");
+    // The two timing-bound hook tests run alone, on every platform.
+    let alone = overrides[3]
+        .1
+        .as_table()
+        .context("an override is a table")?;
+    assert_eq!(
+        alone.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["filter", "threads-required"]
+    );
+    assert_eq!(
+        alone.get("filter").and_then(toml::Value::as_str),
+        Some(
+            "binary(e2e) & (test(=contract::cold_hub_hook_events_add_no_unreachable_row) \
+             | test(=contract::hook_startup_unmanaged_stand_down_p99_is_within_the_os_budget))"
+        )
+    );
+    assert_eq!(
+        alone.get("threads-required").and_then(toml::Value::as_str),
+        Some("num-test-threads")
+    );
     // The end-to-end binaries, whose first test may build eawfd, get 30 s
     // before slow and 120 s before the kill, on every platform.
-    let e2e = overrides[2]
+    let e2e = overrides[4]
         .1
         .as_table()
         .context("an override is a table")?;
