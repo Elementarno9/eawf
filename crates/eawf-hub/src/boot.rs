@@ -351,8 +351,11 @@ fn select_instance(
     Ok((instance, record))
 }
 
-/// Creates `folder` and its missing parents, owner-only on Unix so that
-/// the folder, not the socket file, keeps other users from connecting.
+/// Creates `folder` and its missing parents and makes it owner-only: mode
+/// 0700 on Unix, so that the folder, not the socket file, keeps other
+/// users from connecting, and the owner-only access list on Windows,
+/// where the folder is the hub home. An existing folder is narrowed too,
+/// such as a hub home `eawf hub install` created first.
 fn private_folder(folder: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -363,8 +366,11 @@ fn private_folder(folder: &Path) -> io::Result<()> {
             .create(folder)?;
         fs::set_permissions(folder, fs::Permissions::from_mode(0o700))
     }
-    #[cfg(not(unix))]
-    fs::create_dir_all(folder)
+    #[cfg(windows)]
+    {
+        fs::create_dir_all(folder)?;
+        eawf_platform::windows::acl::make_private(folder)
+    }
 }
 
 /// Installs the JSON-lines log subscriber writing through `writer`.

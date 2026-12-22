@@ -1,17 +1,669 @@
-//! The seatbelt back end on macOS. Rendering the profile is plain code that
-//! builds and is tested on every platform; only applying it with
-//! `sandbox-exec` is macOS code.
+//! The seatbelt back end on macOS: the Run's `(deny default)` profile, its
+//! launcher command line with the `setrlimit` limits, and its environment.
+//! Rendering them is plain code that builds and is tested on every
+//! platform; only building the `sandbox-exec` command is macOS code.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env::JoinPathsError;
+use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::process::{Child, Command};
+
+use eawf_layout::Repo;
+use eawf_model::keys::RunKey;
+
+use crate::credential::{Credential, Provider};
+use crate::env::{HubEnv, RunEnv, jail_env};
+#[cfg(target_os = "macos")]
+use crate::{Backend, LaunchError};
+
+/// The system's `sandbox-exec`, which applies the profile and starts the
+/// Run's program under it.
+pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// The shell that sets the limits by `ulimit` and then replaces itself
+/// with `sandbox-exec`, so the limits hold for the whole tree. bash, not
+/// `/bin/sh`, because `/bin/sh` may be dash, whose `ulimit` has no `-u`.
+pub const LIMIT_SHELL: &str = "/bin/bash";
+
+/// The system floor of a Run's `PATH`, after its toolchain folders.
+const PATH_FLOOR: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
+
+/// The system roots every Run reads: programs, libraries, the command
+/// line tools and certificates. `/etc` is a link to `/private/etc`, and
+/// seatbelt matches the resolved path. The rest of `/Library` stays
+/// closed, its system keychains included.
+const SYSTEM_ROOTS: [&str; 8] = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/Library/Developer",
+    "/Library/Frameworks",
+    "/private/etc",
+    "/opt",
+];
+
+/// The devices a Run reads only.
+const DEVICES_READ: [&str; 2] = ["/dev/random", "/dev/urandom"];
+
+/// The devices a Run reads and writes.
+const DEVICES_WRITE: [&str; 6] = [
+    "/dev/null",
+    "/dev/zero",
+    "/dev/tty",
+    "/dev/dtracehelper",
+    "/dev/stdout",
+    "/dev/stderr",
+];
+
+/// The services certificate checks and keychain reads go through.
+const TRUST_SERVICES: [&str; 4] = [
+    "com.apple.SecurityServer",
+    "com.apple.securityd",
+    "com.apple.trustd",
+    "com.apple.trustd.agent",
+];
+
+/// The preference services Codex needs to load its configuration; under
+/// `(deny default)` without them it refuses to start.
+const PREFERENCE_SERVICES: [&str; 2] = ["com.apple.cfprefsd.daemon", "com.apple.cfprefsd.agent"];
+
+/// The process envelope of a Run, set by `setrlimit` on the launcher
+/// shell and inherited by every process of the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// `RLIMIT_DATA` in bytes, rounded down to whole KiB.
+    pub memory_max_bytes: u64,
+    /// `RLIMIT_NPROC`: the most processes the operator's user may hold
+    /// while the Run lives.
+    pub tasks_max: u32,
+}
+
+/// What a Run writes: the folder that is also its working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Workspace {
+    /// A Task or scratch worktree under the main checkout's worktrees
+    /// folder, with the worktree's own git admin entry, the one writable
+    /// part of the shared git directory.
+    Worktree {
+        /// The worktree's folder.
+        path: PathBuf,
+        /// `<main checkout>/.git/worktrees/<name>`.
+        git_admin: PathBuf,
+    },
+    /// The output folder of a skill-job Run with no worktree.
+    Output(PathBuf),
+}
+
+impl Workspace {
+    /// Returns the folder the Run writes and starts in.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Worktree { path, .. } | Self::Output(path) => path,
+        }
+    }
+}
+
+/// Everything one Run's seatbelt jail is rendered from. Every path is
+/// absolute with its links resolved, because seatbelt matches the
+/// resolved path, and names a folder or file that exists when the jail
+/// starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSandbox {
+    /// The Run, named by `EAWF_RUN`.
+    pub run: RunKey,
+    /// The operator's home folder; only its `Library/Keychains` folder is
+    /// readable, and only for a Claude subscription login.
+    pub operator_home: PathBuf,
+    /// The Run's private home folder in the hub home, the Run's `HOME`.
+    pub run_home: PathBuf,
+    /// The Run's private temporary folder, the Run's `TMPDIR`.
+    pub run_tmp: PathBuf,
+    /// The loopback port of the Run's egress proxy endpoint, the one
+    /// route out of the jail.
+    pub proxy_port: u16,
+    /// The main checkout, readable with its `.ea` folder hidden.
+    pub main_checkout: PathBuf,
+    /// The folder the Run writes and starts in.
+    pub workspace: Workspace,
+    /// The toolchain folders found from the pinned `PATH`, readable and
+    /// put on the Run's `PATH` ahead of the system floor.
+    pub toolchain_dirs: Vec<PathBuf>,
+    /// The per-repository toolchain cache, writable.
+    pub toolchain_cache: PathBuf,
+    /// The provider credential store the Run reads.
+    pub credential: Credential,
+    /// The Run's limits.
+    pub limits: Limits,
+}
+
+impl RunSandbox {
+    /// Returns the Run's seatbelt profile: `(deny default)`, then allow
+    /// rules for the same path classes as the Linux jail, the Run's
+    /// credential store and loopback to the proxy port only. Seatbelt
+    /// applies the last rule that matches, so the hidden `.ea` folder is
+    /// denied after the main checkout is opened and before the workspace
+    /// inside it is opened again.
+    #[must_use]
+    pub fn profile(&self) -> String {
+        let mut profile = String::from("(version 1)\n(deny default)\n");
+        let mut granted: Vec<&Path> = Vec::new();
+        section(&mut profile, "processes of the Run");
+        for rule in [
+            "(allow process-exec)",
+            "(allow process-fork)",
+            "(allow signal (target same-sandbox))",
+            "(allow sysctl-read)",
+        ] {
+            profile.push_str(rule);
+            profile.push('\n');
+        }
+        section(&mut profile, "certificate trust and the keychain service");
+        for service in TRUST_SERVICES {
+            lookup(&mut profile, service);
+        }
+        if self.credential.provider() == Provider::Codex {
+            section(
+                &mut profile,
+                "preferences Codex loads its configuration from",
+            );
+            for service in PREFERENCE_SERVICES {
+                lookup(&mut profile, service);
+            }
+            profile.push_str(
+                "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"apple.cfprefs.\"))\n",
+            );
+        }
+        section(&mut profile, "system roots, read-only");
+        for root in SYSTEM_ROOTS.map(Path::new) {
+            rule(&mut profile, READ, "subpath", root);
+            granted.push(root);
+        }
+        section(&mut profile, "standard devices");
+        for device in DEVICES_READ.map(Path::new) {
+            rule(&mut profile, READ, "literal", device);
+        }
+        for device in DEVICES_WRITE.map(Path::new) {
+            rule(&mut profile, READ_WRITE, "literal", device);
+        }
+        rule(&mut profile, READ_WRITE, "subpath", Path::new("/dev/fd"));
+        granted.push(Path::new("/dev/fd"));
+        section(&mut profile, "toolchain folders, read-only");
+        for dir in &self.toolchain_dirs {
+            rule(&mut profile, READ, "subpath", dir);
+            granted.push(dir);
+        }
+        section(
+            &mut profile,
+            "main checkout, read-only, its hub storage hidden",
+        );
+        rule(&mut profile, READ, "subpath", &self.main_checkout);
+        let ea = ea_dir(&self.main_checkout);
+        rule(&mut profile, HIDE, "subpath", &ea);
+        section(&mut profile, "Run folders and toolchain cache, read-write");
+        let mut writable = vec![self.workspace.path()];
+        if let Workspace::Worktree { git_admin, .. } = &self.workspace {
+            writable.push(git_admin);
+        }
+        writable.extend([
+            self.run_home.as_path(),
+            &self.run_tmp,
+            &self.toolchain_cache,
+        ]);
+        for dir in writable {
+            rule(&mut profile, READ_WRITE, "subpath", dir);
+            granted.push(dir);
+        }
+        let keychains = self.operator_home.join("Library/Keychains");
+        match &self.credential {
+            Credential::Claude { .. } => {
+                // Claude Code keeps its login in the login keychain on
+                // macOS, not in a file.
+                section(
+                    &mut profile,
+                    "provider credential: the login keychain, read-only",
+                );
+                rule(&mut profile, READ, "subpath", &keychains);
+                granted.push(&keychains);
+            }
+            Credential::Codex { file } => {
+                section(
+                    &mut profile,
+                    "provider credential: the login file, read-only",
+                );
+                rule(&mut profile, READ, "literal", file);
+                granted.push(file);
+            }
+            Credential::ApiKey(_) => {}
+        }
+        section(
+            &mut profile,
+            "folders above the granted paths, metadata only",
+        );
+        let above: BTreeSet<&Path> = granted
+            .iter()
+            .flat_map(|path| path.ancestors().skip(1))
+            .collect();
+        for dir in above {
+            rule(&mut profile, "allow file-read-metadata", "literal", dir);
+        }
+        section(
+            &mut profile,
+            "network: loopback to the Run's egress proxy only",
+        );
+        // `localhost` is the one host name a seatbelt network filter takes
+        // besides `*`; it matches the loopback addresses.
+        let _ = writeln!(
+            profile,
+            "(allow network-outbound (remote ip \"localhost:{}\"))",
+            self.proxy_port
+        );
+        profile
+    }
+
+    /// Returns the whole command line that starts `program` with `args`
+    /// in the jail: `/bin/bash` sets the limits by `ulimit`, which calls
+    /// `setrlimit`, then replaces itself with `sandbox-exec`, which
+    /// applies the profile and starts the program. The command line holds
+    /// no variable value, so no secret shows in a process listing.
+    #[must_use]
+    pub fn argv(&self, program: &OsStr, args: &[OsString]) -> Vec<OsString> {
+        let limits = format!(
+            "ulimit -u {} && ulimit -d {} && exec \"$0\" \"$@\"",
+            self.limits.tasks_max,
+            self.limits.memory_max_bytes / 1024
+        );
+        let mut argv: Vec<OsString> = [LIMIT_SHELL, "-c", &limits, SANDBOX_EXEC, "-p"]
+            .map(OsString::from)
+            .into();
+        argv.extend([self.profile().into(), program.to_owned()]);
+        argv.extend(args.iter().cloned());
+        argv
+    }
+
+    /// Returns the Run's environment: the jail allow-list with the private
+    /// home and temporary folder at their own paths and the proxy
+    /// variables naming the Run's proxy port.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JoinPathsError`] when a toolchain folder holds the
+    /// `PATH` separator and cannot be put on `PATH`.
+    pub fn env(&self, hub: &HubEnv) -> Result<BTreeMap<OsString, OsString>, JoinPathsError> {
+        let path = std::env::join_paths(
+            self.toolchain_dirs
+                .iter()
+                .map(|dir| dir.as_os_str())
+                .chain(PATH_FLOOR.map(OsStr::new)),
+        )?;
+        let mut env = jail_env(
+            hub,
+            &RunEnv {
+                run: &self.run,
+                credential: &self.credential,
+                home: &self.run_home,
+                tmp: &self.run_tmp,
+                path: &path,
+                toolchain_cache: &self.toolchain_cache,
+            },
+        );
+        // The allow-list names the Linux relay's address; a seatbelt Run
+        // reaches its proxy endpoint directly.
+        let proxy = OsString::from(format!("http://127.0.0.1:{}", self.proxy_port));
+        for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+            env.insert(name.into(), proxy.clone());
+        }
+        Ok(env)
+    }
+
+    /// Returns the command that starts `program` with `args` in the jail,
+    /// in a process group of its own so the whole tree can be signalled,
+    /// started in the workspace, its environment built from scratch so
+    /// nothing of the hub's is inherited. The caller sets the standard
+    /// streams and spawns it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaunchError::JailUnavailable`] when a toolchain folder
+    /// cannot be put on `PATH`.
+    #[cfg(target_os = "macos")]
+    pub fn command(
+        &self,
+        hub: &HubEnv,
+        program: &OsStr,
+        args: &[OsString],
+    ) -> Result<Command, LaunchError> {
+        use std::os::unix::process::CommandExt as _;
+
+        let env = self
+            .env(hub)
+            .map_err(|error| LaunchError::JailUnavailable {
+                backend: Backend::Seatbelt,
+                reason: format!("a toolchain folder cannot be put on PATH: {error}"),
+            })?;
+        let mut command = eawf_layout::process::command(LIMIT_SHELL);
+        command
+            .args(self.argv(program, args).into_iter().skip(1))
+            .current_dir(self.workspace.path())
+            .env_clear()
+            .envs(env)
+            .process_group(0);
+        Ok(command)
+    }
+}
+
+/// The operations of a read-only rule.
+const READ: &str = "allow file-read*";
+
+/// The operations of a read-write rule.
+const READ_WRITE: &str = "allow file-read* file-write*";
+
+/// The operations of a rule that hides a folder inside a visible one.
+const HIDE: &str = "deny file-read* file-write*";
+
+/// Returns `<main checkout>/.ea`, the hub storage the jail hides.
+fn ea_dir(main_checkout: &Path) -> PathBuf {
+    main_checkout.join(Repo::EA_DIR_REL.trim_end_matches('/'))
+}
+
+fn section(profile: &mut String, title: &str) {
+    let _ = writeln!(profile, "; {title}");
+}
+
+fn lookup(profile: &mut String, service: &str) {
+    let _ = writeln!(profile, "(allow mach-lookup (global-name \"{service}\"))");
+}
+
+fn rule(profile: &mut String, operations: &str, filter: &str, path: &Path) {
+    let _ = writeln!(profile, "({operations} ({filter} {}))", quote(path));
+}
+
+/// Returns `path` as a seatbelt string literal, `\` and `"` escaped.
+/// macOS file names are UTF-8, so the lossy conversion never replaces a
+/// byte of a path the hub resolved there.
+fn quote(path: &Path) -> String {
+    let mut quoted = String::from("\"");
+    for c in path.to_string_lossy().chars() {
+        if matches!(c, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
+}
 
 /// Starts `command` under `sandbox-exec` with the Run's seatbelt profile.
 ///
 /// # Errors
 ///
-/// Returns [`crate::LaunchError::JailUnavailable`]: the seatbelt jail is
-/// not built yet, so no process starts.
+/// Returns [`LaunchError::JailUnavailable`]: a bare command carries none
+/// of the Run folders the profile is rendered from, so no process starts;
+/// [`RunSandbox::command`] builds the jailed command.
 #[cfg(target_os = "macos")]
-pub fn launch(_command: &std::process::Command) -> Result<std::process::Child, crate::LaunchError> {
-    Err(crate::LaunchError::JailUnavailable {
-        backend: crate::Backend::Seatbelt,
+pub fn launch(_command: &Command) -> Result<Child, LaunchError> {
+    Err(LaunchError::JailUnavailable {
+        backend: Backend::Seatbelt,
         reason: "the seatbelt jail is not built in this release".to_owned(),
     })
+}
+
+// The profile names Unix paths and `PATH` joins with `:`; a Windows build
+// joins paths with `\` and `;`, so the rendered text differs there.
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
+
+    use eawf_layout::Repo;
+
+    use super::{LIMIT_SHELL, Limits, RunSandbox, SANDBOX_EXEC, Workspace};
+    use crate::credential::{Credential, Provider};
+    use crate::env::HubEnv;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// The rendered profile of [`sandbox`] with a Claude subscription
+    /// login.
+    const GOLDEN: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/seatbelt/profile.sb"
+    ));
+
+    /// A root that stands for the hub's machine; every rendered path is
+    /// below it.
+    fn root() -> PathBuf {
+        Path::new("/").join("r")
+    }
+
+    fn sandbox(credential: Credential) -> Result<RunSandbox, Box<dyn std::error::Error>> {
+        let root = root();
+        let main = root.join("main");
+        Ok(RunSandbox {
+            run: "RUN-00000042".parse()?,
+            operator_home: root.join("home"),
+            run_home: root.join("hub home/runs/RUN-00000042/home"),
+            run_tmp: root.join("hub home/runs/RUN-00000042/tmp"),
+            proxy_port: 49_152,
+            workspace: Workspace::Worktree {
+                path: main.join(Repo::WORKTREES_DIR_REL).join("wt"),
+                git_admin: main.join(".git/worktrees/wt"),
+            },
+            main_checkout: main,
+            toolchain_dirs: vec![root.join("home/.cargo/bin"), root.join("home/.rustup")],
+            toolchain_cache: root.join("cache/toolchains/repo"),
+            credential,
+            limits: Limits {
+                memory_max_bytes: 4 << 30,
+                tasks_max: 1024,
+            },
+        })
+    }
+
+    fn claude() -> Credential {
+        let folder = root().join("home/.claude");
+        Credential::Claude {
+            file: folder.join(".credentials.json"),
+            folder,
+        }
+    }
+
+    fn codex() -> Credential {
+        Credential::Codex {
+            file: root().join("home/.codex/auth.json"),
+        }
+    }
+
+    fn api_key() -> Credential {
+        Credential::ApiKey(Provider::Claude)
+    }
+
+    fn lines(profile: &str) -> Vec<&str> {
+        profile
+            .lines()
+            .filter(|line| !line.starts_with(';'))
+            .collect()
+    }
+
+    #[test]
+    fn seatbelt_profile_golden_matches_the_fixture() -> TestResult {
+        assert_eq!(sandbox(claude())?.profile(), GOLDEN);
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_golden_opens_with_deny_default_and_no_open_network() -> TestResult {
+        for credential in [claude(), codex(), api_key()] {
+            let profile = sandbox(credential)?.profile();
+            assert_eq!(lines(&profile)[..2], ["(version 1)", "(deny default)"]);
+            assert!(!profile.contains("(allow network*"), "{profile}");
+            assert!(!profile.contains("(allow default"), "{profile}");
+            let network: Vec<_> = lines(&profile)
+                .into_iter()
+                .filter(|line| line.contains("network"))
+                .collect();
+            assert_eq!(
+                network,
+                ["(allow network-outbound (remote ip \"localhost:49152\"))"]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_golden_follows_the_proxy_port() -> TestResult {
+        for port in [1, 65_535] {
+            let mut sandbox = sandbox(api_key())?;
+            sandbox.proxy_port = port;
+            let profile = sandbox.profile();
+            let rule = format!("(allow network-outbound (remote ip \"localhost:{port}\"))");
+            assert!(profile.ends_with(&format!("{rule}\n")), "{profile}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_golden_reads_the_keychain_only_for_a_claude_login() -> TestResult {
+        let keychains = "(allow file-read* (subpath \"/r/home/Library/Keychains\"))";
+        let claude = sandbox(claude())?.profile();
+        let mentions: Vec<_> = lines(&claude)
+            .into_iter()
+            .filter(|line| line.contains("Keychains"))
+            .collect();
+        assert_eq!(mentions, [keychains]);
+        assert!(!claude.contains(".credentials.json"), "{claude}");
+        for credential in [codex(), api_key()] {
+            let profile = sandbox(credential)?.profile();
+            assert!(!profile.contains("Keychains"), "{profile}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_golden_reads_the_codex_file_and_nothing_beside_it() -> TestResult {
+        let profile = sandbox(codex())?.profile();
+        assert!(
+            profile.contains("(allow file-read* (literal \"/r/home/.codex/auth.json\"))"),
+            "{profile}"
+        );
+        assert!(
+            profile.contains("(allow file-read-metadata (literal \"/r/home/.codex\"))"),
+            "{profile}"
+        );
+        assert!(!profile.contains("(subpath \"/r/home/.codex"), "{profile}");
+        assert!(profile.contains("com.apple.cfprefsd.agent"), "{profile}");
+        assert!(!sandbox(claude())?.profile().contains("cfprefsd"));
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_golden_hides_the_hub_storage_inside_the_checkout() -> TestResult {
+        let profile = sandbox(api_key())?.profile();
+        let at = |rule: &str| {
+            profile
+                .lines()
+                .position(|line| line == rule)
+                .ok_or_else(|| format!("{rule} missing from {profile}"))
+        };
+        let ea = format!("/r/main/{}", Repo::EA_DIR_REL.trim_end_matches('/'));
+        let worktrees = format!("/r/main/{}", Repo::WORKTREES_DIR_REL.trim_end_matches('/'));
+        let checkout = at("(allow file-read* (subpath \"/r/main\"))")?;
+        let hidden = at(&format!("(deny file-read* file-write* (subpath \"{ea}\"))"))?;
+        let workspace = at(&format!(
+            "(allow file-read* file-write* (subpath \"{worktrees}/wt\"))"
+        ))?;
+        let above = at(&format!(
+            "(allow file-read-metadata (literal \"{worktrees}\"))"
+        ))?;
+        assert!(checkout < hidden && hidden < workspace && hidden < above);
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_golden_grants_an_output_folder_with_no_git_entry() -> TestResult {
+        let mut sandbox = sandbox(api_key())?;
+        sandbox.workspace = Workspace::Output(root().join("hub home/runs/RUN-00000042/out"));
+        let profile = sandbox.profile();
+        assert!(
+            profile.contains(
+                "(allow file-read* file-write* (subpath \"/r/hub home/runs/RUN-00000042/out\"))"
+            ),
+            "{profile}"
+        );
+        assert!(!profile.contains(".git/worktrees"), "{profile}");
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_golden_escapes_quotes_and_backslashes_in_paths() -> TestResult {
+        let mut sandbox = sandbox(api_key())?;
+        sandbox.toolchain_dirs = vec![root().join("a\"b\\c")];
+        let profile = sandbox.profile();
+        assert!(
+            profile.contains(r#"(allow file-read* (subpath "/r/a\"b\\c"))"#),
+            "{profile}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_argv_sets_the_limits_before_sandbox_exec() -> TestResult {
+        let sandbox = sandbox(api_key())?;
+        let argv = sandbox.argv(OsStr::new("worker"), &[OsString::from("--stdio")]);
+        let script = "ulimit -u 1024 && ulimit -d 4194304 && exec \"$0\" \"$@\"";
+        let profile = sandbox.profile();
+        let expected: Vec<&OsStr> = [
+            LIMIT_SHELL,
+            "-c",
+            script,
+            SANDBOX_EXEC,
+            "-p",
+            &profile,
+            "worker",
+            "--stdio",
+        ]
+        .map(OsStr::new)
+        .into();
+        assert_eq!(
+            argv.iter().map(OsString::as_os_str).collect::<Vec<_>>(),
+            expected
+        );
+        Ok(())
+    }
+
+    fn hub() -> HubEnv {
+        [("GH_TOKEN", "parent"), ("TERM", "parent")]
+            .into_iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect()
+    }
+
+    #[test]
+    fn seatbelt_env_names_the_proxy_port_and_the_run_folders() -> TestResult {
+        let mut sandbox = sandbox(api_key())?;
+        sandbox.toolchain_dirs.clear();
+        let env = sandbox.env(&hub())?;
+        let value = |name: &str| env.get(OsStr::new(name)).and_then(|value| value.to_str());
+        for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+            assert_eq!(value(name), Some("http://127.0.0.1:49152"), "{name}");
+        }
+        assert_eq!(value("HOME"), Some("/r/hub home/runs/RUN-00000042/home"));
+        assert_eq!(value("TMPDIR"), Some("/r/hub home/runs/RUN-00000042/tmp"));
+        assert_eq!(value("PATH"), Some("/usr/local/bin:/usr/bin:/bin"));
+        assert_eq!(value("TERM"), Some("parent"));
+        assert_eq!(value("GH_TOKEN"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_env_refuses_a_toolchain_folder_holding_the_separator() -> TestResult {
+        let mut sandbox = sandbox(api_key())?;
+        sandbox.toolchain_dirs.push(root().join("a:b"));
+        assert!(sandbox.env(&hub()).is_err());
+        Ok(())
+    }
 }

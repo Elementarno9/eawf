@@ -584,9 +584,17 @@ fn read(path: &Path, label: String) -> Result<Layer, RpcError> {
 /// repository file: a sibling temporary file is written and synced, then
 /// renamed over `path`, then the folder is synced so the new entry lasts.
 /// The temporary file is removed when a step fails.
+///
+/// On Windows the folder, the user configuration root, gets the owner-only
+/// access list on every write: the proposal's lock file has created it
+/// already, and the lock's folder may also be `.ea/local/`, which keeps
+/// the parent's entries.
 fn replace(path: &Path, text: &str) -> Result<(), RpcError> {
     let folder = path.parent().unwrap_or(path);
     fs::create_dir_all(folder).map_err(|error| failed("create", folder, &error))?;
+    #[cfg(windows)]
+    eawf_platform::windows::acl::make_private(folder)
+        .map_err(|error| failed("make private", folder, &error))?;
     let mut staged = path.as_os_str().to_owned();
     staged.push(".eawf-new");
     let staged = PathBuf::from(staged);

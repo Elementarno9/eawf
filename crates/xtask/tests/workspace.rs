@@ -112,6 +112,7 @@ const PLANNED: [(&str, &[&str], &[&str]); 18] = [
     (
         "eawf-jail",
         &[
+            "eawf-hook",
             "eawf-model",
             "eawf-platform",
             "eawf-layout",
@@ -489,6 +490,10 @@ fn crate_graph_keeps_the_spec_direction() -> Result<()> {
         // The store reads the merged configuration layers it persists.
         if member == "eawf-store" {
             allowed.insert("eawf-config".to_owned());
+        }
+        // The jail judges by the tier 1 rule table of the hook's library.
+        if member == "eawf-jail" {
+            allowed.insert("eawf-hook".to_owned());
         }
         let inner = &graph.declared_names(member, &linked)? & &workspace;
         let outside: Vec<_> = inner.difference(&allowed).collect();

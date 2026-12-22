@@ -1,6 +1,6 @@
 //! The guard: typed denies of the data-loss patterns in a managed
-//! repository. Each refusal names its `guard.<pattern>` row of the jail's
-//! closed tier 1 rule table, a reason and a remedy.
+//! repository. Each refusal names its `guard.<pattern>` row of the closed
+//! tier 1 rule table the hook shares with the jail, a reason and a remedy.
 //!
 //! The judge reads the tool call, the session's folders and a few small
 //! files (`.git` markers, `HEAD`, the repository settings), so it needs
@@ -16,15 +16,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use eawf_hook::rules::RuleId;
 use eawf_layout::{Repo, UserRoots};
 use serde_json::{Value, json};
 
 use crate::catalogue::{self, Message};
 use crate::health::Health;
 use crate::payload::Payload;
-
-/// The tier every guard rule decides in: a deterministic deny.
-const TIER: u8 = 1;
 
 /// The user configuration file's name in the configuration folder.
 const USER_FILE: &str = "config.toml";
@@ -61,19 +59,25 @@ pub enum Pattern {
 }
 
 impl Pattern {
+    /// Returns the pattern's row of the shared rule table.
+    #[must_use]
+    pub const fn rule(self) -> RuleId {
+        match self {
+            Self::CanonicalStoreEdit => RuleId::GuardCanonicalStoreEdit,
+            Self::OutOfRootWorktree => RuleId::GuardOutOfRootWorktree,
+            Self::ForeignWorktreeMutation => RuleId::GuardForeignWorktreeMutation,
+            Self::DriftedCommit => RuleId::GuardDriftedCommit,
+            Self::HookBypass => RuleId::GuardHookBypass,
+            Self::ProtectedPush => RuleId::GuardProtectedPush,
+            Self::EawfConfigEdit => RuleId::GuardEawfConfigEdit,
+            Self::Unjudged => RuleId::GuardUnjudged,
+        }
+    }
+
     /// Returns the rule id of the pattern's table row.
     #[must_use]
     pub const fn rule_id(self) -> &'static str {
-        match self {
-            Self::CanonicalStoreEdit => "guard.canonical_store_edit",
-            Self::OutOfRootWorktree => "guard.out_of_root_worktree",
-            Self::ForeignWorktreeMutation => "guard.foreign_worktree_mutation",
-            Self::DriftedCommit => "guard.drifted_commit",
-            Self::HookBypass => "guard.hook_bypass",
-            Self::ProtectedPush => "guard.protected_push",
-            Self::EawfConfigEdit => "guard.eawf_config_edit",
-            Self::Unjudged => "guard.unjudged",
-        }
+        self.rule().row().id
     }
 }
 
@@ -141,7 +145,7 @@ impl Refusal {
         json!({
             "denied": true,
             "rule_id": self.pattern.rule_id(),
-            "tier": TIER,
+            "tier": self.pattern.rule().row().tier.number(),
             "reason": self.reason,
             "remedy": self.remedy,
         })
@@ -2157,12 +2161,13 @@ mod guard_patterns {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use eawf_hook::rules::RuleId;
     use eawf_layout::Repo;
     use serde_json::{Value, json};
 
     use super::{
-        Flavour, NormalPath, Pattern, Scope, Segment, Token, commit_bypass, expand, judge, lex,
-        posix_drive, segments, toml_string, vcs_branches,
+        Flavour, NormalPath, PUSH_REMEDY, Pattern, Scope, Segment, Token, commit_bypass, expand,
+        judge, lex, posix_drive, segments, toml_string, vcs_branches,
     };
 
     /// A main checkout in a temporary folder with a `.git` folder whose
@@ -2844,6 +2849,65 @@ mod guard_patterns {
         ] {
             assert_eq!(shell_rule(line, &scope), None, "{line}");
         }
+    }
+
+    #[test]
+    fn protected_push_refusals_carry_the_id_and_tier_of_their_table_row() {
+        let tree = Tree::new("feature");
+        let scope = tree.scope();
+        let row = RuleId::GuardProtectedPush.row();
+        for (line, reason) in [
+            ("git push --force", "a force push is refused"),
+            (
+                "git push origin :feature",
+                "a push that deletes a remote branch is refused",
+            ),
+            (
+                "git push origin HEAD:dev",
+                "a push to the protected branch dev is refused",
+            ),
+        ] {
+            let refusal = judge("Bash", &bash(line), &scope).unwrap();
+            assert_eq!(
+                refusal.to_value(),
+                json!({
+                    "denied": true,
+                    "rule_id": row.id,
+                    "tier": row.tier.number(),
+                    "reason": reason,
+                    "remedy": PUSH_REMEDY,
+                }),
+                "{line}"
+            );
+        }
+        assert_eq!(row.id, "guard.protected_push");
+    }
+
+    #[test]
+    fn protected_push_and_every_other_pattern_map_to_distinct_guard_rows() {
+        let patterns = [
+            Pattern::CanonicalStoreEdit,
+            Pattern::OutOfRootWorktree,
+            Pattern::ForeignWorktreeMutation,
+            Pattern::DriftedCommit,
+            Pattern::HookBypass,
+            Pattern::ProtectedPush,
+            Pattern::EawfConfigEdit,
+            Pattern::Unjudged,
+        ];
+        let mut ids: Vec<&str> = patterns
+            .iter()
+            .map(|pattern| pattern.rule().row().id)
+            .collect();
+        assert!(ids.iter().all(|id| id.starts_with("guard.")), "{ids:?}");
+        assert!(
+            patterns
+                .iter()
+                .all(|pattern| pattern.rule_id() == pattern.rule().row().id)
+        );
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), patterns.len());
     }
 
     #[test]

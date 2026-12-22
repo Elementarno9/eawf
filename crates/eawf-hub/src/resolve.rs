@@ -64,9 +64,16 @@ pub async fn repo_for(hub: &Arc<Hub>, cwd: &Path) -> Result<Arc<RepoState>, Refu
         .into_iter()
         .map(|(code, _)| code)
         .collect();
-    let (code, repo) = tokio::task::spawn_blocking(move || select(&owned.registry, &dir, &loaded))
-        .await
-        .map_err(|error| Refusal::Internal(error.to_string()))??;
+    let (code, repo) = tokio::task::spawn_blocking(move || {
+        let selected = select(&owned.registry, &dir, &loaded)?;
+        #[cfg(windows)]
+        if !loaded.contains(&selected.0) {
+            private_roots(&selected.1);
+        }
+        Ok::<_, Refusal>(selected)
+    })
+    .await
+    .map_err(|error| Refusal::Internal(error.to_string()))??;
     hub.repos.open(&code, &repo).await.map_err(|error| {
         Refusal::Domain(DomainError {
             code: error.code(),
@@ -76,6 +83,32 @@ pub async fn repo_for(hub: &Arc<Hub>, cwd: &Path) -> Result<Arc<RepoState>, Refu
             remediation: String::new(),
         })
     })
+}
+
+/// Gives the `runtime/` and `cache/` roots of `repo` the owner-only access
+/// list, which the folders created below them inherit. A root that cannot
+/// take it, such as one on a file system without access lists, is logged
+/// and the request still served; `eawf doctor` names it.
+#[cfg(windows)]
+fn private_roots(repo: &Repo) {
+    use eawf_layout::{CacheFile, RuntimeFile};
+
+    for file in [
+        repo.runtime_file(RuntimeFile::Owner),
+        repo.cache_file(CacheFile::Index),
+    ] {
+        let made = file.and_then(|file| {
+            file.parent()
+                .map_or(Ok(()), eawf_platform::windows::acl::make_private)
+        });
+        if let Err(error) = made {
+            tracing::warn!(
+                %error,
+                repo = %repo.main_root.display(),
+                "cannot make the runtime or cache folder owner-only"
+            );
+        }
+    }
 }
 
 /// Selects the registry entry `dir` lies in and claims its repository for

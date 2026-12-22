@@ -128,6 +128,7 @@ const PLANNED: [(&str, &[&str], &[&str]); 18] = [
     (
         "eawf-jail",
         &[
+            "eawf-hook",
             "eawf-model",
             "eawf-platform",
             "eawf-layout",
@@ -265,12 +266,7 @@ const SHEAR_IGNORED: [(&str, &[(&str, &str)]); 12] = [
     ),
     (
         "eawf-jail",
-        &[
-            ("eawf-layout", "the jail policy compiler has no code yet"),
-            ("eawf-model", "the jail policy compiler has no code yet"),
-            ("eawf-platform", "the jail policy compiler has no code yet"),
-            ("sha2", "the policy digest has no code yet"),
-        ],
+        &[("eawf-platform", "the jail policy compiler has no code yet")],
     ),
     (
         "eawf-jail-probe",
@@ -671,6 +667,10 @@ fn graph_violations(workspace: &toml::Table, members: &[Manifest]) -> Vec<String
             // The store reads the merged configuration layers it persists.
             if name == "eawf-store" {
                 allowed.insert("eawf-config".to_owned());
+            }
+            // The jail judges by the tier 1 rule table of the hook's library.
+            if name == "eawf-jail" {
+                allowed.insert("eawf-hook".to_owned());
             }
             let outside: Vec<_> = inner.difference(&allowed).collect();
             if !outside.is_empty() {

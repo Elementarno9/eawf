@@ -30,8 +30,9 @@ type TestResult = Result<(), Box<dyn Error>>;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Every check of spec 08's Doctor table, in its order, with the store
-/// integrity row as the five checks specs 02 and 19 name.
-const TABLE: [&str; 17] = [
+/// integrity row as the five checks specs 02 and 19 name and spec 12's
+/// folder permissions check last.
+const TABLE: [&str; 18] = [
     "hub.supervision",
     "plugin.version",
     "hooks",
@@ -49,6 +50,7 @@ const TABLE: [&str; 17] = [
     "worktrees",
     "leftovers",
     "disk-use",
+    "modes",
 ];
 
 /// The seal example of spec 02, in its pretty form.

@@ -1,1 +1,1053 @@
 //! The MXC container request a Run's policy renders to.
+//!
+//! Every path here is a string in Windows form, joined with `\` whatever
+//! the build host, so the request a Windows hub sends is rendered and
+//! tested on every platform.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::iter;
+use std::path::Path;
+
+use eawf_layout::Repo;
+use eawf_model::keys::RunKey;
+use serde::Serialize;
+
+use crate::credential::{Credential, Provider};
+use crate::env::{HubEnv, RunEnv, jail_env};
+
+/// The credential folders and files under the operator's profile the
+/// container denies outright: unlisted paths are already invisible, but
+/// whether ProcessContainer hides an unlisted path from reads is not
+/// proven, so these stores stay denied by name.
+const CREDENTIAL_DENIED: [&str; 8] = [
+    ".aws",
+    ".ssh",
+    r".config\gh",
+    ".kube",
+    ".npmrc",
+    ".pypirc",
+    ".docker",
+    ".gnupg",
+];
+
+/// The Windows folders after the tool folders on every Run's `PATH`,
+/// relative to `SYSTEMROOT`; `cmd.exe` and Windows PowerShell live there.
+const PATH_FLOOR: [&str; 3] = ["System32", "", r"System32\WindowsPowerShell\v1.0"];
+
+/// Node resolves a main script by inspecting every folder up from the
+/// drive root, which the container denies; with both flags and a
+/// `package.json` beside the script it stops at the script's folder.
+const NODE_OPTIONS: &str = "--preserve-symlinks --preserve-symlinks-main";
+
+/// The UI policy of every Run's container and of the backend probe's.
+///
+/// The GUI subsystem stays on, because with it off every program that
+/// loads `user32.dll` fails to start, PowerShell, Node and git among them.
+/// Each other field is written out with its denying value, so a changed
+/// SDK default cannot open it.
+pub const UI_POLICY: UiPolicy = UiPolicy {
+    disable: false,
+    isolation: "desktop",
+    clipboard: "none",
+    injection: false,
+    desktop_system_control: false,
+    system_settings: "none",
+    ime: false,
+};
+
+/// A fully qualified Windows drive path below its drive root, such as
+/// `C:\Profiles\ABC\work`. ProcessContainer refuses a filesystem policy path
+/// in a relative, drive-relative or variable form, and a drive root would
+/// grant or list a whole drive.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PolicyPath(String);
+
+impl PolicyPath {
+    /// Checks `path` where it enters the renderer: a drive letter, `:\`,
+    /// then one or more components separated by `\`, none empty, `.` or
+    /// `..`, and no `/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RequestError::DriveRoot`] for a bare drive root such as
+    /// `C:\`, and [`RequestError::NotFullyQualified`] for any other path
+    /// not of that form.
+    pub fn parse(path: &str) -> Result<Self, RequestError> {
+        let mut chars = path.chars();
+        let drive = matches!(
+            (chars.next(), chars.next(), chars.next()),
+            (Some(letter), Some(':'), Some('\\')) if letter.is_ascii_alphabetic()
+        );
+        let rest = chars.as_str();
+        if drive && rest.is_empty() {
+            return Err(RequestError::DriveRoot {
+                path: path.to_owned(),
+            });
+        }
+        let components_ok = !rest.contains('/')
+            && rest
+                .split('\\')
+                .all(|component| !matches!(component, "" | "." | ".."));
+        if drive && components_ok {
+            Ok(Self(path.to_owned()))
+        } else {
+            Err(RequestError::NotFullyQualified {
+                path: path.to_owned(),
+            })
+        }
+    }
+
+    /// Returns the path as written.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `rel`, a fixed relative path of this module, below this
+    /// one.
+    fn join(&self, rel: &str) -> Self {
+        Self(format!("{}\\{rel}", self.0))
+    }
+
+    /// Returns a credential store path the hub resolved as a policy path.
+    fn from_store(path: &Path) -> Result<Self, RequestError> {
+        let text = path.to_str().ok_or_else(|| RequestError::NotUnicode {
+            what: path.display().to_string(),
+        })?;
+        Self::parse(text)
+    }
+}
+
+impl fmt::Display for PolicyPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why a Run's container request did not render; no container starts.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RequestError {
+    /// A path is not a fully qualified Windows drive path.
+    #[error("jail path {path} is not a fully qualified Windows drive path")]
+    NotFullyQualified {
+        /// The path as given.
+        path: String,
+    },
+    /// A path names a whole drive.
+    #[error("jail path {path} names a whole drive")]
+    DriveRoot {
+        /// The path as given.
+        path: String,
+    },
+    /// A tool folder holds `;`, the `PATH` separator, so it cannot be put
+    /// on the Run's `PATH`.
+    #[error("tool folder {path} holds the PATH separator ;")]
+    PathSeparator {
+        /// The tool folder.
+        path: String,
+    },
+    /// A credential store path, or the value of a variable the Run
+    /// receives, is not valid Unicode, which the request's JSON needs.
+    #[error("{what} is not valid Unicode")]
+    NotUnicode {
+        /// The path, or the name of the variable.
+        what: String,
+    },
+}
+
+/// What a Run writes: the folder that is also its working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Workspace {
+    /// A Task or scratch worktree, with its own git admin entry, the one
+    /// writable part of the shared git directory.
+    Worktree {
+        /// The worktree's folder.
+        path: PolicyPath,
+        /// `<main checkout>\.git\worktrees\<name>`.
+        git_admin: PolicyPath,
+    },
+    /// The output folder of a skill-job Run with no worktree.
+    Output(PolicyPath),
+}
+
+impl Workspace {
+    fn path(&self) -> &PolicyPath {
+        match self {
+            Self::Worktree { path, .. } | Self::Output(path) => path,
+        }
+    }
+}
+
+/// The program folders a Run reads, which eawf lists itself instead of
+/// granting every `PATH` entry of the operator's environment. Git for
+/// Windows contributes `cmd\` and `mingw64\bin\` only: Git Bash cannot
+/// start inside the container, so `bin\bash.exe` and `usr\bin\` stay out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolList {
+    /// The Node install folder, holding `node.exe`.
+    pub node: PolicyPath,
+    /// The Git for Windows install folder.
+    pub git: PolicyPath,
+    /// The folder of the `claude.exe` the Agent SDK bundles, when the Run
+    /// can use Claude.
+    pub claude: Option<PolicyPath>,
+    /// The Codex package folder, when Codex is installed.
+    pub codex: Option<PolicyPath>,
+    /// The PowerShell 7 folder, when PowerShell 7 is installed.
+    pub powershell: Option<PolicyPath>,
+    /// The worker SDK install every instance shares; read-only and not on
+    /// `PATH`.
+    pub worker_sdk: PolicyPath,
+}
+
+impl ToolList {
+    /// Returns the folders put on the Run's `PATH`, in search order.
+    fn path_folders(&self) -> Vec<PolicyPath> {
+        let mut folders = vec![
+            self.node.clone(),
+            self.git.join("cmd"),
+            self.git.join(r"mingw64\bin"),
+        ];
+        folders.extend(
+            [&self.claude, &self.codex, &self.powershell]
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        folders
+    }
+}
+
+/// Everything one Run's container request is rendered from, each path as
+/// the hub resolved it with every variable expanded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunContainer {
+    /// The Run, named by `EAWF_RUN`.
+    pub run: RunKey,
+    /// The worker program: `node.exe` or `codex.exe`.
+    pub program: PolicyPath,
+    /// The worker's arguments, quoted into the command line.
+    pub args: Vec<String>,
+    /// The folder the Run writes and starts in.
+    pub workspace: Workspace,
+    /// The Run's private home `<hub home>\runs\<RUN>\home`, which holds
+    /// its profile, application data and git configuration.
+    pub run_home: PolicyPath,
+    /// The Run's private temporary folder `<hub home>\runs\<RUN>\tmp`.
+    pub run_tmp: PolicyPath,
+    /// The per-repository toolchain cache holding `cargo\`, `npm\` and
+    /// `uv\`, writable.
+    pub toolchain_cache: PolicyPath,
+    /// The main checkout, readable with its `.ea\` folder denied.
+    pub main_checkout: PolicyPath,
+    /// The operator's profile folder, `%USERPROFILE%`, whose credential
+    /// stores are denied.
+    pub operator_profile: PolicyPath,
+    /// The eawf user configuration folder `%APPDATA%\eawf`, denied.
+    pub user_config: PolicyPath,
+    /// The instance's hub home `%LOCALAPPDATA%\eawf\<instance>`, denied
+    /// apart from the Run folders inside it.
+    pub hub_home: PolicyPath,
+    /// `%SYSTEMROOT%`, which ProcessContainer needs in the environment.
+    pub system_root: PolicyPath,
+    /// The program folders the Run reads.
+    pub tools: ToolList,
+    /// The provider credential store granted read-only.
+    pub credential: Credential,
+    /// The loopback port of the Run's egress proxy endpoint.
+    pub proxy_port: u16,
+}
+
+/// The ProcessContainer request of one Run, in the SDK's field names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerRequest {
+    /// The worker process.
+    pub process: Process,
+    /// What the container reads and writes.
+    pub filesystem: Filesystem,
+    /// The proxy-only network policy.
+    pub network: Network,
+    /// The UI policy, always [`UI_POLICY`].
+    pub ui: UiPolicy,
+}
+
+/// The `process` part of a [`ContainerRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Process {
+    /// The program and its arguments, quoted as `CommandLineToArgvW`
+    /// splits them.
+    pub command_line: String,
+    /// The working directory, the workspace.
+    pub cwd: String,
+    /// The whole environment; nothing of the hub's is inherited.
+    pub env: BTreeMap<String, String>,
+}
+
+/// The `filesystem` part of a [`ContainerRequest`]; every other path is
+/// invisible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Filesystem {
+    /// The workspace, the Run folders and the toolchain cache.
+    pub readwrite_paths: Vec<String>,
+    /// The tool list, the main checkout and the Run's credential store.
+    pub readonly_paths: Vec<String>,
+    /// The credential stores, the user configuration and the hub's
+    /// storage, each apart from the paths granted above.
+    pub denied_paths: Vec<String>,
+}
+
+/// The `network` part of a [`ContainerRequest`]: egress is denied, and the
+/// container's proxy setting names the Run's endpoint, which per-container
+/// filtering leaves as the one way out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Network {
+    /// `{default: "deny"}`.
+    pub egress: Direction,
+    /// `{default: "allow"}`, which the loopback route to the proxy needs.
+    pub ingress: Direction,
+    /// The proxy the container's WinHTTP setting and proxy variables name.
+    pub runtime_config: RuntimeConfig,
+}
+
+/// One direction of the [`Network`] policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Direction {
+    /// `"allow"` or `"deny"`.
+    pub default: &'static str,
+}
+
+/// The `runtimeConfig` of the [`Network`] policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeConfig {
+    /// `http://127.0.0.1:<port>`.
+    pub network_proxy: String,
+}
+
+/// The `ui` part of a [`ContainerRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UiPolicy {
+    /// Whether the GUI subsystem is off.
+    pub disable: bool,
+    /// The UI isolation mode.
+    pub isolation: &'static str,
+    /// Clipboard access: `"none"`.
+    pub clipboard: &'static str,
+    /// Whether the container may send input into other processes.
+    pub injection: bool,
+    /// Whether the container may create, switch or end desktops.
+    pub desktop_system_control: bool,
+    /// System settings access: `"none"`.
+    pub system_settings: &'static str,
+    /// Whether the container may use the input method editor.
+    pub ime: bool,
+}
+
+impl RunContainer {
+    /// Renders the Run's container request.
+    ///
+    /// `hub` is the hub's own environment, read through the jail's
+    /// allow-list; the Windows rows are set on top of it: the per-Run
+    /// profile (`USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA`,
+    /// `GIT_CONFIG_GLOBAL`), `TEMP` and `TMP`, `SYSTEMROOT`, the Node flags,
+    /// the proxy variables naming the Run's endpoint and, for a Claude Run,
+    /// `CLAUDE_CODE_USE_POWERSHELL_TOOL=1`. `CLAUDE_CODE_GIT_BASH_PATH` is
+    /// never set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RequestError::PathSeparator`] when a tool folder holds
+    /// `;`, and [`RequestError::NotUnicode`] or the errors of
+    /// [`PolicyPath::parse`] when the credential store path or a passed
+    /// variable cannot be written into the request.
+    pub fn request(&self, hub: &HubEnv) -> Result<ContainerRequest, RequestError> {
+        let tool_folders = self.tools.path_folders();
+        let path = self.path_value(&tool_folders)?;
+        let env = self.env(hub, &path)?;
+        let workspace = self.workspace.path();
+        let mut readwrite = vec![workspace.clone()];
+        if let Workspace::Worktree { git_admin, .. } = &self.workspace {
+            readwrite.push(git_admin.clone());
+        }
+        readwrite.extend([
+            self.run_home.clone(),
+            self.run_tmp.clone(),
+            self.toolchain_cache.clone(),
+        ]);
+        let mut readonly = tool_folders;
+        readonly.extend([self.tools.worker_sdk.clone(), self.main_checkout.clone()]);
+        match &self.credential {
+            Credential::Claude { file, .. } | Credential::Codex { file } => {
+                readonly.push(PolicyPath::from_store(file)?);
+            }
+            Credential::ApiKey(_) => {}
+        }
+        let mut denied: Vec<PolicyPath> = CREDENTIAL_DENIED
+            .iter()
+            .map(|rel| self.operator_profile.join(rel))
+            .collect();
+        denied.extend([
+            self.user_config.clone(),
+            self.main_checkout
+                .join(Repo::EA_DIR_REL.trim_end_matches('/')),
+            self.hub_home.clone(),
+        ]);
+        Ok(ContainerRequest {
+            process: Process {
+                command_line: command_line(&self.program, &self.args),
+                cwd: workspace.to_string(),
+                env,
+            },
+            filesystem: Filesystem {
+                readwrite_paths: strings(readwrite),
+                readonly_paths: strings(readonly),
+                denied_paths: strings(denied),
+            },
+            network: Network {
+                egress: Direction { default: "deny" },
+                ingress: Direction { default: "allow" },
+                runtime_config: RuntimeConfig {
+                    network_proxy: self.proxy_url(),
+                },
+            },
+            ui: UI_POLICY,
+        })
+    }
+
+    /// Returns the Run's `PATH`: the tool folders, then the Windows floor.
+    fn path_value(&self, tool_folders: &[PolicyPath]) -> Result<String, RequestError> {
+        if let Some(folder) = tool_folders.iter().find(|folder| folder.0.contains(';')) {
+            return Err(RequestError::PathSeparator {
+                path: folder.to_string(),
+            });
+        }
+        let floor = PATH_FLOOR.map(|rel| {
+            if rel.is_empty() {
+                self.system_root.clone()
+            } else {
+                self.system_root.join(rel)
+            }
+        });
+        let entries: Vec<&str> = tool_folders
+            .iter()
+            .chain(&floor)
+            .map(PolicyPath::as_str)
+            .collect();
+        Ok(entries.join(";"))
+    }
+
+    fn proxy_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.proxy_port)
+    }
+
+    /// Returns the Run's environment: the allow-list of every platform,
+    /// then the Windows rows.
+    fn env(&self, hub: &HubEnv, path: &str) -> Result<BTreeMap<String, String>, RequestError> {
+        let home = &self.run_home;
+        let tmp = &self.run_tmp;
+        let cache = &self.toolchain_cache;
+        let allowed = jail_env(
+            hub,
+            &RunEnv {
+                run: &self.run,
+                credential: &self.credential,
+                home: Path::new(home.as_str()),
+                tmp: Path::new(tmp.as_str()),
+                path: OsStr::new(path),
+                toolchain_cache: Path::new(cache.as_str()),
+            },
+        );
+        let mut env = allowed
+            .into_iter()
+            .map(|(name, value)| Ok((utf8(name)?, utf8(value)?)))
+            .collect::<Result<BTreeMap<_, _>, RequestError>>()?;
+        let proxy = self.proxy_url();
+        // The allow-list joins its folder values with the build host's
+        // separator and names the Linux relay's proxy address; both are
+        // set again here in Windows form.
+        let windows: [(&str, String); 14] = [
+            ("HTTPS_PROXY", proxy.clone()),
+            ("HTTP_PROXY", proxy.clone()),
+            ("ALL_PROXY", proxy),
+            ("GIT_CONFIG_GLOBAL", home.join(".gitconfig").0),
+            ("CARGO_HOME", cache.join("cargo").0),
+            ("UV_CACHE_DIR", cache.join("uv").0),
+            ("npm_config_cache", cache.join("npm").0),
+            ("USERPROFILE", home.0.clone()),
+            ("APPDATA", home.join(r"AppData\Roaming").0),
+            ("LOCALAPPDATA", home.join(r"AppData\Local").0),
+            ("TEMP", tmp.0.clone()),
+            ("TMP", tmp.0.clone()),
+            ("SYSTEMROOT", self.system_root.0.clone()),
+            ("NODE_OPTIONS", NODE_OPTIONS.to_owned()),
+        ];
+        env.extend(windows.map(|(name, value)| (name.to_owned(), value)));
+        if self.credential.provider() == Provider::Claude {
+            // Claude Code's Bash and Monitor tools need Git Bash, which
+            // cannot start in the container; the PowerShell tool is the
+            // shell instead.
+            env.insert("CLAUDE_CODE_USE_POWERSHELL_TOOL".to_owned(), "1".to_owned());
+        }
+        Ok(env)
+    }
+}
+
+fn utf8(text: OsString) -> Result<String, RequestError> {
+    text.into_string().map_err(|text| RequestError::NotUnicode {
+        what: text.to_string_lossy().into_owned(),
+    })
+}
+
+fn strings(paths: Vec<PolicyPath>) -> Vec<String> {
+    paths.into_iter().map(|path| path.0).collect()
+}
+
+/// Joins `program` and `args` into one command line that
+/// `CommandLineToArgvW` splits back into the same arguments.
+fn command_line(program: &PolicyPath, args: &[String]) -> String {
+    let mut line = String::new();
+    for arg in iter::once(program.as_str()).chain(args.iter().map(String::as_str)) {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        push_quoted(&mut line, arg);
+    }
+    line
+}
+
+/// Appends `arg` to `line`, quoted when it is empty or holds a blank or a
+/// quote. Inside quotes, backslashes count only before a quote or the
+/// closing quote, where each is doubled.
+fn push_quoted(line: &mut String, arg: &str) {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\u{b}', '"']) {
+        line.push_str(arg);
+        return;
+    }
+    line.push('"');
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                line.extend(iter::repeat_n('\\', backslashes * 2 + 1));
+                line.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                line.extend(iter::repeat_n('\\', backslashes));
+                line.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    line.extend(iter::repeat_n('\\', backslashes * 2));
+    line.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use serde_json::{Value, json};
+
+    use super::{
+        ContainerRequest, PolicyPath, RequestError, RunContainer, ToolList, UI_POLICY, Workspace,
+        command_line,
+    };
+    use crate::credential::{Credential, Provider};
+    use crate::env::HubEnv;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const HUB: &str = r"C:\Profiles\ABC\AppData\Local\eawf\default";
+    const RUN_DIR: &str = r"C:\Profiles\ABC\AppData\Local\eawf\default\runs\RUN-00000007";
+    const MAIN: &str = r"C:\Profiles\ABC\src\demo";
+    const WORKTREE: &str = r"C:\Profiles\ABC\src\demo-worktrees\demo-0001";
+
+    fn path(text: &str) -> Result<PolicyPath, RequestError> {
+        PolicyPath::parse(text)
+    }
+
+    fn tools() -> Result<ToolList, RequestError> {
+        Ok(ToolList {
+            node: path(r"C:\Program Files\nodejs")?,
+            git: path(r"C:\Program Files\Git")?,
+            claude: Some(path(
+                r"C:\Profiles\ABC\AppData\Local\eawf\sdk\claude\1.0.0\node_modules\claude",
+            )?),
+            codex: None,
+            powershell: Some(path(r"C:\Program Files\PowerShell\7")?),
+            worker_sdk: path(r"C:\Profiles\ABC\AppData\Local\eawf\sdk\claude\1.0.0")?,
+        })
+    }
+
+    fn claude_login() -> Credential {
+        Credential::Claude {
+            folder: PathBuf::from(r"C:\Profiles\ABC\.claude"),
+            file: PathBuf::from(r"C:\Profiles\ABC\.claude\.credentials.json"),
+        }
+    }
+
+    fn container(credential: Credential) -> Result<RunContainer, Box<dyn std::error::Error>> {
+        Ok(RunContainer {
+            run: "RUN-00000007".parse()?,
+            program: path(r"C:\Program Files\nodejs\node.exe")?,
+            args: vec![
+                r"C:\Profiles\ABC\AppData\Local\eawf\sdk\claude\1.0.0\worker.mjs".to_owned(),
+            ],
+            workspace: Workspace::Worktree {
+                path: path(WORKTREE)?,
+                git_admin: path(r"C:\Profiles\ABC\src\demo\.git\worktrees\demo-0001")?,
+            },
+            run_home: path(&format!(r"{RUN_DIR}\home"))?,
+            run_tmp: path(&format!(r"{RUN_DIR}\tmp"))?,
+            toolchain_cache: path(
+                r"C:\Profiles\ABC\AppData\Local\eawf\default\cache\toolchains\r1",
+            )?,
+            main_checkout: path(MAIN)?,
+            operator_profile: path(r"C:\Profiles\ABC")?,
+            user_config: path(r"C:\Profiles\ABC\AppData\Roaming\eawf")?,
+            hub_home: path(HUB)?,
+            system_root: path(r"C:\Windows")?,
+            tools: tools()?,
+            credential,
+            proxy_port: 49_731,
+        })
+    }
+
+    /// A hub environment holding passed names, names that must never reach
+    /// a Run and the Git Bash variable the PowerShell route forbids.
+    fn hub() -> HubEnv {
+        [
+            ("TERM", "xterm"),
+            ("LANG", "en_US.UTF-8"),
+            ("ANTHROPIC_API_KEY", "parent"),
+            ("GH_TOKEN", "parent"),
+            (
+                "CLAUDE_CODE_GIT_BASH_PATH",
+                r"C:\Program Files\Git\bin\bash.exe",
+            ),
+            ("USERPROFILE", r"C:\Profiles\ABC"),
+            ("APPDATA", r"C:\Profiles\ABC\AppData\Roaming"),
+            ("Path", r"C:\Tools;C:\Program Files\Git\usr\bin"),
+            ("HTTPS_PROXY", "http://corp:8080"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect()
+    }
+
+    fn render(credential: Credential) -> Result<ContainerRequest, Box<dyn std::error::Error>> {
+        Ok(container(credential)?.request(&hub())?)
+    }
+
+    fn env(request: &ContainerRequest, name: &str) -> Option<String> {
+        request.process.env.get(name).cloned()
+    }
+
+    /// The environment variables whose values are folders or files.
+    const PATH_VARIABLES: [&str; 14] = [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "GIT_CONFIG_GLOBAL",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        "CARGO_HOME",
+        "UV_CACHE_DIR",
+        "npm_config_cache",
+        "SYSTEMROOT",
+    ];
+
+    #[test]
+    fn windows_request_render_holds_only_fully_qualified_paths() -> TestResult {
+        let request = render(claude_login())?;
+        let filesystem = &request.filesystem;
+        let mut paths: Vec<&str> = filesystem
+            .readwrite_paths
+            .iter()
+            .chain(&filesystem.readonly_paths)
+            .chain(&filesystem.denied_paths)
+            .map(String::as_str)
+            .collect();
+        paths.push(&request.process.cwd);
+        let path_value = env(&request, "PATH").ok_or("no PATH")?;
+        paths.extend(path_value.split(';'));
+        let values: Vec<String> = PATH_VARIABLES
+            .iter()
+            .map(|name| env(&request, name).ok_or_else(|| format!("no {name}")))
+            .collect::<Result<_, _>>()?;
+        paths.extend(values.iter().map(String::as_str));
+        for path in paths {
+            PolicyPath::parse(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_keeps_the_gui_on_and_every_other_ui_field_denying() -> TestResult {
+        let request = serde_json::to_value(render(claude_login())?)?;
+        assert_eq!(
+            request["ui"],
+            json!({
+                "disable": false,
+                "isolation": "desktop",
+                "clipboard": "none",
+                "injection": false,
+                "desktopSystemControl": false,
+                "systemSettings": "none",
+                "ime": false,
+            })
+        );
+        assert_eq!(render(Credential::ApiKey(Provider::Codex))?.ui, UI_POLICY);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_grants_eawf_tool_list_without_git_bash() -> TestResult {
+        let request = render(claude_login())?;
+        assert_eq!(
+            request.filesystem.readonly_paths,
+            [
+                r"C:\Program Files\nodejs",
+                r"C:\Program Files\Git\cmd",
+                r"C:\Program Files\Git\mingw64\bin",
+                r"C:\Profiles\ABC\AppData\Local\eawf\sdk\claude\1.0.0\node_modules\claude",
+                r"C:\Program Files\PowerShell\7",
+                r"C:\Profiles\ABC\AppData\Local\eawf\sdk\claude\1.0.0",
+                MAIN,
+                r"C:\Profiles\ABC\.claude\.credentials.json",
+            ]
+        );
+        let path_value = env(&request, "PATH").ok_or("no PATH")?;
+        for entry in request
+            .filesystem
+            .readonly_paths
+            .iter()
+            .map(String::as_str)
+            .chain(path_value.split(';'))
+        {
+            let lower = entry.to_ascii_lowercase();
+            assert!(!lower.ends_with("bash.exe"), "{entry}");
+            assert!(!lower.contains(r"\usr\bin"), "{entry}");
+            assert!(!lower.ends_with(r"\git\bin"), "{entry}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_puts_tool_folders_then_the_windows_floor_on_path() -> TestResult {
+        let mut container = container(Credential::ApiKey(Provider::Codex))?;
+        container.tools.claude = None;
+        container.tools.powershell = None;
+        container.tools.codex = Some(path(
+            r"C:\Profiles\ABC\AppData\Roaming\npm\node_modules\@openai\codex",
+        )?);
+        let request = container.request(&HubEnv::new())?;
+        assert_eq!(
+            env(&request, "PATH").as_deref(),
+            Some(concat!(
+                r"C:\Program Files\nodejs;C:\Program Files\Git\cmd;",
+                r"C:\Program Files\Git\mingw64\bin;",
+                r"C:\Profiles\ABC\AppData\Roaming\npm\node_modules\@openai\codex;",
+                r"C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0",
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_never_enumerates_and_refuses_a_drive_root() -> TestResult {
+        let request = serde_json::to_value(render(claude_login())?)?;
+        let Value::Object(filesystem) = &request["filesystem"] else {
+            return Err("filesystem is not an object".into());
+        };
+        let keys: Vec<&str> = filesystem.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["deniedPaths", "readonlyPaths", "readwritePaths"]);
+        for root in [r"C:\", r"d:\"] {
+            assert_eq!(
+                PolicyPath::parse(root),
+                Err(RequestError::DriveRoot {
+                    path: root.to_owned()
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_refuses_a_path_not_fully_qualified() {
+        for text in [
+            "",
+            "C:",
+            r"C:Users\ABC",
+            r"Users\ABC",
+            r"\Users\ABC",
+            r"%USERPROFILE%\work",
+            "C:/Profiles/ABC",
+            r"C:\Profiles/ABC",
+            r"\\server\share\work",
+            r"\\?\C:\work",
+            r"C:\Profiles\..\ABC",
+            r"C:\Profiles\.\ABC",
+            r"C:\Profiles\\ABC",
+            r"C:\Profiles\ABC\",
+            r"1:\work",
+        ] {
+            assert_eq!(
+                PolicyPath::parse(text),
+                Err(RequestError::NotFullyQualified {
+                    path: text.to_owned()
+                }),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_request_render_accepts_a_one_component_drive_path() -> Result<(), RequestError> {
+        assert_eq!(PolicyPath::parse(r"z:\w")?.as_str(), r"z:\w");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_sets_the_per_run_home() -> TestResult {
+        let request = render(claude_login())?;
+        let home = format!(r"{RUN_DIR}\home");
+        let tmp = format!(r"{RUN_DIR}\tmp");
+        let expected = [
+            ("USERPROFILE", home.clone()),
+            ("HOME", home.clone()),
+            ("CLAUDE_CONFIG_DIR", home.clone()),
+            ("APPDATA", format!(r"{home}\AppData\Roaming")),
+            ("LOCALAPPDATA", format!(r"{home}\AppData\Local")),
+            ("GIT_CONFIG_GLOBAL", format!(r"{home}\.gitconfig")),
+            ("TEMP", tmp.clone()),
+            ("TMP", tmp.clone()),
+            ("TMPDIR", tmp),
+            ("SYSTEMROOT", r"C:\Windows".to_owned()),
+            (
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+                r"C:\Profiles\ABC\.claude".to_owned(),
+            ),
+            (
+                "NODE_OPTIONS",
+                "--preserve-symlinks --preserve-symlinks-main".to_owned(),
+            ),
+            ("EAWF_RUN", "RUN-00000007".to_owned()),
+        ];
+        for (name, value) in expected {
+            assert_eq!(env(&request, name), Some(value), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_routes_claude_through_powershell_without_git_bash() -> TestResult {
+        let claude = render(claude_login())?;
+        assert_eq!(
+            env(&claude, "CLAUDE_CODE_USE_POWERSHELL_TOOL").as_deref(),
+            Some("1")
+        );
+        let codex = render(Credential::ApiKey(Provider::Codex))?;
+        assert_eq!(env(&codex, "CLAUDE_CODE_USE_POWERSHELL_TOOL"), None);
+        for request in [&claude, &codex] {
+            assert_eq!(env(request, "CLAUDE_CODE_GIT_BASH_PATH"), None);
+            assert_eq!(env(request, "GH_TOKEN"), None);
+            assert_eq!(env(request, "Path"), None);
+        }
+        assert_eq!(env(&claude, "ANTHROPIC_API_KEY").as_deref(), Some("parent"));
+        assert_eq!(env(&codex, "ANTHROPIC_API_KEY"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_sends_egress_only_to_the_run_proxy() -> TestResult {
+        let request = render(claude_login())?;
+        assert_eq!(
+            serde_json::to_value(&request.network)?,
+            json!({
+                "egress": {"default": "deny"},
+                "ingress": {"default": "allow"},
+                "runtimeConfig": {"networkProxy": "http://127.0.0.1:49731"},
+            })
+        );
+        for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+            assert_eq!(
+                env(&request, name).as_deref(),
+                Some("http://127.0.0.1:49731"),
+                "{name}"
+            );
+        }
+        assert_eq!(env(&request, "NO_PROXY").as_deref(), Some(""));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_writes_only_the_workspace_and_run_folders() -> TestResult {
+        let request = render(claude_login())?;
+        assert_eq!(request.process.cwd, WORKTREE);
+        assert_eq!(
+            request.filesystem.readwrite_paths,
+            [
+                WORKTREE.to_owned(),
+                r"C:\Profiles\ABC\src\demo\.git\worktrees\demo-0001".to_owned(),
+                format!(r"{RUN_DIR}\home"),
+                format!(r"{RUN_DIR}\tmp"),
+                r"C:\Profiles\ABC\AppData\Local\eawf\default\cache\toolchains\r1".to_owned(),
+            ]
+        );
+        let mut job = container(Credential::ApiKey(Provider::Claude))?;
+        let out = path(&format!(r"{RUN_DIR}\out"))?;
+        job.workspace = Workspace::Output(out.clone());
+        let request = job.request(&HubEnv::new())?;
+        assert_eq!(request.process.cwd, out.as_str());
+        assert_eq!(request.filesystem.readwrite_paths.first(), Some(&out.0));
+        assert_eq!(request.filesystem.readwrite_paths.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_denies_credentials_configuration_and_hub_storage() -> TestResult {
+        let request = render(claude_login())?;
+        assert_eq!(
+            request.filesystem.denied_paths,
+            [
+                r"C:\Profiles\ABC\.aws",
+                r"C:\Profiles\ABC\.ssh",
+                r"C:\Profiles\ABC\.config\gh",
+                r"C:\Profiles\ABC\.kube",
+                r"C:\Profiles\ABC\.npmrc",
+                r"C:\Profiles\ABC\.pypirc",
+                r"C:\Profiles\ABC\.docker",
+                r"C:\Profiles\ABC\.gnupg",
+                r"C:\Profiles\ABC\AppData\Roaming\eawf",
+                r"C:\Profiles\ABC\src\demo\.ea",
+                HUB,
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_grants_only_the_run_providers_store() -> TestResult {
+        let codex = Credential::Codex {
+            file: PathBuf::from(r"C:\Profiles\ABC\.codex\auth.json"),
+        };
+        let readonly = render(codex)?.filesystem.readonly_paths;
+        assert_eq!(
+            readonly.last().map(String::as_str),
+            Some(r"C:\Profiles\ABC\.codex\auth.json")
+        );
+        assert!(
+            !readonly
+                .iter()
+                .any(|path| path.contains(".claude\\.credentials"))
+        );
+        let api_key = render(Credential::ApiKey(Provider::Claude))?
+            .filesystem
+            .readonly_paths;
+        assert_eq!(api_key.last().map(String::as_str), Some(MAIN));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_refuses_a_store_path_not_fully_qualified() -> TestResult {
+        let relative = Credential::Codex {
+            file: PathBuf::from(r"codex\auth.json"),
+        };
+        assert_eq!(
+            container(relative)?.request(&HubEnv::new()),
+            Err(RequestError::NotFullyQualified {
+                path: r"codex\auth.json".to_owned()
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_refuses_a_tool_folder_holding_the_path_separator() -> TestResult {
+        let mut container = container(claude_login())?;
+        container.tools.node = path(r"C:\odd;dir")?;
+        assert_eq!(
+            container.request(&HubEnv::new()),
+            Err(RequestError::PathSeparator {
+                path: r"C:\odd;dir".to_owned()
+            })
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_request_render_refuses_a_passed_value_not_unicode() -> TestResult {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut hub = HubEnv::new();
+        hub.insert(OsString::from("TERM"), OsString::from_vec(vec![0x66, 0xff]));
+        let refused = container(claude_login())?.request(&hub);
+        assert!(
+            matches!(refused, Err(RequestError::NotUnicode { .. })),
+            "{refused:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_quotes_the_command_line_for_command_line_to_argv() -> TestResult {
+        let program = path(r"C:\Program Files\nodejs\node.exe")?;
+        let cases: [(&[&str], &str); 5] = [
+            (&[], r#""C:\Program Files\nodejs\node.exe""#),
+            (&["plain"], r#""C:\Program Files\nodejs\node.exe" plain"#),
+            (&[""], r#""C:\Program Files\nodejs\node.exe" """#),
+            (
+                &[r"C:\a b\", r#"say "hi""#],
+                r#""C:\Program Files\nodejs\node.exe" "C:\a b\\" "say \"hi\"""#,
+            ),
+            (
+                &[r"a\\b", r#"x\"y"#],
+                r#""C:\Program Files\nodejs\node.exe" a\\b "x\\\"y""#,
+            ),
+        ];
+        for (args, line) in cases {
+            let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+            assert_eq!(command_line(&program, &args), line, "{args:?}");
+        }
+        let bare = path(r"C:\Windows\System32\cmd.exe")?;
+        assert_eq!(command_line(&bare, &[]), r"C:\Windows\System32\cmd.exe");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_serialises_the_sdk_field_names() -> TestResult {
+        let request = serde_json::to_value(render(Credential::ApiKey(Provider::Codex))?)?;
+        let Value::Object(top) = &request else {
+            return Err("request is not an object".into());
+        };
+        let keys: Vec<&str> = top.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["filesystem", "network", "process", "ui"]);
+        let Value::Object(process) = &request["process"] else {
+            return Err("process is not an object".into());
+        };
+        let keys: Vec<&str> = process.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["commandLine", "cwd", "env"]);
+        let env: BTreeMap<String, String> =
+            serde_json::from_value(request["process"]["env"].clone())?;
+        assert!(env.contains_key("SYSTEMROOT"));
+        Ok(())
+    }
+}

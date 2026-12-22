@@ -30,6 +30,7 @@ disallowed_methods = "deny"       # clippy.toml: std::process::exit, and writes 
 # Workspace crates.
 eawf-config = { path = "crates/eawf-config" }
 eawf-git = { path = "crates/eawf-git" }
+eawf-hook = { path = "crates/eawf-hook" }
 eawf-hub = { path = "crates/eawf-hub" }
 eawf-jail = { path = "crates/eawf-jail" }
 eawf-layout = { path = "crates/eawf-layout" }
@@ -49,6 +50,7 @@ flate2 = "1.1.11"
 insta = "1.49.0"
 libc = "0.2.191"
 proptest = "1.12.0"
+psl = "2.1.282"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 regex = "1.13.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
