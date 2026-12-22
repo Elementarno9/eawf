@@ -14,7 +14,7 @@ use eawf_model::error::{OkStatus, SuccessEnvelope, render_json};
 use eawf_model::question_read::{QuestionReadParams, Render};
 use serde_json::json;
 
-use super::{DEV4, Invocation, not_built};
+use super::{DEV5, Invocation, not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call::{self, Hub};
 use crate::usage::Failure;
@@ -104,7 +104,7 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
             };
             Hub::connect(invocation)?.finish("question.read", &params, hub_call::question_text)
         }
-        Command::Reply(_) => Err(not_built(invocation, DEV4).into()),
+        Command::Reply(_) => Err(not_built(invocation, DEV5).into()),
     }
 }
 

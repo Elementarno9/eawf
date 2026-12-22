@@ -6,7 +6,7 @@ members = ["crates/*"]
 exclude = ["crates/xtask/tests/fixtures"]
 
 [workspace.package]
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT"
@@ -31,6 +31,7 @@ disallowed_methods = "deny"       # clippy.toml: std::process::exit, and writes 
 eawf-config = { path = "crates/eawf-config" }
 eawf-git = { path = "crates/eawf-git" }
 eawf-hub = { path = "crates/eawf-hub" }
+eawf-jail = { path = "crates/eawf-jail" }
 eawf-layout = { path = "crates/eawf-layout" }
 eawf-model = { path = "crates/eawf-model" }
 eawf-platform = { path = "crates/eawf-platform" }
@@ -50,6 +51,7 @@ libc = "0.2.191"
 proptest = "1.12.0"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 regex = "1.13.2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 saphyr = "0.4.1"
 schemars = "1.2.3"
 semver = "1.0.28"

@@ -666,7 +666,7 @@ fn read_verbs_refuse_an_unbuilt_flag_or_argument_as_not_built() -> TestResult {
         assert_eq!(
             error["remediation"],
             format!(
-                "not built in {}; planned for 0.1.0-dev.4",
+                "not built in {}; planned for 0.1.0-dev.5",
                 env!("CARGO_PKG_VERSION")
             ),
             "{args:?}"

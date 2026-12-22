@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.cargo-shear]
+# The fixture trees are copied into temporary repositories at test time;
+# Cargo builds none of their files here.
+ignored-paths = ["tests/fixtures/**"]
+
 [dependencies]
 anyhow = { workspace = true }
 base64 = { workspace = true }

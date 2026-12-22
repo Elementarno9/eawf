@@ -7,7 +7,7 @@ use eawf_model::keys::TrackKey;
 use eawf_model::status::EntityRef;
 use eawf_model::urn::EntityKey;
 
-use super::{DEV4, Invocation, VERSION};
+use super::{DEV5, Invocation, VERSION};
 use crate::hub_call::{self, Retry};
 use crate::usage::{Failure, UsageError};
 
@@ -119,7 +119,7 @@ fn edit(args: Edit, invocation: &Invocation) -> Result<(), Failure> {
         (_, Some(_), _) => Err(UsageError {
             message: "eawf track edit --policy has no handler in this build".to_owned(),
             entity_ref: Some("--policy".to_owned()),
-            remediation: format!("not built in {VERSION}; planned for {DEV4}"),
+            remediation: format!("not built in {VERSION}; planned for {DEV5}"),
         }
         .into()),
         (Some(name), None, None) => hub_call::edit(

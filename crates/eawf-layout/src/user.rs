@@ -14,11 +14,13 @@ use std::path::PathBuf;
 use crate::env::Env;
 use crate::instance::Instance;
 
-/// The size of `sun_path` on macOS, counting its terminating NUL, so a
-/// bindable socket path is at most 103 bytes long. Linux allows 108; the
-/// smaller size applies on every Unix, so one rule places the socket on
-/// both and the Linux tests exercise the fallback macOS needs.
-const SUN_PATH_MAX: usize = 104;
+/// The socket path length, in bytes, from which [`User::roots`] moves a
+/// Unix hub socket to a short-root folder: the size of `sun_path` on
+/// macOS, counting its terminating NUL, so a bindable socket path is at
+/// most 103 bytes long. Linux allows 108; the smaller size applies on
+/// every Unix, so one rule places the socket on both and the Linux tests
+/// exercise the fallback macOS needs.
+pub const SOCKET_PATH_LIMIT: usize = 104;
 
 /// The short root a socket folder falls back to when the socket path in it
 /// is too long. `/tmp` rather than `TMPDIR`, which macOS points at a
@@ -199,7 +201,7 @@ impl User {
     }
 
     /// Returns `run`, the folder of a Unix hub socket, when the socket path
-    /// in it is shorter than [`SUN_PATH_MAX`], else the folder
+    /// in it is shorter than [`SOCKET_PATH_LIMIT`], else the folder
     /// `/tmp/eawf-<16 hex>` keyed by `run`. The short root is shared by
     /// every user of the machine; `run` differs per user, instance and
     /// `EAWF_HOME`, so its hash keeps them apart. The hub and every client
@@ -213,7 +215,7 @@ impl User {
             return run;
         }
         let run = lexical_form(run);
-        if self.join(run.as_os_str(), &["hub.sock"]).as_os_str().len() < SUN_PATH_MAX {
+        if self.join(run.as_os_str(), &["hub.sock"]).as_os_str().len() < SOCKET_PATH_LIMIT {
             return run;
         }
         let key = format!(
@@ -377,17 +379,51 @@ pub fn private_socket_folder(socket: &Path, access: SocketAccess) -> Result<(), 
         return Err(refuse(SocketFolderFault::NotFolder));
     }
     let uid = effective_uid().map_err(|error| refuse(SocketFolderFault::Io(error)))?;
-    if metadata.uid() != uid {
-        return Err(refuse(SocketFolderFault::ForeignOwner {
-            owner: metadata.uid(),
-            uid,
-        }));
+    SocketFolderReading {
+        owner: metadata.uid(),
+        mode: metadata.mode() & 0o777,
     }
-    let mode = metadata.mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(refuse(SocketFolderFault::OpenMode { mode }));
+    .check(uid)
+    .map_err(refuse)
+}
+
+/// The owner and permission bits read from an existing short-root socket
+/// folder that is a real folder, judged apart from the reading so that a
+/// folder of another user, which no unprivileged test can make, is
+/// covered too.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketFolderReading {
+    /// The uid that owns the folder.
+    pub owner: u32,
+    /// The folder's permission bits, without the file type.
+    pub mode: u32,
+}
+
+#[cfg(unix)]
+impl SocketFolderReading {
+    /// Judges the folder for a process whose effective uid is `uid`: the
+    /// owner must be `uid`, root included, and the group and other
+    /// permission bits must be clear. The owner is judged first, so a
+    /// foreign folder is named as foreign whatever its mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocketFolderFault::ForeignOwner`] when `owner` is not
+    /// `uid` and [`SocketFolderFault::OpenMode`] when `mode` grants the
+    /// group or others any access.
+    pub const fn check(self, uid: u32) -> Result<(), SocketFolderFault> {
+        if self.owner != uid {
+            return Err(SocketFolderFault::ForeignOwner {
+                owner: self.owner,
+                uid,
+            });
+        }
+        if self.mode & 0o077 != 0 {
+            return Err(SocketFolderFault::OpenMode { mode: self.mode });
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Why a client has no stream to the hub socket.
@@ -432,9 +468,26 @@ impl std::error::Error for SocketConnectError {
 /// [`SocketConnectError::Connect`] with the system error of the connect.
 #[cfg(unix)]
 pub fn connect_socket(socket: &Path) -> Result<std::os::unix::net::UnixStream, SocketConnectError> {
+    connect_socket_with(socket, |path| std::os::unix::net::UnixStream::connect(path))
+}
+
+/// Runs the checks of [`connect_socket`] around `connect`, which opens
+/// the stream to `socket`. The connect is a parameter so that the gap
+/// the second check closes, a folder made while the connect runs, can be
+/// opened on purpose instead of by a race.
+///
+/// # Errors
+///
+/// Returns [`SocketConnectError::Folder`] when either check fails, the
+/// stream `connect` opened being dropped, and
+/// [`SocketConnectError::Connect`] with the error `connect` returned.
+#[cfg(unix)]
+pub fn connect_socket_with<S>(
+    socket: &Path,
+    connect: impl FnOnce(&Path) -> io::Result<S>,
+) -> Result<S, SocketConnectError> {
     private_socket_folder(socket, SocketAccess::Connect).map_err(SocketConnectError::Folder)?;
-    let stream =
-        std::os::unix::net::UnixStream::connect(socket).map_err(SocketConnectError::Connect)?;
+    let stream = connect(socket).map_err(SocketConnectError::Connect)?;
     private_socket_folder(socket, SocketAccess::Connected).map_err(SocketConnectError::Folder)?;
     Ok(stream)
 }

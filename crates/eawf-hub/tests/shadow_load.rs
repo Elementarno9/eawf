@@ -6,7 +6,8 @@
 //! Each test imports the legacy fixture F5, whose project code is EAWF,
 //! into the shadow folder of a temporary hub home with the importer's
 //! shadow mode, edits its `state` stream, and compares the index a hub
-//! serves from the shadow with the one built from `committed::read`.
+//! serves from the shadow with the one built from the whole stream read
+//! into memory at once.
 //! Literals that would read as personal data are joined at run time, so
 //! this file holds none.
 
@@ -30,7 +31,7 @@ use eawf_model::error::ErrorCode;
 use eawf_store::committed;
 use eawf_store::error::{ChainDefect, StoreError};
 use eawf_store::import::{Options, Outcome, run};
-use eawf_store::record::WriterInfo;
+use eawf_store::record::{Body, Payload, Record, WriterInfo};
 use eawf_store::registry::Registry;
 use tempfile::TempDir;
 
@@ -130,15 +131,22 @@ impl Fixture {
         )
     }
 
-    /// The load of the collecting read: the whole stream gathered by
-    /// `committed::read`, then each record applied in order.
+    /// The load of the collecting read: the whole stream read into memory
+    /// at once by [`read_whole`], then each record applied in order. It
+    /// shares no read code with the streamed load, so a change to how the
+    /// store reads its stream shows as a difference.
     fn collect(&self) -> Result<Index, StoreError> {
-        let tiers = committed::read(&self.repo())?;
+        let path = self.state_stream().map_err(|error| StoreError::Io {
+            path: self.shadow.clone(),
+            reason: error.to_string(),
+        })?;
+        let state = read_whole(&path)?;
         let mut index = Index::default();
-        for record in &tiers.state {
+        for record in state {
             index.apply(record);
         }
-        index.load_committed(tiers.seals, tiers.decisions);
+        let committed = committed::read_committed(&self.repo())?;
+        index.load_committed(committed.seals, committed.decisions);
         Ok(index)
     }
 
@@ -174,6 +182,51 @@ impl Fixture {
         };
         Ok(loaded)
     }
+}
+
+/// Reads the whole `state` stream at `path` into memory and returns its
+/// records in file order, leaving out a last line without its LF, and
+/// refuses the first line whose `seq` is not one above the line before it
+/// or that fails its record shape, with the error the store's recovery
+/// gives for it.
+fn read_whole(path: &Path) -> Result<Vec<Record>, StoreError> {
+    let bytes = fs::read(path).map_err(|error| StoreError::Io {
+        path: path.to_path_buf(),
+        reason: error.to_string(),
+    })?;
+    let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
+        return Ok(Vec::new());
+    };
+    let file = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut records = Vec::new();
+    let mut segment: Option<String> = None;
+    for (expected, raw) in (0_u64..).zip(bytes[..end].split(|byte| *byte == b'\n')) {
+        let chain = |segment: &Option<String>, seq, defect| StoreError::Chain {
+            file: file.clone(),
+            segment: segment.clone(),
+            seq: Some(seq),
+            defect,
+        };
+        let record = std::str::from_utf8(raw)
+            .map_err(|error| error.to_string())
+            .and_then(|text| Record::parse_line(text).map_err(|error| error.to_string()))
+            .map_err(|reason| chain(&segment, expected, ChainDefect::Unreadable(reason)))?;
+        if let Payload::Inline(Body::SegmentOpen(open)) = &record.payload {
+            segment = Some(open.segment.clone());
+        }
+        if record.seq != expected {
+            return Err(chain(
+                &segment,
+                record.seq,
+                ChainDefect::SeqGap { expected },
+            ));
+        }
+        records.push(record);
+    }
+    Ok(records)
 }
 
 /// Unpacks the legacy fixture `name` into `dir` with the system `tar`, fed

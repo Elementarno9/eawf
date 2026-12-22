@@ -17,9 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand};
 use eawf_cli::decode::Answer;
-#[cfg(unix)]
-use eawf_layout::User;
 use eawf_layout::{Endpoint, INSTANCE_FILE, UserRoots};
+#[cfg(unix)]
+use eawf_layout::{SocketAccess, User};
 use eawf_model::error::{ErrorCode, ExitCode as Exit};
 use eawf_model::format::{FORMAT_READ_MIN, FORMAT_WRITE};
 use eawf_model::hub_control::{HubDrainParams, ShutdownParams};
@@ -27,7 +27,7 @@ use eawf_model::protocol::{HubState, PROTOCOL, PingParams, StatusParams};
 use eawf_platform::supervisor::HubService;
 use serde_json::{Value, json};
 
-use super::{DEV4, Invocation, VERSION, word_not_built};
+use super::{DEV5, Invocation, VERSION, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call::{self, Hub, Retry};
 use crate::usage::{Failure, UsageError};
@@ -143,9 +143,14 @@ fn bin_dir(target: &Target) -> Result<PathBuf, Failure> {
             "run eawf hub install",
         )
     })?;
-    if let Some(bin_dir) = record.and_then(|record| record.bin_dir) {
-        return Ok(bin_dir);
+    match record.and_then(|record| record.bin_dir) {
+        Some(bin_dir) => Ok(bin_dir),
+        None => running_dir(),
     }
+}
+
+/// Returns the folder of the running `eawf`.
+fn running_dir() -> Result<PathBuf, Failure> {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
@@ -252,20 +257,37 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
         Command::Stop(Stop { retry }) => stop(&target, invocation, retry),
         Command::Restart => restart(&target, invocation),
         Command::Logs(Logs { tail: Some(_) }) => {
-            Err(word_not_built(invocation, "--tail", DEV4).into())
+            Err(word_not_built(invocation, "--tail", DEV5).into())
         }
         Command::Logs(Logs { tail: None }) => logs(&target),
         Command::Ping => ping(&target, invocation),
     }
 }
 
-/// `hub install`: rewrites the install record, then drains a running hub,
-/// writes the supervisor's units and has the supervisor take them, so the
-/// next connection starts the binary of `bin_dir`. The binaries are in
-/// place already: the package install puts them beside `eawf`, and
-/// `cargo xtask dev-install` copies a development build into the hub home.
+/// `hub install`: checks the socket folder as the hub binds it, then
+/// rewrites the install record naming the folder of the running `eawf` as
+/// `bin_dir`, drains a running hub, writes the supervisor's units and has
+/// the supervisor take them, so the next connection starts the binary of
+/// `bin_dir`. The binaries are in place already: the package install puts
+/// them beside `eawf`.
+///
+/// The folder check runs first because the supervisor, not the hub, binds
+/// the socket on Linux and macOS: a short-root folder another user made,
+/// or one open to others, is refused before any record or unit is
+/// written, and a missing one is made private for the supervisor.
 fn install(target: &Target, invocation: &Invocation) -> Result<(), Failure> {
-    let bin_dir = bin_dir(target)?;
+    #[cfg(unix)]
+    if let Endpoint::Socket(socket) = &target.roots.endpoint {
+        eawf_layout::private_socket_folder(socket, SocketAccess::Bind).map_err(|error| {
+            refuse(
+                invocation,
+                ErrorCode::HubUnsupervised,
+                error.to_string(),
+                "remove the folder, or give it to this user with mode 0700",
+            )
+        })?;
+    }
+    let bin_dir = running_dir()?;
     write_record(target, &bin_dir).map_err(|error| {
         refuse(
             invocation,

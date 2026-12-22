@@ -7,13 +7,11 @@
 #![cfg(unix)]
 
 use std::error::Error;
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -187,43 +185,17 @@ fn own(dir: &Path, instance: &str, hub_home: &Path) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-/// Builds `eawf-hook` once per process with the Cargo running the tests,
-/// in the same target folder, and returns its path.
+/// Builds `eawf-hook` into the folder of [`EAWF`] once per process and
+/// returns its path.
+///
+/// # Errors
+///
+/// The errors of [`eawf_testkit::binary::sibling`].
 fn hook_binary() -> Result<PathBuf, Box<dyn Error>> {
-    static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-    BUILT
-        .get_or_init(|| {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-            let output = eawf_layout::process::command(&cargo)
-                .args([
-                    "build",
-                    "--locked",
-                    "-p",
-                    "eawf-hook",
-                    "--bin",
-                    "eawf-hook",
-                    "--message-format=json",
-                ])
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .stdin(Stdio::null())
-                .stderr(Stdio::inherit())
-                .output()
-                .map_err(|error| error.to_string())?;
-            if !output.status.success() {
-                return Err(format!("building eawf-hook exited with {}", output.status));
-            }
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .filter(|message| {
-                    message["reason"] == "compiler-artifact"
-                        && message["target"]["name"] == "eawf-hook"
-                })
-                .find_map(|message| message["executable"].as_str().map(PathBuf::from))
-                .ok_or_else(|| "cargo built no eawf-hook executable".to_owned())
-        })
-        .clone()
-        .map_err(Into::into)
+    let folder = Path::new(EAWF)
+        .parent()
+        .ok_or_else(|| format!("{EAWF} has no folder"))?;
+    Ok(eawf_testkit::binary::sibling("eawf-hook", folder)?)
 }
 
 /// The rows of the hook health log of the repository at `dir` whose code
@@ -433,15 +405,24 @@ fn routing_rules_a_hook_hands_the_payload_to_the_owners_hook() -> TestResult {
     let bin = fixture.fake_bin("default-bin", "eawf-hook", 2)?;
     own(&main, "default", &fixture.install("default", &bin)?)?;
 
-    let output = fixture.hook(&main, "s1")?;
     // The owner's hook exits 2, which would block the host; the routed hook
-    // never blocks it by its exit.
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "the owner's status is dropped"
-    );
-    assert_eq!(text(&output.stderr), "", "a hook prints nothing on routing");
+    // never blocks it by its exit, and names the failure once per session.
+    for (n, notice) in [
+        "eawf: hook Stop passed after owner_hook_failed; run eawf doctor hooks\n",
+        "",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = fixture.hook(&main, "s1")?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "call {n}: the owner's status is dropped"
+        );
+        assert_eq!(text(&output.stdout), "", "call {n}: stdout");
+        assert_eq!(text(&output.stderr), notice, "call {n}: stderr");
+    }
     assert_eq!(
         fs::read_to_string(bin.join("eawf-hook.args"))?,
         "--instance\ndefault\nStop\n"

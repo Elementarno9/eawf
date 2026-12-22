@@ -165,8 +165,8 @@ pub fn log_chain(repo: &Repo) -> CheckReport {
     }
 }
 
-/// Runs the backup check of `repo`, which warns when no `export --all`
-/// bundle holds the plan and criterion text of the local `state` stream.
+/// Runs the backup check of `repo`, which warns when no export bundle
+/// holds the plan and criterion text of the local `state` stream.
 ///
 /// This build records no export, so every machine holding the `state`
 /// stream gets the warning.
@@ -178,7 +178,7 @@ pub fn backup(repo: &Repo) -> CheckReport {
     if has_state(repo) {
         CheckReport::warn(
             BACKUP,
-            "plan and criterion text never exported; run eawf export --all --out <private folder>"
+            "plan and criterion text never exported; the export verb is planned for 0.1.0-dev.6"
                 .to_owned(),
         )
     } else {
@@ -626,7 +626,7 @@ mod tests {
         assert_eq!(report.status, CheckStatus::Warn, "{report:?}");
         assert_eq!(
             report.message,
-            "plan and criterion text never exported; run eawf export --all --out <private folder>"
+            "plan and criterion text never exported; the export verb is planned for 0.1.0-dev.6"
         );
         assert_eq!(report.remediation, None);
         Ok(())

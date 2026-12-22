@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use super::{DEV5, Invocation, not_built};
+use super::{DEV6, Invocation, not_built};
 use crate::usage::Failure;
 
 /// Arguments of `eawf export`.
@@ -29,5 +29,5 @@ pub struct Args {
 /// Returns the usage error of a verb whose handler this build does not
 /// hold, naming the release planned to build it.
 pub fn handle(_args: Args, invocation: &Invocation) -> Result<(), Failure> {
-    Err(not_built(invocation, DEV5).into())
+    Err(not_built(invocation, DEV6).into())
 }

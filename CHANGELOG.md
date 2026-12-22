@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 The history of the earlier Python line of eawf is not repeated here; this repository's initial commit 4e78618 holds its last copy (`git show 4e78618:CHANGELOG.md`).
 
+## [0.1.0-dev.4]
+
+In progress. Planned for this pre-release: the worker protocol and the hub's supervision of worker Runs, workers on the Claude Agent SDK and on the Codex app server, the `claude -p` fallback driver, `eawf setup`, and the agent jail with its egress proxy on Linux, macOS and Windows.
+
 ## [0.1.0-dev.3]
 
 ### Added

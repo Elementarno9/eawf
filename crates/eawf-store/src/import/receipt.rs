@@ -7,7 +7,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use eawf_layout::Repo;
+use eawf_layout::{Repo, slash};
 use eawf_model::seal::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
@@ -272,9 +272,13 @@ pub(crate) fn source_files(
         .map(|(rel, rows)| {
             let path = root.join(&rel);
             let bytes = fs::read(&path).map_err(|error| StoreError::io(&path, &error))?;
+            let named = slash(&rel).map_err(|error| StoreError::Io {
+                path: rel.clone(),
+                reason: error.to_string(),
+            })?;
             Ok(SourceFile {
                 tree: label,
-                path: slash(&rel),
+                path: named,
                 sha256: sha256_hex(&bytes),
                 rows,
             })
@@ -284,11 +288,11 @@ pub(crate) fn source_files(
 
 /// Counts the rows of every collection of `tree` that has a file, and of
 /// its generation document's campaigns, sandbox policies and Track
-/// outcomes when it holds any, with the destination the importer's mapping
-/// gives it;
-/// `written` is 0 until the step that writes the collection sets it. The Milestone and Decision
-/// counts are those `conversion` seals and rules, so the receipt and the
-/// converter cannot disagree.
+/// outcomes when it holds any, with the destination the importer's
+/// mapping gives it; `written` is 0 until the step that writes the
+/// collection sets it. The Milestone and Decision counts are those
+/// `conversion` seals and rules, so the receipt and the converter cannot
+/// disagree.
 #[must_use]
 pub(crate) fn counts(tree: &LegacyTree, conversion: &Conversion) -> BTreeMap<String, Count> {
     let document = &tree.document;
@@ -422,13 +426,4 @@ fn collection_files(tree: &LegacyTree) -> Vec<(&'static str, Vec<(PathBuf, usize
         ),
         ("rewrite_map", store(tree.rewrite_pairs.as_ref())),
     ]
-}
-
-/// Writes `rel` with `/` separators, as the receipt and the dry run name
-/// paths on every system.
-pub(crate) fn slash(rel: &Path) -> String {
-    rel.components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
 }

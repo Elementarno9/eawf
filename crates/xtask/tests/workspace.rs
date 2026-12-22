@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
-const MEMBERS: [&str; 16] = [
+const MEMBERS: [&str; 18] = [
     "eawf-model",
     "eawf-layout",
     "eawf-config",
@@ -21,6 +21,8 @@ const MEMBERS: [&str; 16] = [
     "eawf-git",
     "eawf-rules",
     "eawf-jail",
+    "eawf-jail-relay",
+    "eawf-jail-probe",
     "eawf-platform",
     "eawf-hub",
     "eawf-release",
@@ -43,9 +45,10 @@ const MID_TIER: [&str; 5] = [
 ];
 
 /// The external crates the standards confine to named members.
-const PLACEMENT: [(&str, &[&str]); 8] = [
+const PLACEMENT: [(&str, &[&str]); 9] = [
     ("windows-sys", &["eawf-platform"]),
-    ("rusqlite", &["eawf-store"]),
+    ("rusqlite", &["eawf-hub"]),
+    ("mxc-sdk", &["eawf-jail"]),
     ("clap", &["eawf-cli", "xtask"]),
     ("clap_complete", &["eawf-cli", "xtask"]),
     ("ratatui", &["eawf-ui"]),
@@ -55,7 +58,7 @@ const PLACEMENT: [(&str, &[&str]); 8] = [
 ];
 
 /// The planned dependencies of each member: normal, then dev.
-const PLANNED: [(&str, &[&str], &[&str]); 16] = [
+const PLANNED: [(&str, &[&str], &[&str]); 18] = [
     ("eawf-layout", &[], &[]),
     (
         "eawf-model",
@@ -96,7 +99,11 @@ const PLANNED: [(&str, &[&str], &[&str]); 16] = [
         ],
         &["tempfile", "proptest"],
     ),
-    ("eawf-git", &["eawf-model", "eawf-layout", "thiserror"], &[]),
+    (
+        "eawf-git",
+        &["eawf-model", "eawf-layout", "thiserror"],
+        &["tempfile"],
+    ),
     (
         "eawf-rules",
         &["eawf-model", "eawf-layout", "thiserror"],
@@ -104,21 +111,32 @@ const PLANNED: [(&str, &[&str], &[&str]); 16] = [
     ),
     (
         "eawf-jail",
-        &["eawf-model", "eawf-platform", "thiserror"],
+        &[
+            "eawf-model",
+            "eawf-platform",
+            "eawf-layout",
+            "serde",
+            "serde_json",
+            "sha2",
+            "thiserror",
+        ],
         &[],
     ),
+    ("eawf-jail-relay", &[], &[]),
+    ("eawf-jail-probe", &["eawf-model", "serde_json"], &[]),
     (
         "eawf-hub",
         &[
+            "eawf-jail",
+            "rusqlite",
             "tokio",
             "tracing",
             "tracing-subscriber",
             "serde",
             "serde_json",
             "thiserror",
-            "anyhow",
         ],
-        &[],
+        &["anyhow", "eawf-jail", "tokio"],
     ),
     (
         "eawf-release",
@@ -141,7 +159,7 @@ const PLANNED: [(&str, &[&str], &[&str]); 16] = [
     ("eawf-reflect", &[], &[]),
     (
         "eawf-cli",
-        &["clap", "clap_complete", "serde_json", "anyhow"],
+        &["clap", "clap_complete", "serde_json", "anyhow", "eawf-jail"],
         &["insta"],
     ),
     ("eawf-ui", &["ratatui", "crossterm"], &[]),
@@ -346,7 +364,7 @@ fn set<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
 }
 
 #[test]
-fn workspace_members_are_the_sixteen_spec_crates() -> Result<()> {
+fn workspace_members_are_the_eighteen_spec_crates() -> Result<()> {
     let graph = Graph::load()?;
     assert_eq!(
         graph.members.keys().cloned().collect::<BTreeSet<_>>(),
@@ -435,6 +453,31 @@ fn crate_graph_keeps_the_spec_direction() -> Result<()> {
     }
 
     assert!(array(graph.member("eawf-layout")?, "dependencies")?.is_empty());
+    assert!(array(graph.member("eawf-jail-relay")?, "dependencies")?.is_empty());
+
+    // The jail-off backend reaches only test builds of the hub.
+    for member in graph.members.keys() {
+        for dependency in graph.declared(member, &linked)? {
+            if text(dependency, "name")? == "eawf-jail" {
+                let features = array(dependency, "features")?;
+                assert!(
+                    !features.iter().any(|feature| feature == "jail-off"),
+                    "{member} links eawf-jail with jail-off"
+                );
+            }
+        }
+    }
+    let hub_dev_jail_off = graph
+        .declared("eawf-hub", &[Kind::Dev])?
+        .into_iter()
+        .filter(|dependency| dependency.get("name").and_then(Value::as_str) == Some("eawf-jail"))
+        .any(|dependency| {
+            dependency
+                .get("features")
+                .and_then(Value::as_array)
+                .is_some_and(|features| features.iter().any(|feature| feature == "jail-off"))
+        });
+    assert!(hub_dev_jail_off, "eawf-hub tests enable jail-off");
 
     let workspace: BTreeSet<String> = set(MEMBERS);
     for leaf in LEAVES {
@@ -520,12 +563,15 @@ fn planned_dependencies_sit_in_their_assigned_crates() -> Result<()> {
                     "{member} declares {name}"
                 );
             }
-            if name == "windows-sys" {
+            if name == "windows-sys" || name == "mxc-sdk" {
                 assert_eq!(
                     dependency.get("target").and_then(Value::as_str),
                     Some("cfg(windows)"),
-                    "windows-sys is for Windows targets only"
+                    "{name} is for Windows targets only"
                 );
+            }
+            if name == "mxc-sdk" {
+                assert_eq!(text(dependency, "req")?, "=1.3.0", "mxc-sdk is pinned");
             }
             if name == "ratatui" {
                 assert_eq!(
@@ -572,6 +618,8 @@ fn planned_dependencies_sit_in_their_assigned_crates() -> Result<()> {
         ("eawf-cli", "eawf"),
         ("eawf-hub", "eawfd"),
         ("eawf-hook", "eawf-hook"),
+        ("eawf-jail-relay", "eawf-jail-relay"),
+        ("eawf-jail-probe", "eawf-jail-probe"),
     ] {
         let has_bin = array(graph.member(member)?, "targets")?
             .iter()

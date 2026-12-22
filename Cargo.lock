@@ -197,6 +197,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cc"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+dependencies = [
+ "find-msvc-tools",
+ "shlex",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -464,12 +474,13 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "eawf-cli"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "anyhow",
  "clap",
  "clap_complete",
  "eawf-config",
+ "eawf-jail",
  "eawf-layout",
  "eawf-model",
  "eawf-platform",
@@ -483,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-config"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "eawf-model",
  "insta",
@@ -496,16 +507,17 @@ dependencies = [
 
 [[package]]
 name = "eawf-git"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "eawf-layout",
  "eawf-model",
+ "tempfile",
  "thiserror",
 ]
 
 [[package]]
 name = "eawf-hook"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "eawf-layout",
  "eawf-testkit",
@@ -514,16 +526,18 @@ dependencies = [
 
 [[package]]
 name = "eawf-hub"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "anyhow",
  "eawf-config",
  "eawf-git",
+ "eawf-jail",
  "eawf-layout",
  "eawf-model",
  "eawf-platform",
  "eawf-store",
  "eawf-testkit",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -535,20 +549,36 @@ dependencies = [
 
 [[package]]
 name = "eawf-jail"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
+ "eawf-layout",
  "eawf-model",
  "eawf-platform",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror",
 ]
 
 [[package]]
+name = "eawf-jail-probe"
+version = "0.1.0-dev.4"
+dependencies = [
+ "eawf-model",
+ "serde_json",
+]
+
+[[package]]
+name = "eawf-jail-relay"
+version = "0.1.0-dev.4"
+
+[[package]]
 name = "eawf-layout"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 
 [[package]]
 name = "eawf-model"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "insta",
  "proptest",
@@ -562,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-platform"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "libc",
  "thiserror",
@@ -571,11 +601,11 @@ dependencies = [
 
 [[package]]
 name = "eawf-reflect"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 
 [[package]]
 name = "eawf-release"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "base64",
  "eawf-git",
@@ -594,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-rules"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "eawf-layout",
  "eawf-model",
@@ -603,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-store"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "eawf-config",
  "eawf-layout",
@@ -623,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-testkit"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "eawf-hub",
  "eawf-layout",
@@ -636,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-ui"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -694,6 +724,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
+
+[[package]]
+name = "fallible-streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -708,6 +750,12 @@ dependencies = [
  "cfg-if",
  "libc",
 ]
+
+[[package]]
+name = "find-msvc-tools"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flate2"
@@ -888,6 +936,18 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
+name = "libsqlite3-sys"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "sqlite-wasm-rs",
+ "vcpkg",
+]
 
 [[package]]
 name = "line-clipping"
@@ -1089,6 +1149,12 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "pkg-config"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "portable-atomic"
@@ -1311,6 +1377,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "rsqlite-vfs"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "rusqlite"
+version = "0.44.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
+dependencies = [
+ "bitflags",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "hashlink",
+ "libsqlite3-sys",
+ "smallvec",
+]
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1517,6 +1606,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
 name = "signal-hook"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1579,6 +1674,16 @@ checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sqlite-wasm-rs"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
+dependencies = [
+ "cc",
+ "rsqlite-vfs",
 ]
 
 [[package]]
@@ -1912,6 +2017,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
 name = "wait-timeout"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1999,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0-dev.3"
+version = "0.1.0-dev.4"
 dependencies = [
  "anyhow",
  "base64",

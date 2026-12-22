@@ -722,6 +722,49 @@ fn workflow_gate_lane_names_no_self_hosted_runner() -> Result<()> {
 }
 
 #[test]
+fn workflow_gate_windows_runs_hub_tests_by_name_after_the_full_suite() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let windows = job(&gate, "gate-windows")?;
+    let script = text(step(windows, "hub tests")?, "run").context("the hub tests step runs")?;
+    // The package set of test-all, so the step reuses its build, and a
+    // filter that selects no test fails the step instead of passing empty.
+    let call = Regex::new(r"^just test --workspace --no-tests=fail -E '(.+)'$")?;
+    let filter = call
+        .captures(script)
+        .and_then(|captures| captures.get(1))
+        .with_context(|| format!("the hub tests step runs the test recipe: {script}"))?
+        .as_str();
+    assert!(
+        filter.starts_with("binary_id(eawf-cli::e2e) & ("),
+        "{filter}"
+    );
+    let module = Regex::new(r"test\(/\^(\w+)::/\)")?;
+    let modules: BTreeSet<&str> = module
+        .captures_iter(filter)
+        .filter_map(|captures| captures.get(1))
+        .map(|name| name.as_str())
+        .collect();
+    assert_eq!(
+        modules,
+        BTreeSet::from(["hub_install_windows", "hub_start_windows"])
+    );
+    assert!(step_index(windows, "test")? < step_index(windows, "hub tests")?);
+
+    // Each selected module is linked into the e2e binary and runs its
+    // tests rather than ignoring them.
+    let e2e = workspace_root()?.join("crates/eawf-cli/tests/e2e");
+    let main = fs::read_to_string(e2e.join("main.rs"))?;
+    for name in modules {
+        let declaration = format!("mod {name};");
+        assert!(main.lines().any(|line| line == declaration), "{name}");
+        let source = fs::read_to_string(e2e.join(format!("{name}.rs")))?;
+        assert!(source.contains("#[test]"), "{name} has tests");
+        assert!(!source.contains("#[ignore"), "{name} ignores a test");
+    }
+    Ok(())
+}
+
+#[test]
 fn workflow_gate_lane_linux_reports_coverage_and_uploads_the_parity_report() -> Result<()> {
     let gate = workflow("gate.yaml")?;
     let linux = job(&gate, "gate-linux")?;
@@ -892,6 +935,9 @@ struct PlanEvent<'a> {
     event: &'a str,
     action: &'a str,
     draft: &'a str,
+    /// Whether the pull request carries the label `gate`, as the
+    /// `contains()` expression renders it.
+    labelled: &'a str,
     base: &'a str,
     head: &'a str,
     /// The commits the gh stand-in reports a gate-suite success for.
@@ -918,6 +964,7 @@ fn plan(repo: &TempRepo, event: &PlanEvent<'_>) -> Result<BTreeMap<String, Strin
             ("ACTION", event.action),
             ("LABEL", ""),
             ("DRAFT", event.draft),
+            ("LABELLED", event.labelled),
             ("HEAD_REPO", "fixture/eawf"),
             ("HEAD_SHA", event.head),
             ("BASE_SHA", event.base),
@@ -986,6 +1033,7 @@ fn workflow_gate_plan_runs_the_gate_on_ready_for_review() -> Result<()> {
             event: "pull_request",
             action: "ready_for_review",
             draft: "false",
+            labelled: "false",
             base: &fixture.state,
             head: &fixture.jail,
             gated: &[],
@@ -1008,6 +1056,7 @@ fn workflow_gate_plan_skips_synchronize_of_a_ready_code_head() -> Result<()> {
             event: "pull_request",
             action: "synchronize",
             draft: "false",
+            labelled: "false",
             base: &fixture.root,
             head: &fixture.docs,
             gated: &[],
@@ -1021,6 +1070,74 @@ fn workflow_gate_plan_skips_synchronize_of_a_ready_code_head() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn workflow_gate_regates_labelled_push_of_a_ready_pull_request_only() -> Result<()> {
+    // A push to a branch without a pull request starts no gate run at all:
+    // the push trigger names only the integration branches.
+    let gate = workflow("gate.yaml")?;
+    let on = gate
+        .as_mapping_get("on")
+        .context("gate.yaml has a trigger")?;
+    fn keys(node: &YamlOwned) -> Result<Vec<&str>> {
+        Ok(node
+            .as_mapping()
+            .context("a trigger is a mapping")?
+            .keys()
+            .filter_map(YamlOwned::as_str)
+            .collect())
+    }
+    fn list<'a>(node: &'a YamlOwned, key: &str) -> Result<Vec<&'a str>> {
+        Ok(node
+            .as_mapping_get(key)
+            .and_then(YamlOwned::as_sequence)
+            .with_context(|| format!("the trigger lists its {key}"))?
+            .iter()
+            .filter_map(YamlOwned::as_str)
+            .collect())
+    }
+    assert_eq!(keys(on)?, ["pull_request", "push"]);
+    let push = on.as_mapping_get("push").context("the push trigger")?;
+    assert_eq!(keys(push)?, ["branches"]);
+    assert_eq!(list(push, "branches")?, ["dev", "main"]);
+    let pull_request = on
+        .as_mapping_get("pull_request")
+        .context("the pull_request trigger")?;
+    assert_eq!(
+        list(pull_request, "types")?,
+        ["ready_for_review", "synchronize", "labeled"]
+    );
+
+    let fixture = PlanRepo::new()?;
+    for (draft, labelled, run) in [
+        ("false", "true", "true"),
+        ("true", "true", "false"),
+        ("false", "false", "false"),
+    ] {
+        let outputs = plan(
+            &fixture.repo,
+            &PlanEvent {
+                event: "pull_request",
+                action: "synchronize",
+                draft,
+                labelled,
+                base: &fixture.root,
+                head: &fixture.docs,
+                gated: &[],
+            },
+        )?;
+        let row = format!("draft {draft}, labelled {labelled}");
+        assert_eq!(output(&outputs, "run"), Some(run), "{row}");
+        assert_eq!(output(&outputs, "reuse"), Some("false"), "{row}");
+        assert_eq!(
+            output(&outputs, "sha"),
+            Some(fixture.docs.as_str()),
+            "{row}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn workflow_gate_plan_reuses_the_gated_ancestor_of_a_state_only_head() -> Result<()> {
     let fixture = PlanRepo::new()?;
     let outputs = plan(
@@ -1029,6 +1146,7 @@ fn workflow_gate_plan_reuses_the_gated_ancestor_of_a_state_only_head() -> Result
             event: "pull_request",
             action: "synchronize",
             draft: "false",
+            labelled: "false",
             base: &fixture.root,
             head: &fixture.state,
             gated: &[fixture.docs.as_str()],
@@ -1050,6 +1168,7 @@ fn workflow_gate_plan_reuses_a_pushed_gated_commit() -> Result<()> {
             event: "push",
             action: "",
             draft: "",
+            labelled: "false",
             base: &fixture.root,
             head: &fixture.docs,
             gated: &[fixture.docs.as_str()],
@@ -1072,6 +1191,7 @@ fn workflow_gate_plan_reports_no_workspace_without_a_root_cargo_toml() -> Result
             event: "push",
             action: "",
             draft: "",
+            labelled: "false",
             base: "0000000000000000000000000000000000000000",
             head: &root,
             gated: &[],
@@ -1098,6 +1218,7 @@ fn workflow_gate_plan_makes_the_jail_due_only_for_a_jail_path() -> Result<()> {
                 event: "pull_request",
                 action: "ready_for_review",
                 draft: "false",
+                labelled: "false",
                 base,
                 head,
                 gated: &[],

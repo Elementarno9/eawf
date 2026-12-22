@@ -55,6 +55,7 @@ jobs:
           ACTION: ${{ github.event.action }}
           LABEL: ${{ github.event.label.name }}
           DRAFT: ${{ github.event.pull_request.draft }}
+          LABELLED: ${{ contains(github.event.pull_request.labels.*.name, 'gate') }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -89,11 +90,14 @@ jobs:
           draft=false
           [ "$DRAFT" = "true" ] && draft=true
 
+          # A pull request that keeps the label gate re-gates each pushed
+          # head; without the label a push waits for the label to be added.
           run=false
           if [ "$has_workspace" = true ] && [ "$draft" = false ]; then
             case "$EVENT/$ACTION" in
               push/*|pull_request/ready_for_review) run=true ;;
               pull_request/labeled) [ "$LABEL" = gate ] && run=true ;;
+              pull_request/synchronize) [ "$LABELLED" = true ] && run=true ;;
             esac
           fi
 
@@ -261,6 +265,11 @@ jobs:
           fallback: none
       - name: test
         run: just test-all
+      # The hub start and install tests compile on Windows only. Selected by
+      # name, they fail this step when they stop running instead of leaving
+      # the full suite green without them.
+      - name: hub tests
+        run: just test --workspace --no-tests=fail -E 'binary_id(eawf-cli::e2e) & (test(/^hub_start_windows::/) | test(/^hub_install_windows::/))'
 
   # The jail Batch adds the windows-jail job, due when the jail paths
   # changed, together with its rows.

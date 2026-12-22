@@ -1,9 +1,8 @@
 //! The Windows start path: without the autostart value no verb starts a
 //! hub and `eawf status` exits 4 with `hub_unsupervised`; with the value,
 //! the hub that `eawf hub install` starts outlives the `eawf` process that
-//! started it. The second test writes the current user's `Run` key, so
-//! both are ignored by default and the Windows gate leg runs them with
-//! `--include-ignored`.
+//! started it. The second test writes the current user's `Run` key and
+//! removes it again.
 #![cfg(windows)]
 
 use std::error::Error;
@@ -20,10 +19,10 @@ use crate::pipe_windows::{Fixture, describe, document, pipe_exists, test_instanc
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn eawf(home: &TestHome, args: &[&str]) -> Result<Output, Box<dyn Error>> {
-    Ok(eawf_layout::process::command(env!("CARGO_BIN_EXE_eawf"))
+    let mut command = eawf_layout::process::command(env!("CARGO_BIN_EXE_eawf"));
+    Ok(home
+        .select(&mut command)
         .args(args)
-        .env("EAWF_HOME", home.path())
-        .env_remove("EAWF_INSTANCE")
         .stdin(Stdio::null())
         .output()?)
 }
@@ -59,7 +58,6 @@ fn stop_hub(home: &TestHome) {
 }
 
 #[test]
-#[ignore = "the Windows gate leg runs the start path checks"]
 fn hub_start_windows_without_the_autostart_value_starts_nothing_and_exits_4() -> TestResult {
     let fixture = Fixture::new()?;
     let instance = test_instance();
@@ -94,7 +92,6 @@ fn hub_start_windows_without_the_autostart_value_starts_nothing_and_exits_4() ->
 }
 
 #[test]
-#[ignore = "writes the current user's Run key and starts a hub; the Windows gate leg runs it"]
 fn hub_start_windows_with_the_autostart_value_the_hub_outlives_its_starter() -> TestResult {
     let home = TestHome::new()?;
     let name = format!("eawf-hub-{}", home.instance());

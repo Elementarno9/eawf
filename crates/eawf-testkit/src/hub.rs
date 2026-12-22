@@ -9,14 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use eawf_layout::{Endpoint, Env, Instance, System, User, UserRoots};
+use eawf_layout::{Env, Instance, SOCKET_PATH_LIMIT, System, User, UserRoots};
 use eawf_model::format::{FORMAT_READ_MIN, FORMAT_WRITE};
 use serde_json::json;
 use tempfile::TempDir;
-
-/// The longest socket path a test home may give; past it the home moves to
-/// [`SHORT_ROOT`]. Below the 104 bytes of macOS `sun_path` with a margin.
-const SOCKET_PATH_MAX: usize = 100;
 
 /// The short root a test home falls back to when the temporary folder is
 /// too deep for a socket path.
@@ -53,13 +49,13 @@ impl TestHome {
         let instance = Instance::parse(&format!("test-{:08x}", random_bits() >> 32))
             .map_err(io::Error::other)?;
         let mut dir = tempfile::Builder::new().prefix("eawf-test-").tempdir()?;
-        let mut roots = roots_in(dir.path(), &instance);
-        if socket_len(&roots) > SOCKET_PATH_MAX {
+        if cfg!(unix) && !socket_fits(dir.path())? {
             dir = tempfile::Builder::new()
                 .prefix("eawf-test-")
                 .tempdir_in(SHORT_ROOT)?;
-            roots = roots_in(dir.path(), &instance);
         }
+        let roots = roots_in(dir.path(), &instance);
+        fs::create_dir_all(&roots.hub_home)?;
         let bin_dir = eawfd.parent().map(Path::to_path_buf).unwrap_or_default();
         let record = json!({
             "instance": instance.as_str(),
@@ -80,7 +76,8 @@ impl TestHome {
         })
     }
 
-    /// Returns the home folder, the hub's `EAWF_HOME`.
+    /// Returns the home folder: the hub's `EAWF_HOME` on Linux and macOS,
+    /// the folder holding its `LOCALAPPDATA` and `APPDATA` on Windows.
     #[must_use]
     pub fn path(&self) -> &Path {
         self.dir.path()
@@ -92,24 +89,41 @@ impl TestHome {
         self.instance.as_str()
     }
 
-    /// Returns the roots of the instance in this home: the socket and
-    /// `hub.json` under `run/`, the hub home being the folder itself.
+    /// Returns the roots of the instance in this home. On Linux and macOS
+    /// the hub home is the folder itself, with the socket and `hub.json`
+    /// under `run/`; on Windows the hub home lies under the home's
+    /// `LOCALAPPDATA` and the endpoint is the instance's named pipe.
     #[must_use]
     pub fn roots(&self) -> &UserRoots {
         &self.roots
     }
 
+    /// Puts into `command` the variables that select this home's instance
+    /// and roots, and returns it. On Linux and macOS that is `EAWF_HOME`,
+    /// with `EAWF_INSTANCE` removed so the home's record selects the
+    /// instance. On Windows, where a home set through `EAWF_HOME` gives a
+    /// socket endpoint instead of the pipe the hub listens on, it is
+    /// `LOCALAPPDATA`, `APPDATA` and `EAWF_INSTANCE`, with `EAWF_HOME`
+    /// removed.
+    pub fn select<'command>(&self, command: &'command mut Command) -> &'command mut Command {
+        command.envs(home_env(self.path()));
+        if cfg!(windows) {
+            command
+                .env("EAWF_INSTANCE", self.instance())
+                .env_remove("EAWF_HOME")
+        } else {
+            command.env_remove("EAWF_INSTANCE")
+        }
+    }
+
     /// Returns the command that starts `eawfd hub run --foreground` in this
-    /// home, with standard output discarded and standard error inherited.
-    /// `EAWF_INSTANCE` is removed so the home's record selects the
-    /// instance.
+    /// home, selected as [`TestHome::select`] does, with standard output
+    /// discarded and standard error inherited.
     #[must_use]
     pub fn eawfd(&self) -> Command {
         let mut command = Command::new(&self.eawfd);
-        command
+        self.select(&mut command)
             .args(["hub", "run", "--foreground"])
-            .env("EAWF_HOME", self.path())
-            .env_remove("EAWF_INSTANCE")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -129,23 +143,41 @@ impl TestHome {
     }
 }
 
-/// Returns the roots `eawfd` resolves for `instance` with `EAWF_HOME` set
-/// to `home`.
+/// The variables that place the roots of a test home in `home`.
+fn home_env(home: &Path) -> Vec<(&'static str, PathBuf)> {
+    if cfg!(windows) {
+        vec![
+            ("LOCALAPPDATA", home.join("local")),
+            ("APPDATA", home.join("roaming")),
+        ]
+    } else {
+        vec![("EAWF_HOME", home.to_path_buf())]
+    }
+}
+
+/// Returns the roots `eawfd` resolves for `instance` with the variables
+/// of [`home_env`] for `home`.
 fn roots_in(home: &Path, instance: &Instance) -> UserRoots {
     User {
         system: System::host(),
-        env: Env::from_iter([("EAWF_HOME", home)]),
+        env: Env::from_iter(home_env(home)),
         home: home.to_path_buf(),
     }
     .roots(instance)
 }
 
-/// The length in bytes of the roots' socket path; 0 for a named pipe.
-fn socket_len(roots: &UserRoots) -> usize {
-    match &roots.endpoint {
-        Endpoint::Socket(path) => path.as_os_str().len(),
-        Endpoint::Pipe(_) => 0,
-    }
+/// Whether the socket of a test home in `home` stays below eawf-layout's
+/// bindable limit, measured on the canonical path: on macOS the
+/// temporary folder gains `/private`, and a socket at or past the limit
+/// moves to a short-root folder that a test home must not share.
+///
+/// # Errors
+///
+/// Returns the operating system error of resolving `home`, such as
+/// `NotFound` when it does not exist.
+fn socket_fits(home: &Path) -> io::Result<bool> {
+    let socket = fs::canonicalize(home)?.join("run").join("hub.sock");
+    Ok(socket.as_os_str().len() < SOCKET_PATH_LIMIT)
 }
 
 /// Returns 64 bits that differ between calls and processes: the standard
@@ -343,3 +375,76 @@ mod unix {
 
 #[cfg(unix)]
 pub use unix::{Client, Hub};
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use eawf_layout::SOCKET_PATH_LIMIT;
+
+    use super::socket_fits;
+
+    /// The bytes `/run/hub.sock` adds to a home's path.
+    const SOCKET_SUFFIX: usize = "/run/hub.sock".len();
+
+    /// Creates a folder in `base` whose canonical socket path is `len`
+    /// bytes long.
+    fn home_of_socket_len(base: &Path, len: usize) -> Result<PathBuf, Box<dyn Error>> {
+        let base = fs::canonicalize(base)?;
+        let name_len = len
+            .checked_sub(base.as_os_str().len() + 1 + SOCKET_SUFFIX)
+            .ok_or("the temporary folder is too deep")?;
+        let home = base.join("h".repeat(name_len));
+        fs::create_dir(&home)?;
+        Ok(home)
+    }
+
+    #[test]
+    fn test_home_socket_check_keeps_a_home_one_byte_short_of_the_limit()
+    -> Result<(), Box<dyn Error>> {
+        let base = tempfile::tempdir()?;
+        let home = home_of_socket_len(base.path(), SOCKET_PATH_LIMIT - 1)?;
+
+        assert!(socket_fits(&home)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_home_socket_check_moves_a_home_at_the_limit() -> Result<(), Box<dyn Error>> {
+        let base = tempfile::tempdir()?;
+        let home = home_of_socket_len(base.path(), SOCKET_PATH_LIMIT)?;
+
+        assert!(!socket_fits(&home)?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_home_socket_check_measures_the_canonical_path_behind_a_short_link()
+    -> Result<(), Box<dyn Error>> {
+        let base = tempfile::tempdir()?;
+        let home = home_of_socket_len(base.path(), SOCKET_PATH_LIMIT)?;
+        let link = base.path().join("l");
+        std::os::unix::fs::symlink(&home, &link)?;
+        assert!(link.join("run/hub.sock").as_os_str().len() < SOCKET_PATH_LIMIT);
+
+        assert!(!socket_fits(&link)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_home_socket_check_fails_for_a_missing_home() -> Result<(), Box<dyn Error>> {
+        let base = tempfile::tempdir()?;
+
+        let error = socket_fits(&base.path().join("missing")).err();
+
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+        Ok(())
+    }
+}

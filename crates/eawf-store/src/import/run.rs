@@ -30,7 +30,7 @@ use eawf_config::catalogue::CATALOGUE;
 use eawf_config::load::{self, LayerInputs, LayerText};
 use eawf_layout::{
     Class, CommittedWriter, DiscoverError, Env, GITATTRIBUTES_BLOCK, GITIGNORE_BLOCK, Instance,
-    LocalKind, PathClass, Repo, RuntimeFile, RuntimeKind, classify,
+    LocalKind, PathClass, Repo, RuntimeFile, RuntimeKind, classify, slash,
 };
 use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_model::keys::{KeyError, ProjectCode};
@@ -44,8 +44,7 @@ use super::git;
 use super::journal::{Journal, JournalError, JournalRow, Status, Step, now};
 use super::legacy::{LegacyError, LegacyTree, opt_in_path, read_tree};
 use super::receipt::{
-    self, Destination, Mode, RECEIPT_FORMAT, Receipt, ReceiptError, ReceiptFile, SourceTree,
-    Staged, slash,
+    self, Destination, Mode, RECEIPT_FORMAT, Receipt, ReceiptError, ReceiptFile, SourceTree, Staged,
 };
 use super::scrub::scrub_text;
 use super::shadow::{ShadowFolders, fresh_folder, remove_folder};
@@ -123,7 +122,8 @@ pub struct Action {
     /// What it does to its target.
     pub action: ActionKind,
     /// What it reads, relative to the tree read, with `/` separators; for
-    /// a lease, its worktree.
+    /// a lease, its worktree, written as the system spells it when it lies
+    /// outside the tree.
     pub from: String,
     /// What it writes, relative to the output, with `/` separators; for a
     /// moved lease, its new worktree, and empty for a removed or pruned one.
@@ -204,7 +204,7 @@ pub enum ImportError {
     },
     /// An eawf plugin older than 0.7.4 is installed.
     #[error(
-        "old_client: eawf plugin {version} is installed in {}; update it to 0.7.4 or pass --allow-old-clients",
+        "old_client: eawf plugin {version} is installed in {}; update it to 0.7.4 or remove it",
         dir.display()
     )]
     OldClient {
@@ -1288,7 +1288,12 @@ impl Import<'_> {
             fs::rename(&from, &to).map_err(|error| StoreError::io(&from, &error))?;
             remove_empty_folders(&ea, from.parent());
             let to_rel = to.strip_prefix(&root).unwrap_or(&to);
-            manifest.push_str(&format!("{}\t{}\t{bytes}\n", slash(&rel), slash(to_rel)));
+            let named = |rel: &Path| {
+                slash(rel).map_err(|error| ImportError::Internal {
+                    detail: error.to_string(),
+                })
+            };
+            manifest.push_str(&format!("{}\t{}\t{bytes}\n", named(&rel)?, named(to_rel)?));
         }
         let path = archive.join("MANIFEST.tsv");
         OpenOptions::new()
@@ -1444,10 +1449,14 @@ impl Import<'_> {
                 Err(error) => return Err(StoreError::io(&path, &error).into()),
             };
             bytes += content.len() as u64;
-            let rel = path.strip_prefix(&self.output.main_root).unwrap_or(&path);
+            let rel = slash(path.strip_prefix(&self.output.main_root).unwrap_or(&path)).map_err(
+                |error| ImportError::Internal {
+                    detail: error.to_string(),
+                },
+            )?;
             for (index, line) in String::from_utf8_lossy(&content).lines().enumerate() {
                 if scrub_text(line) != line {
-                    findings.push(format!("{}:{}", slash(rel), index + 1));
+                    findings.push(format!("{rel}:{}", index + 1));
                 }
             }
         }
@@ -1500,7 +1509,7 @@ impl Import<'_> {
                 step,
                 action,
                 from: self.read_by(step, rel),
-                to: slash(rel),
+                to: slash(rel).unwrap_or_else(|_| rel.display().to_string()),
                 bytes,
                 lease: None,
             });
@@ -1525,7 +1534,13 @@ impl Import<'_> {
             | Step::Tidy
             | Step::Remove
             | Step::Blocks
-            | Step::Gate => format!("{}/", slash(&self.tree.generation.dir)),
+            | Step::Gate => {
+                let dir = &self.tree.generation.dir;
+                format!(
+                    "{}/",
+                    slash(dir).unwrap_or_else(|_| dir.display().to_string())
+                )
+            }
         }
     }
 }
@@ -1535,9 +1550,10 @@ fn lease_action(root: &Path, lease: &Lease) -> Action {
     let (action, to) = if lease.missing {
         (ActionKind::Prune, String::new())
     } else if lease.quarantined() {
+        let to = native(Repo::WORKTREES_DIR_REL).join(&lease.name);
         (
             ActionKind::Move,
-            slash(&native(Repo::WORKTREES_DIR_REL).join(&lease.name)),
+            slash(&to).unwrap_or_else(|_| to.display().to_string()),
         )
     } else {
         (ActionKind::Remove, String::new())
@@ -1545,7 +1561,12 @@ fn lease_action(root: &Path, lease: &Lease) -> Action {
     Action {
         step: Step::Leases,
         action,
-        from: slash(lease.path.strip_prefix(root).unwrap_or(&lease.path)),
+        from: lease
+            .path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|below| slash(below).ok())
+            .unwrap_or_else(|| lease.path.display().to_string()),
         to,
         bytes: 0,
         lease: Some(LeaseFacts {
@@ -1723,7 +1744,34 @@ fn files_under(dir: &Path) -> Result<Vec<PathBuf>, ImportError> {
 
 #[cfg(test)]
 mod tests {
-    use super::older_than_bridge;
+    use std::path::{Path, PathBuf};
+
+    use super::{Lease, lease_action, older_than_bridge};
+
+    fn lease(path: PathBuf) -> Lease {
+        Lease {
+            path,
+            name: "wsh-held".to_owned(),
+            branch: Some("lease/wsh-held".to_owned()),
+            uncommitted: 1,
+            landed: false,
+            missing: false,
+        }
+    }
+
+    #[test]
+    fn import_leases_name_a_lease_below_the_root_with_slashes() {
+        let root = Path::new("repo");
+        let action = lease_action(root, &lease(root.join("workspaces").join("wsh-held")));
+        assert_eq!(action.from, "workspaces/wsh-held");
+    }
+
+    #[test]
+    fn import_leases_name_a_lease_outside_the_root_as_the_system_spells_it() {
+        let outside = Path::new("/elsewhere").join("wsh-held");
+        let action = lease_action(Path::new("/repo"), &lease(outside.clone()));
+        assert_eq!(action.from, outside.display().to_string());
+    }
 
     #[test]
     fn import_preconditions_take_only_07_plugins_below_074_as_old() {

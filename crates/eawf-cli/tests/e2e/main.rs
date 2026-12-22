@@ -3,6 +3,7 @@ mod hub_config_store;
 mod hub_install_windows;
 mod hub_start_windows;
 mod import_lint;
+mod json_envelope;
 mod pipe_windows;
 mod read_verbs;
 mod refusal_relay;

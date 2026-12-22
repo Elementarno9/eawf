@@ -27,10 +27,11 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 # and about 30 s on Windows, and the entity reads, legacy state path and
 # resumed conversion tests take 15 s to 20 s there. The affected-selection
 # test builds three fixture repositories and runs git and cargo metadata
-# in each, and process starts are slow there too: 14 s to 17 s. They get
-# 120 s there only.
+# in each, and process starts are slow there too: 14 s to 17 s. The shadow
+# registration refusals take 12 s there, and the statusline padding golden
+# took 20 s under load. They get 120 s there only.
 [[profile.default.overrides]]
-filter = "test(=lifecycle_mutations_apply_every_edge_of_each_entity) | test(=entity_reads_show_and_list_every_group_with_typed_refusals) | test(=preflight_z5_seal_p3_refuses_each_legacy_state_path_naming_the_first_commit) | test(=import_git_convert_stopped_after_step_8_resumes_and_finishes_steps_9_to_11) | test(=affected_selection_selects_every_crate_for_a_build_configuration_change)"
+filter = "test(=lifecycle_mutations_apply_every_edge_of_each_entity) | test(=entity_reads_show_and_list_every_group_with_typed_refusals) | test(=preflight_z5_seal_p3_refuses_each_legacy_state_path_naming_the_first_commit) | test(=import_git_convert_stopped_after_step_8_resumes_and_finishes_steps_9_to_11) | test(=affected_selection_selects_every_crate_for_a_build_configuration_change) | test(=shadow_registration_refuses_registering_or_moving_onto_a_shadow_folder) | test(=statusline::statusline_goldens_fit_columns_less_the_settings_padding)"
 platform = "cfg(windows)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 

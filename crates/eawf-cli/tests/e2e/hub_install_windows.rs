@@ -1,8 +1,7 @@
 //! `eawf hub install` on Windows as a standard user: it writes the
 //! autostart value of a test instance under the current user's `Run` key,
 //! naming the `eawfd.exe` of the install record's `bin_dir`, and starts
-//! the hub. The test writes the real key, so it is ignored by default and
-//! the Windows gate leg runs it with `--include-ignored`.
+//! the hub. The test writes the real key and removes it again.
 #![cfg(windows)]
 
 use std::error::Error;
@@ -33,17 +32,14 @@ fn stop_hub(home: &TestHome) {
 }
 
 #[test]
-#[ignore = "writes the current user's Run key and starts a hub; the Windows gate leg runs it"]
 fn hub_install_windows_writes_the_autostart_value_naming_the_records_bin_dir() -> TestResult {
     let home = TestHome::new()?;
-    let record: Value = serde_json::from_slice(&fs::read(home.path().join("instance.json"))?)?;
-    let bin_dir = PathBuf::from(record["bin_dir"].as_str().ok_or("no bin_dir")?);
     let name = format!("eawf-hub-{}", home.instance());
 
-    let output = eawf_layout::process::command(env!("CARGO_BIN_EXE_eawf"))
+    let mut command = eawf_layout::process::command(env!("CARGO_BIN_EXE_eawf"));
+    let output = home
+        .select(&mut command)
         .args(["hub", "install"])
-        .env("EAWF_HOME", home.path())
-        .env_remove("EAWF_INSTANCE")
         .stdin(Stdio::null())
         .output()?;
     let value = read_run_value(RUN_KEY, &name);
@@ -56,6 +52,9 @@ fn hub_install_windows_writes_the_autostart_value_naming_the_records_bin_dir() -
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let record: Value =
+        serde_json::from_slice(&fs::read(home.roots().hub_home.join("instance.json"))?)?;
+    let bin_dir = PathBuf::from(record["bin_dir"].as_str().ok_or("no bin_dir")?);
     let value = value?.ok_or("no autostart value")?;
     assert_eq!(value.binary(), Some(bin_dir.join("eawfd.exe")));
     assert!(

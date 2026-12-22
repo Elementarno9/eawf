@@ -11,6 +11,7 @@ mod paths;
 pub mod process;
 mod repo;
 mod route;
+mod slash;
 mod token;
 mod user;
 
@@ -26,10 +27,11 @@ pub use route::{
     BUILD_INSTANCE, Hop, INSTANCE_FILE, Installed, Owner, ROUTED_VAR, Route, Selection,
     TEST_INSTANCE, read_owner, route, select,
 };
+pub use slash::{NotRelative, slash};
 pub use token::{CommittedWriter, Verb};
 pub use user::{
-    Endpoint, HomeNotFound, Pipe, SocketAccess, SocketConnectError, SocketFolderError,
-    SocketFolderFault, System, User, UserRoots,
+    Endpoint, HomeNotFound, Pipe, SOCKET_PATH_LIMIT, SocketAccess, SocketConnectError,
+    SocketFolderError, SocketFolderFault, System, User, UserRoots,
 };
 #[cfg(unix)]
-pub use user::{connect_socket, private_socket_folder};
+pub use user::{SocketFolderReading, connect_socket, connect_socket_with, private_socket_folder};

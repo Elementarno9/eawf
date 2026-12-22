@@ -500,14 +500,34 @@ impl Record {
         }
     }
 
+    /// Returns the record's address as the entity reads answer it: the
+    /// stored one, spelled as stored, when it parses, else the one built
+    /// from its key.
+    fn typed_urn(&self, project: &ProjectCode, group: EntityGroup) -> Option<Urn> {
+        self.urn
+            .as_deref()
+            .and_then(|urn| Urn::verbatim(urn).ok())
+            .or_else(|| urn_of(project, group, &self.key))
+    }
+
+    /// Returns the record's title as the entity reads answer it: a pending
+    /// action's is its question, which a projection row states as a fact
+    /// instead.
+    fn shown_title(&self, group: EntityGroup) -> Option<String> {
+        if group == EntityGroup::Action {
+            return text(fields(&self.row).get("question"));
+        }
+        self.title.clone()
+    }
+
     /// Returns the record as `entity.show` answers it.
     fn entity(self, project: &ProjectCode, group: EntityGroup) -> EntityRecord {
         EntityRecord {
-            urn: urn_of(project, group, &self.key),
+            urn: self.typed_urn(project, group),
+            title: self.shown_title(group),
             key: self.key,
             revision: self.revision,
             status: self.status,
-            title: self.title,
             parent: self.parent_key,
             detail: self.detail,
         }
@@ -517,10 +537,10 @@ impl Record {
     fn summary(&self, project: &ProjectCode, group: EntityGroup) -> EntitySummary {
         EntitySummary {
             key: self.key.clone(),
-            urn: urn_of(project, group, &self.key),
+            urn: self.typed_urn(project, group),
             revision: self.revision,
             status: self.status.clone(),
-            title: self.title.clone(),
+            title: self.shown_title(group),
             parent: self.parent_key.clone(),
         }
     }

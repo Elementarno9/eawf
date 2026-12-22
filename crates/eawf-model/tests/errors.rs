@@ -48,13 +48,17 @@ fn compare_with_fixture(fixture: &str) -> Result<(), String> {
 #[test]
 fn error_codes_match_contract() {
     assert_eq!(compare_with_fixture(FIXTURE), Ok(()));
-    assert_eq!(FIXTURE.lines().count(), 70);
+    assert_eq!(FIXTURE.lines().count(), 71);
 
-    // The first 14 codes are the ones kept from 0.7.4, the other 56 added.
+    // The first 14 codes are the ones kept from 0.7.4, the other 57 added.
     assert_eq!(ErrorCode::ALL[13], ErrorCode::ProtectedApprovalRequired);
     assert_eq!(ErrorCode::ALL[14], ErrorCode::UsageError);
+    let leak = ErrorCode::ImportLeakRefused;
+    assert_eq!(ErrorCode::ALL[70], leak);
+    assert_eq!(leak.as_str(), "import_leak_refused");
+    assert_eq!(leak.exit(), Some(ExitCode::ValidationError));
     let distinct: BTreeSet<&str> = ErrorCode::ALL.iter().map(|code| code.as_str()).collect();
-    assert_eq!(distinct.len(), 70);
+    assert_eq!(distinct.len(), 71);
 
     // The wire name is the name the fixture holds, both ways.
     for code in ErrorCode::ALL {
@@ -195,7 +199,7 @@ fn error_pages_up_to_date() {
         .lines()
         .filter(|line| line.starts_with("| `"))
         .collect();
-    assert_eq!(rows.len(), 70);
+    assert_eq!(rows.len(), 71);
     for (row, code) in rows.iter().zip(ErrorCode::ALL) {
         let exit = code.exit().map_or_else(
             || "none".to_owned(),
@@ -230,6 +234,7 @@ fn refusal() -> RefusalEnvelope {
             guard: None,
             remediation: "run eawf milestone list".to_owned(),
         }],
+        message: None,
         correlation_id: None,
     }
 }
@@ -262,6 +267,7 @@ fn domain_error_envelope_shape() {
   ],
   "exit_code": 1,
   "exit_name": "USER_ERROR",
+  "message": null,
   "operation": "milestone show",
   "status": "refused"
 }"#
@@ -274,6 +280,7 @@ fn domain_error_envelope_shape() {
             "errors",
             "exit_code",
             "exit_name",
+            "message",
             "operation",
             "status"
         ]
@@ -287,11 +294,16 @@ fn domain_error_envelope_shape() {
         refusal()
     );
 
-    // An empty errors list and a correlation id round-trip unchanged.
+    // A code-less failure: an empty errors list, its cause as the message
+    // and a correlation id round-trip unchanged.
     let mut bare = refusal();
     bare.errors.clear();
+    bare.message = Some("hub answered JSON-RPC error -32603".to_owned());
     bare.correlation_id = Some("17".to_owned());
     let text = render_json(&bare).unwrap();
+    let document: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(document["message"], "hub answered JSON-RPC error -32603");
+    assert_eq!(document["errors"], json!([]));
     assert_eq!(
         serde_json::from_str::<RefusalEnvelope>(&text).unwrap(),
         bare
@@ -334,6 +346,9 @@ fn domain_error_envelope_shape() {
     let mut no_operation = parsed.clone();
     no_operation.as_object_mut().unwrap().remove("operation");
     assert!(serde_json::from_value::<RefusalEnvelope>(no_operation).is_err());
+    let mut number_message = parsed.clone();
+    number_message["message"] = json!(5);
+    assert!(serde_json::from_value::<RefusalEnvelope>(number_message).is_err());
     let mut alias = parsed.clone();
     alias["exit_code"] = json!(4);
     alias["exit_name"] = json!("ATTACH_FAILURE");

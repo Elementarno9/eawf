@@ -12,7 +12,7 @@ use eawf_model::keys::{MilestoneKey, TrackKey};
 use eawf_model::status::EntityRef;
 use eawf_model::urn::EntityKey;
 
-use super::{DEV4, Invocation, not_built};
+use super::{DEV5, Invocation, not_built};
 use crate::hub_call::{self, Retry};
 use crate::usage::{Failure, UsageError};
 
@@ -129,7 +129,7 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
         Command::Show(args) => hub_call::show(invocation, group, args.milestone),
         Command::List => hub_call::list(invocation, group),
         Command::Edit(args) => edit(args, invocation),
-        Command::Purge(_) => Err(not_built(invocation, DEV4).into()),
+        Command::Purge(_) => Err(not_built(invocation, DEV5).into()),
     }
 }
 

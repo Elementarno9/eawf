@@ -13,7 +13,7 @@ use eawf_model::entity_read::EntityGroup;
 use eawf_model::release::ReleaseShowParams;
 use eawf_model::seal::Version;
 
-use super::{DEV5, Invocation, not_built};
+use super::{DEV6, Invocation, not_built};
 use crate::hub_call::{self, Hub};
 use crate::usage::{Failure, UsageError};
 
@@ -57,7 +57,7 @@ pub struct Show {
 /// build does not hold.
 pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     match args.command {
-        None => Err(not_built(invocation, DEV5).into()),
+        None => Err(not_built(invocation, DEV6).into()),
         Some(Command::List) => hub_call::list(invocation, EntityGroup::Release),
         Some(Command::Show(show)) => {
             let version: Version = show.version.parse().map_err(|_| UsageError {

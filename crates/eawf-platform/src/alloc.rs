@@ -38,6 +38,11 @@ impl Counting {
     }
 
     /// Starts a new peak from the bytes live now.
+    ///
+    /// Reading the live count and storing it are two steps, so a block
+    /// another thread allocates between them can raise the peak only for
+    /// this store to lower it again: a peak measured while other threads
+    /// allocate may come out low.
     pub fn reset_peak(&self) {
         self.peak.store(self.live(), Ordering::SeqCst);
     }
@@ -52,13 +57,14 @@ impl Counting {
     }
 }
 
-// SAFETY: every call goes to the system allocator with the caller's
-// arguments, which meet the `GlobalAlloc` contract, and returns its answer
-// unchanged; the counters only read the sizes, so this allocator keeps the
-// system one's guarantees.
+// SAFETY: every method forwards the caller's arguments, which meet the
+// `GlobalAlloc` contract, to the system allocator and returns its answer
+// unchanged; the counters only read sizes, so the system allocator's
+// guarantees hold for every block handed out.
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller meets `alloc`'s contract for `layout`.
         let block = unsafe { System.alloc(layout) };
         if !block.is_null() {
             self.grew(layout.size());
@@ -67,6 +73,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller meets `alloc_zeroed`'s contract for `layout`.
         let block = unsafe { System.alloc_zeroed(layout) };
         if !block.is_null() {
             self.grew(layout.size());
@@ -75,12 +82,20 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        // SAFETY: the caller passes a block this allocator, and so the
+        // system allocator, handed out with `layout`.
         unsafe { System.dealloc(block, layout) };
         self.shrank(layout.size());
     }
 
     unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller passes a block the system allocator handed
+        // out with `layout` and a `new_size` that meets `realloc`'s
+        // contract.
         let moved = unsafe { System.realloc(block, layout, new_size) };
+        // Only the change in size is counted: a realloc that moves the
+        // block holds the old and the new block at once for a moment,
+        // which the peak leaves out.
         if !moved.is_null() {
             if new_size >= layout.size() {
                 self.grew(new_size - layout.size());

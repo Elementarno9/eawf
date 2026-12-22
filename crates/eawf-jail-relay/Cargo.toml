@@ -1,0 +1,15 @@
+[package]
+name = "eawf-jail-relay"
+description = "In-jail relay: listens on loopback inside the jail's empty network namespace and forwards to the Run's proxy socket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Standard library only: the binary starts inside every jail before the
+# worker, so it stays small and static.
+[dependencies]
+
+[lints]
+workspace = true

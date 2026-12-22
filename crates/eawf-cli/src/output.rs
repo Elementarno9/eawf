@@ -58,7 +58,7 @@ pub fn emit(
             let envelope = refusal(command, &error);
             match mode {
                 Mode::Json => print_json(stdout, &envelope)?,
-                Mode::Text => print_text(stderr, &envelope, &error)?,
+                Mode::Text => print_text(stderr, &envelope)?,
             }
             Ok(envelope.exit)
         }
@@ -66,9 +66,9 @@ pub fn emit(
 }
 
 /// Builds the refusal envelope of a failed operation. A failure with no
-/// code of the closed set has an empty `errors`: a hub of another user
-/// exits `DAEMON_UNREACHABLE`, and a defect on one side of the wire exits
-/// `INTERNAL_ERROR`.
+/// code of the closed set has an empty `errors` and the failure itself as
+/// its `message`: a hub of another user exits `DAEMON_UNREACHABLE`, and a
+/// defect on one side of the wire exits `INTERNAL_ERROR`.
 fn refusal(command: &str, error: &ClientError) -> RefusalEnvelope {
     let hub = |code: ErrorCode, message: String, remediation: &str| {
         vec![DomainError {
@@ -127,10 +127,12 @@ fn refusal(command: &str, error: &ClientError) -> RefusalEnvelope {
         | ClientError::Frame(_)
         | ClientError::Decode { .. } => (ExitCode::InternalError, Vec::new()),
     };
+    let message = errors.is_empty().then(|| error.to_string());
     RefusalEnvelope {
         operation: command.to_owned(),
         exit,
         errors,
+        message,
         correlation_id: error.correlation_id().map(|id| id.to_string()),
     }
 }
@@ -140,16 +142,12 @@ fn print_json<T: serde::Serialize>(stdout: &mut dyn Write, document: &T) -> io::
     writeln!(stdout, "{rendered}")
 }
 
-/// Writes the error lines: per refusal its cause, then its next step when
-/// it has one, then one exit line. A failure with no refusal prints the
-/// failure itself as the cause.
-fn print_text(
-    stderr: &mut dyn Write,
-    envelope: &RefusalEnvelope,
-    error: &ClientError,
-) -> io::Result<()> {
-    if envelope.errors.is_empty() {
-        writeln!(stderr, "error: {error}")?;
+/// Writes the error lines: the envelope's code-less cause when it has
+/// one, per refusal its cause, then its next step when it has one, then
+/// one exit line.
+fn print_text(stderr: &mut dyn Write, envelope: &RefusalEnvelope) -> io::Result<()> {
+    if let Some(message) = &envelope.message {
+        writeln!(stderr, "error: {message}")?;
     }
     for refusal in &envelope.errors {
         writeln!(stderr, "error: {}", refusal.message)?;

@@ -28,8 +28,8 @@ pub struct Cli {
     /// Never prompt; a verb that needs an answer exits 6.
     #[arg(long, global = true)]
     pub no_input: bool,
-    /// Address a workspace instead of the current repository.
-    #[arg(short = 'w', long, global = true, value_name = "name")]
+    /// Address the checkout at this directory instead of the current one.
+    #[arg(short = 'w', long, global = true, value_name = "dir")]
     pub workspace: Option<String>,
     /// Select the eawf instance by name.
     #[arg(long, global = true, value_name = "name")]

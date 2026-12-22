@@ -41,17 +41,17 @@ impl From<UsageError> for Failure {
 }
 
 impl Failure {
-    /// Prints the failure and returns the status to exit with: a usage
-    /// error in the error format, as one JSON document on stdout when
-    /// `json` is set and as `error`, `hint` and `exit_code` lines on stderr
-    /// otherwise; a defect as text on stderr, because the closed error-code
-    /// set holds no code for it.
+    /// Prints the failure and returns the status to exit with, in the
+    /// error format: as one JSON document on stdout when `json` is set and
+    /// as `error`, `hint` and `exit_code` lines on stderr otherwise. A
+    /// defect has no code in the closed error-code set, so its document
+    /// carries the cause as the envelope's `message`.
     ///
     /// `operation` is the command path the envelope names.
     pub fn print(self, operation: &str, json: bool) -> ExitCode {
         match self {
             Self::Usage(error) => print_usage(error, operation, json),
-            Self::Defect(message) => print_defect(&message),
+            Self::Defect(message) => print_defect(&message, operation, json),
             Self::Exit(code) => ExitCode::from(code.code()),
         }
     }
@@ -70,11 +70,12 @@ fn print_usage(error: UsageError, operation: &str, json: bool) -> ExitCode {
                 guard: None,
                 remediation: error.remediation,
             }],
+            message: None,
             correlation_id: None,
         };
         match render_json(&envelope) {
             Ok(text) => println!("{text}"),
-            Err(defect) => return print_defect(&defect.to_string()),
+            Err(defect) => return print_defect(&defect.to_string(), operation, false),
         }
     } else {
         // A closed stderr leaves nothing to report to.
@@ -90,8 +91,24 @@ fn print_usage(error: UsageError, operation: &str, json: bool) -> ExitCode {
     ExitCode::from(exit.code())
 }
 
-fn print_defect(message: &str) -> ExitCode {
+/// Prints a defect: as a refusal envelope with no `errors` and `message`
+/// as its cause when `json` is set, else as text on stderr. An envelope
+/// that does not render falls back to the text.
+fn print_defect(message: &str, operation: &str, json: bool) -> ExitCode {
     let exit = Exit::InternalError;
+    if json {
+        let envelope = RefusalEnvelope {
+            operation: operation.to_owned(),
+            exit,
+            errors: Vec::new(),
+            message: Some(message.to_owned()),
+            correlation_id: None,
+        };
+        if let Ok(text) = render_json(&envelope) {
+            println!("{text}");
+            return ExitCode::from(exit.code());
+        }
+    }
     let _ = writeln!(
         std::io::stderr(),
         "error: {message}\nexit_code: {} ({})",

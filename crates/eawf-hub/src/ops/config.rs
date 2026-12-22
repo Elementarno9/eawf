@@ -24,7 +24,7 @@ use eawf_config::edit::{self, Change, EditError};
 use eawf_config::load::{self, LayerInputs, LayerText};
 use eawf_config::merge;
 use eawf_config::verbs;
-use eawf_layout::{CommittedWriter, Repo, User};
+use eawf_layout::{CommittedWriter, Repo, User, slash};
 use eawf_model::error::{DomainError, ErrorCode};
 use eawf_model::hub_control::{
     ConfigProposal, ConfigProposeAnswer, ProposalLayer, ProposalOp, ProposeOutcome,
@@ -33,7 +33,6 @@ use eawf_store::committed;
 use eawf_store::record::RequestStamp;
 use serde::{Deserialize, Serialize};
 
-use super::repo::slashed;
 use super::{Call, Method, Reply, params, result};
 use crate::idempotency;
 use crate::jsonrpc::RpcError;
@@ -626,18 +625,17 @@ fn local_file(repo: &Repo) -> PathBuf {
 /// `/` separators on every platform.
 fn repo_label(repo: &Repo, path: &Path) -> String {
     path.strip_prefix(&repo.main_root)
-        .map_or_else(|_| path.display().to_string(), slashed)
+        .ok()
+        .and_then(|below| slash(below).ok())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// Labels the user file under `~`, with `/` separators, when it lies
 /// below the home folder.
 fn user_label(path: &Path) -> String {
     std::env::home_dir()
-        .and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf))
-        .map_or_else(
-            || path.display().to_string(),
-            |below| format!("~/{}", slashed(&below)),
-        )
+        .and_then(|home| slash(path.strip_prefix(home).ok()?).ok())
+        .map_or_else(|| path.display().to_string(), |below| format!("~/{below}"))
 }
 
 fn no_repo() -> RpcError {

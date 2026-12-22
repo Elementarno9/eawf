@@ -6,13 +6,11 @@
 #![cfg(unix)]
 
 use std::error::Error;
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -48,59 +46,17 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// The `eawf-hook` binary in the folder of [`EAWF`], built once per
-/// process with the Cargo that runs the tests.
-///
-/// [`EAWF`] is `<target-dir>/<profile-folder>/eawf`, so the build takes
-/// its target folder and profile from that path: a run with its own target
-/// folder (`--target-dir`, cargo llvm-cov) then gets `eawf-hook` beside
-/// `eawf` instead of in Cargo's default folder.
+/// Builds the `eawf-hook` binary into the folder of [`EAWF`] once per
+/// process.
 ///
 /// # Errors
 ///
-/// The build failing or yielding no `eawf-hook`, or the built `eawf-hook`
-/// landing outside the folder of [`EAWF`].
+/// The errors of [`eawf_testkit::binary::sibling`].
 fn build_hook() -> Result<(), Box<dyn Error>> {
-    static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-    let built = BUILT.get_or_init(|| {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-        let profile_dir = Path::new(EAWF)
-            .parent()
-            .ok_or_else(|| format!("{EAWF} has no folder"))?;
-        let target_dir = profile_dir
-            .parent()
-            .ok_or_else(|| format!("{EAWF} has no target folder"))?;
-        let profile = match profile_dir.file_name().and_then(|name| name.to_str()) {
-            Some("debug") | None => "dev",
-            Some(name) => name,
-        };
-        let output = Command::new(cargo)
-            .args(["build", "--locked", "-p", "eawf-hook", "--bin", "eawf-hook"])
-            .args(["--profile", profile])
-            .arg("--target-dir")
-            .arg(target_dir)
-            .arg("--message-format=json")
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .stdin(Stdio::null())
-            .stderr(Stdio::inherit())
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(format!("building eawf-hook exited with {}", output.status));
-        }
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|message| {
-                message["reason"] == "compiler-artifact" && message["target"]["name"] == "eawf-hook"
-            })
-            .find_map(|message| message["executable"].as_str().map(PathBuf::from))
-            .ok_or_else(|| "cargo built no eawf-hook executable".to_owned())
-    });
-    let path = built.clone()?;
-    if path.parent() != Path::new(EAWF).parent() {
-        return Err(format!("{} is not beside {EAWF}", path.display()).into());
-    }
+    let folder = Path::new(EAWF)
+        .parent()
+        .ok_or_else(|| format!("{EAWF} has no folder"))?;
+    eawf_testkit::binary::sibling("eawf-hook", folder)?;
     Ok(())
 }
 

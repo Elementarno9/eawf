@@ -138,7 +138,7 @@ mod tests {
             prior(&index, &first, index.runs_loaded().unwrap()),
             Ok(None)
         );
-        index.apply(&appended(first.clone()));
+        index.apply(appended(first.clone()));
 
         let receipt = prior(&index, &first, index.runs_loaded().unwrap())
             .unwrap()

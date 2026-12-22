@@ -10,7 +10,7 @@ use eawf_layout::User;
 use eawf_model::error::ExitCode as Exit;
 use serde_json::{Value, json};
 
-use super::{DEV5, Invocation, not_built};
+use super::{DEV6, Invocation, not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call;
 use crate::usage::{Failure, UsageError};
@@ -65,7 +65,7 @@ pub enum Scope {
 pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> {
     match command {
         Command::Install(args) => install(&args, invocation),
-        Command::Doctor | Command::Legend => Err(not_built(invocation, DEV5).into()),
+        Command::Doctor | Command::Legend => Err(not_built(invocation, DEV6).into()),
     }
 }
 

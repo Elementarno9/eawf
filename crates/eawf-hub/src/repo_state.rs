@@ -892,7 +892,7 @@ fn recover_store(
 ) -> Result<Recovered, StoreError> {
     let mut index = Index::default();
     index.defer_runs();
-    let log = Log::open(repo, project, writer, |record| index.apply(&record))?;
+    let log = Log::open(repo, project, writer, |record| index.apply(record))?;
     let committed = committed::read_committed(repo)?;
     index.load_committed(committed.seals, committed.decisions);
     let snapshot = repo

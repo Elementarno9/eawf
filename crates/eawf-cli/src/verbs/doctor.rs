@@ -8,7 +8,7 @@ use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_store::doctor::{self, CheckReport, CheckStatus};
 use serde::Serialize;
 
-use super::{DEV4, Invocation, VERSION, not_built};
+use super::{DEV5, Invocation, VERSION, not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call;
 use crate::usage::{Failure, UsageError};
@@ -83,12 +83,13 @@ struct DoctorResult {
 /// release planned to build it. When a store check runs, prints the
 /// refusal of a directory in no eawf repository (`repo_not_registered`,
 /// exit 1) and of an eawf 0.6 or 0.7 tree (`store_upgrade_required`,
-/// exit 6). Returns [`Failure::Exit`] with status 1 after printing the
-/// checks when one fails, a warning leaving the status 0, and a defect
-/// when the result does not serialize.
+/// exit 6). Returns [`Failure::Exit`] with status 1 when a check fails,
+/// after printing the checks, or with `--json` a refusal naming each
+/// failed check; a warning leaves the status 0. Returns a defect when the
+/// result does not serialize.
 pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     match args.command {
-        Some(Command::Hooks) => Err(not_built(invocation, DEV4).into()),
+        Some(Command::Hooks) => Err(not_built(invocation, DEV5).into()),
         None => run(args.check.as_deref(), invocation),
     }
 }
@@ -164,17 +165,47 @@ fn run(selected: Option<&str>, invocation: &Invocation) -> Result<(), Failure> {
             })
         })
         .collect::<Result<Vec<CheckReport>, Failure>>()?;
-    let failed = checks.iter().any(|check| check.status == CheckStatus::Fail);
+    let failed: Vec<&CheckReport> = checks
+        .iter()
+        .filter(|check| check.status == CheckStatus::Fail)
+        .collect();
     if invocation.json {
+        if !failed.is_empty() {
+            return Err(hub_call::refuse_exit(
+                invocation,
+                ExitCode::UserError,
+                &failure_message(&failed),
+            ));
+        }
         print_envelope(&invocation.verb, DoctorResult { checks })?;
-    } else {
-        print_text(&render(&checks));
+        return Ok(());
     }
-    if failed {
-        Err(Failure::Exit(ExitCode::UserError))
-    } else {
+    print_text(&render(&checks));
+    if failed.is_empty() {
         Ok(())
+    } else {
+        Err(Failure::Exit(ExitCode::UserError))
     }
+}
+
+/// Names each failed check with its message and its next step, such as
+/// `doctor check seals failed: <message> (hint: <next step>)`, joined by
+/// `; `.
+fn failure_message(failed: &[&CheckReport]) -> String {
+    failed
+        .iter()
+        .map(|check| {
+            let hint = check
+                .remediation
+                .as_ref()
+                .map_or_else(String::new, |remediation| format!(" (hint: {remediation})"));
+            format!(
+                "doctor check {} failed: {}{hint}",
+                check.name, check.message
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Finds the managed repository the store checks read, in the order of

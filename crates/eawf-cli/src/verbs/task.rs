@@ -7,7 +7,7 @@ use eawf_model::keys::TaskKey;
 use eawf_model::status::EntityRef;
 use eawf_model::urn::EntityKey;
 
-use super::{DEV4, Invocation, not_built, word_not_built};
+use super::{DEV5, Invocation, not_built, word_not_built};
 use crate::hub_call::{self, Retry};
 use crate::usage::Failure;
 
@@ -118,7 +118,7 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
         }
         Command::Show(args) => hub_call::show(invocation, group, args.task),
         Command::List(List { status: Some(_) }) => {
-            Err(word_not_built(invocation, "--status", DEV4).into())
+            Err(word_not_built(invocation, "--status", DEV5).into())
         }
         Command::List(List { status: None }) => hub_call::list(invocation, group),
         Command::Edit(args) => hub_call::transition(
@@ -128,6 +128,6 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
             &args.to,
             args.retry,
         ),
-        Command::Prove => Err(not_built(invocation, DEV4).into()),
+        Command::Prove => Err(not_built(invocation, DEV5).into()),
     }
 }

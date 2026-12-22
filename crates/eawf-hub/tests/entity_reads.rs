@@ -23,6 +23,7 @@ use eawf_model::entity_read::EntityGroup as Group;
 use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_model::keys::{RunKey, TaskKey};
 use eawf_model::status::{RunStatus, TaskStatus};
+use eawf_model::urn::Urn;
 use eawf_store::import::convert::{Counterpart, prepare};
 use eawf_store::import::legacy::read_tree;
 use eawf_store::log::{Log, NewRecord};
@@ -296,8 +297,8 @@ async fn entity_reads_show_and_list_every_group_with_typed_refusals() -> TestRes
         }
         if group == Group::Task {
             task_key = keys.first().map(|key| (*key).to_owned());
-            // The URN is built from the key, never copied from a legacy
-            // row, so a key outside the Task grammar has none.
+            // A legacy row's URN is answered only when it parses, else it is
+            // built from the key, so a key outside the Task grammar has none.
             for row in rows {
                 let key = row["key"].as_str().unwrap_or_default();
                 let typed = key.parse::<TaskKey>().is_ok();
@@ -338,6 +339,63 @@ async fn entity_reads_show_and_list_every_group_with_typed_refusals() -> TestRes
             .is_err_and(|error| error.to_string().contains("-32601")),
         "{event:?}"
     );
+    Ok(())
+}
+
+/// Returns the field `name` a legacy row of `group` stores: beside its
+/// URN in a 0.7.4 row, inside its `record` in a migrated 0.6 one.
+fn stored<'a>(index: &'a Index, group: Group, key: &str, name: &str) -> Option<&'a str> {
+    let row = index.entity(collection(group), key)?;
+    let fields = if row.get("urn").is_none() {
+        row.get("record").unwrap_or(row)
+    } else {
+        row
+    };
+    fields.get(name)?.as_str()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entity_show_answers_the_stored_urn_byte_for_byte_and_an_actions_question() -> TestResult {
+    let fixture = Fixture::imported("F4").await?;
+    let (mut collapsible, mut actions) = (0, 0);
+    for group in Group::ALL {
+        let listed = fixture.call("entity.list", json!({"group": group})).await?;
+        for row in listed["rows"].as_array().ok_or("a list of rows")? {
+            let key = row["key"].as_str().ok_or("a key")?;
+            let shown = fixture
+                .call("entity.show", json!({"group": group, "key": key}))
+                .await?;
+            let record = &shown["record"];
+            let (urn, question) = fixture
+                .index(|index| {
+                    (
+                        stored(index, group, key, "urn").map(str::to_owned),
+                        stored(index, group, key, "question").map(str::to_owned),
+                    )
+                })
+                .await?;
+            if let Some(urn) = urn
+                && let Ok(typed) = urn.parse::<Urn>()
+            {
+                assert_eq!(record["urn"], urn.as_str(), "{group:?} {key}");
+                assert_eq!(row["urn"], urn.as_str(), "{group:?} {key}");
+                if typed.to_string() != urn {
+                    collapsible += 1;
+                }
+            }
+            if group == Group::Action {
+                actions += 1;
+                let question = question.ok_or_else(|| format!("{key} stores no question"))?;
+                assert_eq!(record["title"], question.trim(), "{key}");
+                assert_eq!(row["title"], question.trim(), "{key}");
+            }
+        }
+    }
+    assert!(
+        collapsible > 0,
+        "no stored URN the canonical spelling folds"
+    );
+    assert!(actions > 0, "the fixture holds no pending action");
     Ok(())
 }
 

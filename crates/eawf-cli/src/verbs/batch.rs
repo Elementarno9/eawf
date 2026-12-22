@@ -4,7 +4,7 @@ use clap::{Args, Subcommand};
 use eawf_model::entity_read::EntityGroup;
 use eawf_model::status::EntityRef;
 
-use super::{DEV4, Invocation, not_built};
+use super::{DEV5, Invocation, not_built};
 use crate::hub_call::{self, Retry};
 use crate::usage::Failure;
 
@@ -83,6 +83,6 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
         | Command::Rebind
         | Command::RebindRewritten
         | Command::Integrate
-        | Command::CloseLanded => Err(not_built(invocation, DEV4).into()),
+        | Command::CloseLanded => Err(not_built(invocation, DEV5).into()),
     }
 }

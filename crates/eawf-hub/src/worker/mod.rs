@@ -1,0 +1,10 @@
+//! Worker Runs: launching a provider's worker in its jail, speaking the
+//! worker protocol with it and classifying how it ended.
+
+pub mod claude_sdk;
+pub mod cli;
+pub mod codex;
+pub mod exit;
+pub mod login;
+pub mod sdk_folder;
+pub mod supervise;

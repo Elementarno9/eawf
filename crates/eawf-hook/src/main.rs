@@ -127,8 +127,10 @@ fn serve(
 
 /// The managed path: the event and payload checks, the routing, format
 /// and registration steps of the probe, the guard on PreToolUse, then the
-/// hub ping. Returns the status to exit with: an owner's hook's status
-/// when it takes the call, else success.
+/// hub ping. A step before the guard that cannot proceed ends the path,
+/// an infrastructure error with its health row; the hook of another
+/// instance that owns the repository takes the call. Returns success in
+/// every case, a failing owner's hook included.
 fn managed(
     repo: &Repo,
     health: &Health<'_>,

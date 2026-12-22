@@ -229,6 +229,82 @@ fn repo_discover_outside_git_inside_a_separate_git_dir_still_asks_git() -> TestR
 }
 
 #[test]
+fn repo_discover_outside_git_inside_a_git_directory_with_commondir_still_asks_git() -> TestResult {
+    without_git(
+        "repo_discover_outside_git_inside_a_git_directory_with_commondir_still_asks_git",
+        &[],
+        || {
+            let scratch = Scratch::new("outside-commondir")?;
+            // A linked worktree's own git directory: `HEAD` and `commondir`,
+            // with no `refs/` or `objects/` of its own.
+            let admin = scratch.path("common/worktrees/tree");
+            mkdir(&admin)?;
+            fs::write(admin.join("HEAD"), "ref: refs/heads/main\n")?;
+            fs::write(admin.join("commondir"), "../..\n")?;
+            let found = Repo::discover(&admin, &no_env());
+            assert!(matches!(found, Err(DiscoverError::Git { .. })), "{found:?}");
+            // `HEAD` alone makes no git directory.
+            fs::remove_file(admin.join("commondir"))?;
+            assert_eq!(
+                Repo::discover(&admin, &no_env()),
+                Err(DiscoverError::NotManaged { main_root: admin })
+            );
+            Ok(())
+        },
+    )
+}
+
+/// Makes `link` a directory junction to `target`. `mklink /J` needs no
+/// privilege, unlike a symbolic link; `cmd` is named by `ComSpec`, as the
+/// `PATH` of a run without git names no folder of programs.
+#[cfg(windows)]
+fn junction(link: &Path, target: &Path) -> io::Result<()> {
+    let cmd = std::env::var_os("ComSpec").ok_or_else(|| io::Error::other("ComSpec is not set"))?;
+    let output = Command::new(cmd)
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "mklink /J {}: {}",
+        link.display(),
+        String::from_utf8_lossy(&output.stderr)
+    )))
+}
+
+#[cfg(windows)]
+#[test]
+fn repo_discover_outside_git_a_junction_in_a_checkout_to_outside_reads_as_outside() -> TestResult {
+    without_git(
+        "repo_discover_outside_git_a_junction_in_a_checkout_to_outside_reads_as_outside",
+        &[],
+        || {
+            let scratch = Scratch::new("outside-junction")?;
+            let main = scratch.path("main");
+            mkdir(&main.join(".git"))?;
+            let sub = main.join("sub");
+            mkdir(&sub)?;
+            let target = scratch.path("outside/target");
+            mkdir(&target)?;
+            let link = main.join("link");
+            junction(&link, &target)?;
+            // The junction's own ancestors hold `.git`; those of the folder
+            // it names do not, and only the named folder counts.
+            assert_eq!(
+                Repo::discover(&link, &no_env()),
+                Err(DiscoverError::NotManaged { main_root: link })
+            );
+            let found = Repo::discover(&sub, &no_env());
+            assert!(matches!(found, Err(DiscoverError::Git { .. })), "{found:?}");
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn repo_discover_outside_git_a_folder_without_objects_is_a_git_directory_only_by_variable()
 -> TestResult {
     let test =

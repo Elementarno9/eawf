@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use super::{DEV4, Invocation, word_not_built};
+use super::{DEV5, Invocation, word_not_built};
 use crate::cli::{self, print_envelope, print_text, tree};
 use crate::usage::Failure;
 
@@ -41,7 +41,7 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
         && TOPICS.contains(&topic.as_str())
         && root.find_subcommand(topic).is_none()
     {
-        return Err(word_not_built(invocation, "<topic>", DEV4).into());
+        return Err(word_not_built(invocation, "<topic>", DEV5).into());
     }
     let walk = cli::walk(&root, &args.words);
     let text = cli::help(&root, &walk)?;

@@ -9,7 +9,7 @@ use eawf_model::keys::RunKey;
 use eawf_model::status::EntityRef;
 use eawf_model::urn::EntityKey;
 
-use super::{DEV4, DEV5, Invocation, not_built, word_not_built};
+use super::{DEV4, DEV6, Invocation, not_built, word_not_built};
 use crate::hub_call::{self, Retry};
 use crate::usage::{Failure, UsageError};
 
@@ -159,7 +159,7 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
         }
         Command::Show(args) => {
             if let Some(flag) = unbuilt_flag(&args) {
-                return Err(word_not_built(invocation, flag, DEV5).into());
+                return Err(word_not_built(invocation, flag, DEV6).into());
             }
             hub_call::route(invocation, ROUTE, Some(args.run), "run")
         }

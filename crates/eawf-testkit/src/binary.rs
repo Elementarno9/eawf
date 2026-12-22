@@ -1,10 +1,12 @@
-//! The `eawfd` binary a test or a perf probe runs.
+//! The `eawfd` binary a test or a perf probe runs, and the sibling
+//! binaries end-to-end tests build beside the binary under test.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
 
@@ -17,19 +19,17 @@ const PERF_BIN_DIR_VAR: &str = "EAWF_PERF_BIN_DIR";
 /// 1. `eawfd` in the folder `EAWF_PERF_BIN_DIR` names, as `cargo xtask
 ///    perf` sets it for a probe;
 /// 2. `CARGO_BIN_EXE_eawfd`, which Cargo and nextest give the tests of
-///    `eawf-hub`;
-/// 3. a build of it: `$CARGO build --locked -p eawf-hub --bin eawfd`,
-///    run once per process in this workspace, so a test of any other crate
-///    runs the current code from a fresh target folder. The path comes
-///    from Cargo's own report of the build, so it lies in whatever target
-///    folder Cargo uses (`CARGO_TARGET_DIR` included).
+///    `eawf-hub` when they run;
+/// 3. a [`sibling`] build of it into the folder of the binaries under test,
+///    the folder of any `CARGO_BIN_EXE_<name>` the running test has, else
+///    the folder of the running executable, as for a perf probe run by
+///    hand.
 ///
 /// # Errors
 ///
-/// Returns `NotFound` when `EAWF_PERF_BIN_DIR` holds no `eawfd`, and the
-/// error of the build when Cargo cannot be started, the build fails or
-/// Cargo reports no `eawfd` executable; a failed build is not retried in
-/// the same process.
+/// Returns `NotFound` when `EAWF_PERF_BIN_DIR` holds no `eawfd`, the
+/// error of reading the running executable's path, and the errors of
+/// [`sibling`].
 pub fn eawfd() -> io::Result<PathBuf> {
     let name = format!("eawfd{}", std::env::consts::EXE_SUFFIX);
     if let Some(dir) = std::env::var_os(PERF_BIN_DIR_VAR) {
@@ -45,38 +45,254 @@ pub fn eawfd() -> io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("CARGO_BIN_EXE_eawfd") {
         return Ok(PathBuf::from(path));
     }
-    static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-    BUILT.get_or_init(build).clone().map_err(io::Error::other)
+    let under_test = std::env::vars_os()
+        .find(|(key, _)| key.to_string_lossy().starts_with("CARGO_BIN_EXE_"))
+        .map(|(_, path)| PathBuf::from(path));
+    let exe = match under_test {
+        Some(path) => path,
+        None => std::env::current_exe()?,
+    };
+    sibling("eawfd", exe.parent().unwrap_or(Path::new("")))
 }
 
-/// Builds `eawfd` with the Cargo that runs this process and returns the
-/// executable Cargo reports, or why there is none.
-fn build() -> Result<PathBuf, String> {
+/// The outcome of each [`sibling`] build of this process, by binary name
+/// and folder.
+type Builds = BTreeMap<(String, PathBuf), Result<PathBuf, String>>;
+
+/// Builds the binary `bin` of this workspace into `folder`, the profile
+/// folder of the binary under test, once per process and folder, and
+/// returns its path.
+///
+/// # Errors
+///
+/// Returns the errors of [`build_in`], as `Other`. A failed build is not
+/// retried in the same process.
+pub fn sibling(bin: &str, folder: &Path) -> io::Result<PathBuf> {
+    static BUILT: Mutex<Builds> = Mutex::new(BTreeMap::new());
+    let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+    built
+        .entry((bin.to_owned(), folder.to_path_buf()))
+        .or_insert_with(|| {
+            build_in(Path::new(env!("CARGO_MANIFEST_DIR")), bin, folder)
+                .map_err(|error| error.to_string())
+        })
+        .clone()
+        .map_err(io::Error::other)
+}
+
+/// Builds the binary `bin` of the Cargo workspace holding `workspace`
+/// into `folder`, the profile folder of the binary under test
+/// (`<target-dir>/<profile-folder>` or
+/// `<target-dir>/<triple>/<profile-folder>`), and returns its path.
+///
+/// The build resolves dependency features as the workspace test build
+/// (`cargo test --no-run --workspace`, which nextest runs) does, so it
+/// finds the binary that build linked fresh instead of re-linking it in
+/// place while another test runs it: it selects the whole workspace, and
+/// `--examples` turns on the features dev-dependencies enable. The
+/// workspace has no examples, so that selection builds nothing more.
+/// The target folder, a target triple and the profile come from
+/// `folder`, so a run with its own target folder (`--target-dir`, cargo
+/// llvm-cov) or `--target` builds beside the binary under test.
+/// `folder`'s parent is a triple folder when its name is one of the
+/// targets `rustc --print target-list` names.
+///
+/// # Errors
+///
+/// Returns the error of the build when Cargo or rustc cannot be started,
+/// a failed build or one reporting no `bin` executable, and `NotFound`
+/// when the built executable lies outside `folder`.
+pub fn build_in(workspace: &Path, bin: &str, folder: &Path) -> io::Result<PathBuf> {
+    let path = build(workspace, bin, folder).map_err(io::Error::other)?;
+    if path.parent() != Some(folder) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} is not in {}", path.display(), folder.display()),
+        ));
+    }
+    Ok(path)
+}
+
+/// Builds `bin` of the workspace holding `workspace` into `folder` with
+/// the Cargo that runs this process and returns the executable Cargo
+/// reports, or why there is none.
+fn build(workspace: &Path, bin: &str, folder: &Path) -> Result<PathBuf, String> {
+    let Destination {
+        profile,
+        target_dir,
+        triple,
+    } = destination(folder, &targets(workspace)?);
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-    let output = eawf_layout::process::command(&cargo)
+    let mut command = eawf_layout::process::command(&cargo);
+    command
         .args([
             "build",
             "--locked",
-            "-p",
-            "eawf-hub",
+            "--workspace",
+            "--examples",
             "--bin",
-            "eawfd",
-            "--message-format=json",
+            bin,
         ])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["--profile", profile])
+        .arg("--target-dir")
+        .arg(target_dir);
+    if let Some(triple) = triple {
+        command.args(["--target", triple]);
+    }
+    let output = command
+        .arg("--message-format=json")
+        .current_dir(workspace)
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()
         .map_err(|error| format!("cannot start {}: {error}", cargo.to_string_lossy()))?;
     if !output.status.success() {
-        return Err(format!("building eawfd exited with {}", output.status));
+        return Err(format!("building {bin} exited with {}", output.status));
     }
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|message| {
-            message["reason"] == "compiler-artifact" && message["target"]["name"] == "eawfd"
+            message["reason"] == "compiler-artifact" && message["target"]["name"] == bin
         })
         .find_map(|message| message["executable"].as_str().map(PathBuf::from))
-        .ok_or_else(|| "cargo built no eawfd executable".to_owned())
+        .ok_or_else(|| format!("cargo built no {bin} executable"))
+}
+
+/// Where Cargo puts a build into a profile folder.
+#[derive(Debug, PartialEq, Eq)]
+struct Destination<'a> {
+    /// The Cargo profile whose output folder is the profile folder.
+    profile: &'a str,
+    /// The `--target-dir` folder.
+    target_dir: &'a Path,
+    /// The `--target` triple, when the profile folder sits in a triple
+    /// folder.
+    triple: Option<&'a str>,
+}
+
+/// The destination of a build into `folder`, a profile folder
+/// `<target-dir>/<profile-folder>` or
+/// `<target-dir>/<triple>/<profile-folder>`, where `targets` lists the
+/// known triples one per line.
+fn destination<'a>(folder: &'a Path, targets: &str) -> Destination<'a> {
+    let profile = match folder.file_name().and_then(|name| name.to_str()) {
+        // Cargo writes the `test` profile, which `cargo test` and nextest
+        // build with, into the `debug` folder.
+        Some("debug") | None => "test",
+        Some(name) => name,
+    };
+    let parent = folder.parent().unwrap_or(Path::new(""));
+    let triple = parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| targets.lines().any(|target| target == *name));
+    let target_dir = match triple {
+        Some(_) => parent.parent().unwrap_or(parent),
+        None => parent,
+    };
+    Destination {
+        profile,
+        target_dir,
+        triple,
+    }
+}
+
+/// The target triples the rustc of the workspace holding `workspace`
+/// knows, one per line, from `$RUSTC --print target-list`.
+fn targets(workspace: &Path) -> Result<String, String> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+    let output = eawf_layout::process::command(&rustc)
+        .args(["--print", "target-list"])
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| format!("cannot start {}: {error}", rustc.to_string_lossy()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "rustc --print target-list exited with {}",
+            output.status
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{Destination, destination};
+
+    const TARGETS: &str =
+        "aarch64-apple-darwin\nx86_64-pc-windows-msvc\nx86_64-unknown-linux-gnu\n";
+
+    #[test]
+    fn destination_of_a_debug_folder_is_the_test_profile_of_its_target_folder() {
+        assert_eq!(
+            destination(Path::new("work/target/debug"), TARGETS),
+            Destination {
+                profile: "test",
+                target_dir: Path::new("work/target"),
+                triple: None,
+            }
+        );
+    }
+
+    #[test]
+    fn destination_of_another_profile_folder_is_the_profile_of_that_name() {
+        assert_eq!(
+            destination(Path::new("work/target/release"), TARGETS).profile,
+            "release"
+        );
+    }
+
+    #[test]
+    fn destination_in_a_triple_folder_targets_that_triple_above_it() {
+        assert_eq!(
+            destination(
+                Path::new("work/target/x86_64-unknown-linux-gnu/debug"),
+                TARGETS
+            ),
+            Destination {
+                profile: "test",
+                target_dir: Path::new("work/target"),
+                triple: Some("x86_64-unknown-linux-gnu"),
+            }
+        );
+    }
+
+    #[test]
+    fn destination_in_a_target_folder_inside_another_names_no_triple() {
+        assert_eq!(
+            destination(Path::new("work/target/sibling-check/debug"), TARGETS),
+            Destination {
+                profile: "test",
+                target_dir: Path::new("work/target/sibling-check"),
+                triple: None,
+            }
+        );
+    }
+
+    #[test]
+    fn destination_matches_a_triple_only_as_a_whole_line() {
+        let destination = destination(Path::new("work/x86_64-unknown-linux/debug"), TARGETS);
+        assert_eq!(destination.triple, None);
+        assert_eq!(
+            destination.target_dir,
+            Path::new("work/x86_64-unknown-linux")
+        );
+    }
+
+    #[test]
+    fn destination_of_a_bare_profile_folder_is_the_current_folder() {
+        assert_eq!(
+            destination(Path::new("debug"), ""),
+            Destination {
+                profile: "test",
+                target_dir: Path::new(""),
+                triple: None,
+            }
+        );
+    }
 }

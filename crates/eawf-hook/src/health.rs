@@ -46,6 +46,10 @@ pub enum Code {
     /// The repository's owner instance is not installed, its binary is
     /// missing, or `owner.json` fails its parse.
     OwnerInstanceMissing,
+    /// The owner instance's hook, which took the call, failed: it exited
+    /// with another status than 0, such as the 101 of a panic, or a signal
+    /// ended it.
+    OwnerHookFailed,
 }
 
 impl Code {
@@ -65,6 +69,7 @@ impl Code {
             Self::DenialUnrecorded => "denial_unrecorded",
             Self::StalePluginBundle => "stale_plugin_bundle",
             Self::OwnerInstanceMissing => "owner_instance_missing",
+            Self::OwnerHookFailed => "owner_hook_failed",
         }
     }
 }
