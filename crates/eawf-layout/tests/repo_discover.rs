@@ -287,7 +287,7 @@ fn repo_discover_outside_git_a_junction_in_a_checkout_to_outside_reads_as_outsid
             mkdir(&main.join(".git"))?;
             let sub = main.join("sub");
             mkdir(&sub)?;
-            let target = scratch.path("outside/target");
+            let target = scratch.path("outside").join("target");
             mkdir(&target)?;
             let link = main.join("link");
             junction(&link, &target)?;
