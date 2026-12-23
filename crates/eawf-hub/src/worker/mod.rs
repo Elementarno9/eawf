@@ -5,6 +5,7 @@ pub mod claude_sdk;
 pub mod cli;
 pub mod codex;
 pub mod exit;
+pub mod guard;
 pub mod login;
 pub mod sdk_folder;
 pub mod supervise;

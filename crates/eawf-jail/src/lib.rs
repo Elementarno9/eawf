@@ -14,9 +14,13 @@ pub mod proxy;
 pub mod refusal;
 pub mod windows;
 
+#[cfg(not(target_os = "linux"))]
 use std::process::{Child, Command};
 
 use serde::Serialize;
+
+#[cfg(target_os = "linux")]
+pub use linux::{Limits, RunJail, Workspace, launch, scope_pattern, scope_unit};
 
 /// The mechanism that confines a worker Run, one per operating system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -58,15 +62,27 @@ pub enum LaunchError {
     },
 }
 
-/// Starts `command` inside the jail of this host's back end.
+/// How a Run's process is confined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confinement {
+    /// Inside the jail of this host's back end: every release build.
+    Jail,
+    /// With the Run's folders and environment but no jail, for the hub's
+    /// tests and the escape rows' red runs.
+    #[cfg(feature = "jail-off")]
+    Off,
+}
+
+/// Starts `command` inside the jail of this host's back end. On Linux the
+/// jail is rendered from the Run's folders, so the Linux `launch` takes
+/// the Run's `RunJail` instead.
 ///
 /// # Errors
 ///
 /// Returns [`LaunchError::JailUnavailable`] when the jail cannot start; no
 /// process starts then.
+#[cfg(not(target_os = "linux"))]
 pub fn launch(command: &Command) -> Result<Child, LaunchError> {
-    #[cfg(target_os = "linux")]
-    use crate::linux as host;
     #[cfg(target_os = "macos")]
     use crate::macos as host;
     #[cfg(windows)]
@@ -76,9 +92,12 @@ pub fn launch(command: &Command) -> Result<Child, LaunchError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "linux"))]
     use std::process::Command;
 
-    use super::{Backend, LaunchError, launch};
+    use super::Backend;
+    #[cfg(not(target_os = "linux"))]
+    use super::{LaunchError, launch};
 
     #[test]
     fn backend_for_host_serialises_as_its_mechanism_name() -> Result<(), serde_json::Error> {
@@ -111,6 +130,7 @@ mod tests {
         assert_eq!(Backend::for_host(), Backend::Mxc);
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn backend_for_host_launch_refuses_with_jail_unavailable() {
         let refused = launch(&Command::new("true"));

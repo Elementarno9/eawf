@@ -1,0 +1,27 @@
+{
+  "$defs": {
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `runtime.run.usage.read`.",
+  "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client; selects the\nrepository.",
+      "type": "string"
+    },
+    "run": {
+      "$ref": "#/$defs/RunKey",
+      "description": "The Run to read."
+    }
+  },
+  "required": [
+    "cwd",
+    "run"
+  ],
+  "title": "RunUsageReadParams",
+  "type": "object"
+}

@@ -1247,6 +1247,143 @@ impl QuestionSet {
     }
 }
 
+/// The notice the login question shows word for word as its explanation.
+pub const LOGIN_NOTICE: &str = "Claude workers that Eä starts run Anthropic's own Claude Code program on this machine, signed in the way you signed in to it. Eä never sees, copies or stores your login.
+
+Anthropic allows the unmodified program on your own plan: \"Nor does it prevent an end user from signing in to the unmodified Claude Code binary with their own Claude subscription\".
+
+Anthropic tells products built on its Agent SDK, which Eä workers use by default, to use API keys: \"Unless previously approved, Anthropic does not allow third party developers to offer claude.ai login or rate limits for their products, including agents built on the Claude Agent SDK. Use the API key authentication methods described in the Quickstart instead.\"
+
+On a plan login, worker use counts against the same plan limits as your own Claude Code sessions. In 2026 Anthropic announced that this use would be billed apart from plan limits, then paused that change. It is paused, not cancelled. Anthropic says it may enforce its rules without prior notice.
+
+Change this answer later with: eawf config set --user accounts.claude.auth subscription|api_key|none";
+
+/// What the plan login option shows: the legal page's terms for a plan
+/// login and the driver that keeps to them.
+pub const PLAN_LOGIN_NOTICE: &str = "Anthropic's Claude Code legal page (https://code.claude.com/docs/en/legal-and-compliance) says products built on the Agent SDK should use API-key authentication and does not permit routing requests through Free, Pro, Max or Ultra plan credentials on users' behalf, while it does not prevent an end user from signing in to the unmodified Claude Code binary with their own subscription.
+
+Plan B is providers.claude.driver = cli: Claude workers then run claude -p on the unmodified Claude Code program in place of the Agent SDK. Set it with: eawf config set --user providers.claude.driver cli";
+
+/// The setting the login question answers.
+const LOGIN_SETTING: &str = "accounts.claude.auth";
+
+/// Returns the login question as a set of one question, for the hub to
+/// open with fresh keys: three options, none recommended, answered by no
+/// setting, with [`LOGIN_NOTICE`] and the line naming `auth_method`, the
+/// `authMethod` that `claude auth status` printed. The `SetLogin` value is
+/// left empty, because the sealed option's id fills it.
+///
+/// # Errors
+///
+/// Returns a `schema_validation_failed` refusal when the line naming
+/// `auth_method` is longer than a display block's plain rendering holds.
+pub fn login_question(auth_method: &str) -> Result<(QuestionSet, Question), DomainError> {
+    let subject = "the login question";
+    let refuse = |error: crate::keys::KeyError| schema_refusal(subject, error);
+    let key: QuestionKey = "ACT-0001".parse().map_err(refuse)?;
+    let setting = Urn::new(crate::urn::UrnTarget::Setting(
+        LOGIN_SETTING.parse().map_err(refuse)?,
+    ))
+    .map_err(|error| schema_refusal(subject, error))?;
+    let option =
+        |id: &str, label: &str, consequence: &str, cost: &str, gives_up: &str| QuestionOption {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            effect: OptionEffect::Choose,
+            consequence: consequence.to_owned(),
+            cost: cost.to_owned(),
+            gives_up: Some(gives_up.to_owned()),
+            recommended: false,
+            recommended_reason: None,
+            overrides: Vec::new(),
+            display: Vec::new(),
+            origin: OptionOrigin::Asker,
+        };
+    let mut subscription = option(
+        "subscription",
+        "Use my plan login",
+        "Claude workers run on the login Claude Code holds",
+        "counts against the plan's limits; the account risk of the notice",
+        "worker use kept apart from the operator's own sessions",
+    );
+    subscription.display.push(DisplayBlock::Text {
+        id: "plan_login".to_owned(),
+        title: None,
+        ascii: None,
+        markdown: PLAN_LOGIN_NOTICE.to_owned(),
+    });
+    let signed_in = format!("Claude Code on this machine is signed in with: {auth_method}");
+    let question = Question {
+        key: key.clone(),
+        revision: NonZeroU32::MIN,
+        kind: QuestionKind::Fork,
+        gate: Gate::Login,
+        protected: true,
+        subject_ref: setting.clone(),
+        bound_digest: None,
+        header: "Claude login".to_owned(),
+        question: "Who pays for the Claude workers that Eä starts on this machine?".to_owned(),
+        explanation: Explanation {
+            summary: "Eä starts no Claude worker until you choose.".to_owned(),
+            body: Some(LOGIN_NOTICE.to_owned()),
+            terms: Vec::new(),
+        },
+        select: Select::Single,
+        min_select: None,
+        max_select: None,
+        options: vec![
+            subscription,
+            option(
+                "api_key",
+                "Use an API key",
+                "Claude workers run on ANTHROPIC_API_KEY",
+                "pay per token, or the plan's monthly API credits",
+                "plan usage for workers",
+            ),
+            option(
+                "none",
+                "No Claude workers",
+                "the hub starts no Claude worker; Claude Tasks run in the operator's own session",
+                "the operator's session time",
+                "unattended Claude Runs",
+            ),
+        ],
+        allow_custom: false,
+        allow_note: true,
+        depends_on: Vec::new(),
+        bulk_eligible: false,
+        display: vec![DisplayBlock::Text {
+            id: "signed_in".to_owned(),
+            title: None,
+            ascii: Some(signed_in.clone()),
+            markdown: signed_in,
+        }],
+        on_seal: OnSeal::SetLogin {
+            provider: "claude".to_owned(),
+            value: String::new(),
+        },
+        status: QuestionStatus::Waiting,
+        resolution: None,
+    };
+    let set = QuestionSet {
+        key: "QSET-0001".parse().map_err(refuse)?,
+        revision: NonZeroU32::MIN,
+        title: "Choose the Claude login".to_owned(),
+        intro: None,
+        scope_ref: setting,
+        asked_by: AskedBy {
+            principal: "hub".to_owned(),
+            run: None,
+        },
+        questions: vec![key],
+        bulk: Bulk {
+            all_recommended: false,
+        },
+    };
+    set.validate(std::slice::from_ref(&question))?;
+    Ok((set, question))
+}
+
 /// Returns one cycle of the graph as node indices, first node repeated at
 /// the end, or `None` when the graph is acyclic.
 fn find_cycle(edges: &[Vec<usize>]) -> Option<Vec<usize>> {

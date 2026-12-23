@@ -656,7 +656,7 @@ fn xtask_verb_stubs_cover_every_pinned_verb() -> Result<()> {
     assert_eq!(xtask(root, &["no-such-verb"])?.status.code(), Some(2));
 
     let config = read_toml(&root.join(".cargo/config.toml"))?;
-    assert_eq!(config.keys().collect::<Vec<_>>(), ["alias"]);
+    assert_eq!(config.keys().collect::<Vec<_>>(), ["alias", "env"]);
     let alias = config
         .get("alias")
         .and_then(toml::Value::as_table)
@@ -674,6 +674,29 @@ fn xtask_verb_stubs_cover_every_pinned_verb() -> Result<()> {
         .and_then(toml::Value::as_array)
         .context("the workspace has an exclude list")?;
     assert!(exclude.contains(&toml::Value::from("crates/xtask/tests/fixtures")));
+    Ok(())
+}
+
+#[test]
+fn cargo_config_builds_mxc_sdk_with_its_required_telemetry_unrouted() -> Result<()> {
+    let config = read_toml(&workspace_root()?.join(".cargo/config.toml"))?;
+    let env = config
+        .get("env")
+        .and_then(toml::Value::as_table)
+        .context("an [env] table")?;
+    assert_eq!(
+        env.keys().collect::<Vec<_>>(),
+        ["MXC_TELEMETRY_COMPONENT_PATH"]
+    );
+    let entry = env
+        .get("MXC_TELEMETRY_COMPONENT_PATH")
+        .and_then(toml::Value::as_table)
+        .context("MXC_TELEMETRY_COMPONENT_PATH is a table")?;
+    assert_eq!(entry.get("value").and_then(toml::Value::as_str), Some(""));
+    assert_eq!(
+        entry.get("force").and_then(toml::Value::as_bool),
+        Some(true)
+    );
     Ok(())
 }
 

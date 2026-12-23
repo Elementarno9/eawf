@@ -493,6 +493,206 @@ fn dist_manifest_lists_assets_only_from_a_complete_release_folder() -> Result<()
     Ok(())
 }
 
+// No MXC telemetry routing in a release build.
+
+/// The TraceLogging provider metadata mxc-sdk compiles in for its
+/// `Microsoft.MXC` provider: a little-endian 16-bit total size, the
+/// provider name and its NUL, then for a routed build the provider group
+/// trait (16-bit size 19, type 1, the 16-byte group GUID).
+fn mxc_provider_metadata(group: Option<[u8; 16]>) -> Vec<u8> {
+    let mut meta = vec![0, 0];
+    meta.extend_from_slice(b"Microsoft.MXC\0");
+    if let Some(group) = group {
+        meta.extend_from_slice(&[19, 0, 1]);
+        meta.extend_from_slice(&group);
+    }
+    let size = u16::try_from(meta.len()).unwrap_or(u16::MAX).to_le_bytes();
+    meta[..2].copy_from_slice(&size);
+    meta
+}
+
+/// A Windows binary holding the MXC provider metadata among other bytes.
+fn windows_binary(group: Option<[u8; 16]>) -> Vec<u8> {
+    let mut bytes = b"MZ\x90\x00 eawfd.exe ".to_vec();
+    bytes.extend(mxc_provider_metadata(group));
+    bytes.extend([0x00, 0xff, 0x7f, 0x80]);
+    bytes
+}
+
+/// The npm platform tarball of `package` with `bin/<name>` holding `binary`.
+fn platform_tarball(package: &str, name: &str, binary: &[u8]) -> Result<Vec<u8>> {
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gzip);
+    let manifest = serde_json::to_vec(&json!({"name": package, "version": VERSION}))?;
+    let bin = format!("package/bin/{name}");
+    for (path, bytes) in [
+        ("package/package.json", manifest.as_slice()),
+        (bin.as_str(), binary),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(u64::try_from(bytes.len())?);
+        header.set_mode(0o755);
+        tar.append_data(&mut header, path, bytes)?;
+    }
+    Ok(tar.into_inner()?.finish()?)
+}
+
+#[test]
+fn dist_no_mxc_routing_manifest_refuses_a_tarball_whose_binary_embeds_the_routing_group()
+-> Result<()> {
+    let windows = PLATFORMS
+        .iter()
+        .find(|platform| platform.triple == "x86_64-pc-windows-msvc")
+        .context("the platform map ships Windows x86_64")?;
+    let group = [
+        0x82, 0x92, 0x3b, 0xf7, 0x10, 0xf6, 0xa7, 0x4f, 0xba, 0x62, 0x70, 0x83, 0x53, 0xd1, 0x62,
+        0xc4,
+    ];
+    // The unrouted metadata is a strict prefix of the routed one but for
+    // its size, so only the group trait tells them apart.
+    assert_eq!(mxc_provider_metadata(None).len(), 16);
+    assert_eq!(mxc_provider_metadata(Some(group)).len(), 35);
+
+    for (case, binary, code) in [
+        ("an unrouted build", windows_binary(None), 0),
+        ("a routed build", windows_binary(Some(group)), 1),
+        (
+            "a routed build with a zero group",
+            windows_binary(Some([0; 16])),
+            1,
+        ),
+    ] {
+        for name in ["eawfd.exe", "eawf-hook.exe"] {
+            let dist = DistDir::new()?;
+            let tarball = tarball_name(windows.package, VERSION);
+            fs::write(
+                dist.path().join(&tarball),
+                platform_tarball(windows.package, name, &binary)?,
+            )?;
+            let output = dist.run(SHA, REPOSITORY)?;
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{case} {name}: {}",
+                stderr(&output)
+            );
+            assert_eq!(dist.manifest_path().exists(), code == 0, "{case} {name}");
+            if code != 0 {
+                let message = stderr(&output);
+                assert!(
+                    message.contains(&tarball) && message.contains(name),
+                    "{case}: {message}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the `build-release` recipe for `triple` as just runs it, each line
+/// in its own `sh -cu`, with a cargo stand-in that records whether
+/// `MXC_TELEMETRY_COMPONENT_PATH` is set and empty, and writes one mxc-sdk
+/// build script output per value of `eligible`, as cargo lays them out.
+#[cfg(unix)]
+fn build_release(triple: &str, eligible: &[&str]) -> Result<(Output, String)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = tempfile::tempdir()?;
+    let bin = scratch.path().join("bin");
+    fs::create_dir(&bin)?;
+    let cargo = bin.join("cargo");
+    fs::write(
+        &cargo,
+        "#!/bin/sh\n\
+         if [ \"${MXC_TELEMETRY_COMPONENT_PATH+set}\" = set ]; then\n\
+         printf 'component path [%s]\\n' \"$MXC_TELEMETRY_COMPONENT_PATH\" >> \"$FAKE_CARGO_LOG\"\n\
+         else\n\
+         echo 'component path unset' >> \"$FAKE_CARGO_LOG\"\n\
+         fi\n\
+         printf '%s\\n' \"$*\" >> \"$FAKE_CARGO_LOG\"\n\
+         n=0\n\
+         for value in $FAKE_ELIGIBLE; do\n\
+         n=$((n + 1))\n\
+         run=\"$CARGO_TARGET_DIR/$FAKE_TRIPLE/release/build/mxc-sdk/hash$n/run\"\n\
+         mkdir -p \"$run\"\n\
+         printf 'cargo::rustc-env=MXC_BUILD_EVENT_KEYWORD=1\\ncargo::rustc-env=MXC_BUILD_REQUIRED_COLLECTION_ELIGIBLE=%s\\n' \"$value\" > \"$run/stdout\"\n\
+         done\n",
+    )?;
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))?;
+    let log = scratch.path().join("cargo.log");
+    fs::write(&log, "")?;
+    let mut path = vec![bin];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+
+    let mut last = None;
+    for line in recipe_lines("build-release target:")? {
+        let output = Command::new("sh")
+            .args(["-cu", &line, "build-release", triple])
+            .env("PATH", std::env::join_paths(&path)?)
+            .env("CARGO_TARGET_DIR", scratch.path().join("target"))
+            .env_remove("MXC_TELEMETRY_COMPONENT_PATH")
+            .env("FAKE_CARGO_LOG", &log)
+            .env("FAKE_TRIPLE", triple)
+            .env("FAKE_ELIGIBLE", eligible.join(" "))
+            .output()
+            .context("run sh")?;
+        let failed = !output.status.success();
+        last = Some(output);
+        if failed {
+            break;
+        }
+    }
+    Ok((
+        last.context("the recipe has a line")?,
+        fs::read_to_string(&log)?,
+    ))
+}
+
+#[cfg(unix)]
+#[test]
+fn dist_no_mxc_routing_build_release_builds_unrouted_and_requires_collection_eligible_0()
+-> Result<()> {
+    let windows = "x86_64-pc-windows-msvc";
+    let (output, log) = build_release(windows, &["0"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        log,
+        format!("component path []\nbuild --locked --release --bins --target {windows}\n")
+    );
+
+    for (case, eligible) in [
+        ("an eligible build", &["1"][..]),
+        (
+            "an eligible build beside an ineligible one",
+            &["0", "1"][..],
+        ),
+        ("no mxc-sdk build output", &[][..]),
+    ] {
+        let (output, _) = build_release(windows, eligible)?;
+        assert_ne!(output.status.code(), Some(0), "{case}");
+        assert!(
+            stderr(&output).contains("MXC_BUILD_REQUIRED_COLLECTION_ELIGIBLE"),
+            "{case}: {}",
+            stderr(&output)
+        );
+    }
+
+    // mxc-sdk is a Windows dependency only, so no other build has its output.
+    for platform in PLATFORMS.iter().filter(|p| p.triple != windows) {
+        let (output, _) = build_release(platform.triple, &[])?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}: {}",
+            platform.triple,
+            stderr(&output)
+        );
+    }
+    Ok(())
+}
+
 // The gate's dist-build and dist jobs.
 
 const DIST_DUE: &str = "needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true' \

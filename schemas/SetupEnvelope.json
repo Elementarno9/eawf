@@ -1,0 +1,188 @@
+{
+  "$defs": {
+    "SetupAction": {
+      "description": "What setup did about one checklist item.",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "The item asks nothing, so nothing was done.",
+          "type": "string"
+        },
+        {
+          "const": "planned",
+          "description": "The item's question waits for an answer: under `--plan`, without a\nterminal, or with `--no-input`.",
+          "type": "string"
+        },
+        {
+          "const": "fixed",
+          "description": "The answer was applied.",
+          "type": "string"
+        },
+        {
+          "const": "declined",
+          "description": "The answer chose to change nothing.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Applying the answer failed; the detail names why.",
+          "type": "string"
+        }
+      ]
+    },
+    "SetupOption": {
+      "additionalProperties": false,
+      "description": "One option of a setup question.",
+      "properties": {
+        "id": {
+          "description": "The option id, which `--answer` names after `=`.",
+          "type": "string"
+        },
+        "label": {
+          "description": "The option as the operator reads it.",
+          "type": "string"
+        },
+        "recommended": {
+          "description": "Whether this is the recommended option.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "recommended"
+      ],
+      "type": "object"
+    },
+    "SetupQuestion": {
+      "additionalProperties": false,
+      "description": "The one question a checklist item asks.",
+      "properties": {
+        "id": {
+          "description": "The question id: its row's item id, which `--answer` names before\n`=`.",
+          "type": "string"
+        },
+        "options": {
+          "description": "The options, in the order offered.",
+          "items": {
+            "$ref": "#/$defs/SetupOption"
+          },
+          "type": "array"
+        },
+        "text": {
+          "description": "The question with its preview: the file, key and value it writes,\nor the command it runs.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "options"
+      ],
+      "type": "object"
+    },
+    "SetupRow": {
+      "additionalProperties": false,
+      "description": "One checklist item: what its check found and what setup did about it.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/SetupAction",
+          "description": "What setup did."
+        },
+        "detail": {
+          "description": "What the check found.",
+          "type": "string"
+        },
+        "fix": {
+          "description": "The exact command or action that fixes the item; `None` when there\nis nothing to fix or nothing eawf can name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "item": {
+          "description": "The item id, such as `git`.",
+          "type": "string"
+        },
+        "question": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SetupQuestion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The question the item asks; `None` when it asks nothing."
+        },
+        "status": {
+          "$ref": "#/$defs/SetupStatus",
+          "description": "The state after the run; before it under `--plan`."
+        }
+      },
+      "required": [
+        "item",
+        "status",
+        "detail",
+        "action"
+      ],
+      "type": "object"
+    },
+    "SetupStatus": {
+      "description": "The state of one checklist item.",
+      "oneOf": [
+        {
+          "const": "ok",
+          "description": "Nothing to do.",
+          "type": "string"
+        },
+        {
+          "const": "missing",
+          "description": "eawf cannot work until it is fixed; setup exits 1.",
+          "type": "string"
+        },
+        {
+          "const": "degraded",
+          "description": "eawf works with less than it could.",
+          "type": "string"
+        }
+      ]
+    },
+    "Version": {
+      "description": "A release version, `MAJOR.MINOR.PATCH` with an optional\n`-<pre-release>`, such as `0.3.0` or `0.1.0-dev.1`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "What `eawf setup` prints as JSON: one row per checklist item this build\nholds, in checklist order.",
+  "properties": {
+    "instance": {
+      "description": "The selected instance.",
+      "type": "string"
+    },
+    "next": {
+      "description": "The next command for the operator to run.",
+      "type": "string"
+    },
+    "rows": {
+      "description": "One row per item, in checklist order; an item this build does not\nhold has no row.",
+      "items": {
+        "$ref": "#/$defs/SetupRow"
+      },
+      "type": "array"
+    },
+    "version": {
+      "$ref": "#/$defs/Version",
+      "description": "The running binary's version."
+    }
+  },
+  "required": [
+    "instance",
+    "version",
+    "rows",
+    "next"
+  ],
+  "title": "SetupEnvelope",
+  "type": "object"
+}

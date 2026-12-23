@@ -165,11 +165,11 @@ fn imported(home: &TestHome, parent: &Path) -> TestResult<(PathBuf, String)> {
     };
     Log::open(&repo, code.parse()?, writer(home)?, |_| {})?.append(NewRecord {
         actor: "hub".to_owned(),
-        body: Body::RunStatus(RunStatusSet {
-            run: RUN.parse::<RunKey>()?,
-            status: RunStatus::Running,
-            request: None,
-        }),
+        body: Body::RunStatus(RunStatusSet::moved(
+            RUN.parse::<RunKey>()?,
+            RunStatus::Running,
+            None,
+        )),
     })?;
     commit_all(&root)?;
     Ok((root, code))

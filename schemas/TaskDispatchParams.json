@@ -1,0 +1,32 @@
+{
+  "$defs": {
+    "TaskKey": {
+      "description": "A Task key, `<PROJECT>-<NNNN>`, prefixed by its project's code.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `runtime.task.dispatch`: start a worker Run for one\nTask. The route, the provider and the Run's limits come from the\nrouting table and the Task's effort cap, not from the request.",
+  "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client; selects the\nrepository.",
+      "type": "string"
+    },
+    "idempotency_key": {
+      "description": "The key that makes a repeated request a replay.",
+      "type": "string"
+    },
+    "task": {
+      "$ref": "#/$defs/TaskKey",
+      "description": "The Task to dispatch."
+    }
+  },
+  "required": [
+    "cwd",
+    "task",
+    "idempotency_key"
+  ],
+  "title": "TaskDispatchParams",
+  "type": "object"
+}

@@ -515,41 +515,6 @@ fn usage_errors_value_outside_a_closed_set_lists_valid_values() {
 }
 
 #[test]
-fn usage_errors_task_without_actor() {
-    let output = eawf(&[
-        "runtime",
-        "certify",
-        "claude-code",
-        "--task",
-        "ABC-0042",
-        "--json",
-    ]);
-    assert_eq!(output.status.code(), Some(1));
-    let error = &json(&output)["errors"][0];
-    assert_eq!(error["code"], "usage_error");
-    assert_eq!(error["entity_ref"], "--actor");
-
-    // With both flags the command line parses and reaches the verb.
-    let output = eawf(&[
-        "runtime",
-        "certify",
-        "claude-code",
-        "--task",
-        "ABC-0042",
-        "--actor",
-        "OP-0001",
-        "--json",
-    ]);
-    let error = &json(&output)["errors"][0];
-    assert!(
-        error["remediation"]
-            .as_str()
-            .unwrap()
-            .starts_with("not built in ")
-    );
-}
-
-#[test]
 fn usage_errors_unbuilt_verb_names_its_planned_release() {
     let output = eawf(&["memory", "list", "--json"]);
     assert_eq!(output.status.code(), Some(1));
@@ -569,12 +534,7 @@ const DEV6: &str = "0.1.0-dev.6";
 
 /// A command line reaching the refusal of every verb, flag and argument
 /// this build parses but does not run, with the release it names.
-const UNBUILT: [(&[&str], &str); 83] = [
-    (&["run", "report"], DEV4),
-    (&["run", "cancel"], DEV4),
-    (&["run", "dispatch"], DEV4),
-    (&["runtime", "certify", "claude-code"], DEV4),
-    (&["setup"], DEV4),
+const UNBUILT: [(&[&str], &str); 78] = [
     (&["milestone", "purge", "MLS-0001"], DEV5),
     (&["batch", "create"], DEV5),
     (&["batch", "squash"], DEV5),
@@ -657,7 +617,7 @@ const UNBUILT: [(&[&str], &str); 83] = [
 
 /// The verbs this build runs, wholly or but for a flag or argument that
 /// [`UNBUILT`] lists.
-const BUILT: [&str; 76] = [
+const BUILT: [&str; 81] = [
     "action list",
     "action show",
     "batch edit",
@@ -709,11 +669,16 @@ const BUILT: [&str; 76] = [
     "repo move",
     "repo prune",
     "repo remove",
+    "run cancel",
     "run create",
+    "run dispatch",
     "run edit",
     "run list",
+    "run report",
     "run show",
+    "runtime certify",
     "schema dump",
+    "setup",
     "status",
     "statusline install",
     "store upgrade",
@@ -737,7 +702,7 @@ const BUILT: [&str; 76] = [
 ];
 
 #[test]
-fn usage_errors_unbuilt_verbs_name_their_release_and_only_worker_setup_and_runtime_verbs_dev4() {
+fn usage_errors_unbuilt_verbs_name_their_release_and_none_dev4() {
     let mut unbuilt_verbs = BTreeSet::new();
     let mut dev4 = BTreeSet::new();
     for (args, planned) in UNBUILT {
@@ -764,16 +729,8 @@ fn usage_errors_unbuilt_verbs_name_their_release_and_only_worker_setup_and_runti
     }
     assert_eq!(
         dev4,
-        BTreeSet::from(
-            [
-                "run cancel",
-                "run dispatch",
-                "run report",
-                "runtime certify",
-                "setup"
-            ]
-            .map(String::from)
-        )
+        BTreeSet::new(),
+        "every verb planned for {DEV4} is built"
     );
     let built: BTreeSet<String> = BUILT.map(String::from).into();
     assert!(

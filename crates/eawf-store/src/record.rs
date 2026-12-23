@@ -6,20 +6,23 @@
 //! `Fields`, which keeps the path of the field a refusal is about, so an
 //! error names `data.path` rather than only the cause.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 
 use eawf_layout::Instance;
 use eawf_model::domain::AppendKind;
 use eawf_model::keys::{
-    BatchKey, CriterionKey, Digest, MilestoneKey, ProjectCode, RunKey, TaskKey, TrackKey,
+    BatchKey, CriterionKey, Digest, JobKey, MilestoneKey, ProjectCode, RunKey, TaskKey, TrackKey,
 };
 use eawf_model::plan::{EvidenceKind, PlanRevisionProposal};
+use eawf_model::question::{Question, QuestionSet};
 use eawf_model::rows::{BatchRow, BlobRef, MilestoneRow, StoredMilestoneStatus, TaskRow, TrackRow};
-use eawf_model::run::RunRecord;
+use eawf_model::run::{RunExitClass, RunRecord, WorktreeDisposition};
 use eawf_model::seal::{FormError, Version};
 use eawf_model::status::{BatchStatus, PlanRevisionStatus, RunStatus, TaskStatus, TrackStatus};
 use eawf_model::urn::Urn;
+use eawf_model::worker::AgentReport;
 use schemars::JsonSchema;
 use serde::de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -190,7 +193,9 @@ pub struct TaskStatusSet {
     pub request: Option<RequestStamp>,
 }
 
-/// `run.status`: a Run moved to a status; a `run` record.
+/// `run.status`: a Run moved to a status; a `run` record. Every field after
+/// `request` is absent rather than null or false when unset, so a line
+/// written before those fields existed reads and writes back unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunStatusSet {
@@ -202,6 +207,995 @@ pub struct RunStatusSet {
     /// request wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<RequestStamp>,
+    /// Why the Run moved: `hub_restart` or `drain` on INTERRUPTED,
+    /// `resume` on the return to RUNNING.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<RunStatusCause>,
+    /// Why the Run ended without a valid report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_class: Option<RunExitClass>,
+    /// Whether a salvage turn produced the report.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub salvaged: bool,
+    /// What ended a host session Run other than its own end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<EndedBy>,
+    /// What recovery did with the Run's worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_disposition: Option<WorktreeDisposition>,
+    /// The tier 0 calls of a worker Run by class, on its terminal record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier0: Option<BTreeMap<String, u32>>,
+}
+
+impl RunStatusSet {
+    /// Returns the record of `run` moving to `status` with no cause, exit
+    /// class, salvage, ending, disposition or tier 0 counts.
+    #[must_use]
+    pub const fn moved(run: RunKey, status: RunStatus, request: Option<RequestStamp>) -> Self {
+        Self {
+            run,
+            status,
+            request,
+            cause: None,
+            exit_class: None,
+            salvaged: false,
+            ended_by: None,
+            worktree_disposition: None,
+            tier0: None,
+        }
+    }
+}
+
+// serde passes the field by reference.
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Why a Run moved, on its `run.status` record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatusCause {
+    /// The hub stopped without a drain while the Run was live.
+    HubRestart,
+    /// The drain before a hub upgrade checkpointed the Run.
+    Drain,
+    /// Recovery resumed the Run.
+    Resume,
+}
+
+/// What ended a Run from outside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EndedBy {
+    /// The session expiry sweep ended a silent host session.
+    Expiry,
+}
+
+/// A git object id: 40 lowercase hex digits, or 64 in a SHA-256
+/// repository.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub struct ObjectId(String);
+
+impl ObjectId {
+    /// Returns the id as written.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ObjectId {
+    type Error = FormError;
+
+    /// Accepts `value` when it is 40 or 64 lowercase hex digits.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FormError`] naming the expected form otherwise.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let hex = value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if hex && matches!(value.len(), 40 | 64) {
+            Ok(Self(value))
+        } else {
+            Err(FormError {
+                what: "a git object id of 40 or 64 lowercase hex digits",
+                value,
+            })
+        }
+    }
+}
+
+impl From<ObjectId> for String {
+    fn from(id: ObjectId) -> Self {
+        id.0
+    }
+}
+
+/// Whether a Run is a host session or a worker the hub started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunKind {
+    /// A session of a host harness.
+    Host,
+    /// A worker process the hub launched.
+    Worker,
+}
+
+/// A model provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    /// Claude.
+    Claude,
+    /// Codex.
+    Codex,
+}
+
+/// The host harness of a host session Run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Harness {
+    /// Claude Code.
+    ClaudeCode,
+    /// The Codex command line.
+    Codex,
+}
+
+/// The activity a Run's typed contract names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Activity {
+    /// `research`.
+    Research,
+    /// `plan`.
+    Plan,
+    /// `design`.
+    Design,
+    /// `implement`.
+    Implement,
+    /// `test`.
+    Test,
+    /// `review`.
+    Review,
+    /// `integrate`.
+    Integrate,
+    /// `commit`.
+    Commit,
+    /// `release`.
+    Release,
+    /// `deploy`.
+    Deploy,
+    /// `operate`.
+    Operate,
+    /// No activity.
+    None,
+}
+
+/// How a Claude worker runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Driver {
+    /// The Agent SDK worker.
+    Sdk,
+    /// `claude -p`.
+    Cli,
+}
+
+/// The kind of login a provider's Runs use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginAuth {
+    /// The plan login.
+    Subscription,
+    /// An API key.
+    ApiKey,
+}
+
+/// `run.open`: a Run began; the first record of every Run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunOpen {
+    /// The Run.
+    pub run: RunKey,
+    /// A host session or a worker.
+    pub kind: RunKind,
+    /// The Run's provider.
+    pub provider: Provider,
+    /// The harness of a host Run; null for a worker.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub harness: Option<Harness>,
+    /// The provider's session id.
+    pub session_ref: String,
+    /// The Task the Run works for.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub task_key: Option<TaskKey>,
+    /// The skill job the Run works for.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub job_key: Option<JobKey>,
+    /// The Run that spawned this one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub parent_run: Option<RunKey>,
+    /// The failed Run this one dispatches again.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub retry_of: Option<RunKey>,
+    /// The activity of the Run's contract.
+    pub activity: Activity,
+    /// A host Run's rules projection digest; absent on a worker Run,
+    /// whose `run.launch` carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_digest: Option<Digest>,
+    /// The memory entries a host Run was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_ids: Option<Vec<String>>,
+    /// The digest of those entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_digest: Option<Digest>,
+    /// Their size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+}
+
+/// `run.launch`: the route and projection the hub resolved for a worker
+/// Run at dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunLaunch {
+    /// The Run.
+    pub run: RunKey,
+    /// The `routing.routes` selector that matched the Run, such as
+    /// `implement@XS`; a fall-back keeps the selector it fell back from.
+    pub selector: String,
+    /// The provider routed to.
+    pub provider: Provider,
+    /// The Claude driver; null for Codex.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub driver: Option<Driver>,
+    /// The model requested.
+    pub model: String,
+    /// The effort requested, in the provider's words.
+    pub effort_requested: String,
+    /// The agentic turn cap; null where the provider has none.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub max_turns: Option<u32>,
+    /// The login kind the Run uses.
+    pub auth: LoginAuth,
+    /// The digest of the rules projection.
+    pub rules_digest: Digest,
+    /// Its size in bytes.
+    pub rules_bytes: u64,
+    /// The memory entries projected.
+    pub memory_ids: Vec<String>,
+    /// The digest of those entries.
+    pub memory_digest: Digest,
+    /// Their size in bytes.
+    pub memory_bytes: u64,
+    /// The digest of the Run's jail policy.
+    pub policy_digest: Digest,
+}
+
+/// The phases a worker Run passes before its first event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunPhaseName {
+    /// The scheduler admitted it.
+    Admitted,
+    /// Its process started.
+    Spawned,
+    /// It sent `hello`.
+    Hello,
+    /// It sent its first event.
+    FirstEvent,
+}
+
+/// How long the provider keeps the prompt cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum CacheTtl {
+    /// Five minutes.
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    /// One hour.
+    #[serde(rename = "1h")]
+    OneHour,
+}
+
+/// What a worker's `hello` reports it applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerHello {
+    /// The model the provider runs.
+    pub model_applied: String,
+    /// The effort the provider runs, where it reports one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub effort_applied: Option<String>,
+    /// The Agent SDK version; null for a driver without one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub sdk_version: Option<String>,
+    /// The provider program's version, where it reports one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub cli_version: Option<String>,
+    /// Where the provider took its login from.
+    pub auth_source: String,
+    /// The prompt cache lifetime, where the provider reports one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub cache_ttl: Option<CacheTtl>,
+}
+
+/// `run.phase`: a worker Run reached a phase before its first event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunPhase {
+    /// The Run.
+    pub run: RunKey,
+    /// The phase reached.
+    pub phase: RunPhaseName,
+    /// The hello's values on phase `hello`; null on every other phase.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub hello: Option<WorkerHello>,
+}
+
+/// `run.session`: the provider session a Run resumes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunSession {
+    /// The Run.
+    pub run: RunKey,
+    /// The Claude `sessionId` or the Codex `thread.id`.
+    pub provider_session: String,
+}
+
+/// `run.report`: the report a worker Run ended with, as the hub read it
+/// from the worker's `report` message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunReport {
+    /// The Run.
+    pub run: RunKey,
+    /// Its report.
+    pub report: AgentReport,
+}
+
+/// `run.checkpoint`: where a drain stopped a live worker Run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunCheckpoint {
+    /// The Run.
+    pub run: RunKey,
+    /// The Claude `sessionId` or the Codex `thread.id`.
+    pub provider_session: String,
+    /// The provider's id of the last turn that ended.
+    pub last_turn: String,
+    /// The HEAD of the Run's worktree; null for a Run without one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub worktree_head: Option<ObjectId>,
+    /// Whether the worktree held uncommitted changes.
+    pub dirty: bool,
+}
+
+/// An agent report's verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Verdict {
+    /// Every criterion met.
+    Pass,
+    /// Met with follow-ups.
+    PassWithFollowups,
+    /// Not met.
+    Fail,
+    /// Cannot proceed.
+    Blocked,
+}
+
+/// The Batch loop steps the journal records, by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchStepName {
+    /// A Task's Run was dispatched.
+    Dispatched,
+    /// The Run reported.
+    Reported,
+    /// The hub committed the Run's work.
+    Committed,
+    /// The gates ran.
+    Gated,
+    /// The Batch was audited.
+    Audited,
+    /// The Batch landed.
+    Landed,
+}
+
+/// `ref` of a `dispatched` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchedRef {
+    /// The Run's provider session.
+    pub provider_session: String,
+}
+
+/// `ref` of a `reported` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReportedRef {
+    /// The report's verdict.
+    pub verdict: Verdict,
+}
+
+/// `ref` of a `committed` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommittedRef {
+    /// The commit.
+    pub sha: ObjectId,
+    /// Its tree.
+    pub tree: ObjectId,
+}
+
+/// `ref` of a `gated` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GatedRef {
+    /// Whether every gate passed.
+    pub passed: bool,
+}
+
+/// `ref` of an `audited` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditedRef {
+    /// The audit's Run.
+    pub audit_run: RunKey,
+    /// Its verdict.
+    pub verdict: Verdict,
+}
+
+/// `ref` of a `landed` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LandedRef {
+    /// The landed commit.
+    pub sha: ObjectId,
+}
+
+/// A completed Batch step with the reference its name calls for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchStepDone {
+    /// `dispatched`.
+    Dispatched(DispatchedRef),
+    /// `reported`.
+    Reported(ReportedRef),
+    /// `committed`.
+    Committed(CommittedRef),
+    /// `gated`.
+    Gated(GatedRef),
+    /// `audited`.
+    Audited(AuditedRef),
+    /// `landed`.
+    Landed(LandedRef),
+}
+
+/// `batch.step`: one step of a Batch loop completed. The step's name and
+/// its `ref` are read together, so a `ref` of another step is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "BatchStepWire", into = "BatchStepWire")]
+pub struct BatchStep {
+    /// The Batch.
+    pub batch: BatchKey,
+    /// The Task; `None` for a Batch-wide step.
+    pub task: Option<TaskKey>,
+    /// The Run the step belongs to.
+    pub run: Option<RunKey>,
+    /// The step and its reference.
+    pub step: BatchStepDone,
+    /// When the step completed.
+    pub at: UtcMillis,
+}
+
+/// The `ref` of a step as the wire carries it; the shapes are told apart
+/// by their fields, the two-field shapes tried first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum StepRef {
+    Committed(CommittedRef),
+    Audited(AuditedRef),
+    Dispatched(DispatchedRef),
+    Reported(ReportedRef),
+    Gated(GatedRef),
+    Landed(LandedRef),
+}
+
+/// The wire form of [`BatchStep`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BatchStepWire {
+    batch: BatchKey,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    task: Option<TaskKey>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    run: Option<RunKey>,
+    step: BatchStepName,
+    #[serde(rename = "ref")]
+    step_ref: StepRef,
+    at: UtcMillis,
+}
+
+/// A `batch.step` whose `ref` is not the shape its `step` calls for.
+#[derive(Debug, thiserror::Error)]
+#[error("a {step:?} step carries the ref of another step")]
+struct StepRefMismatch {
+    step: BatchStepName,
+}
+
+impl TryFrom<BatchStepWire> for BatchStep {
+    type Error = StepRefMismatch;
+
+    fn try_from(wire: BatchStepWire) -> Result<Self, Self::Error> {
+        let step = match (wire.step, wire.step_ref) {
+            (BatchStepName::Dispatched, StepRef::Dispatched(r)) => BatchStepDone::Dispatched(r),
+            (BatchStepName::Reported, StepRef::Reported(r)) => BatchStepDone::Reported(r),
+            (BatchStepName::Committed, StepRef::Committed(r)) => BatchStepDone::Committed(r),
+            (BatchStepName::Gated, StepRef::Gated(r)) => BatchStepDone::Gated(r),
+            (BatchStepName::Audited, StepRef::Audited(r)) => BatchStepDone::Audited(r),
+            (BatchStepName::Landed, StepRef::Landed(r)) => BatchStepDone::Landed(r),
+            (step, _) => return Err(StepRefMismatch { step }),
+        };
+        Ok(Self {
+            batch: wire.batch,
+            task: wire.task,
+            run: wire.run,
+            step,
+            at: wire.at,
+        })
+    }
+}
+
+impl From<BatchStep> for BatchStepWire {
+    fn from(record: BatchStep) -> Self {
+        let (step, step_ref) = match record.step {
+            BatchStepDone::Dispatched(r) => (BatchStepName::Dispatched, StepRef::Dispatched(r)),
+            BatchStepDone::Reported(r) => (BatchStepName::Reported, StepRef::Reported(r)),
+            BatchStepDone::Committed(r) => (BatchStepName::Committed, StepRef::Committed(r)),
+            BatchStepDone::Gated(r) => (BatchStepName::Gated, StepRef::Gated(r)),
+            BatchStepDone::Audited(r) => (BatchStepName::Audited, StepRef::Audited(r)),
+            BatchStepDone::Landed(r) => (BatchStepName::Landed, StepRef::Landed(r)),
+        };
+        Self {
+            batch: record.batch,
+            task: record.task,
+            run: record.run,
+            step,
+            step_ref,
+            at: record.at,
+        }
+    }
+}
+
+/// Why admission on a login paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseCause {
+    /// The provider refused a turn on a rate limit.
+    RateLimited,
+    /// The provider refused the login.
+    LoginExpired,
+}
+
+/// `login.paused`: admission on a login stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoginPaused {
+    /// The login's provider.
+    pub provider: Provider,
+    /// The login's kind.
+    pub auth: LoginAuth,
+    /// When admission resumes; null for a pause that waits for an answer.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub until: Option<UtcMillis>,
+    /// Why it paused.
+    pub cause: PauseCause,
+}
+
+/// Where a usage reading came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    /// The provider's own receipt for the turn.
+    ProviderReceipt,
+    /// The provider's transcript file.
+    ProviderTranscript,
+}
+
+/// How far a usage reading can be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageQuality {
+    /// Read as the provider counted it.
+    Measured,
+    /// Computed from measured values.
+    Derived,
+    /// Estimated without a count.
+    Estimated,
+    /// No reading could be taken.
+    Unavailable,
+}
+
+/// `usage`: one token reading of a Run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Usage {
+    /// The Run.
+    pub run: RunKey,
+    /// The lane the tokens were spent in.
+    pub lane: String,
+    /// The model that spent them.
+    pub model: String,
+    /// Input tokens.
+    pub input_tokens: u64,
+    /// Output tokens.
+    pub output_tokens: u64,
+    /// Tokens read from the prompt cache.
+    pub cache_read_tokens: u64,
+    /// Tokens written to the five-minute cache.
+    pub cache_write_5m_tokens: u64,
+    /// Tokens written to the one-hour cache.
+    pub cache_write_1h_tokens: u64,
+    /// Cache writes that name no class, as Codex reports them.
+    pub cache_write_unclassed_tokens: u64,
+    /// Reasoning tokens.
+    pub reasoning_tokens: u64,
+    /// Where the reading came from.
+    pub usage_source: UsageSource,
+    /// Whether the counts are totals so far rather than one turn's.
+    pub is_cumulative: bool,
+    /// How far the reading can be trusted.
+    pub quality: UsageQuality,
+}
+
+/// A provider's rate-limit state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitStatus {
+    /// Under the limit.
+    Allowed,
+    /// Near the limit.
+    Warning,
+    /// Over the limit; turns are refused.
+    Rejected,
+}
+
+/// `rate_limit`: a rate-limit reading a worker relayed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimit {
+    /// The Run that relayed it.
+    pub run: RunKey,
+    /// The provider.
+    pub provider: Provider,
+    /// The provider's name of the window, such as `primary`.
+    pub window: String,
+    /// The share of the window used, where the provider reports it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub used_percent: Option<u8>,
+    /// The state, where the provider reports one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub status: Option<RateLimitStatus>,
+    /// When the window resets, where the provider reports it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub resets_at: Option<UtcMillis>,
+}
+
+/// `run.stall`: a Run sent no event for a while.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunStall {
+    /// The Run.
+    pub run: RunKey,
+    /// When the silence began.
+    pub started_at: UtcMillis,
+    /// When it ended.
+    pub ended_at: UtcMillis,
+    /// Its length in milliseconds.
+    pub gap_ms: u64,
+}
+
+/// How far a Run's spend has gone against its cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetLevel {
+    /// Past the warning share of the cap.
+    Warning,
+    /// At or past the cap.
+    Exhausted,
+}
+
+/// `budget.crossing`: a Run's tokens crossed a budget level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetCrossing {
+    /// The Run.
+    pub run: RunKey,
+    /// The level crossed.
+    pub level: BudgetLevel,
+    /// The cap in tokens.
+    pub cap: u64,
+    /// The tokens spent.
+    pub spent: u64,
+}
+
+/// The side that reported a Run error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorSide {
+    /// The worker process.
+    Worker,
+    /// The provider.
+    Provider,
+    /// The hub.
+    Hub,
+    /// The host harness.
+    Host,
+}
+
+/// `run.error`: an error a Run met.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunError {
+    /// The Run.
+    pub run: RunKey,
+    /// The error's code.
+    pub code: String,
+    /// The side that reported it.
+    pub class: ErrorSide,
+    /// The scrubbed message, at most 500 characters.
+    pub message: String,
+    /// Where a fuller diagnostic is kept.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub diagnostic_ref: Option<String>,
+}
+
+/// `commit.intent`: the hub is about to commit a worker Run's work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommitIntent {
+    /// The Task whose work is committed.
+    pub task: TaskKey,
+    /// The Task's worktree.
+    #[schemars(with = "eawf_model::rows::RepoPath")]
+    pub worktree: RelPath,
+    /// The worktree's HEAD before the commit.
+    pub base_head: ObjectId,
+    /// The tree written for the commit.
+    pub tree: ObjectId,
+    /// The digest of the commit message.
+    pub message_sha256: Digest,
+}
+
+/// `commit.done`: the commit a `commit.intent` announced was made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommitDone {
+    /// The Task.
+    pub task: TaskKey,
+    /// The commit.
+    pub oid: ObjectId,
+}
+
+/// The jail tier that decided a boundary event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "u8", into = "u8")]
+pub enum DecisionTier {
+    /// Tier 1: the rule table.
+    Rule,
+    /// Tier 2: the reviewer.
+    Reviewer,
+    /// Tier 3: the operator.
+    Operator,
+}
+
+impl TryFrom<u8> for DecisionTier {
+    type Error = FormError;
+
+    /// Accepts 1, 2 or 3.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FormError`] for any other number.
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Rule),
+            2 => Ok(Self::Reviewer),
+            3 => Ok(Self::Operator),
+            _ => Err(FormError {
+                what: "a decision tier of 1, 2 or 3",
+                value: value.to_string(),
+            }),
+        }
+    }
+}
+
+impl From<DecisionTier> for u8 {
+    fn from(tier: DecisionTier) -> Self {
+        match tier {
+            DecisionTier::Rule => 1,
+            DecisionTier::Reviewer => 2,
+            DecisionTier::Operator => 3,
+        }
+    }
+}
+
+/// What a boundary decision did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxVerdict {
+    /// The call went ahead.
+    Allow,
+    /// The call was refused.
+    Deny,
+}
+
+/// Who decided a boundary event: `rule`, `reviewer:<RUN>` or `operator`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub enum DecidedBy {
+    /// The rule table.
+    Rule,
+    /// The reviewer Run.
+    Reviewer(RunKey),
+    /// The operator.
+    Operator,
+}
+
+impl TryFrom<String> for DecidedBy {
+    type Error = FormError;
+
+    /// Accepts `rule`, `operator` or `reviewer:` and a Run key.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FormError`] naming the three forms otherwise.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let run = value
+            .strip_prefix("reviewer:")
+            .and_then(|key| key.parse::<RunKey>().ok());
+        match (value.as_str(), run) {
+            ("rule", _) => Ok(Self::Rule),
+            ("operator", _) => Ok(Self::Operator),
+            (_, Some(run)) => Ok(Self::Reviewer(run)),
+            _ => Err(FormError {
+                what: "rule, operator or reviewer:<RUN>",
+                value,
+            }),
+        }
+    }
+}
+
+impl From<DecidedBy> for String {
+    fn from(by: DecidedBy) -> Self {
+        match by {
+            DecidedBy::Rule => "rule".to_owned(),
+            DecidedBy::Reviewer(run) => format!("reviewer:{run}"),
+            DecidedBy::Operator => "operator".to_owned(),
+        }
+    }
+}
+
+/// How long a grant holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantScope {
+    /// This call only.
+    Once,
+    /// Until the Run ends.
+    Run,
+    /// Until the skill job ends.
+    Job,
+    /// In the repository's settings.
+    Repository,
+}
+
+/// `sandbox_decision`: one tier 1, 2 or 3 boundary event of a Run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxDecision {
+    /// The Run.
+    pub run: RunKey,
+    /// The Run's activity, which opened its classes.
+    pub activity: Activity,
+    /// The skill job; absent for a Run bound to none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobKey>,
+    /// The tier that decided.
+    pub tier: DecisionTier,
+    /// What it decided.
+    pub decision: SandboxVerdict,
+    /// The id of the rule applied.
+    pub rule_id: String,
+    /// The class of the call.
+    pub class: String,
+    /// The host class or path class of the target, never a URL or an
+    /// absolute path.
+    pub target_class: String,
+    /// Who decided.
+    pub decided_by: DecidedBy,
+    /// How long a grant holds; null for a refusal.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub scope: Option<GrantScope>,
+    /// The digest of the Run's jail policy.
+    pub policy_digest: Digest,
+}
+
+/// `notice`: an inbox item the hub filed, updated or cleared. A later
+/// notice with the same key takes the place of the earlier one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Notice {
+    /// The item's key, the same on each update.
+    pub key: String,
+    /// What kind of item it is, such as `admission_waiting`.
+    pub code: String,
+    /// The text shown.
+    pub text: String,
+    /// The entity it is about.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub subject: Option<Urn>,
+    /// Whether the item cleared.
+    pub cleared: bool,
+}
+
+/// `question.set`: a question set the hub opened, with its questions in
+/// the set's order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionSetOpened {
+    /// The `question.open` request the record answers.
+    pub request: RequestStamp,
+    /// The set.
+    pub set: QuestionSet,
+    /// Its questions.
+    pub questions: Vec<Question>,
+}
+
+/// `jail.pc_check`: the Windows jail check on the operator's PC before a
+/// stable release; a `state` record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JailPcCheck {
+    /// The commit checked.
+    pub sha: ObjectId,
+    /// The check's exit status; 0 only when every step passed.
+    pub exit: i32,
+    /// The PC's Windows build.
+    pub windows_build: String,
+    /// The digest of the binary checked.
+    pub binary_sha256: Digest,
+    /// The digest of the release archive checked.
+    pub archive_sha256: Digest,
+    /// When the check ran.
+    pub at: UtcMillis,
 }
 
 /// The key kinds the importer renumbers, named by an `import.alias` record.
@@ -633,6 +1627,45 @@ kinds! {
     RecordAppended(RecordAppended) = "record.appended", Some(StreamName::State);
     /// `evidence.recorded`.
     EvidenceRecorded(EvidenceRecorded) = "evidence.recorded", Some(StreamName::State);
+    // The two largest payloads are boxed so every other record stays small.
+    /// `run.open`.
+    RunOpen(Box<RunOpen>) = "run.open", Some(StreamName::Run);
+    /// `run.launch`.
+    RunLaunch(RunLaunch) = "run.launch", Some(StreamName::Run);
+    /// `run.phase`.
+    RunPhase(RunPhase) = "run.phase", Some(StreamName::Run);
+    /// `run.session`.
+    RunSession(RunSession) = "run.session", Some(StreamName::Run);
+    /// `run.checkpoint`.
+    RunCheckpoint(RunCheckpoint) = "run.checkpoint", Some(StreamName::Run);
+    /// `run.report`.
+    RunReport(Box<RunReport>) = "run.report", Some(StreamName::State);
+    /// `batch.step`.
+    BatchStep(BatchStep) = "batch.step", Some(StreamName::Run);
+    /// `login.paused`.
+    LoginPaused(LoginPaused) = "login.paused", Some(StreamName::Run);
+    /// `usage`.
+    Usage(Usage) = "usage", Some(StreamName::Run);
+    /// `rate_limit`.
+    RateLimit(RateLimit) = "rate_limit", Some(StreamName::Run);
+    /// `run.stall`.
+    RunStall(RunStall) = "run.stall", Some(StreamName::Run);
+    /// `budget.crossing`.
+    BudgetCrossing(BudgetCrossing) = "budget.crossing", Some(StreamName::Run);
+    /// `run.error`.
+    RunError(RunError) = "run.error", Some(StreamName::Run);
+    /// `commit.intent`.
+    CommitIntent(CommitIntent) = "commit.intent", Some(StreamName::Run);
+    /// `commit.done`.
+    CommitDone(CommitDone) = "commit.done", Some(StreamName::Run);
+    /// `sandbox_decision`.
+    SandboxDecision(SandboxDecision) = "sandbox_decision", Some(StreamName::Run);
+    /// `notice`.
+    Notice(Notice) = "notice", Some(StreamName::Run);
+    /// `question.set`.
+    QuestionSet(Box<QuestionSetOpened>) = "question.set", Some(StreamName::State);
+    /// `jail.pc_check`.
+    JailPcCheck(JailPcCheck) = "jail.pc_check", Some(StreamName::State);
 }
 
 impl fmt::Display for Kind {
@@ -1027,7 +2060,11 @@ mod tests {
     /// payload is hashed under its own name.
     fn payload_schemas() -> BTreeMap<&'static str, Schema> {
         BTreeMap::from([
+            ("BatchStep", root::<BatchStep>()),
             ("BlobRef", root::<BlobRef>()),
+            ("BudgetCrossing", root::<BudgetCrossing>()),
+            ("CommitDone", root::<CommitDone>()),
+            ("CommitIntent", root::<CommitIntent>()),
             ("CriterionEvidence", root::<CriterionEvidence>()),
             ("EntityCreated", root::<EntityCreated>()),
             ("EntityEdited", root::<EntityEdited>()),
@@ -1035,16 +2072,31 @@ mod tests {
             ("Envelope", root::<Envelope<Value>>()),
             ("EvidenceRecorded", root::<EvidenceRecorded>()),
             ("ImportAlias", root::<ImportAlias>()),
+            ("JailPcCheck", root::<JailPcCheck>()),
             ("LegacyDecisionRecord", root::<LegacyDecisionRecord>()),
             ("LegacyEntity", root::<LegacyEntity>()),
             ("LegacyRef", root::<LegacyRef>()),
+            ("LoginPaused", root::<LoginPaused>()),
             ("MemoryNoteRecord", root::<MemoryNoteRecord>()),
             ("MilestoneSealed", root::<MilestoneSealed>()),
+            ("Notice", root::<Notice>()),
             ("PlanSubmitted", root::<PlanSubmitted>()),
+            ("QuestionSetOpened", root::<QuestionSetOpened>()),
+            ("RateLimit", root::<RateLimit>()),
             ("RecordAppended", root::<RecordAppended>()),
+            ("RunCheckpoint", root::<RunCheckpoint>()),
+            ("RunError", root::<RunError>()),
+            ("RunLaunch", root::<RunLaunch>()),
+            ("RunOpen", root::<RunOpen>()),
+            ("RunPhase", root::<RunPhase>()),
+            ("RunReport", root::<RunReport>()),
+            ("RunSession", root::<RunSession>()),
+            ("RunStall", root::<RunStall>()),
             ("RunStatusSet", root::<RunStatusSet>()),
+            ("SandboxDecision", root::<SandboxDecision>()),
             ("SegmentOpen", root::<SegmentOpen>()),
             ("TaskStatusSet", root::<TaskStatusSet>()),
+            ("Usage", root::<Usage>()),
         ])
     }
 
@@ -1208,20 +2260,20 @@ mod tests {
 
     #[test]
     fn status_records_without_a_request_keep_their_shape() {
-        let record = line(Body::RunStatus(RunStatusSet {
-            run: "RUN-00000001".parse().unwrap(),
-            status: RunStatus::Running,
-            request: None,
-        }));
+        let record = line(Body::RunStatus(RunStatusSet::moved(
+            "RUN-00000001".parse().unwrap(),
+            RunStatus::Running,
+            None,
+        )));
         let text = record.to_line().unwrap();
         assert!(!text.contains("request"), "{text}");
         assert_eq!(Record::parse_line(&text).unwrap(), record);
 
-        let stamped = line(Body::RunStatus(RunStatusSet {
-            run: "RUN-00000001".parse().unwrap(),
-            status: RunStatus::Running,
-            request: Some(stamp("k")),
-        }));
+        let stamped = line(Body::RunStatus(RunStatusSet::moved(
+            "RUN-00000001".parse().unwrap(),
+            RunStatus::Running,
+            Some(stamp("k")),
+        )));
         let text = stamped.to_line().unwrap();
         assert_eq!(Record::parse_line(&text).unwrap(), stamped);
     }

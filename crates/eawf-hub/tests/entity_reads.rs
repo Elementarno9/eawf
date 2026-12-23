@@ -12,11 +12,10 @@ use std::sync::Arc;
 
 use eawf_hub::index::{Index, RunsLoaded};
 use eawf_hub::ops::read::collection;
-use eawf_hub::ops::{Dispatch, TABLES};
 use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
 use eawf_hub::repo_state::{Repos, Settings};
 use eawf_hub::resolve::repo_for;
-use eawf_hub::server::{Hub, answer};
+use eawf_hub::server::{Hub, HubParts, answer};
 use eawf_hub::transport::PeerIdentity;
 use eawf_layout::{Class, Instance, Repo};
 use eawf_model::entity_read::EntityGroup as Group;
@@ -138,11 +137,11 @@ impl Fixture {
         state
             .submit(NewRecord {
                 actor: "hub".to_owned(),
-                body: Body::RunStatus(RunStatusSet {
-                    run: RUN.parse::<RunKey>()?,
-                    status: RunStatus::Running,
-                    request: None,
-                }),
+                body: Body::RunStatus(RunStatusSet::moved(
+                    RUN.parse::<RunKey>()?,
+                    RunStatus::Running,
+                    None,
+                )),
             })?
             .await?;
         Ok(fixture)
@@ -171,13 +170,11 @@ impl Fixture {
         }
         .write(&home.path().join(REGISTRY_FILE))?;
         let instance = Instance::parse("test-reads")?;
-        let hub = Arc::new(Hub {
-            owner: PeerIdentity::Uid(0),
-            dispatch: Dispatch::new(&TABLES),
-            repos: Repos::new(Settings::new(writer_info()?)),
-            started_at: std::time::SystemTime::now(),
-            registry: RegistryTask::load(Identity::running(instance, home.path().to_path_buf())),
-        });
+        let hub = Arc::new(Hub::new(HubParts::new(
+            PeerIdentity::Uid(0),
+            Repos::new(Settings::new(writer_info()?)),
+            RegistryTask::load(Identity::running(instance, home.path().to_path_buf())),
+        )));
         Ok(Self {
             _home: home,
             _dir: dir,
@@ -671,7 +668,7 @@ mod held_read {
     use eawf_hub::ops::{Call, Dispatch, Method, Reply, TABLES};
     use eawf_hub::resolve::repo_for;
     use eawf_hub::runtime::{self, WORKER_THREADS};
-    use eawf_hub::server::{Hub, serve};
+    use eawf_hub::server::{Hub, HubParts, serve};
     use eawf_hub::transport::PeerIdentity;
     use eawf_hub::transport::unix;
     use serde_json::{Value, json};
@@ -735,15 +732,14 @@ mod held_read {
             let mut tables: Vec<&[Method]> = TABLES.to_vec();
             tables.push(HELD);
             let owner = PeerIdentity::Uid(eawf_platform::process::effective_uid());
-            let hub = Arc::new(Hub {
-                owner,
+            let hub = Arc::new(Hub::new(HubParts {
                 dispatch: Dispatch::new(&tables),
-                repos: Arc::clone(&fixture.hub.repos),
-                started_at: std::time::SystemTime::now(),
-                registry: eawf_hub::registry::RegistryTask::load(
-                    fixture.hub.registry.identity().clone(),
-                ),
-            });
+                ..HubParts::new(
+                    owner,
+                    Arc::clone(&fixture.hub.repos),
+                    eawf_hub::registry::RegistryTask::load(fixture.hub.registry.identity().clone()),
+                )
+            }));
             let socket_dir = tempfile::tempdir()?;
             let path = socket_dir.path().join("hub.sock");
             let server = tokio::spawn(serve(unix::bind(&path)?, hub));

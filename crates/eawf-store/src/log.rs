@@ -26,7 +26,7 @@ use crate::recovery;
 
 pub use eawf_model::format::FORMAT_WRITE;
 
-pub use crate::recovery::replay_runs;
+pub use crate::recovery::{replay_runs, replay_state};
 
 /// The largest `state` body kept inline, in bytes of its JSON; a larger
 /// body moves to the blob store.
@@ -921,11 +921,11 @@ mod tests {
         log.write(state)?;
         let run = log.prepare(NewRecord {
             actor: "doomed".to_owned(),
-            body: Body::RunStatus(RunStatusSet {
-                run: "RUN-00000001".parse::<RunKey>()?,
-                status: RunStatus::ALL[0],
-                request: None,
-            }),
+            body: Body::RunStatus(RunStatusSet::moved(
+                "RUN-00000001".parse::<RunKey>()?,
+                RunStatus::ALL[0],
+                None,
+            )),
         })?;
         let run_path = run.path.clone();
         log.write(run)?;

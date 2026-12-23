@@ -253,11 +253,10 @@ mod tests {
 
     use super::repo_for;
     use crate::index::EntityKind;
-    use crate::ops::{Dispatch, TABLES};
     use crate::ownership::{self, Owner};
     use crate::registry::{Identity, REGISTRY_FILE, Refusal, RegistryTask};
     use crate::repo_state::{Repos, Settings};
-    use crate::server::Hub;
+    use crate::server::{Hub, HubParts};
     use crate::transport::PeerIdentity;
 
     type TestResult = Result<(), Box<dyn Error>>;
@@ -331,16 +330,14 @@ mod tests {
         }
         .write(&home.join(REGISTRY_FILE))?;
         let instance = Instance::parse("test-resolve")?;
-        Ok(Arc::new(Hub {
-            owner: PeerIdentity::Uid(0),
-            dispatch: Dispatch::new(&TABLES),
-            repos: Repos::new(Settings::new(WriterInfo {
+        Ok(Arc::new(Hub::new(HubParts::new(
+            PeerIdentity::Uid(0),
+            Repos::new(Settings::new(WriterInfo {
                 version: env!("CARGO_PKG_VERSION").parse()?,
                 instance: instance.clone(),
             })),
-            started_at: std::time::SystemTime::now(),
-            registry: RegistryTask::load(Identity::running(instance, home.to_path_buf())),
-        }))
+            RegistryTask::load(Identity::running(instance, home.to_path_buf())),
+        ))))
     }
 
     fn refused_with(outcome: Result<impl std::fmt::Debug, Refusal>) -> Option<ErrorCode> {
@@ -721,11 +718,11 @@ mod tests {
         )?;
         log.append(NewRecord {
             actor: "hub".to_owned(),
-            body: Body::RunStatus(RunStatusSet {
-                run: RUN.parse::<RunKey>()?,
-                status: RunStatus::Running,
-                request: None,
-            }),
+            body: Body::RunStatus(RunStatusSet::moved(
+                RUN.parse::<RunKey>()?,
+                RunStatus::Running,
+                None,
+            )),
         })?;
         drop(log);
         let main = managed(&dir, "ABC", true)?;

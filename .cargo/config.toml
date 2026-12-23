@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --locked --quiet --package xtask --"
+
+[env]
+# An empty component path builds mxc-sdk unrouted, so its Required telemetry stays off.
+MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }

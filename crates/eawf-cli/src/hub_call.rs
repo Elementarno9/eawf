@@ -865,13 +865,22 @@ pub fn receipt_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
     Ok(())
 }
 
-/// Renders a `question.read` answer: one question's stored row, or one
-/// line per question of a list.
+/// Renders a `question.read` answer: an opened set with one line per
+/// question, one question's stored row, or one line per question of a
+/// list.
 pub fn question_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
     let Answer::Question(view) = answer else {
         return writeln!(out, "{}", compact(answer));
     };
     match view {
+        QuestionView::Set(opened) => {
+            let text = render_json(&opened.set).map_err(io::Error::other)?;
+            writeln!(out, "{text}")?;
+            for question in &opened.questions {
+                writeln!(out, "{}  {}", question.key, question.question)?;
+            }
+            writeln!(out, "done: {}", opened.done)
+        }
         QuestionView::One(question) => {
             let text = render_json(&question.legacy).map_err(io::Error::other)?;
             writeln!(out, "{text}")?;

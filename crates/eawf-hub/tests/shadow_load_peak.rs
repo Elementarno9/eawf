@@ -15,12 +15,10 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::SystemTime;
 
-use eawf_hub::ops::{Dispatch, TABLES};
 use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
 use eawf_hub::repo_state::{Repos, Settings};
-use eawf_hub::server::Hub;
+use eawf_hub::server::{Hub, HubParts};
 use eawf_hub::shadow::resolve;
 use eawf_hub::transport::PeerIdentity;
 use eawf_layout::{Class, Instance, Repo, RuntimeKind};
@@ -184,13 +182,11 @@ async fn shadow_load_peak_holds_one_line_beside_the_index_it_keeps() -> TestResu
         class: Class::Managed,
     };
     let stream_bytes = grow(&repo, writer.clone())?;
-    let hub = Arc::new(Hub {
-        owner: PeerIdentity::Uid(0),
-        dispatch: Dispatch::new(&TABLES),
-        repos: Repos::new(Settings::new(writer)),
-        started_at: SystemTime::now(),
-        registry: RegistryTask::load(Identity::running(instance, home.clone())),
-    });
+    let hub = Arc::new(Hub::new(HubParts::new(
+        PeerIdentity::Uid(0),
+        Repos::new(Settings::new(writer)),
+        RegistryTask::load(Identity::running(instance, home.clone())),
+    )));
 
     let before = HEAP.live();
     HEAP.reset_peak();

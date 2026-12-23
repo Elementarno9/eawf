@@ -1,0 +1,1 @@
+{"seq":7,"prev":null,"at":"2027-01-14T09:12:40.118Z","kind":"run.phase","actor":"hub","repo":"ABC","data":{"run":"RUN-00000042","phase":"hello","hello":{"model_applied":"claude-opus-5-5","effort_applied":"high","sdk_version":"0.3.334","cli_version":"2.1.341","auth_source":"oauth","cache_ttl":"1h"}}}

@@ -57,6 +57,80 @@ pub struct Hub {
     pub registry: crate::registry::RegistryTask,
     /// When the hub started serving, which `daemon.status` reports.
     pub started_at: std::time::SystemTime,
+    /// The worker Runs the hub launches and supervises.
+    pub workers: crate::worker::supervise::Workers,
+    /// The admission queue every worker Run passes before its launch.
+    pub scheduler: crate::scheduler::queue::Scheduler,
+}
+
+/// What [`Hub::new`] builds a hub from: one field per [`Hub`] field.
+#[derive(Debug)]
+pub struct HubParts {
+    /// The user the hub runs as.
+    pub owner: PeerIdentity,
+    /// The handlers of the operations served.
+    pub dispatch: Dispatch,
+    /// The repositories recovered on request.
+    pub repos: Arc<crate::repo_state::Repos>,
+    /// The only writer of the registry.
+    pub registry: crate::registry::RegistryTask,
+    /// When the hub started serving.
+    pub started_at: std::time::SystemTime,
+    /// The worker Runs.
+    pub workers: crate::worker::supervise::Workers,
+    /// The admission queue.
+    pub scheduler: crate::scheduler::queue::Scheduler,
+}
+
+impl HubParts {
+    /// The parts of a hub run by `owner` over `repos` and `registry`, with
+    /// every other field at its default: every operation of
+    /// [`crate::ops::TABLES`] served, started now, the workers of the
+    /// registry's instance for the operator this process runs as, and an
+    /// empty admission queue reading this machine's available memory.
+    #[must_use]
+    pub fn new(
+        owner: PeerIdentity,
+        repos: Arc<crate::repo_state::Repos>,
+        registry: crate::registry::RegistryTask,
+    ) -> Self {
+        Self {
+            owner,
+            dispatch: Dispatch::new(&crate::ops::TABLES),
+            workers: crate::worker::supervise::Workers::host(registry.identity()),
+            scheduler: crate::scheduler::queue::Scheduler::new(
+                eawf_platform::memory::available_bytes,
+            ),
+            repos,
+            registry,
+            started_at: std::time::SystemTime::now(),
+        }
+    }
+}
+
+impl Hub {
+    /// Builds a hub from `parts`, the one place a [`Hub`] is assembled.
+    #[must_use]
+    pub fn new(parts: HubParts) -> Self {
+        let HubParts {
+            owner,
+            dispatch,
+            repos,
+            registry,
+            started_at,
+            workers,
+            scheduler,
+        } = parts;
+        Self {
+            owner,
+            dispatch,
+            repos,
+            registry,
+            started_at,
+            workers,
+            scheduler,
+        }
+    }
 }
 
 /// Serves `listener` until the returned future is dropped: each accepted
@@ -77,19 +151,21 @@ pub async fn serve<L: Listener>(mut listener: L, hub: Arc<Hub>) {
 
 /// Serves `listener` until the hub is idle, then drains every repository
 /// so each queued mutation is committed and answered before the hub
-/// exits. The hub is idle once no connection has been open for
-/// `idle_exit`; a request or a subscription lives on a connection, so
-/// either keeps the hub up. Connections accepted before the exit run on,
-/// but no new one is accepted during the drain.
+/// exits. The hub is idle once no connection has been open and no worker
+/// Run has been live for `idle_exit`; a request or a subscription lives
+/// on a connection, so either keeps the hub up, and so does a Run the hub
+/// supervises, whose ending only the hub writes. Connections accepted
+/// before the exit run on, but no new one is accepted during the drain.
 pub async fn serve_until_idle<L: Listener>(listener: L, hub: Arc<Hub>, idle_exit: Duration) {
     let activity = Activity::new();
     let counted = Counted {
         listener,
         activity: Arc::clone(&activity),
     };
+    let runs = hub.workers.live_runs();
     tokio::select! {
         () = serve(counted, Arc::clone(&hub)) => {}
-        () = activity.idle(idle_exit) => {}
+        () = activity.idle(idle_exit, runs) => {}
     }
     tracing::info!(idle_for = ?idle_exit, "idle: draining before exit");
     hub.repos.drain().await;
@@ -177,24 +253,33 @@ impl Activity {
         Visit(Arc::clone(self))
     }
 
-    /// Returns once no connection has been open for `window`.
-    async fn idle(&self, window: Duration) {
+    /// Returns once no connection has been open and `runs`, the number of
+    /// live worker Runs, has been zero for `window`.
+    async fn idle(&self, window: Duration, mut runs: watch::Receiver<usize>) {
         let mut live = self.0.subscribe();
+        // When the number of live Runs last changed, or the hub started
+        // serving: a Run that just ended starts the window again.
+        let mut runs_since = Instant::now();
         loop {
             let now = *live.borrow_and_update();
-            if now.connections > 0 {
-                // The sender lives in `self`, so this wait ends only by a
-                // change.
-                let _ = live.changed().await;
+            let running = *runs.borrow_and_update();
+            if now.connections > 0 || running > 0 {
+                // Both senders live as long as the hub, so this wait ends
+                // only by a change.
+                tokio::select! {
+                    _ = live.changed() => {}
+                    _ = runs.changed() => runs_since = Instant::now(),
+                }
                 continue;
             }
             tokio::select! {
-                () = tokio::time::sleep_until(now.quiet_since + window) => {
-                    if !live.has_changed().unwrap_or(true) {
+                () = tokio::time::sleep_until(now.quiet_since.max(runs_since) + window) => {
+                    if !live.has_changed().unwrap_or(true) && !runs.has_changed().unwrap_or(true) {
                         return;
                     }
                 }
                 _ = live.changed() => {}
+                _ = runs.changed() => runs_since = Instant::now(),
             }
         }
     }
@@ -364,4 +449,98 @@ async fn write_line<W: AsyncWrite + Unpin>(write: &mut W, line: &str) -> io::Res
     write.write_all(line.as_bytes()).await?;
     write.write_all(b"\n").await?;
     write.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::sync::Arc;
+
+    use eawf_layout::Instance;
+    use eawf_store::record::WriterInfo;
+    use serde_json::{Value, json};
+
+    use super::{Hub, HubParts, answer};
+    use crate::registry::{Identity, RegistryTask};
+    use crate::repo_state::{Repos, Settings};
+    use crate::transport::PeerIdentity;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hub_new_serves_ping_with_default_parts() -> Result<(), Box<dyn Error>> {
+        let home = tempfile::tempdir()?;
+        let instance = Instance::parse("test-server")?;
+        let repos = Repos::new(Settings::new(WriterInfo {
+            version: env!("CARGO_PKG_VERSION").parse()?,
+            instance: instance.clone(),
+        }));
+        let registry = RegistryTask::load(Identity::running(instance, home.path().to_path_buf()));
+        let hub = Arc::new(Hub::new(HubParts::new(
+            PeerIdentity::Uid(0),
+            repos,
+            registry,
+        )));
+
+        let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "daemon.ping", "params": {}});
+        let line = answer(&hub, ping.to_string().as_bytes())
+            .await
+            .ok_or("ping got no answer")?;
+        let reply: Value = serde_json::from_str(&line)?;
+        assert_eq!(reply["id"], json!(1));
+        assert!(reply.get("error").is_none(), "ping refused: {line}");
+        assert!(reply["result"].is_object(), "ping answered {line}");
+        Ok(())
+    }
+
+    /// A listener no client ever reaches, so the hub's only activity is its
+    /// Runs.
+    #[cfg(target_os = "linux")]
+    struct Unreached;
+
+    #[cfg(target_os = "linux")]
+    impl crate::transport::Listener for Unreached {
+        type Stream = tokio::io::DuplexStream;
+
+        async fn accept(&mut self) -> std::io::Result<(Self::Stream, PeerIdentity)> {
+            std::future::pending().await
+        }
+    }
+
+    // The fake worker's Runs launch with the jail off, on Linux only.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_until_idle_stays_up_while_a_run_is_live_and_exits_idle_exit_after_it_ends()
+    -> Result<(), Box<dyn Error>> {
+        use std::time::Duration;
+
+        use crate::worker::supervise::tests::{Fixture, SUBSCRIPTION, scenario};
+
+        let idle_exit = Duration::from_millis(500);
+        let fixture = Fixture::new(scenario("sleep")?, SUBSCRIPTION).await?;
+        let run = fixture.run().await?;
+        let served = tokio::spawn(super::serve_until_idle(
+            Unreached,
+            Arc::clone(&fixture.hub),
+            idle_exit,
+        ));
+
+        tokio::time::sleep(idle_exit * 4).await;
+        assert!(!served.is_finished(), "a live Run keeps the hub serving");
+
+        let cancel = fixture
+            .control(&run, json!({"control": "cancel"}), "cancel")
+            .await?;
+        assert_eq!(cancel["status"], "CANCELLED", "{cancel}");
+        let ended = tokio::time::Instant::now();
+        tokio::time::sleep(idle_exit / 2).await;
+        assert!(
+            !served.is_finished(),
+            "the hub waits idle_exit after the Run ends"
+        );
+        tokio::time::timeout(Duration::from_secs(10), served).await??;
+        assert!(
+            ended.elapsed() >= idle_exit,
+            "the hub exits after idle_exit"
+        );
+        Ok(())
+    }
 }

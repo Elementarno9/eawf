@@ -106,6 +106,7 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
                 intent: args.intent,
                 criteria: Vec::new(),
                 write_claims: Vec::new(),
+                effort_bucket: None,
             };
             hub_call::create(
                 invocation,

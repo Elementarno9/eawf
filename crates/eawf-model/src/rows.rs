@@ -14,6 +14,7 @@ use crate::keys::{
     BatchKey, CriterionKey, Digest, MilestoneKey, PlanRevisionKey, TaskKey, TrackKey,
 };
 use crate::kind::{DeclaredKind, TaskOrigin};
+use crate::plan::EffortBucket;
 use crate::status::{
     BatchStatus, Lifecycle, MilestoneStatus, PlanRevisionStatus, TaskStatus, TrackStatus,
 };
@@ -234,6 +235,9 @@ pub struct TaskRow {
     pub criteria: Vec<TaskCriterion>,
     /// The paths the Task may write.
     pub write_claims: Vec<RepoPath>,
+    /// The effort bucket the Task is sized at, which its Run's route
+    /// selector matches; `None` for a Task created without one.
+    pub effort_bucket: Option<EffortBucket>,
     /// The Task's status.
     pub status: TaskStatus,
 }
@@ -249,6 +253,8 @@ struct TaskRowWire {
     intent: String,
     criteria: Vec<TaskCriterion>,
     write_claims: Vec<RepoPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort_bucket: Option<EffortBucket>,
     status: TaskStatus,
 }
 
@@ -279,6 +285,7 @@ impl TryFrom<TaskRowWire> for TaskRow {
             intent: wire.intent,
             criteria: wire.criteria,
             write_claims: wire.write_claims,
+            effort_bucket: wire.effort_bucket,
             status: wire.status,
         })
     }
@@ -298,6 +305,7 @@ impl From<TaskRow> for TaskRowWire {
             intent: row.intent,
             criteria: row.criteria,
             write_claims: row.write_claims,
+            effort_bucket: row.effort_bucket,
             status: row.status,
         }
     }

@@ -1,0 +1,1 @@
+{"seq":7,"prev":null,"at":"2027-01-14T09:12:40.118Z","kind":"commit.intent","actor":"hub","repo":"ABC","data":{"task":"ABC-0141","worktree":"work/abc-0141","base_head":"4a1f0c3e9b2d7a6c5e8f1b0a3d2c4e6f8a9b0c1d","tree":"0b9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e","message_sha256":"sha256:9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b"}}

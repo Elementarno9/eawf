@@ -1,0 +1,1 @@
+{"seq":7,"prev":null,"at":"2027-01-14T09:12:40.118Z","kind":"rate_limit","actor":"hub","repo":"ABC","data":{"run":"RUN-00000042","provider":"codex","window":"primary","used_percent":87,"status":"warning","resets_at":"2027-01-14T13:00:00.000Z"}}

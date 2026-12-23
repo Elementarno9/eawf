@@ -1,0 +1,259 @@
+{
+  "$defs": {
+    "Denied": {
+      "description": "The `denied` marker of a [`Refusal`], which is `true` on the wire.",
+      "type": "boolean"
+    },
+    "HubAnswer": {
+      "additionalProperties": false,
+      "description": "The hub's answer to one worker request.",
+      "properties": {
+        "answer": {
+          "description": "The `id` of the request answered.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reply": {
+          "$ref": "#/$defs/Reply",
+          "description": "The answer."
+        }
+      },
+      "required": [
+        "answer",
+        "reply"
+      ],
+      "type": "object"
+    },
+    "HubControl": {
+      "description": "A control message from the hub; `kind` names it.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Adds a user message to the Run.",
+          "properties": {
+            "kind": {
+              "const": "steer",
+              "type": "string"
+            },
+            "priority": {
+              "$ref": "#/$defs/SteerPriority",
+              "description": "When the message reaches the agent."
+            },
+            "text": {
+              "description": "The message.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "priority",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Stops the current turn; the Run stays live.",
+          "properties": {
+            "kind": {
+              "const": "interrupt",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Stops the Run.",
+          "properties": {
+            "kind": {
+              "const": "cancel",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Judgement": {
+      "description": "The hub's decision on a `guard.judge` request; `decision` names it, and\nevery decision names the rule that made it.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The call may run.",
+          "properties": {
+            "decision": {
+              "const": "allow",
+              "type": "string"
+            },
+            "rule_id": {
+              "description": "The rule that allowed it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "decision",
+            "rule_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The call is refused.",
+          "properties": {
+            "decision": {
+              "const": "deny",
+              "type": "string"
+            },
+            "refusal": {
+              "$ref": "#/$defs/Refusal",
+              "description": "The refusal, which names the rule."
+            }
+          },
+          "required": [
+            "decision",
+            "refusal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A reviewer Run decides; the call waits for it.",
+          "properties": {
+            "decision": {
+              "const": "review",
+              "type": "string"
+            },
+            "rule_id": {
+              "description": "The rule that sent the call to review.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "decision",
+            "rule_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Refusal": {
+      "additionalProperties": false,
+      "description": "A typed refusal of a worker request: what the agent reads and acts on.",
+      "properties": {
+        "denied": {
+          "$ref": "#/$defs/Denied",
+          "description": "Always `true`; marks the object as a refusal where the worker\nappends it to a tool result."
+        },
+        "reason": {
+          "description": "One sentence naming the class and why it is closed.",
+          "type": "string"
+        },
+        "remedy": {
+          "description": "One sentence naming the tool to call or the fact to act on.",
+          "type": "string"
+        },
+        "rule_id": {
+          "description": "The rule that refused, such as `egress.default_deny`.",
+          "type": "string"
+        },
+        "tier": {
+          "$ref": "#/$defs/RefusalTier",
+          "description": "The tier of the decision ladder that decided."
+        }
+      },
+      "required": [
+        "denied",
+        "rule_id",
+        "tier",
+        "reason",
+        "remedy"
+      ],
+      "type": "object"
+    },
+    "RefusalTier": {
+      "description": "The tier of the decision ladder that refused a request, `1` to `3` on\nthe wire.",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "Reply": {
+      "description": "The body of a [`HubAnswer`]; its one key names the kind of answer.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The decision on a `guard.judge` request.",
+          "properties": {
+            "judgement": {
+              "$ref": "#/$defs/Judgement"
+            }
+          },
+          "required": [
+            "judgement"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The result of a `tool.call` request: the operation's typed result.",
+          "properties": {
+            "result": true
+          },
+          "required": [
+            "result"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A `tool.call` request the hub refused.",
+          "properties": {
+            "refusal": {
+              "$ref": "#/$defs/Refusal"
+            }
+          },
+          "required": [
+            "refusal"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SteerPriority": {
+      "description": "When a steer message reaches the agent.",
+      "oneOf": [
+        {
+          "const": "next",
+          "description": "After the current turn: a nudge.",
+          "type": "string"
+        },
+        {
+          "const": "now",
+          "description": "At once: an operator answer.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/HubControl",
+      "description": "A control message."
+    },
+    {
+      "$ref": "#/$defs/HubAnswer",
+      "description": "The answer to a `guard.judge` or `tool.call` request."
+    }
+  ],
+  "description": "One line the hub writes to a worker: a control message, whose `kind`\nnames it, or the answer to a worker request, which carries the\nrequest's id instead of a kind.",
+  "title": "HubToWorker"
+}

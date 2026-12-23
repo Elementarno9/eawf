@@ -31,6 +31,14 @@ const MAIN_PACKAGE: &str = "@elementarno/eawf";
 /// The file `dist-manifest` writes into the dist folder.
 const MANIFEST: &str = "release-manifest.json";
 
+/// The head of the TraceLogging metadata of mxc-sdk's `Microsoft.MXC`
+/// provider in a build that embedded a telemetry routing component: the
+/// 35-byte blob's little-endian size, the provider name with its NUL and
+/// the head of the provider group trait (size 19, type 1) that carries the
+/// routing group. An unrouted build compiles the 16-byte blob without the
+/// trait, so it never holds these bytes.
+const MXC_ROUTED_PROVIDER: &[u8] = b"\x23\x00Microsoft.MXC\x00\x13\x00\x01";
+
 /// Arguments of `cargo xtask dist-manifest`.
 #[derive(Debug, clap::Args)]
 pub struct ManifestArgs {
@@ -77,7 +85,8 @@ fn repository(text: &str) -> Result<String, String> {
 /// Exit status 0 when the manifest is written, and 1 when the folder holds
 /// a file that is not a release file (a plain `.tar.gz` or `.zip` archive
 /// among them), lacks one, holds an npm tarball of
-/// another version, or a file cannot be read, or the commit or tree is not
+/// another version or one with a file that embeds an MXC telemetry routing
+/// component, or a file cannot be read, or the commit or tree is not
 /// a full object id (the reason goes to standard error). Nothing is written
 /// then.
 pub fn run_manifest(args: ManifestArgs) -> ExitCode {
@@ -116,6 +125,7 @@ fn manifest(args: &ManifestArgs) -> Result<()> {
         let target = if INSTALLERS.contains(&name.as_str()) {
             "installer"
         } else if name.ends_with(".tgz") {
+            refuse_mxc_routing(name, &bytes)?;
             let package = npm_package(name, &bytes, &args.version)?;
             let target = PLATFORMS
                 .iter()
@@ -220,6 +230,36 @@ fn npm_package(tarball: &str, bytes: &[u8], version: &ReleaseVersion) -> Result<
         tarball: tarball.to_owned(),
         integrity: format!("sha512-{}", BASE64_STANDARD.encode(Sha512::digest(bytes))),
     })
+}
+
+/// Refuses an npm tarball with a file that holds mxc-sdk's routed provider
+/// metadata, so no release ships a build that routes MXC's Required
+/// telemetry.
+///
+/// # Errors
+///
+/// Returns an error naming the tarball when it is not a readable gzip
+/// tarball, or naming the tarball and the file that embeds the routing
+/// component.
+fn refuse_mxc_routing(tarball: &str, bytes: &[u8]) -> Result<()> {
+    let unreadable = || format!("read the npm tarball {tarball}");
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    for entry in archive.entries().with_context(unreadable)? {
+        let mut entry = entry.with_context(unreadable)?;
+        let mut contents = Vec::new();
+        entry.read_to_end(&mut contents).with_context(unreadable)?;
+        if contents
+            .windows(MXC_ROUTED_PROVIDER.len())
+            .any(|window| window == MXC_ROUTED_PROVIDER)
+        {
+            let path = entry.path().with_context(unreadable)?;
+            bail!(
+                "{} in the npm tarball {tarball} embeds an MXC telemetry routing component",
+                path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {

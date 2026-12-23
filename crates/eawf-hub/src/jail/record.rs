@@ -1,1 +1,641 @@
 //! Recording every boundary decision as a sandbox decision row.
+//!
+//! One [`Decisions`] serves one worker Run. Each tier 1, 2 or 3 decision,
+//! a judged `guard.judge` request or an egress decision of the Run's
+//! proxy, becomes one `sandbox_decision` row of the Run log, and each
+//! refusal is also appended to the Run's refusal file, which the Codex
+//! result hook reads to annotate a tool result. The row carries a class
+//! and a target class, never the host, the URL or the path of the call. A
+//! refusal whose row cannot be written keeps the Run's report from
+//! sealing.
+
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use eawf_jail::activity::EgressClass;
+use eawf_jail::proxy::rules::{EgressDecision, HostClass, Verdict};
+use eawf_jail::proxy::server::DecisionSink;
+use eawf_model::keys::{Digest, RunKey};
+use eawf_model::worker::{GuardJudge, Judgement, Refusal, RefusalTier};
+use eawf_store::log::NewRecord;
+use eawf_store::record::{
+    Activity, Body, DecidedBy, DecisionTier, GrantScope, SandboxDecision, SandboxVerdict,
+};
+
+use crate::jail::judge::wire_refusal;
+use crate::repo_state::RepoState;
+
+/// The name of a Run's refusal file in its private temporary folder, one
+/// typed refusal per line.
+pub const REFUSAL_FILE: &str = "eawf-refusals.jsonl";
+
+/// The actor of every decision row.
+const HUB_ACTOR: &str = "hub";
+
+/// The class of an egress decision of the proxy.
+const EGRESS: &str = "egress";
+
+/// The class recorded for a class the worker named in a form no class
+/// takes, so the row never carries what it sent.
+const UNKNOWN: &str = "unknown";
+
+/// The target class of a proxy request whose host did not canonicalise.
+const NO_HOST_CLASS: &str = "none";
+
+/// The longest class name a row records.
+const CLASS_MAX: usize = 64;
+
+/// The refusals of a Run whose rows were not written: its report cannot
+/// seal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "denial_unrecorded: {count} refusals of this Run were not recorded, so its report cannot seal"
+)]
+pub struct Unrecorded {
+    /// How many refusals were not recorded.
+    pub count: usize,
+}
+
+/// The decision record of one worker Run.
+#[derive(Debug)]
+pub struct Decisions {
+    run: RunKey,
+    activity: Activity,
+    policy_digest: Digest,
+    state: Arc<RepoState>,
+    refusal_file: PathBuf,
+    /// The hub runtime, on which a proxy thread waits for its row.
+    runtime: tokio::runtime::Handle,
+    unrecorded: AtomicUsize,
+}
+
+/// One decision, before it becomes a row.
+struct Decided<'a> {
+    tier: DecisionTier,
+    verdict: SandboxVerdict,
+    rule_id: &'a str,
+    class: &'a str,
+    target_class: &'a str,
+    refusal: Option<&'a Refusal>,
+    decided_by: DecidedBy,
+    scope: Option<GrantScope>,
+}
+
+impl Decisions {
+    /// Starts the record of the Run `run`, of the activity `activity`,
+    /// whose jail policy has the digest `policy_digest`, writing its rows
+    /// through `state` and its refusals to `refusal_file`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when not called on the hub's Tokio runtime.
+    #[must_use]
+    pub fn new(
+        run: RunKey,
+        activity: Activity,
+        policy_digest: Digest,
+        state: Arc<RepoState>,
+        refusal_file: PathBuf,
+    ) -> Self {
+        Self {
+            run,
+            activity,
+            policy_digest,
+            state,
+            refusal_file,
+            runtime: tokio::runtime::Handle::current(),
+            unrecorded: AtomicUsize::new(0),
+        }
+    }
+
+    /// Records the hub's `judgement` of the worker's `request`. An allow
+    /// or a deny is one row; a review is no decision yet, so it records
+    /// nothing until its second answer comes.
+    pub async fn judged(&self, request: &GuardJudge, judgement: &Judgement) {
+        self.decided(request, judgement, DecidedBy::Rule, Some(GrantScope::Once))
+            .await;
+    }
+
+    /// Records the reviewer Run `reviewer`'s `judgement` of the worker's
+    /// `request` as one row decided by that Run, an allow holding for
+    /// `scope`; `None` for a refusal.
+    pub async fn reviewed(
+        &self,
+        request: &GuardJudge,
+        judgement: &Judgement,
+        reviewer: &RunKey,
+        scope: Option<GrantScope>,
+    ) {
+        self.decided(
+            request,
+            judgement,
+            DecidedBy::Reviewer(reviewer.clone()),
+            scope,
+        )
+        .await;
+    }
+
+    /// Records `judgement` of `request`, decided by `decided_by`, an allow
+    /// holding for `scope`.
+    async fn decided(
+        &self,
+        request: &GuardJudge,
+        judgement: &Judgement,
+        decided_by: DecidedBy,
+        scope: Option<GrantScope>,
+    ) {
+        let (tier, verdict, rule_id, refusal) = match judgement {
+            Judgement::Allow { rule_id } => {
+                let tier = match decided_by {
+                    DecidedBy::Rule => DecisionTier::Rule,
+                    DecidedBy::Reviewer(_) => DecisionTier::Reviewer,
+                    DecidedBy::Operator => DecisionTier::Operator,
+                };
+                (tier, SandboxVerdict::Allow, rule_id, None)
+            }
+            Judgement::Deny { refusal } => (
+                decision_tier(refusal.tier),
+                SandboxVerdict::Deny,
+                &refusal.rule_id,
+                Some(refusal),
+            ),
+            Judgement::Review { .. } => return,
+        };
+        self.write(Decided {
+            tier,
+            verdict,
+            rule_id,
+            class: &request.class,
+            target_class: &request.target_class,
+            refusal,
+            decided_by,
+            scope,
+        })
+        .await;
+    }
+
+    /// Returns whether the Run's report may seal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unrecorded`] when a refusal of the Run was not recorded.
+    pub fn seal(&self) -> Result<(), Unrecorded> {
+        match self.unrecorded.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            count => Err(Unrecorded { count }),
+        }
+    }
+
+    /// Records the proxy's `decision` as one row.
+    async fn egress(&self, decision: &EgressDecision) {
+        let target_class = decision.target_class.map_or(NO_HOST_CLASS, host_class_name);
+        match &decision.verdict {
+            Verdict::Allow(rule) => {
+                self.write(Decided {
+                    tier: DecisionTier::Rule,
+                    verdict: SandboxVerdict::Allow,
+                    rule_id: rule.row().id,
+                    class: EGRESS,
+                    target_class,
+                    refusal: None,
+                    decided_by: DecidedBy::Rule,
+                    scope: Some(GrantScope::Once),
+                })
+                .await;
+            }
+            Verdict::Deny(refusal) => {
+                let refusal = wire_refusal(refusal);
+                self.write(Decided {
+                    tier: decision_tier(refusal.tier),
+                    verdict: SandboxVerdict::Deny,
+                    rule_id: &refusal.rule_id,
+                    class: EGRESS,
+                    target_class,
+                    refusal: Some(&refusal),
+                    decided_by: DecidedBy::Rule,
+                    scope: None,
+                })
+                .await;
+            }
+        }
+    }
+
+    /// Writes the row of `decided` and waits for it, and appends its
+    /// refusal to the refusal file. A refusal whose row is not written is
+    /// counted against the seal; a line the refusal file does not take is
+    /// only logged, as the file is the agent's advice, not the record.
+    async fn write(&self, decided: Decided<'_>) {
+        let row = SandboxDecision {
+            run: self.run.clone(),
+            activity: self.activity,
+            job: None,
+            tier: decided.tier,
+            decision: decided.verdict,
+            rule_id: decided.rule_id.to_owned(),
+            class: class_name(decided.class).to_owned(),
+            target_class: target_class_name(decided.target_class).to_owned(),
+            decided_by: decided.decided_by,
+            scope: decided
+                .scope
+                .filter(|_| decided.verdict == SandboxVerdict::Allow),
+            policy_digest: self.policy_digest.clone(),
+        };
+        let written = match self.state.submit(NewRecord {
+            actor: HUB_ACTOR.to_owned(),
+            body: Body::SandboxDecision(row),
+        }) {
+            Ok(acknowledgement) => acknowledgement.await.map(drop),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = written {
+            tracing::error!(run = self.run.as_str(), rule = decided.rule_id, %error, "a sandbox decision was not recorded");
+            if decided.verdict == SandboxVerdict::Deny {
+                self.unrecorded.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        if let Some(refusal) = decided.refusal
+            && let Err(error) = self.annotate(refusal)
+        {
+            tracing::warn!(run = self.run.as_str(), %error, "a refusal did not reach the refusal file");
+        }
+    }
+
+    /// Appends `refusal` as one line to the refusal file.
+    fn annotate(&self, refusal: &Refusal) -> std::io::Result<()> {
+        let mut line = serde_json::to_vec(refusal)?;
+        line.push(b'\n');
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.refusal_file)?
+            .write_all(&line)
+    }
+}
+
+impl DecisionSink for Decisions {
+    /// Records `decision` and waits for its row, on a proxy thread, which
+    /// runs outside the hub runtime.
+    fn record(&self, decision: EgressDecision) {
+        self.runtime.block_on(self.egress(&decision));
+    }
+}
+
+const fn decision_tier(tier: RefusalTier) -> DecisionTier {
+    match tier {
+        RefusalTier::Rule => DecisionTier::Rule,
+        RefusalTier::Reviewer => DecisionTier::Reviewer,
+        RefusalTier::Operator => DecisionTier::Operator,
+    }
+}
+
+const fn host_class_name(class: HostClass) -> &'static str {
+    match class {
+        HostClass::Open(EgressClass::Provider) => "provider",
+        HostClass::Open(EgressClass::Registry) => "registry",
+        HostClass::Open(EgressClass::Docs) => "docs",
+        HostClass::Open(EgressClass::Granted) => "granted",
+        HostClass::Open(EgressClass::Web) => "web",
+        HostClass::GitRemote => "git_remote",
+        HostClass::Local => "local",
+    }
+}
+
+/// Returns the action class `text` when it is a class name, lowercase
+/// ASCII letters, digits, `_` and `.` as in `git.write`, and [`UNKNOWN`]
+/// otherwise. A worker names the class of its own call, so this is where
+/// a URL or a path it sent stops.
+fn class_name(text: &str) -> &str {
+    named(text, b"_.")
+}
+
+/// Returns the target class `text` when it is a class name, lowercase
+/// ASCII letters, digits and `_` as in `git_local`, and [`UNKNOWN`]
+/// otherwise; with no `.`, no host name passes either.
+fn target_class_name(text: &str) -> &str {
+    named(text, b"_")
+}
+
+fn named<'a>(text: &'a str, marks: &[u8]) -> &'a str {
+    let named = !text.is_empty()
+        && text.len() <= CLASS_MAX
+        && text.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || marks.contains(&byte)
+        });
+    if named { text } else { UNKNOWN }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+    use std::io::{Read as _, Write as _};
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use eawf_jail::activity::Activity as JailActivity;
+    use eawf_jail::policy::{JailPolicy, Profile};
+    use eawf_jail::provider::Provider;
+    use eawf_jail::proxy::host::Host;
+    use eawf_jail::proxy::rules::{EgressRules, Grants};
+    use eawf_jail::proxy::server::{DecisionSink, Dial, Proxy, RunEgress};
+    use eawf_layout::{Class, Instance, Repo, RuntimeKind};
+    use eawf_model::keys::{Digest, RunKey, TaskKey};
+    use eawf_model::run::RunBinding;
+    use eawf_model::worker::{Denied, GuardJudge, Judgement, Refusal, RefusalTier};
+    use eawf_store::record::{Activity, WriterInfo};
+    use serde_json::Value;
+
+    use super::{Decisions, REFUSAL_FILE, Unrecorded, class_name, target_class_name};
+    use crate::index::Index;
+    use crate::repo_state::{RepoState, Repos, Settings};
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    /// Grants no host.
+    struct NoGrants;
+
+    impl Grants for NoGrants {
+        fn is_granted(&self, _host: &Host, _port: u16) -> bool {
+            false
+        }
+    }
+
+    fn run() -> Result<RunKey, Box<dyn Error>> {
+        Ok("RUN-00000001".parse()?)
+    }
+
+    fn policy() -> Result<(JailPolicy, Digest), Box<dyn Error>> {
+        let binding = RunBinding::Task("ABC-0001".parse::<TaskKey>()?);
+        let policy = JailPolicy::compile(Profile::Standard, JailActivity::Implement, &binding);
+        let digest = policy.digest()?;
+        Ok((policy, digest))
+    }
+
+    fn request(class: &str) -> Result<GuardJudge, Box<dyn Error>> {
+        Ok(GuardJudge {
+            id: 1,
+            run: run()?,
+            tool: "Bash".to_owned(),
+            class: class.to_owned(),
+            target_class: "git_local".to_owned(),
+            input_digest: format!("sha256:{}", "0".repeat(64)).try_into()?,
+        })
+    }
+
+    fn git_write_refused() -> Judgement {
+        Judgement::Deny {
+            refusal: Refusal {
+                denied: Denied,
+                rule_id: "git.write".to_owned(),
+                tier: RefusalTier::Rule,
+                reason: "a git ref write is refused".to_owned(),
+                remedy: "the hub records your changes; list them in your report".to_owned(),
+            },
+        }
+    }
+
+    fn repo_at(dir: &Path) -> Repo {
+        Repo {
+            main_root: dir.to_path_buf(),
+            class: Class::Managed,
+        }
+    }
+
+    /// The writable state of a repository `ABC` in `dir`.
+    async fn writable(dir: &Path) -> Result<Arc<RepoState>, Box<dyn Error>> {
+        let repo = repo_at(dir);
+        if let Some(folder) = repo.decisions().parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(repo.decisions(), "")?;
+        let repos = Repos::new(Settings::new(WriterInfo {
+            version: env!("CARGO_PKG_VERSION").parse()?,
+            instance: Instance::parse("test-record")?,
+        }));
+        Ok(repos.open(&"ABC".parse()?, &repo).await?)
+    }
+
+    /// The `data` of every `sandbox_decision` record in the logs of `dir`.
+    fn rows(dir: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
+        let mut rows = Vec::new();
+        for entry in fs::read_dir(repo_at(dir).runtime_path(RuntimeKind::Log))? {
+            for line in fs::read_to_string(entry?.path())?.lines() {
+                let record: Value = serde_json::from_str(line)?;
+                if record["kind"] == "sandbox_decision" {
+                    rows.push(record["data"].clone());
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Every string in `value`, nested ones included.
+    fn strings(value: &Value) -> Vec<String> {
+        match value {
+            Value::String(text) => vec![text.clone()],
+            Value::Array(items) => items.iter().flat_map(strings).collect(),
+            Value::Object(fields) => fields.values().flat_map(strings).collect(),
+            Value::Null | Value::Bool(_) | Value::Number(_) => Vec::new(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sandbox_decision_row_shape_after_a_refused_host() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = fs::canonicalize(root.path())?;
+        let state = writable(&dir).await?;
+        let (policy, digest) = policy()?;
+        let decisions = Arc::new(Decisions::new(
+            run()?,
+            Activity::Implement,
+            digest.clone(),
+            Arc::clone(&state),
+            dir.join(REFUSAL_FILE),
+        ));
+        let sink: Arc<dyn DecisionSink> = decisions.clone();
+        let proxy = Proxy::bind(&dir.join("proxy.sock"))?;
+        let handle = proxy.serve(RunEgress {
+            rules: EgressRules::new(&policy, Provider::Claude, None),
+            grants: Arc::new(NoGrants),
+            quota: Arc::default(),
+            sink,
+            dial: Dial::Fixed(SocketAddr::from((Ipv4Addr::LOCALHOST, 9))),
+        })?;
+        let endpoint = handle.endpoint().clone();
+        let reply = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+            let mut client = endpoint.connect()?;
+            client
+                .write_all(b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n")?;
+            let mut reply = String::new();
+            client.read_to_string(&mut reply)?;
+            Ok(reply)
+        })
+        .await??;
+        handle.stop();
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+
+        let rows = rows(&dir)?;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!(row["run"], "RUN-00000001");
+        assert_eq!(row["activity"], "implement");
+        assert_eq!(row["tier"], 1);
+        assert_eq!(row["decision"], "deny");
+        assert_eq!(row["rule_id"], "egress.default_deny");
+        assert_eq!(row["class"], "egress");
+        assert_eq!(row["target_class"], "web");
+        assert_eq!(row["decided_by"], "rule");
+        assert_eq!(row["scope"], Value::Null);
+        assert_eq!(row["policy_digest"], digest.as_str());
+        for text in strings(row) {
+            assert!(
+                !text.contains("://") && !text.starts_with('/') && !text.contains("example.org"),
+                "a row field holds a URL, a host or an absolute path: {text}"
+            );
+        }
+        let refusals = fs::read_to_string(dir.join(REFUSAL_FILE))?;
+        let lines: Vec<Value> = refusals
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(lines.len(), 1, "{refusals}");
+        assert_eq!(lines[0]["denied"], true);
+        assert_eq!(lines[0]["rule_id"], "egress.default_deny");
+        assert_eq!(decisions.seal(), Ok(()));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn judged_writes_one_row_per_allow_or_deny_and_none_for_review() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = fs::canonicalize(root.path())?;
+        let state = writable(&dir).await?;
+        let (_, digest) = policy()?;
+        let decisions = Decisions::new(
+            run()?,
+            Activity::Implement,
+            digest,
+            state,
+            dir.join(REFUSAL_FILE),
+        );
+        let mut leaking = request("git.write")?;
+        leaking.target_class = "https://example.org/a".to_owned();
+        decisions.judged(&leaking, &git_write_refused()).await;
+        decisions
+            .judged(
+                &request("repeat.denied")?,
+                &Judgement::Review {
+                    rule_id: "repeat.denied".to_owned(),
+                },
+            )
+            .await;
+        decisions
+            .judged(
+                &request("hub.read_tool")?,
+                &Judgement::Allow {
+                    rule_id: "hub.read_tool".to_owned(),
+                },
+            )
+            .await;
+
+        let rows = rows(&dir)?;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["decision"], "deny");
+        assert_eq!(rows[0]["rule_id"], "git.write");
+        assert_eq!(rows[0]["class"], "git.write");
+        assert_eq!(rows[0]["target_class"], "unknown");
+        assert_eq!(rows[1]["decision"], "allow");
+        assert_eq!(rows[1]["rule_id"], "hub.read_tool");
+        assert_eq!(rows[1]["scope"], "once");
+        assert_eq!(
+            fs::read_to_string(dir.join(REFUSAL_FILE))?.lines().count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unwritten_refusal_blocks_seal() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = fs::canonicalize(root.path())?;
+        let state = Arc::new(RepoState::read_only(
+            "ABC".parse()?,
+            repo_at(&dir),
+            Index::default(),
+        ));
+        let (_, digest) = policy()?;
+        let decisions = Decisions::new(
+            run()?,
+            Activity::Implement,
+            digest,
+            state,
+            dir.join(REFUSAL_FILE),
+        );
+        decisions
+            .judged(
+                &request("hub.read_tool")?,
+                &Judgement::Allow {
+                    rule_id: "hub.read_tool".to_owned(),
+                },
+            )
+            .await;
+        assert_eq!(
+            decisions.seal(),
+            Ok(()),
+            "an unwritten allow does not block"
+        );
+
+        decisions
+            .judged(&request("git.write")?, &git_write_refused())
+            .await;
+        decisions
+            .judged(&request("git.write")?, &git_write_refused())
+            .await;
+        assert_eq!(decisions.seal(), Err(Unrecorded { count: 2 }));
+        assert_eq!(
+            fs::read_to_string(dir.join(REFUSAL_FILE))?.lines().count(),
+            2,
+            "the agent still reads each refusal"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn target_class_name_drops_a_host_name_a_class_name_keeps() {
+        for kept in ["web", "git_local", "a", &"x".repeat(64)] {
+            assert_eq!(target_class_name(kept), kept);
+        }
+        for dropped in [
+            "example.org",
+            "git.write",
+            "/etc",
+            "https://example.org",
+            "",
+        ] {
+            assert_eq!(target_class_name(dropped), "unknown", "{dropped:?}");
+        }
+    }
+
+    #[test]
+    fn class_name_keeps_class_names_and_drops_urls_and_paths() {
+        for kept in ["web", "git_local", "git.write", "a", &"x".repeat(64)] {
+            assert_eq!(class_name(kept), kept);
+        }
+        for dropped in [
+            "",
+            "https://example.org",
+            "/etc",
+            "C:\\x",
+            "../up",
+            "Web",
+            "web host",
+            &"x".repeat(65),
+        ] {
+            assert_eq!(class_name(dropped), "unknown", "{dropped:?}");
+        }
+    }
+}

@@ -1,13 +1,31 @@
 //! The probe worker of the jail escape row tests. Launched through the
-//! hub's Run launch, it attempts each escape row from inside the jail and
-//! writes one result line per attempt.
+//! hub's Run launch, it speaks the worker protocol, makes each escape
+//! attempt its plan names from inside the jail and writes one result line
+//! per attempt.
+//!
+//! Usage: `eawf-jail-probe <plan>`, where the plan is a JSON file the row
+//! test writes. On Unix each attempt is shell text of the plan; on Windows
+//! the probe makes the rows of [`matrix`] from each process kind the plan
+//! names.
 
 use std::process::ExitCode;
 
-/// Refuses until the probe is built: exits 2 with one line on standard
-/// error, so a row test run against this build fails instead of passing
-/// with no attempt made.
+#[allow(
+    dead_code,
+    reason = "the Windows probe makes the attempts and the Windows row test tallies them"
+)]
+mod matrix;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
 fn main() -> ExitCode {
-    eprintln!("eawf-jail-probe: not built");
-    ExitCode::from(2)
+    unix::main()
+}
+
+#[cfg(windows)]
+fn main() -> ExitCode {
+    windows::main()
 }

@@ -66,7 +66,7 @@ pub(crate) fn repair_ends(log_dir: &Path) -> Result<(Tail, Tail), StoreError> {
 /// a repeat and [`ChainDefect::Unreadable`] for a line that fails its
 /// record shape, each naming the line's segment and `seq`, and
 /// [`StoreError::Io`] when the file cannot be read.
-pub(crate) fn replay_state(log_dir: &Path, mut sink: impl FnMut(Record)) -> Result<(), StoreError> {
+pub fn replay_state(log_dir: &Path, mut sink: impl FnMut(Record)) -> Result<(), StoreError> {
     let path = log_dir.join(STATE_FILE);
     let file = match File::open(&path) {
         Ok(file) => file,
@@ -347,11 +347,11 @@ mod tests {
         })?;
         let run = log.append(NewRecord {
             actor: "hub".to_owned(),
-            body: Body::RunStatus(RunStatusSet {
-                run: "RUN-00000001".parse::<RunKey>()?,
-                status: RunStatus::ALL[0],
-                request: None,
-            }),
+            body: Body::RunStatus(RunStatusSet::moved(
+                "RUN-00000001".parse::<RunKey>()?,
+                RunStatus::ALL[0],
+                None,
+            )),
         })?;
         drop(log);
         let log_dir = repo.runtime(RuntimeKind::Log)?;

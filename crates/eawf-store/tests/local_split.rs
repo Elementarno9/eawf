@@ -120,11 +120,11 @@ fn local_split_untracked_status_only_writes_survive_stash_and_cherry_pick() -> T
                 status: TaskStatus::ALL[index % TaskStatus::ALL.len()],
                 request: None,
             }),
-            Body::RunStatus(RunStatusSet {
-                run: format!("RUN-{number:08}").parse::<RunKey>()?,
-                status: RunStatus::ALL[index % RunStatus::ALL.len()],
-                request: None,
-            }),
+            Body::RunStatus(RunStatusSet::moved(
+                format!("RUN-{number:08}").parse::<RunKey>()?,
+                RunStatus::ALL[index % RunStatus::ALL.len()],
+                None,
+            )),
         ] {
             pending.push(writer.submit(NewRecord {
                 actor: "test".to_owned(),

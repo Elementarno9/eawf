@@ -17,13 +17,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use eawf_hub::index::Index;
-use eawf_hub::ops::{Dispatch, TABLES};
 use eawf_hub::registry::{Identity, REGISTRY_FILE, Refusal, RegistryTask};
 use eawf_hub::repo_state::{Repos, Settings};
-use eawf_hub::server::Hub;
+use eawf_hub::server::{Hub, HubParts};
 use eawf_hub::shadow::resolve;
 use eawf_hub::transport::PeerIdentity;
 use eawf_layout::{Class, Instance, Repo, RuntimeKind};
@@ -158,13 +156,11 @@ impl Fixture {
             version: env!("CARGO_PKG_VERSION").parse()?,
             instance: instance.clone(),
         });
-        let hub = Arc::new(Hub {
-            owner: PeerIdentity::Uid(0),
-            dispatch: Dispatch::new(&TABLES),
-            repos: Repos::new(settings),
-            started_at: SystemTime::now(),
-            registry: RegistryTask::load(Identity::running(instance, self.home.clone())),
-        });
+        let hub = Arc::new(Hub::new(HubParts::new(
+            PeerIdentity::Uid(0),
+            Repos::new(settings),
+            RegistryTask::load(Identity::running(instance, self.home.clone())),
+        )));
         let loaded = match resolve(&hub, &self.shadow).await {
             Ok(Some(state)) => Loaded::Index(state.read(|index| format!("{index:?}"))),
             Ok(None) => return Err("the shadow folder was not recognised".into()),

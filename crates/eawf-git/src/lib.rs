@@ -7,5 +7,6 @@
 pub mod commit;
 pub mod repo;
 mod run;
+pub mod worktree;
 
 pub use run::GitError;

@@ -11,8 +11,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use eawf_hub::ops::{Dispatch, TABLES};
-use eawf_hub::server::{Hub, serve};
+use eawf_hub::server::{Hub, HubParts, serve};
 use eawf_hub::transport::{Listener, PeerIdentity};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
@@ -78,21 +77,19 @@ fn ping(id: &Value) -> String {
 
 /// The state of a hub run by `owner` that serves every operation.
 fn hub(owner: PeerIdentity) -> Result<Arc<Hub>, Box<dyn Error>> {
-    Ok(Arc::new(Hub {
+    Ok(Arc::new(Hub::new(HubParts::new(
         owner,
-        dispatch: Dispatch::new(&TABLES),
-        repos: eawf_hub::repo_state::Repos::new(eawf_hub::repo_state::Settings::new(
+        eawf_hub::repo_state::Repos::new(eawf_hub::repo_state::Settings::new(
             eawf_store::record::WriterInfo {
                 version: env!("CARGO_PKG_VERSION").parse()?,
                 instance: eawf_layout::Instance::parse("test")?,
             },
         )),
-        started_at: std::time::SystemTime::now(),
-        registry: eawf_hub::registry::RegistryTask::load(eawf_hub::registry::Identity::running(
+        eawf_hub::registry::RegistryTask::load(eawf_hub::registry::Identity::running(
             eawf_layout::Instance::parse("test")?,
             std::env::temp_dir().join("eawf-seam-no-registry"),
         )),
-    }))
+    ))))
 }
 
 #[cfg(unix)]
@@ -356,11 +353,10 @@ mod windows_pipe {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use eawf_hub::ops::{Dispatch, TABLES};
     use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
     use eawf_hub::repo_state::{Repos, Settings};
     use eawf_hub::resolve::repo_for;
-    use eawf_hub::server::{Hub, serve};
+    use eawf_hub::server::{Hub, HubParts, serve};
     use eawf_hub::transport::pipe::{self, BindError, ConnectError};
     use eawf_hub::transport::{Listener, PeerIdentity};
     use eawf_layout::{Class, Instance, Repo};
@@ -542,16 +538,14 @@ mod windows_pipe {
         let home = fs::canonicalize(dir.path())?;
         let cwd = registered(&home)?;
         let instance = Instance::parse("test")?;
-        let hub = Arc::new(Hub {
-            owner: host::owner()?,
-            dispatch: Dispatch::new(&TABLES),
-            repos: Repos::new(Settings::new(WriterInfo {
+        let hub = Arc::new(Hub::new(HubParts::new(
+            host::owner()?,
+            Repos::new(Settings::new(WriterInfo {
                 version: env!("CARGO_PKG_VERSION").parse()?,
                 instance: instance.clone(),
             })),
-            registry: RegistryTask::load(Identity::running(instance, home)),
-            started_at: std::time::SystemTime::now(),
-        });
+            RegistryTask::load(Identity::running(instance, home)),
+        )));
         let endpoint = host::Endpoint::new()?;
         let listener = endpoint.bind().await?;
         let served = tokio::spawn(serve(listener, Arc::clone(&hub)));

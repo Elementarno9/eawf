@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::keys::{BatchKey, JobKey, MilestoneKey, RunKey, TaskKey, TrackKey};
-use crate::plan::EvidenceKind;
+use crate::plan::{EffortBucket, EvidenceKind};
 use crate::rows::{RepoPath, TaskCriterion};
 use crate::urn::Urn;
 
@@ -92,6 +92,9 @@ pub struct TaskCreateDoc {
     /// The paths the Task may write.
     #[serde(default)]
     pub write_claims: Vec<RepoPath>,
+    /// The effort bucket the Task is sized at; none when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_bucket: Option<EffortBucket>,
 }
 
 /// The create document of a Run.

@@ -232,11 +232,11 @@ fn task(number: u32) -> Result<NewRecord, Box<dyn Error>> {
 fn run(number: u32) -> Result<NewRecord, Box<dyn Error>> {
     Ok(NewRecord {
         actor: "hub".to_owned(),
-        body: Body::RunStatus(RunStatusSet {
-            run: format!("RUN-{number:08}").parse::<RunKey>()?,
-            status: RunStatus::ALL[number as usize % RunStatus::ALL.len()],
-            request: None,
-        }),
+        body: Body::RunStatus(RunStatusSet::moved(
+            format!("RUN-{number:08}").parse::<RunKey>()?,
+            RunStatus::ALL[number as usize % RunStatus::ALL.len()],
+            None,
+        )),
     })
 }
 
@@ -597,6 +597,48 @@ fn store_upgrade_steps_open_the_run_file_of_a_new_month() -> TestResult {
     assert_eq!(feb.len(), 1);
     let open = segment_open(&feb[0])?.ok_or("no segment.open")?;
     assert_eq!((open.format, open.segment.as_str()), (3, "2027-02"));
+    assert_eq!(verify_chain(&fixture.repo)?.run_lines, 3);
+    Ok(())
+}
+
+#[test]
+fn format_constants_store_written_before_the_wider_run_status_still_opens() -> TestResult {
+    // A run file as a build before the wider `run.status` wrote it: the
+    // status line carries only `run` and `status`.
+    let fixture = Fixture::new()?;
+    let header = concat!(
+        r#"{"seq":0,"prev":null,"at":"2027-01-14T09:12:40.118Z","kind":"segment.open","#,
+        r#""actor":"hub","repo":"ABC","data":{"stream":"run","segment":"2027-01","#,
+        r#""prev_segment_head":null,"format":2,"#,
+        r#""writer":{"version":"0.1.0-dev.3","instance":"dev"}}}"#
+    );
+    let hex: String = Sha256::digest(header.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let status = format!(
+        concat!(
+            r#"{{"seq":1,"prev":"sha256:{}","at":"2027-01-14T09:12:40.118Z","kind":"run.status","#,
+            r#""actor":"hub","repo":"ABC","data":{{"run":"RUN-00000001","status":"RUNNING"}}}}"#
+        ),
+        hex
+    );
+    fs::create_dir_all(fixture.log_dir()?)?;
+    fs::write(
+        fixture.log_dir()?.join(JAN_FILE),
+        format!("{header}\n{status}\n"),
+    )?;
+    assert_eq!(verify_chain(&fixture.repo)?.run_lines, 2);
+
+    let line = Record::parse_line(&status)?;
+    let narrow = RunStatusSet::moved("RUN-00000001".parse()?, RunStatus::Running, None);
+    assert_eq!(line.payload, Payload::Inline(Body::RunStatus(narrow)));
+
+    let mut log = fixture.open(FormatPolicy::BUILT)?;
+    log.append(run(2)?)?;
+    drop(log);
+    let lines = fixture.lines(JAN_FILE)?;
+    assert_eq!(lines[..2], [header.to_owned(), status]);
     assert_eq!(verify_chain(&fixture.repo)?.run_lines, 3);
     Ok(())
 }

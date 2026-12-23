@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `runtime.spend.ceiling.read`. The ceiling is a user\nsetting over every live Run of the hub, so the read names no\nrepository.",
+  "title": "CeilingReadParams",
+  "type": "object"
+}

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use eawf_hub::diagnostics::{HubLog, LOG_ROTATE_BYTES};
 use eawf_hub::ops::{Dispatch, TABLES};
 use eawf_hub::registry::{Identity, RegistryTask};
-use eawf_hub::server::{Hub as ServerHub, MAX_FRAME_BYTES, serve, serve_until_idle};
+use eawf_hub::server::{Hub as ServerHub, HubParts, MAX_FRAME_BYTES, serve, serve_until_idle};
 use eawf_hub::transport::{Listener, PeerIdentity};
 use eawf_layout::Instance;
 use eawf_testkit::{Hub, TestHome};
@@ -57,23 +57,24 @@ const OWNER: u32 = 4242;
 /// Builds a hub owned by [`OWNER`] serving `dispatch`, with no repository
 /// and no registry.
 fn seam_hub(dispatch: Dispatch) -> io::Result<Arc<ServerHub>> {
-    Ok(Arc::new(ServerHub {
-        owner: PeerIdentity::Uid(OWNER),
+    Ok(Arc::new(ServerHub::new(HubParts {
         dispatch,
-        repos: eawf_hub::repo_state::Repos::new(eawf_hub::repo_state::Settings::new(
-            eawf_store::record::WriterInfo {
-                version: env!("CARGO_PKG_VERSION")
-                    .parse()
-                    .map_err(io::Error::other)?,
-                instance: eawf_layout::Instance::parse("test").map_err(io::Error::other)?,
-            },
-        )),
-        started_at: std::time::SystemTime::now(),
-        registry: RegistryTask::load(Identity::running(
-            Instance::parse("test").map_err(io::Error::other)?,
-            std::env::temp_dir().join("eawf-seam-no-registry"),
-        )),
-    }))
+        ..HubParts::new(
+            PeerIdentity::Uid(OWNER),
+            eawf_hub::repo_state::Repos::new(eawf_hub::repo_state::Settings::new(
+                eawf_store::record::WriterInfo {
+                    version: env!("CARGO_PKG_VERSION")
+                        .parse()
+                        .map_err(io::Error::other)?,
+                    instance: eawf_layout::Instance::parse("test").map_err(io::Error::other)?,
+                },
+            )),
+            RegistryTask::load(Identity::running(
+                Instance::parse("test").map_err(io::Error::other)?,
+                std::env::temp_dir().join("eawf-seam-no-registry"),
+            )),
+        )
+    })))
 }
 
 /// Serves `dispatch` to one connection whose peer is `peer`, with the hub

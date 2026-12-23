@@ -459,11 +459,11 @@ fn status_record(
             }));
         }
         (EntityRef::Run(key), EntityStatus::Run(_), EntityStatus::Run(status)) => {
-            return Ok(Body::RunStatus(RunStatusSet {
-                run: key.clone(),
+            return Ok(Body::RunStatus(RunStatusSet::moved(
+                key.clone(),
                 status,
-                request: Some(request),
-            }));
+                Some(request),
+            )));
         }
         (EntityRef::Track(key), EntityStatus::Track(from), EntityStatus::Track(to)) => {
             StatusMove::Track(Moved {
@@ -665,6 +665,7 @@ fn create_task(call: Call) -> Reply {
                 intent: spec.intent,
                 criteria: spec.criteria,
                 write_claims: spec.write_claims,
+                effort_bucket: spec.effort_bucket,
                 status: TaskStatus::Draft,
             }),
         ))

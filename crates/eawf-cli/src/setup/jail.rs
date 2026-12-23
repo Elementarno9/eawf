@@ -1,0 +1,182 @@
+//! Items `jail` and `proxy`: whether this platform's jail starts and
+//! holds, and whether a Run's egress proxy endpoint can be made and used.
+//! Both only report: no answer of the operator's fixes either.
+
+use std::fs;
+use std::path::PathBuf;
+
+use eawf_jail::proxy::server::{SelfTestError, self_test};
+use eawf_model::setup::SetupStatus;
+
+use super::{Check, Context, Item};
+
+/// Returns the item `jail`.
+pub(super) const fn item() -> Option<Item> {
+    Some(Item {
+        id: "jail",
+        check,
+        fix: None,
+    })
+}
+
+/// Returns the item `proxy`.
+pub(super) const fn proxy() -> Option<Item> {
+    Some(Item {
+        id: "proxy",
+        check: proxy_check,
+        fix: None,
+    })
+}
+
+/// A row that found nothing wrong.
+fn ok(detail: impl Into<String>) -> Check {
+    Check {
+        status: SetupStatus::Ok,
+        detail: detail.into(),
+        fix: None,
+        question: None,
+    }
+}
+
+/// A row that found the item missing, with its fix.
+fn missing(detail: impl Into<String>, fix: impl Into<String>) -> Check {
+    Check {
+        status: SetupStatus::Missing,
+        detail: detail.into(),
+        fix: Some(fix.into()),
+        question: None,
+    }
+}
+
+/// Ok when `/usr/bin/bwrap` runs a no-op jail and the escape self-test
+/// holds every row in a fixture under the temporary folder; missing with
+/// the first failing check's reason and fix otherwise. The escape rows run
+/// only once the backend starts.
+#[cfg(target_os = "linux")]
+fn check(_context: &Context) -> Check {
+    use eawf_jail::env::HubEnv;
+    use eawf_jail::linux::{BWRAP, CheckStatus, escape_self_test, probe_backend};
+
+    let status = match probe_backend() {
+        CheckStatus::Ok => {
+            let hub: HubEnv = std::env::vars_os().collect();
+            escape_self_test(&std::env::temp_dir(), &hub)
+        }
+        failed @ CheckStatus::Missing { .. } => failed,
+    };
+    match status {
+        CheckStatus::Ok => ok(format!(
+            "{BWRAP} runs a jail and the escape self-test holds every row"
+        )),
+        CheckStatus::Missing { reason, fix } => missing(reason, fix),
+    }
+}
+
+/// The fix of a platform whose jail starts no worker Run in this build.
+#[cfg(not(target_os = "linux"))]
+const NO_JAIL_FIX: &str = "none in this build: jailed worker Runs need Linux with /usr/bin/bwrap";
+
+/// Starts a no-op process the way the hub starts a worker Run: ok when
+/// the jail starts it and it exits 0; missing with the launcher's refusal
+/// otherwise, which on this platform names why no jailed Run starts.
+#[cfg(not(target_os = "linux"))]
+fn check(_context: &Context) -> Check {
+    #[cfg(target_os = "macos")]
+    let no_op = eawf_layout::process::command("/usr/bin/true");
+    #[cfg(windows)]
+    let no_op = {
+        let mut no_op = eawf_layout::process::command("cmd.exe");
+        no_op.args(["/d", "/c", "exit 0"]);
+        no_op
+    };
+    match eawf_jail::launch(&no_op).map(|mut child| child.wait()) {
+        Ok(Ok(status)) if status.success() => ok("the jail ran a no-op process"),
+        Ok(Ok(status)) => missing(
+            format!("the jailed no-op process exited {status}"),
+            NO_JAIL_FIX,
+        ),
+        Ok(Err(error)) => missing(
+            format!("the jailed no-op process was lost: {error}"),
+            NO_JAIL_FIX,
+        ),
+        Err(eawf_jail::LaunchError::JailUnavailable { reason, .. }) => missing(reason, NO_JAIL_FIX),
+    }
+}
+
+/// Runs the proxy self-test, one allowed and one refused `CONNECT`, in a
+/// folder of this process under the temporary folder, removed after.
+fn proxy_check(_context: &Context) -> Check {
+    let scratch = scratch();
+    let tested = fs::create_dir_all(&scratch)
+        .map_err(SelfTestError::Setup)
+        .and_then(|()| self_test(&scratch));
+    // A folder left behind holds only the endpoint's socket, which the
+    // next run of this process id replaces.
+    let _ = fs::remove_dir_all(&scratch);
+    proxy_row(tested)
+}
+
+/// The folder the proxy self-test binds its endpoint in.
+fn scratch() -> PathBuf {
+    std::env::temp_dir().join(format!("eawf-setup-proxy-{}", std::process::id()))
+}
+
+/// The row of a proxy self-test that returned `tested`: missing with the
+/// failing direction, or with what kept the test from starting.
+fn proxy_row(tested: Result<(), SelfTestError>) -> Check {
+    let Err(error) = tested else {
+        return ok(
+            "an allowed CONNECT tunnelled and a refused CONNECT got 403 with its denial header",
+        );
+    };
+    let fix = match &error {
+        SelfTestError::Setup(_) => format!(
+            "make {} writable for this user and allow listening on 127.0.0.1, then run eawf setup again",
+            std::env::temp_dir().display()
+        ),
+        SelfTestError::Allowed(_) => "allow eawf to connect to 127.0.0.1, which a firewall or security tool on this machine blocks, then run eawf setup again".to_owned(),
+        SelfTestError::Refused(_) => "run no jailed worker with this eawf build, whose proxy lets a refused host through; install a released build".to_owned(),
+    };
+    missing(error.to_string(), fix)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use eawf_jail::proxy::server::SelfTestError;
+    use eawf_model::setup::SetupStatus;
+
+    use super::proxy_row;
+
+    #[test]
+    fn proxy_row_names_the_failing_direction() {
+        let cases = [
+            (
+                SelfTestError::Allowed("reply \"HTTP/1.1 403 \"".to_owned()),
+                "the allowed CONNECT did not tunnel: reply \"HTTP/1.1 403 \"",
+            ),
+            (
+                SelfTestError::Refused("reply \"HTTP/1.1 200 \"".to_owned()),
+                "the refused CONNECT was not refused: reply \"HTTP/1.1 200 \"",
+            ),
+            (
+                SelfTestError::Setup(io::Error::from(io::ErrorKind::PermissionDenied)),
+                "the proxy self-test could not start: permission denied",
+            ),
+        ];
+        for (error, detail) in cases {
+            let row = proxy_row(Err(error));
+            assert_eq!(row.status, SetupStatus::Missing, "{row:?}");
+            assert_eq!(row.detail, detail);
+            assert!(row.fix.is_some_and(|fix| !fix.is_empty()));
+        }
+    }
+
+    #[test]
+    fn proxy_row_is_ok_when_both_directions_hold() {
+        let row = proxy_row(Ok(()));
+        assert_eq!(row.status, SetupStatus::Ok, "{row:?}");
+        assert_eq!(row.fix, None);
+    }
+}

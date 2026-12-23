@@ -49,6 +49,8 @@ crossterm = "0.29.0"
 flate2 = "1.1.11"
 insta = "1.49.0"
 libc = "0.2.191"
+# Exact: its policy fields move between minor releases.
+mxc-sdk = "=1.3.0"
 proptest = "1.12.0"
 psl = "2.1.282"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }

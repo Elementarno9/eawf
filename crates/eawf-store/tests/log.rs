@@ -165,11 +165,11 @@ fn task(number: u32, actor: &str) -> Result<NewRecord, Box<dyn Error>> {
 fn run(number: u32, actor: &str) -> Result<NewRecord, Box<dyn Error>> {
     Ok(NewRecord {
         actor: actor.to_owned(),
-        body: Body::RunStatus(RunStatusSet {
-            run: format!("RUN-{number:08}").parse::<RunKey>()?,
-            status: RunStatus::ALL[number as usize % RunStatus::ALL.len()],
-            request: None,
-        }),
+        body: Body::RunStatus(RunStatusSet::moved(
+            format!("RUN-{number:08}").parse::<RunKey>()?,
+            RunStatus::ALL[number as usize % RunStatus::ALL.len()],
+            None,
+        )),
     })
 }
 
@@ -814,11 +814,7 @@ fn body_strategy() -> impl Strategy<Value = Body> {
             key::<RunKey>("RUN-[0-9]{8}"),
             select(RunStatus::ALL.to_vec())
         )
-            .prop_map(|(run, status)| Body::RunStatus(RunStatusSet {
-                run,
-                status,
-                request: None
-            })),
+            .prop_map(|(run, status)| Body::RunStatus(RunStatusSet::moved(run, status, None))),
     ]
 }
 

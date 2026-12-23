@@ -30,7 +30,9 @@ use crate::plan::{ApplyPlanParams, ApprovePlanParams, SubmitPlanParams};
 use crate::projection::{RouteProjection, RouteReadParams};
 use crate::protocol::{StatusParams, StatusResult};
 use crate::question::{Question, QuestionSet, Resolution};
-use crate::question_read::{QuestionReadParams, QuestionView};
+use crate::question_read::{
+    QuestionOpenAnswer, QuestionOpenParams, QuestionReadParams, QuestionView,
+};
 use crate::release::{ReleaseShowParams, ReleaseView};
 use crate::repo_ops::{
     RepoAddParams, RepoCodeParams, RepoHandoverAnswer, RepoHandoverParams, RepoInitAnswer,
@@ -39,9 +41,16 @@ use crate::repo_ops::{
 };
 use crate::rows::{BatchRow, CriterionEvidence, MilestoneRow, PlanRevisionRow, TaskRow, TrackRow};
 use crate::run::RunRecord;
+use crate::runtime_ops::{
+    CeilingReadParams, CertificationRequest, CertifyStageResult, CostCeilingView,
+    DispatchQueueRead, DispatchQueueView, RunControlAnswer, RunControlParams, RunStallsAnswer,
+    RunStallsRead, RunUsageReadParams, RunUsageView, TaskDispatchAnswer, TaskDispatchParams,
+};
 use crate::seal::Seal;
+use crate::setup::SetupEnvelope;
 use crate::status::TransitionRequest;
 use crate::subscribe::{EventPush, ProjectionPatch, SubscribeAck, SubscribeParams};
+use crate::worker::{AgentReport, HubToWorker, WorkerToHub};
 
 /// The keywords whose value maps names to subschemas.
 const SCHEMA_MAPS: [&str; 5] = [
@@ -82,15 +91,22 @@ fn root<T: JsonSchema>() -> Schema {
 #[must_use]
 pub fn schemas() -> BTreeMap<&'static str, Schema> {
     BTreeMap::from([
+        ("AgentReport", root::<AgentReport>()),
         ("ApplyPlanParams", root::<ApplyPlanParams>()),
         ("ApprovePlanParams", root::<ApprovePlanParams>()),
         ("BatchCreateDoc", root::<BatchCreateDoc>()),
         ("BatchRow", root::<BatchRow>()),
+        ("CeilingReadParams", root::<CeilingReadParams>()),
+        ("CertificationRequest", root::<CertificationRequest>()),
+        ("CertifyStageResult", root::<CertifyStageResult>()),
         ("ConfigProposal", root::<ConfigProposal>()),
         ("ConfigProposeAnswer", root::<ConfigProposeAnswer>()),
+        ("CostCeilingView", root::<CostCeilingView>()),
         ("CreateRequest", root::<CreateRequest>()),
         ("CriterionEvidence", root::<CriterionEvidence>()),
         ("DecisionRow", root::<DecisionRow>()),
+        ("DispatchQueueRead", root::<DispatchQueueRead>()),
+        ("DispatchQueueView", root::<DispatchQueueView>()),
         ("DomainError", root::<DomainError>()),
         ("EditRequest", root::<EditRequest>()),
         ("EntityListParams", root::<EntityListParams>()),
@@ -101,6 +117,7 @@ pub fn schemas() -> BTreeMap<&'static str, Schema> {
         ("Finding", root::<Finding>()),
         ("HubDrainAnswer", root::<HubDrainAnswer>()),
         ("HubDrainParams", root::<HubDrainParams>()),
+        ("HubToWorker", root::<HubToWorker>()),
         ("JobControlAnswer", root::<JobControlAnswer>()),
         ("JobControlParams", root::<JobControlParams>()),
         ("JobRecord", root::<JobRecord>()),
@@ -114,6 +131,8 @@ pub fn schemas() -> BTreeMap<&'static str, Schema> {
         ("PlanRevisionRow", root::<PlanRevisionRow>()),
         ("ProjectionPatch", root::<ProjectionPatch>()),
         ("Question", root::<Question>()),
+        ("QuestionOpenAnswer", root::<QuestionOpenAnswer>()),
+        ("QuestionOpenParams", root::<QuestionOpenParams>()),
         ("QuestionReadParams", root::<QuestionReadParams>()),
         ("QuestionSet", root::<QuestionSet>()),
         ("QuestionView", root::<QuestionView>()),
@@ -136,9 +155,16 @@ pub fn schemas() -> BTreeMap<&'static str, Schema> {
         ("Resolution", root::<Resolution>()),
         ("RouteProjection", root::<RouteProjection>()),
         ("RouteReadParams", root::<RouteReadParams>()),
+        ("RunControlAnswer", root::<RunControlAnswer>()),
+        ("RunControlParams", root::<RunControlParams>()),
         ("RunCreateDoc", root::<RunCreateDoc>()),
         ("RunRecord", root::<RunRecord>()),
+        ("RunStallsAnswer", root::<RunStallsAnswer>()),
+        ("RunStallsRead", root::<RunStallsRead>()),
+        ("RunUsageReadParams", root::<RunUsageReadParams>()),
+        ("RunUsageView", root::<RunUsageView>()),
         ("Seal", root::<Seal>()),
+        ("SetupEnvelope", root::<SetupEnvelope>()),
         ("ShutdownParams", root::<ShutdownParams>()),
         ("ShutdownResult", root::<ShutdownResult>()),
         ("StatusParams", root::<StatusParams>()),
@@ -149,10 +175,13 @@ pub fn schemas() -> BTreeMap<&'static str, Schema> {
         ("SubscribeParams", root::<SubscribeParams>()),
         ("SuccessEnvelope", root::<SuccessEnvelope<Value>>()),
         ("TaskCreateDoc", root::<TaskCreateDoc>()),
+        ("TaskDispatchAnswer", root::<TaskDispatchAnswer>()),
+        ("TaskDispatchParams", root::<TaskDispatchParams>()),
         ("TaskRow", root::<TaskRow>()),
         ("TrackCreateDoc", root::<TrackCreateDoc>()),
         ("TrackRow", root::<TrackRow>()),
         ("TransitionRequest", root::<TransitionRequest>()),
+        ("WorkerToHub", root::<WorkerToHub>()),
         ("WorkspaceCreateParams", root::<WorkspaceCreateParams>()),
         (
             "WorkspaceMembershipParams",

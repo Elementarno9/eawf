@@ -1,0 +1,97 @@
+{
+  "$defs": {
+    "RunControlKind": {
+      "description": "The kind of a control sent to a Run.",
+      "oneOf": [
+        {
+          "const": "steer",
+          "description": "A steer message.",
+          "type": "string"
+        },
+        {
+          "const": "interrupt",
+          "description": "An interrupt of the current turn.",
+          "type": "string"
+        },
+        {
+          "const": "cancel",
+          "description": "A cancel of the Run.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    },
+    "RunStatus": {
+      "description": "The status of a Run.",
+      "oneOf": [
+        {
+          "const": "QUEUED",
+          "description": "Admitted, not started.",
+          "type": "string"
+        },
+        {
+          "const": "RUNNING",
+          "description": "Its process runs.",
+          "type": "string"
+        },
+        {
+          "const": "SUSPENDED",
+          "description": "Waiting for an operator answer; holds no process.",
+          "type": "string"
+        },
+        {
+          "const": "INTERRUPTED",
+          "description": "Stopped by a hub stop; recovery has not decided yet.",
+          "type": "string"
+        },
+        {
+          "const": "COMPLETED",
+          "description": "Finished.",
+          "type": "string"
+        },
+        {
+          "const": "FAILED",
+          "description": "Ended with a failure.",
+          "type": "string"
+        },
+        {
+          "const": "CANCELLED",
+          "description": "Cancelled.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `runtime.run.control.request`.",
+  "properties": {
+    "control": {
+      "$ref": "#/$defs/RunControlKind",
+      "description": "The control sent."
+    },
+    "replayed": {
+      "description": "Whether this answer replays an earlier request with the same key.",
+      "type": "boolean"
+    },
+    "run": {
+      "$ref": "#/$defs/RunKey",
+      "description": "The controlled Run."
+    },
+    "status": {
+      "$ref": "#/$defs/RunStatus",
+      "description": "The Run's status after the control."
+    }
+  },
+  "required": [
+    "run",
+    "control",
+    "status",
+    "replayed"
+  ],
+  "title": "RunControlAnswer",
+  "type": "object"
+}

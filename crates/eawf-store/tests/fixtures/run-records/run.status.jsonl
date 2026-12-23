@@ -1,0 +1,1 @@
+{"seq":7,"prev":null,"at":"2027-01-14T09:12:40.118Z","kind":"run.status","actor":"hub","repo":"ABC","data":{"run":"RUN-00000042","status":"COMPLETED","cause":"resume","exit_class":"turn_cap","salvaged":true,"ended_by":"expiry","worktree_disposition":"reset_saved","tier0":{"git_read":3,"inside":12}}}

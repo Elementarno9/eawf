@@ -7,7 +7,10 @@ use std::fmt::Debug;
 
 use eawf_model::decision::DecisionBy;
 use eawf_model::error::{DomainError, ErrorCode, ExitCode};
-use eawf_model::question::{CommittedForm, Gate, OnSeal, Question, QuestionSet, Resolution};
+use eawf_model::question::{
+    CommittedForm, DisplayBlock, Gate, LOGIN_NOTICE, OnSeal, OptionEffect, PLAN_LOGIN_NOTICE,
+    Question, QuestionKind, QuestionSet, QuestionStatus, Resolution, Select, login_question,
+};
 use eawf_model::seal::{ApprovalBy, ApprovalKind};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -918,4 +921,88 @@ fn resolution_committed_forms_map_each_gate_to_its_committed_kind() {
             );
         }
     }
+}
+
+/// The sentences of Anthropic's Claude Code legal page that choosing the
+/// plan login shows.
+const LEGAL_PAGE: &str = "says products built on the Agent SDK should use API-key authentication and does not permit routing requests through Free, Pro, Max or Ultra plan credentials on users' behalf, while it does not prevent an end user from signing in to the unmodified Claude Code binary with their own subscription";
+
+/// The markdown of every text block in `display`.
+fn texts(display: &[DisplayBlock]) -> Vec<&str> {
+    display
+        .iter()
+        .filter_map(|block| match block {
+            DisplayBlock::Text { markdown, .. } => Some(markdown.as_str()),
+            DisplayBlock::Table { .. }
+            | DisplayBlock::Tree { .. }
+            | DisplayBlock::Diff { .. }
+            | DisplayBlock::Wireframe { .. }
+            | DisplayBlock::Diagram { .. }
+            | DisplayBlock::Link { .. } => None,
+        })
+        .collect()
+}
+
+#[test]
+fn login_question_offers_subscription_api_key_and_none_with_none_recommended() {
+    let (set, question) = login_question("claude.ai").unwrap();
+    set.validate(std::slice::from_ref(&question)).unwrap();
+    let ids: Vec<&str> = question.options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ids, ["subscription", "api_key", "none"]);
+    assert!(question.options.iter().all(|o| !o.recommended));
+    assert!(
+        question
+            .options
+            .iter()
+            .all(|o| o.effect == OptionEffect::Choose)
+    );
+    assert_eq!(question.kind, QuestionKind::Fork);
+    assert_eq!(question.gate, Gate::Login);
+    assert!(question.protected);
+    assert!(question.leaves().is_empty());
+    assert!(!question.allow_custom);
+    assert!(!question.bulk_eligible);
+    assert_eq!(question.select, Select::Single);
+    assert_eq!(question.status, QuestionStatus::Waiting);
+    assert_eq!(
+        question.subject_ref.to_string(),
+        "urn:eawf:setting:accounts.claude.auth"
+    );
+    assert!(matches!(&question.on_seal, OnSeal::SetLogin { provider, .. } if provider == "claude"));
+    assert_eq!(set.questions, std::slice::from_ref(&question.key));
+    assert!(!set.bulk.all_recommended);
+}
+
+#[test]
+fn login_question_shows_the_notice_and_the_signed_in_method() {
+    let (_, question) = login_question("claude.ai").unwrap();
+    assert_eq!(question.explanation.body.as_deref(), Some(LOGIN_NOTICE));
+    assert!(LOGIN_NOTICE.contains("Nor does it prevent an end user from signing in to the unmodified Claude Code binary with their own Claude subscription"));
+    assert!(
+        LOGIN_NOTICE
+            .ends_with("eawf config set --user accounts.claude.auth subscription|api_key|none")
+    );
+    assert_eq!(
+        texts(&question.display),
+        ["Claude Code on this machine is signed in with: claude.ai"]
+    );
+}
+
+#[test]
+fn login_question_subscription_option_carries_the_legal_page_and_plan_b() {
+    let (_, question) = login_question("none").unwrap();
+    let subscription = &question.options[0];
+    assert_eq!(texts(&subscription.display), [PLAN_LOGIN_NOTICE]);
+    assert!(PLAN_LOGIN_NOTICE.contains(LEGAL_PAGE));
+    assert!(PLAN_LOGIN_NOTICE.contains("Plan B"));
+    assert!(PLAN_LOGIN_NOTICE.contains("providers.claude.driver = cli"));
+    for other in &question.options[1..] {
+        assert!(other.display.is_empty(), "{}", other.id);
+    }
+}
+
+#[test]
+fn login_question_refuses_a_method_longer_than_a_block_holds() {
+    assert_schema_refusal(login_question(&"x".repeat(2_000)), "an overlong method");
+    login_question("").unwrap();
 }

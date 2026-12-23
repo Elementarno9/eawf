@@ -478,9 +478,11 @@ async fn serve_pipe(
     }
 }
 
-/// Builds the registry task, which reads the registry, then serves
-/// `listener` until the idle exit. No repository is recovered here:
-/// recovery waits for a request naming one.
+/// Builds the registry task, which reads the registry, recovers the Runs
+/// of every registered repository that ran one, then serves `listener`
+/// until the idle exit. Recovery ends before the first request is served,
+/// so no Run is admitted before it; any other repository is loaded on the
+/// first request naming it.
 async fn serve_until_idle<L: crate::transport::Listener>(
     listener: L,
     hub_home: &Path,
@@ -493,13 +495,17 @@ async fn serve_until_idle<L: crate::transport::Listener>(
         writer.instance.clone(),
         hub_home.to_path_buf(),
     ));
-    let hub = Arc::new(crate::server::Hub {
+    let workers = crate::worker::supervise::Workers::host(registry.identity());
+    let hub = Arc::new(crate::server::Hub::new(crate::server::HubParts {
         owner,
         dispatch: crate::ops::Dispatch::new(&crate::ops::TABLES),
         repos: crate::repo_state::Repos::new(crate::repo_state::Settings::new(writer)),
         registry,
         started_at: std::time::SystemTime::now(),
-    });
+        workers,
+        scheduler: crate::scheduler::queue::Scheduler::new(eawf_platform::memory::available_bytes),
+    }));
+    crate::recovery::at_boot(&hub).await;
     let repos = Arc::clone(&hub.repos);
     tokio::select! {
         () = crate::server::serve_until_idle(listener, hub, IDLE_EXIT) => {

@@ -18,7 +18,8 @@ use eawf_model::status::{
 };
 use eawf_store::record::{
     AliasKind, Body, CriterionEvidence, EntityEdit, EntityRow, Kind, LegacyDecisionRecord,
-    LegacyRef, MilestoneSealed, Payload, Record, RequestStamp, StatusMove, StreamName,
+    LegacyRef, MilestoneSealed, Notice, Payload, QuestionSetOpened, Record, RequestStamp,
+    StatusMove, StreamName,
 };
 
 use serde_json::Value;
@@ -165,6 +166,10 @@ pub struct Index {
     /// The digest of each committed request and its receipt, under its
     /// idempotency key.
     answered: BTreeMap<String, (Digest, Receipt)>,
+    /// Each question set the hub opened under its key.
+    question_sets: BTreeMap<String, QuestionSetOpened>,
+    /// Each notice not cleared under its key, the last filed.
+    notices: BTreeMap<String, Notice>,
 }
 
 impl Index {
@@ -268,6 +273,38 @@ impl Index {
                 shrink(&mut note.row);
                 self.memory.insert(note.key, note.row);
             }
+            Body::QuestionSet(opened) => {
+                let key = opened.set.key.to_string();
+                let revision = u64::from(opened.set.revision.get());
+                self.answer(seq, at, &opened.request, key.clone(), None, Some(revision));
+                self.question_sets.insert(key, *opened);
+            }
+            Body::Notice(notice) => {
+                if notice.cleared {
+                    self.notices.remove(&notice.key);
+                } else {
+                    self.notices.insert(notice.key.clone(), notice);
+                }
+            }
+            // Runtime and jail records project into no entity this index
+            // serves; they are counted above.
+            Body::RunOpen(_)
+            | Body::RunLaunch(_)
+            | Body::RunPhase(_)
+            | Body::RunSession(_)
+            | Body::RunCheckpoint(_)
+            | Body::RunReport(_)
+            | Body::BatchStep(_)
+            | Body::LoginPaused(_)
+            | Body::Usage(_)
+            | Body::RateLimit(_)
+            | Body::RunStall(_)
+            | Body::BudgetCrossing(_)
+            | Body::RunError(_)
+            | Body::CommitIntent(_)
+            | Body::CommitDone(_)
+            | Body::SandboxDecision(_)
+            | Body::JailPcCheck(_) => {}
         }
     }
 
@@ -546,6 +583,19 @@ impl Index {
         self.answered
             .get(idempotency_key)
             .map(|(digest, receipt)| (digest, receipt))
+    }
+
+    /// Returns each question set the hub opened, under its key.
+    #[must_use]
+    pub const fn question_sets(&self) -> &BTreeMap<String, QuestionSetOpened> {
+        &self.question_sets
+    }
+
+    /// Returns each notice not cleared, under its key, as last filed.
+    /// `_runs` proves the `run` stream that holds them is applied.
+    #[must_use]
+    pub const fn notices(&self, _runs: RunsLoaded) -> &BTreeMap<String, Notice> {
+        &self.notices
     }
 
     /// Leaves the `run` stream on disk: `run` records are not applied until
@@ -922,6 +972,7 @@ mod tests {
             intent: "i".to_owned(),
             criteria: Vec::new(),
             write_claims: Vec::new(),
+            effort_bucket: None,
             status: TaskStatus::Draft,
         };
         index.apply(record(

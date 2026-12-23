@@ -1,0 +1,59 @@
+{
+  "$defs": {
+    "RunControlKind": {
+      "description": "The kind of a control sent to a Run.",
+      "oneOf": [
+        {
+          "const": "steer",
+          "description": "A steer message.",
+          "type": "string"
+        },
+        {
+          "const": "interrupt",
+          "description": "An interrupt of the current turn.",
+          "type": "string"
+        },
+        {
+          "const": "cancel",
+          "description": "A cancel of the Run.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `runtime.run.control.request`: steer, interrupt or\ncancel one live worker Run. Only a steer carries text, so a parsed\nrequest with text and another control is refused.",
+  "properties": {
+    "control": {
+      "$ref": "#/$defs/RunControlKind"
+    },
+    "cwd": {
+      "type": "string"
+    },
+    "idempotency_key": {
+      "type": "string"
+    },
+    "run": {
+      "$ref": "#/$defs/RunKey"
+    },
+    "text": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "cwd",
+    "run",
+    "control",
+    "idempotency_key"
+  ],
+  "title": "RunControlParams",
+  "type": "object"
+}

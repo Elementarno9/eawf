@@ -11,13 +11,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
-use eawf_layout::Repo;
 use eawf_layout::process;
+use eawf_layout::{Instance, Repo};
 use eawf_model::keys::RunKey;
 
 use crate::credential::{Credential, Login, Provider};
 use crate::env::{HubEnv, RunEnv, jail_env};
-use crate::{Backend, LaunchError};
+use crate::{Backend, Confinement, LaunchError};
 
 /// The distribution's bubblewrap; eawf never bundles or searches for its
 /// own copy, because Ubuntu's AppArmor profile lets only this path create
@@ -126,21 +126,41 @@ pub struct RunJail {
     pub credential: Credential,
     /// The scope's limits.
     pub limits: Limits,
+    /// The name of the Run's transient user scope, such as
+    /// [`scope_unit`] gives, by which a hub that restarts finds a tree
+    /// that outlived its last hub.
+    pub scope: String,
+}
+
+/// Returns the name of one transient user scope of `run` under
+/// `instance`: `eawf-<instance>-<run>-<launch>`. `launch` tells the scopes
+/// of one Run's workers apart, as systemd refuses a name until it has
+/// unloaded the last scope that had it.
+#[must_use]
+pub fn scope_unit(instance: &Instance, run: &RunKey, launch: u64) -> String {
+    format!("eawf-{}-{run}-{launch}", instance.as_str())
+}
+
+/// Returns the pattern `systemctl` matches every scope [`scope_unit`]
+/// names for `run` under `instance` by.
+#[must_use]
+pub fn scope_pattern(instance: &Instance, run: &RunKey) -> String {
+    format!("eawf-{}-{run}-*.scope", instance.as_str())
 }
 
 impl RunJail {
     /// Returns the whole command line that starts `program` with `args`
-    /// in the jail: `systemd-run --user --scope` with the limits, then
+    /// in the jail: `systemd-run --user --scope` named [`RunJail::scope`]
+    /// with the limits, then
     /// `/usr/bin/bwrap` with the mounts, namespaces and working directory
     /// in their fixed order, then the program. The command line holds no
     /// variable value, so no secret shows in a process listing.
     #[must_use]
     pub fn argv(&self, program: &OsStr, args: &[OsString]) -> Vec<OsString> {
         let mut argv = Vec::new();
-        push(
-            &mut argv,
-            &[SYSTEMD_RUN, "--user", "--scope", "--quiet", "-p"],
-        );
+        push(&mut argv, &[SYSTEMD_RUN, "--user", "--scope", "--quiet"]);
+        argv.push(format!("--unit={}", self.scope).into());
+        argv.push("-p".into());
         argv.push(format!("MemoryMax={}", self.limits.memory_max_bytes).into());
         push(&mut argv, &["-p", "MemorySwapMax=0", "-p"]);
         argv.push(format!("TasksMax={}", self.limits.tasks_max).into());
@@ -340,18 +360,42 @@ fn system_roots(argv: &mut Vec<OsString>) {
     ]);
 }
 
-/// Starts `command` inside a bubblewrap jail.
+/// Starts `program` with `args` as the Run `jail` describes: inside the
+/// bubblewrap jail, or, with [`Confinement::Off`], with the Run's folders
+/// and environment and no jail. Standard input and output are piped, as
+/// the worker protocol runs over them; standard error is discarded.
+///
+/// `hub` is the hub's own environment, read by name only.
 ///
 /// # Errors
 ///
-/// Returns [`LaunchError::JailUnavailable`]: a bare command carries none
-/// of the Run folders the jail is rendered from, so no process starts;
-/// [`RunJail::command`] builds the jailed command.
-pub fn launch(_command: &Command) -> Result<Child, LaunchError> {
-    Err(LaunchError::JailUnavailable {
-        backend: Backend::Bwrap,
-        reason: "the bubblewrap jail is not built in this release".to_owned(),
-    })
+/// Returns [`LaunchError::JailUnavailable`] when a toolchain folder cannot
+/// be put on `PATH` or the launcher cannot be started; no process starts
+/// then.
+pub fn launch(
+    jail: &RunJail,
+    hub: &HubEnv,
+    program: &OsStr,
+    args: &[OsString],
+    confinement: Confinement,
+) -> Result<Child, LaunchError> {
+    let mut command = match confinement {
+        Confinement::Jail => jail.command(hub, program, args)?,
+        #[cfg(feature = "jail-off")]
+        Confinement::Off => jail.unjailed_command(hub, program, args)?,
+    };
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| LaunchError::JailUnavailable {
+            backend: Backend::Bwrap,
+            reason: format!(
+                "cannot start {}: {error}",
+                command.get_program().to_string_lossy()
+            ),
+        })
 }
 
 /// The outcome of one setup check of the jail.
@@ -613,6 +657,7 @@ impl Fixture {
             toolchain_cache,
             credential,
             limits: DEFAULT_LIMITS,
+            scope: format!("eawf-jail-self-test-{}", std::process::id()),
         };
         Ok(Self {
             jail,
@@ -915,6 +960,7 @@ mod tests {
                 memory_max_bytes: 4 << 30,
                 tasks_max: 1024,
             },
+            scope: "eawf-test-RUN-00000042-7".to_owned(),
         })
     }
 
@@ -967,6 +1013,7 @@ mod tests {
             "--user",
             "--scope",
             "--quiet",
+            "--unit=eawf-test-RUN-00000042-7",
             "-p",
             "MemoryMax=4294967296",
             "-p",
@@ -983,8 +1030,8 @@ mod tests {
             tasks_max: 64,
         };
         let argv = self::argv(&small);
-        assert_eq!(argv.get(5).map(String::as_str), Some("MemoryMax=67108864"));
-        assert_eq!(argv.get(9).map(String::as_str), Some("TasksMax=64"));
+        assert_eq!(argv.get(6).map(String::as_str), Some("MemoryMax=67108864"));
+        assert_eq!(argv.get(10).map(String::as_str), Some("TasksMax=64"));
         Ok(())
     }
 

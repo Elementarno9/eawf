@@ -1,0 +1,1607 @@
+{
+  "$defs": {
+    "AddedOption": {
+      "additionalProperties": false,
+      "description": "An option the operator added while answering.",
+      "properties": {
+        "id": {
+          "description": "`own_1` to `own_4`.",
+          "type": "string"
+        },
+        "label": {
+          "description": "The operator's label, under the rules of an authored label.",
+          "type": "string"
+        },
+        "note": {
+          "description": "The operator's note on it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "type": "object"
+    },
+    "AskedBy": {
+      "additionalProperties": false,
+      "description": "Who asked a set.",
+      "properties": {
+        "principal": {
+          "description": "The asking principal.",
+          "type": "string"
+        },
+        "run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Run it asked from; none for a hub task."
+        }
+      },
+      "required": [
+        "principal"
+      ],
+      "type": "object"
+    },
+    "Attestation": {
+      "additionalProperties": false,
+      "description": "Proof of how a host-carried answer arrived.",
+      "properties": {
+        "elicitation_id": {
+          "description": "The MCP elicitation that carried the answer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "harness": {
+          "description": "The host harness.",
+          "type": "string"
+        },
+        "host_session_digest": {
+          "$ref": "#/$defs/Digest",
+          "description": "Digest of the host session id."
+        },
+        "payload_digest": {
+          "$ref": "#/$defs/Digest",
+          "description": "Digest of the answer payload."
+        },
+        "permission_mode": {
+          "description": "The host's permission mode.",
+          "type": "string"
+        },
+        "raise_gap_ms": {
+          "description": "Milliseconds from raising the question to the answer.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tool_use_id": {
+          "description": "The Claude Code tool call that carried the answer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transcript_check": {
+          "description": "The outcome of comparing the payload with the transcript.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "harness",
+        "host_session_digest",
+        "payload_digest",
+        "transcript_check",
+        "raise_gap_ms",
+        "permission_mode"
+      ],
+      "type": "object"
+    },
+    "Bulk": {
+      "additionalProperties": false,
+      "description": "The bulk answer a set offers.",
+      "properties": {
+        "all_recommended": {
+          "description": "Whether \"accept all recommended options\" is offered.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "all_recommended"
+      ],
+      "type": "object"
+    },
+    "Channel": {
+      "description": "The surface that carried an answer.",
+      "oneOf": [
+        {
+          "const": "console",
+          "description": "The console.",
+          "type": "string"
+        },
+        {
+          "const": "cli",
+          "description": "`eawf question reply` in a terminal.",
+          "type": "string"
+        },
+        {
+          "const": "claude_ask",
+          "description": "The Claude Code question tool.",
+          "type": "string"
+        },
+        {
+          "const": "mcp_elicitation",
+          "description": "An MCP elicitation form.",
+          "type": "string"
+        }
+      ]
+    },
+    "DecisionDraft": {
+      "additionalProperties": false,
+      "description": "The Decision an approving answer records.",
+      "properties": {
+        "ruling": {
+          "description": "The decision itself, at most 1,000 characters.",
+          "type": "string"
+        },
+        "supersedes": {
+          "description": "The Decisions it supersedes.",
+          "items": {
+            "$ref": "#/$defs/DecisionKey"
+          },
+          "type": "array"
+        },
+        "title": {
+          "description": "An imperative noun phrase of at most 72 characters.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "ruling",
+        "supersedes"
+      ],
+      "type": "object"
+    },
+    "DecisionKey": {
+      "description": "A Decision key, `D<N>`.",
+      "type": "string"
+    },
+    "Dependency": {
+      "additionalProperties": false,
+      "description": "A condition on an earlier answer.",
+      "properties": {
+        "any_of": {
+          "description": "The option ids any one of which makes this question apply.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "question": {
+          "$ref": "#/$defs/QuestionKey",
+          "description": "The question whose answer decides."
+        }
+      },
+      "required": [
+        "question",
+        "any_of"
+      ],
+      "type": "object"
+    },
+    "DiagramFormat": {
+      "description": "The format of a diagram block.",
+      "oneOf": [
+        {
+          "const": "svg",
+          "description": "SVG source.",
+          "type": "string"
+        },
+        {
+          "const": "mermaid",
+          "description": "Mermaid source.",
+          "type": "string"
+        }
+      ]
+    },
+    "Digest": {
+      "description": "A digest, `sha256:` plus 64 lowercase hex.",
+      "type": "string"
+    },
+    "DisplayBlock": {
+      "description": "Presentation shown with a question or option. Display blocks are not\npart of the decision digest, so a changed block never refuses a seal.\nEvery block has an `id`, an optional `title` and an `ascii` rendering of\nat most 2,000 characters and 24 lines, for surfaces without rich output.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Markdown text.",
+          "properties": {
+            "ascii": {
+              "description": "The plain rendering; the hub derives it when absent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "description": "The block's id.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "text",
+              "type": "string"
+            },
+            "markdown": {
+              "description": "The text.",
+              "type": "string"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "markdown"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A table.",
+          "properties": {
+            "ascii": {
+              "description": "The plain rendering; the hub derives it when absent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "columns": {
+              "description": "Column headings.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "id": {
+              "description": "The block's id.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "table",
+              "type": "string"
+            },
+            "rows": {
+              "description": "Cells, row by row.",
+              "items": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "columns",
+            "rows"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An indented tree, such as a Batch and Task graph.",
+          "properties": {
+            "ascii": {
+              "description": "The plain rendering; the hub derives it when absent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "description": "The block's id.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "tree",
+              "type": "string"
+            },
+            "nodes": {
+              "description": "Nodes in display order.",
+              "items": {
+                "$ref": "#/$defs/TreeNode"
+              },
+              "type": "array"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "nodes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A unified diff of one file.",
+          "properties": {
+            "ascii": {
+              "description": "The plain rendering; the hub derives it when absent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "description": "The block's id.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "diff",
+              "type": "string"
+            },
+            "path": {
+              "description": "The repository-relative path.",
+              "type": "string"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "unified": {
+              "description": "The diff.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "path",
+            "unified"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A text wireframe, which is its own plain rendering.",
+          "properties": {
+            "ascii": {
+              "description": "The wireframe.",
+              "type": "string"
+            },
+            "id": {
+              "description": "The block's id.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "wireframe",
+              "type": "string"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "width": {
+              "description": "Its width in columns, at most 100.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "ascii",
+            "width"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A diagram, with a required plain rendering because none can be\nderived from its source.",
+          "properties": {
+            "ascii": {
+              "description": "The plain rendering.",
+              "type": "string"
+            },
+            "format": {
+              "$ref": "#/$defs/DiagramFormat",
+              "description": "The source format."
+            },
+            "id": {
+              "description": "The block's id.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "diagram",
+              "type": "string"
+            },
+            "source": {
+              "description": "The source; SVG source holds at most 131,072 characters.",
+              "type": "string"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "ascii",
+            "format",
+            "source"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A reference to content shown elsewhere.",
+          "properties": {
+            "ascii": {
+              "description": "The plain rendering; the hub derives it when absent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "href": {
+              "description": "A repository-relative path, a URL or an artifact digest.",
+              "type": "string"
+            },
+            "id": {
+              "description": "The block's id.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "link",
+              "type": "string"
+            },
+            "summary": {
+              "description": "What the target holds.",
+              "type": "string"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "href",
+            "summary"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Explanation": {
+      "additionalProperties": false,
+      "description": "Why a question matters.",
+      "properties": {
+        "body": {
+          "description": "The part that expands, Markdown of at most 4,000 characters.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "description": "One sentence, at most 240 characters.",
+          "type": "string"
+        },
+        "terms": {
+          "default": [],
+          "description": "Terms the operator may not know.",
+          "items": {
+            "$ref": "#/$defs/Term"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "summary"
+      ],
+      "type": "object"
+    },
+    "Gate": {
+      "description": "The gate a question passes, which selects the setting that may answer\nit in advance.",
+      "oneOf": [
+        {
+          "const": "plan",
+          "description": "Approval of a PlanRevision.",
+          "type": "string"
+        },
+        {
+          "const": "ship_open",
+          "description": "Opening the Milestone's pull request.",
+          "type": "string"
+        },
+        {
+          "const": "accept",
+          "description": "Acceptance of a Milestone.",
+          "type": "string"
+        },
+        {
+          "const": "prerelease",
+          "description": "Publishing a pre-release.",
+          "type": "string"
+        },
+        {
+          "const": "release",
+          "description": "Publishing a stable release.",
+          "type": "string"
+        },
+        {
+          "const": "envelope",
+          "description": "Amending the envelope of an approved plan.",
+          "type": "string"
+        },
+        {
+          "const": "budget",
+          "description": "Spend past the in-flight token cap.",
+          "type": "string"
+        },
+        {
+          "const": "cleanup",
+          "description": "Deleting content that cannot be recovered.",
+          "type": "string"
+        },
+        {
+          "const": "restore",
+          "description": "A restore that overwrites newer state.",
+          "type": "string"
+        },
+        {
+          "const": "memory",
+          "description": "Changing a memory note.",
+          "type": "string"
+        },
+        {
+          "const": "fork",
+          "description": "Any other choice between paths.",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "A choice recorded as a Decision.",
+          "type": "string"
+        },
+        {
+          "const": "login",
+          "description": "The login source of the Claude workers.",
+          "type": "string"
+        },
+        {
+          "const": "web",
+          "description": "Opening the public web to a research job.",
+          "type": "string"
+        }
+      ]
+    },
+    "JobKey": {
+      "description": "A skill job key, `JOB-<NNNN>`.",
+      "type": "string"
+    },
+    "MilestoneKey": {
+      "description": "A Milestone key, `MLS-<NNNN>`.",
+      "type": "string"
+    },
+    "OnSeal": {
+      "description": "The effect the hub runs as a job when an approving option seals; no\nagent performs the act itself.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Apply the PlanRevision, activate its Milestone and create the\nMilestone branch.",
+          "properties": {
+            "plan": {
+              "$ref": "#/$defs/PlanRevisionKey",
+              "description": "The PlanRevision to apply."
+            },
+            "variant": {
+              "const": "ApplyPlan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variant",
+            "plan"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Squash, write the seal commit, push and open the draft pull request.",
+          "properties": {
+            "milestone": {
+              "$ref": "#/$defs/MilestoneKey",
+              "description": "The Milestone to ship."
+            },
+            "variant": {
+              "const": "ShipOpen",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variant",
+            "milestone"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Land the gated commit on the integration branch.",
+          "properties": {
+            "branch": {
+              "description": "The Milestone branch.",
+              "type": "string"
+            },
+            "prerelease": {
+              "description": "Whether the same job publishes the pre-release.",
+              "type": "boolean"
+            },
+            "sha": {
+              "description": "The gated commit.",
+              "type": "string"
+            },
+            "variant": {
+              "const": "Accept",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variant",
+            "branch",
+            "sha",
+            "prerelease"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Publish the release prepared for `version`.",
+          "properties": {
+            "sha": {
+              "description": "The commit the release names.",
+              "type": "string"
+            },
+            "variant": {
+              "const": "Release",
+              "type": "string"
+            },
+            "version": {
+              "$ref": "#/$defs/Version",
+              "description": "The version to publish."
+            }
+          },
+          "required": [
+            "variant",
+            "version",
+            "sha"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "File and apply a child PlanRevision.",
+          "properties": {
+            "delta": {
+              "description": "The envelope change as a unified diff, the text the question's\n`diff` block shows.",
+              "type": "string"
+            },
+            "variant": {
+              "const": "AmendEnvelope",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variant",
+            "delta"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Record a Decision.",
+          "properties": {
+            "draft": {
+              "$ref": "#/$defs/DecisionDraft",
+              "description": "The Decision to record."
+            },
+            "variant": {
+              "const": "RecordDecision",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variant",
+            "draft"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Delete each listed path.",
+          "properties": {
+            "paths": {
+              "description": "Repository-relative paths.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "variant": {
+              "const": "Delete",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variant",
+            "paths"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Write `accounts.<provider>.auth = <value>` to the user file.",
+          "properties": {
+            "provider": {
+              "description": "The provider, such as `claude`.",
+              "type": "string"
+            },
+            "value": {
+              "description": "The chosen option id.",
+              "type": "string"
+            },
+            "variant": {
+              "const": "SetLogin",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variant",
+            "provider",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Launch the next round of a skill job.",
+          "properties": {
+            "job": {
+              "$ref": "#/$defs/JobKey",
+              "description": "The skill job."
+            },
+            "round": {
+              "description": "The round that ended blocked.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "variant": {
+              "const": "ContinueJob",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variant",
+            "job",
+            "round"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Grant class `web` to every Run of a skill job.",
+          "properties": {
+            "job": {
+              "$ref": "#/$defs/JobKey",
+              "description": "The skill job."
+            },
+            "variant": {
+              "const": "GrantWeb",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variant",
+            "job"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Nothing: the asker applies the sealed option id itself. A struct\nvariant, so an extra field is refused as on every other variant.",
+          "properties": {
+            "variant": {
+              "const": "None",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variant"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "OptionEffect": {
+      "description": "What choosing an option means.",
+      "oneOf": [
+        {
+          "const": "approve",
+          "description": "Grants the approval; the only effect that seals one.",
+          "type": "string"
+        },
+        {
+          "const": "reject",
+          "description": "Refuses it.",
+          "type": "string"
+        },
+        {
+          "const": "revise",
+          "description": "Withdraws the question and returns the note to the asker.",
+          "type": "string"
+        },
+        {
+          "const": "choose",
+          "description": "Picks a path of a fork or decision.",
+          "type": "string"
+        }
+      ]
+    },
+    "OptionOrigin": {
+      "description": "Who wrote an option.",
+      "oneOf": [
+        {
+          "const": "asker",
+          "description": "The asker.",
+          "type": "string"
+        },
+        {
+          "const": "operator",
+          "description": "The operator, while answering.",
+          "type": "string"
+        }
+      ]
+    },
+    "Override": {
+      "additionalProperties": false,
+      "description": "The configured value an option overrides.",
+      "properties": {
+        "from": {
+          "description": "Its configured value.",
+          "type": "string"
+        },
+        "setting": {
+          "$ref": "#/$defs/SettingLeaf",
+          "description": "The setting."
+        },
+        "to": {
+          "description": "The value the option applies.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "setting",
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
+    "PlanRevisionKey": {
+      "description": "A PlanRevision key, `PRV-<NNNN>`.",
+      "type": "string"
+    },
+    "PolicyAnswer": {
+      "additionalProperties": false,
+      "description": "The setting that answered a question: its leaf, value and the layer\nthat won. The layer stays in the local log; no committed form carries\nit.",
+      "properties": {
+        "layer": {
+          "$ref": "#/$defs/PolicyLayer",
+          "description": "The layer the value came from."
+        },
+        "leaf": {
+          "$ref": "#/$defs/SettingLeaf",
+          "description": "The leaf."
+        },
+        "value": {
+          "description": "Its effective value, never empty.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "leaf",
+        "value",
+        "layer"
+      ],
+      "type": "object"
+    },
+    "PolicyLayer": {
+      "description": "What a resolution with a policy read.",
+      "oneOf": [
+        {
+          "const": "built_in",
+          "description": "The value compiled into the build.",
+          "type": "string"
+        },
+        {
+          "const": "user",
+          "description": "The user file.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "A `projects.<CODE>` table of the user file.",
+          "type": "string"
+        },
+        {
+          "const": "repository",
+          "description": "The repository file.",
+          "type": "string"
+        },
+        {
+          "const": "local",
+          "description": "The local file.",
+          "type": "string"
+        }
+      ]
+    },
+    "Question": {
+      "additionalProperties": false,
+      "description": "One question.",
+      "properties": {
+        "allow_custom": {
+          "description": "Whether the operator may add an option; never for an approval.",
+          "type": "boolean"
+        },
+        "allow_note": {
+          "default": true,
+          "description": "Whether a free note is accepted.",
+          "type": "boolean"
+        },
+        "bound_digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Digest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The plan content digest, gated commit or release facts digest the\napproval is bound to."
+        },
+        "bulk_eligible": {
+          "description": "Whether a bulk answer may cover it; never for an approval.",
+          "type": "boolean"
+        },
+        "depends_on": {
+          "description": "Conditions on earlier answers in the set.",
+          "items": {
+            "$ref": "#/$defs/Dependency"
+          },
+          "type": "array"
+        },
+        "display": {
+          "description": "Question-level blocks: a rendered plan, a digest, a delta.",
+          "items": {
+            "$ref": "#/$defs/DisplayBlock"
+          },
+          "type": "array"
+        },
+        "explanation": {
+          "$ref": "#/$defs/Explanation",
+          "description": "Why it matters."
+        },
+        "gate": {
+          "$ref": "#/$defs/Gate",
+          "description": "The gate it passes."
+        },
+        "header": {
+          "description": "The chip a host shows, at most 12 characters.",
+          "type": "string"
+        },
+        "key": {
+          "$ref": "#/$defs/QuestionKey",
+          "description": "The question's key."
+        },
+        "kind": {
+          "$ref": "#/$defs/QuestionKind",
+          "description": "What it asks for."
+        },
+        "max_select": {
+          "description": "The most options a multi-select answer picks.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_select": {
+          "description": "The fewest options a multi-select answer picks.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "on_seal": {
+          "$ref": "#/$defs/OnSeal",
+          "description": "The effect of an approving answer."
+        },
+        "options": {
+          "description": "2 to 4 authored options, then any the operator added.",
+          "items": {
+            "$ref": "#/$defs/QuestionOption"
+          },
+          "type": "array"
+        },
+        "protected": {
+          "description": "`true` when neither the gate's leaf nor a window answers it.",
+          "type": "boolean"
+        },
+        "question": {
+          "description": "One sentence ending in `?`, at most 300 characters.",
+          "type": "string"
+        },
+        "resolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Resolution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The sealed answer."
+        },
+        "revision": {
+          "description": "Rises when the question or its options change.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "select": {
+          "$ref": "#/$defs/Select",
+          "description": "How many options an answer picks; an approval is single-select."
+        },
+        "status": {
+          "$ref": "#/$defs/QuestionStatus",
+          "description": "Where it is in its life."
+        },
+        "subject_ref": {
+          "$ref": "#/$defs/Urn",
+          "description": "The Milestone, Task, Decision, setting or skill job it is about."
+        }
+      },
+      "required": [
+        "key",
+        "revision",
+        "kind",
+        "gate",
+        "protected",
+        "subject_ref",
+        "header",
+        "question",
+        "explanation",
+        "select",
+        "options",
+        "allow_custom",
+        "depends_on",
+        "bulk_eligible",
+        "display",
+        "on_seal",
+        "status"
+      ],
+      "type": "object"
+    },
+    "QuestionKey": {
+      "description": "A question key, `ACT-<NNNN>`.",
+      "type": "string"
+    },
+    "QuestionKind": {
+      "description": "What a question asks for.",
+      "oneOf": [
+        {
+          "const": "approval",
+          "description": "Permission for an act; never defaulted and bound to a digest.",
+          "type": "string"
+        },
+        {
+          "const": "fork",
+          "description": "A choice between paths.",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "A choice recorded as a Decision.",
+          "type": "string"
+        }
+      ]
+    },
+    "QuestionOption": {
+      "additionalProperties": false,
+      "description": "One option of a question.",
+      "properties": {
+        "consequence": {
+          "description": "What happens if chosen.",
+          "type": "string"
+        },
+        "cost": {
+          "description": "What it costs.",
+          "type": "string"
+        },
+        "display": {
+          "description": "What it looks like; shown by the console and the static page, never\nin a host dialog.",
+          "items": {
+            "$ref": "#/$defs/DisplayBlock"
+          },
+          "type": "array"
+        },
+        "effect": {
+          "$ref": "#/$defs/OptionEffect",
+          "description": "What choosing it means."
+        },
+        "gives_up": {
+          "description": "What is lost against the other options.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "The stable id an answer names, `^[a-z][a-z0-9_]{0,31}$`.",
+          "type": "string"
+        },
+        "label": {
+          "description": "How a host shows it: at most 60 characters, unique in the question,\nno comma.",
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/$defs/OptionOrigin",
+          "description": "Who wrote it."
+        },
+        "overrides": {
+          "description": "The configured values it would override.",
+          "items": {
+            "$ref": "#/$defs/Override"
+          },
+          "type": "array"
+        },
+        "recommended": {
+          "description": "Whether the asker recommends it; at most one per single-select\nquestion.",
+          "type": "boolean"
+        },
+        "recommended_reason": {
+          "description": "Why, in one sentence; required when `recommended`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "effect",
+        "consequence",
+        "cost",
+        "recommended",
+        "overrides",
+        "display",
+        "origin"
+      ],
+      "type": "object"
+    },
+    "QuestionSet": {
+      "additionalProperties": false,
+      "description": "A set of questions asked together; a set of one question is the normal\ncase for an approval.",
+      "properties": {
+        "asked_by": {
+          "$ref": "#/$defs/AskedBy",
+          "description": "Who asked."
+        },
+        "bulk": {
+          "$ref": "#/$defs/Bulk",
+          "description": "The bulk answer offered."
+        },
+        "intro": {
+          "description": "What is being decided as a whole, Markdown of at most 2,000\ncharacters.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/QuestionSetKey",
+          "description": "The set's key."
+        },
+        "questions": {
+          "description": "1 to 64 questions in authored order.",
+          "items": {
+            "$ref": "#/$defs/QuestionKey"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "description": "Rises when membership or order changes.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "scope_ref": {
+          "$ref": "#/$defs/Urn",
+          "description": "The Milestone, plan, Task or skill job the set belongs to."
+        },
+        "title": {
+          "description": "At most 72 characters.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "revision",
+        "title",
+        "scope_ref",
+        "asked_by",
+        "questions",
+        "bulk"
+      ],
+      "type": "object"
+    },
+    "QuestionSetKey": {
+      "description": "A question set key, `QSET-<NNNN>`.",
+      "type": "string"
+    },
+    "QuestionStatus": {
+      "description": "Where a question is in its life.",
+      "oneOf": [
+        {
+          "const": "CREATED",
+          "description": "Filed, not yet shown.",
+          "type": "string"
+        },
+        {
+          "const": "WAITING",
+          "description": "Shown and open.",
+          "type": "string"
+        },
+        {
+          "const": "SEALED",
+          "description": "Answered.",
+          "type": "string"
+        },
+        {
+          "const": "WITHDRAWN",
+          "description": "Withdrawn after a `revise` answer.",
+          "type": "string"
+        }
+      ]
+    },
+    "Resolution": {
+      "additionalProperties": false,
+      "description": "The sealed answer of one question.",
+      "properties": {
+        "added_options": {
+          "items": {
+            "$ref": "#/$defs/AddedOption"
+          },
+          "type": "array"
+        },
+        "at": {
+          "$ref": "#/$defs/UtcTimestamp"
+        },
+        "attestation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Attestation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "by": {
+          "$ref": "#/$defs/ResolutionBy"
+        },
+        "channel": {
+          "$ref": "#/$defs/Channel"
+        },
+        "decision_digest": {
+          "$ref": "#/$defs/Digest"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "option_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PolicyAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "principal": {
+          "type": "string"
+        },
+        "shown": {
+          "$ref": "#/$defs/Shown"
+        },
+        "via": {
+          "$ref": "#/$defs/Via"
+        }
+      },
+      "required": [
+        "by",
+        "principal",
+        "option_ids",
+        "added_options",
+        "via",
+        "channel",
+        "shown",
+        "decision_digest",
+        "at"
+      ],
+      "type": "object"
+    },
+    "ResolutionBy": {
+      "description": "The wire `by` of a resolution.",
+      "enum": [
+        "operator",
+        "policy",
+        "window_default"
+      ],
+      "type": "string"
+    },
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    },
+    "Select": {
+      "description": "How many options an answer picks.",
+      "oneOf": [
+        {
+          "const": "single",
+          "description": "Exactly one.",
+          "type": "string"
+        },
+        {
+          "const": "multi",
+          "description": "Any number within the question's bounds.",
+          "type": "string"
+        }
+      ]
+    },
+    "SettingLeaf": {
+      "description": "A configuration leaf, such as `accounts.claude.auth`.",
+      "type": "string"
+    },
+    "Shown": {
+      "additionalProperties": false,
+      "description": "What the operator could see when answering; recorded, never checked.",
+      "properties": {
+        "display": {
+          "$ref": "#/$defs/ShownDisplay",
+          "description": "The display blocks."
+        },
+        "explanation": {
+          "$ref": "#/$defs/ShownExplanation",
+          "description": "The explanation."
+        }
+      },
+      "required": [
+        "explanation",
+        "display"
+      ],
+      "type": "object"
+    },
+    "ShownDisplay": {
+      "description": "How the display blocks reached the operator.",
+      "oneOf": [
+        {
+          "const": "full",
+          "description": "Rendered in full.",
+          "type": "string"
+        },
+        {
+          "const": "ascii",
+          "description": "As their ascii.",
+          "type": "string"
+        },
+        {
+          "const": "link",
+          "description": "As a link to the static page.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "Not at all.",
+          "type": "string"
+        }
+      ]
+    },
+    "ShownExplanation": {
+      "description": "How much of the explanation the operator could see.",
+      "oneOf": [
+        {
+          "const": "full",
+          "description": "Summary and body.",
+          "type": "string"
+        },
+        {
+          "const": "summary",
+          "description": "The summary only.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "Nothing.",
+          "type": "string"
+        }
+      ]
+    },
+    "Term": {
+      "additionalProperties": false,
+      "description": "One term the explanation expands.",
+      "properties": {
+        "expansion": {
+          "description": "What it stands for.",
+          "type": "string"
+        },
+        "term": {
+          "description": "The term as written.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "term",
+        "expansion"
+      ],
+      "type": "object"
+    },
+    "TreeNode": {
+      "additionalProperties": false,
+      "description": "One node of a tree block.",
+      "properties": {
+        "depth": {
+          "description": "Indent level; 0 is a root.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "label": {
+          "description": "The node's text.",
+          "type": "string"
+        },
+        "note": {
+          "description": "A note shown beside it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "depth",
+        "label"
+      ],
+      "type": "object"
+    },
+    "Urn": {
+      "description": "A parsed URN. Equality and hashing use the parsed value, so the\ncollapsed and the five-slot spelling of one entity are equal.",
+      "type": "string"
+    },
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    },
+    "Version": {
+      "description": "A release version, `MAJOR.MINOR.PATCH` with an optional\n`-<pre-release>`, such as `0.3.0` or `0.1.0-dev.1`.",
+      "type": "string"
+    },
+    "Via": {
+      "description": "How an answer was given.",
+      "oneOf": [
+        {
+          "const": "direct",
+          "description": "Answered on its own.",
+          "type": "string"
+        },
+        {
+          "const": "bulk",
+          "description": "Covered by one bulk answer over the set.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The request of `question.open`. The hub gives the set and each of its\nquestions the next free key, so the keys sent only tie the questions\nto the set's list and to each other's `depends_on`.",
+  "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client, which selects the\nrepository.",
+      "type": "string"
+    },
+    "idempotency_key": {
+      "description": "The client's name for this request.",
+      "type": "string"
+    },
+    "questions": {
+      "description": "Its questions, in the set's order.",
+      "items": {
+        "$ref": "#/$defs/Question"
+      },
+      "type": "array"
+    },
+    "set": {
+      "$ref": "#/$defs/QuestionSet",
+      "description": "The set to open."
+    }
+  },
+  "required": [
+    "cwd",
+    "idempotency_key",
+    "set",
+    "questions"
+  ],
+  "title": "QuestionOpenParams",
+  "type": "object"
+}

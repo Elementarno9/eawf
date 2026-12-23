@@ -77,8 +77,9 @@ pub struct User {
     /// The system whose table applies.
     pub system: System,
     /// The environment variables read: `EAWF_HOME` on every system,
-    /// `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and
-    /// `XDG_RUNTIME_DIR` on Linux, `APPDATA` and `LOCALAPPDATA` on Windows.
+    /// `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`,
+    /// `XDG_RUNTIME_DIR` and `XDG_DATA_HOME` on Linux, `APPDATA` and
+    /// `LOCALAPPDATA` on Windows.
     pub env: Env,
     /// The user's home folder, absolute.
     pub home: PathBuf,
@@ -124,6 +125,39 @@ impl User {
             System::MacOs => self.macos_roots(instance),
             System::Windows => self.windows_roots(instance),
         }
+    }
+
+    /// Returns the folder that holds one installed Claude worker SDK
+    /// folder per SDK version, `<root>/<sdk version>/`. Every instance of
+    /// the user shares it, so it carries no instance segment: a version
+    /// is installed once whichever instance installs it.
+    ///
+    /// With `EAWF_HOME` set it is `<EAWF_HOME>/sdk/claude`, so a test home
+    /// touches no user folder. Otherwise Linux uses
+    /// `${XDG_DATA_HOME:-~/.local/share}/eawf/sdk/claude`, an empty or
+    /// relative `XDG_DATA_HOME` counting as unset, macOS
+    /// `~/Library/Application Support/eawf/sdk/claude` and Windows
+    /// `%LOCALAPPDATA%\eawf\sdk\claude`, an unset `LOCALAPPDATA` falling
+    /// back to its default under the home folder. The path is joined with
+    /// the separator of [`User::system`] and has no trailing separator.
+    #[must_use]
+    pub fn claude_sdk_root(&self) -> PathBuf {
+        const SDK: [&str; 2] = ["sdk", "claude"];
+        if let Some(eawf_home) = self.env.get("EAWF_HOME") {
+            return self.join(eawf_home, &SDK);
+        }
+        let data = match self.system {
+            System::Linux => self.xdg("XDG_DATA_HOME").map_or_else(
+                || self.join(self.home.as_os_str(), &[".local", "share"]),
+                PathBuf::from,
+            ),
+            System::MacOs => self.join(self.home.as_os_str(), &["Library", "Application Support"]),
+            System::Windows => self.env.get("LOCALAPPDATA").map_or_else(
+                || self.join(self.home.as_os_str(), &["AppData", "Local"]),
+                PathBuf::from,
+            ),
+        };
+        self.join(data.as_os_str(), &["eawf", SDK[0], SDK[1]])
     }
 
     fn test_home_roots(&self, eawf_home: &OsStr) -> UserRoots {

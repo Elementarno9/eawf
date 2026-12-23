@@ -121,7 +121,7 @@ pub const OPERATIONS: [Operation; 81] = [
     op("projection.read", "RouteReadParams", "RouteProjection", false, Idempotency::None),
     op("projection.subscribe", "SubscribeParams", "SubscribeAck", false, Idempotency::None),
     op("question.answer", "QuestionAnswerParams", "QuestionAnswer", true, Idempotency::KeyRequired),
-    op("question.open", "QuestionSet", "QuestionOpenAnswer", true, Idempotency::KeyRequired),
+    op("question.open", "QuestionOpenParams", "QuestionOpenAnswer", true, Idempotency::KeyRequired),
     op("question.read", "QuestionReadParams", "QuestionView", false, Idempotency::None),
     op("reflect.start", "ReflectStartParams", "ReflectStartAnswer", true, Idempotency::KeyRequired),
     op("release.compute_readiness", "ComputeReadinessParams", "Readiness", false, Idempotency::None),

@@ -1,0 +1,43 @@
+{
+  "$defs": {
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `runtime.spend.ceiling.read`: the budget interlock's\nceiling beside what the live Runs have spent against it.",
+  "properties": {
+    "ceiling_tokens": {
+      "description": "`budget.inflight_tokens`.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "inflight_tokens": {
+      "description": "The tokens the live worker Runs have spent, by the hub's tally.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "live_runs": {
+      "description": "The live worker Runs.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "read_at": {
+      "$ref": "#/$defs/UtcTimestamp",
+      "description": "When the hub answered."
+    }
+  },
+  "required": [
+    "ceiling_tokens",
+    "inflight_tokens",
+    "live_runs",
+    "read_at"
+  ],
+  "title": "CostCeilingView",
+  "type": "object"
+}

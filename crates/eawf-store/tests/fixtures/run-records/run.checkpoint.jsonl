@@ -1,0 +1,1 @@
+{"seq":7,"prev":null,"at":"2027-01-14T09:12:40.118Z","kind":"run.checkpoint","actor":"hub","repo":"ABC","data":{"run":"RUN-00000042","provider_session":"5d1c6f0e-2b7a-4c9d-8e3f-1a2b3c4d5e6f","last_turn":"turn-17","worktree_head":"4a1f0c3e9b2d7a6c5e8f1b0a3d2c4e6f8a9b0c1d","dirty":true}}

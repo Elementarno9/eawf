@@ -227,7 +227,7 @@ const PLANNED: [(&str, &[&str], &[&str]); 18] = [
 
 /// Each member whose cargo-shear ignore list is not empty, with every name
 /// the list holds and why cargo-shear flags that dependency without it.
-const SHEAR_IGNORED: [(&str, &[(&str, &str)]); 12] = [
+const SHEAR_IGNORED: [(&str, &[(&str, &str)]); 8] = [
     (
         "eawf-cli",
         &[
@@ -236,44 +236,12 @@ const SHEAR_IGNORED: [(&str, &[(&str, &str)]); 12] = [
                 "clap_complete",
                 "planned shell completions; no code uses it yet",
             ),
-            (
-                "eawf-jail",
-                "planned for the jail item of setup; no code uses it yet",
-            ),
             ("insta", "planned snapshot tests; no test uses it yet"),
         ],
     ),
     (
         "eawf-config",
         &[("insta", "planned snapshot tests; no test uses it yet")],
-    ),
-    (
-        "eawf-git",
-        &[
-            (
-                "eawf-model",
-                "planned for the trailer commit; no code uses it yet",
-            ),
-            ("tempfile", "planned commit tests; no test uses it yet"),
-        ],
-    ),
-    (
-        "eawf-hub",
-        &[
-            ("eawf-jail", "planned Run launch; no code uses it yet"),
-            ("rusqlite", "planned cache database; no code uses it yet"),
-        ],
-    ),
-    (
-        "eawf-jail",
-        &[("eawf-platform", "the jail policy compiler has no code yet")],
-    ),
-    (
-        "eawf-jail-probe",
-        &[
-            ("eawf-model", "the probe worker has no code yet"),
-            ("serde_json", "the probe worker has no code yet"),
-        ],
     ),
     (
         "eawf-model",
@@ -912,7 +880,15 @@ fn manifest_graph_keeps_the_spec_direction_in_the_committed_manifests() -> Resul
 fn manifest_graph_refuses_the_zip_dependency_of_an_earlier_commit() -> Result<()> {
     let (_, members) = committed()?;
     let release = Manifest::parse("eawf-release", &read(&fixture("release-zip.toml"))?)?;
-    let workspace: toml::Table = read(&fixture("workspace-zip.toml"))?.parse()?;
+    let mut workspace: toml::Table = read(&fixture("workspace-zip.toml"))?.parse()?;
+    // The earlier workspace predates the container SDK entry the committed
+    // jail inherits.
+    workspace
+        .get_mut("workspace")
+        .and_then(|workspace| workspace.get_mut("dependencies"))
+        .and_then(toml::Value::as_table_mut)
+        .context("the fixture workspace has dependencies")?
+        .insert("mxc-sdk".to_owned(), MXC_SDK.into());
     assert_eq!(
         graph_violations(&workspace, &with(members, release)),
         vec![

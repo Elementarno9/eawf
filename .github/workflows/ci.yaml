@@ -128,10 +128,19 @@ jobs:
       # The secret-scan configuration tests run the hooks through pre-commit.
       - name: pre-commit
         run: pipx install pre-commit==4.7.0
+      # The worker's oldest supported Node: the worker recipe and the xtask
+      # worker tests in the suite run on it.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: worker/claude/package-lock.json
       - name: lint
         run: just lint
       - name: deps
         run: just deps "$BASE_SHA"
+      - name: worker
+        run: just worker-test
       - name: test
         run: |
           set -euo pipefail

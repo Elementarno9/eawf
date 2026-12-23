@@ -1,0 +1,33 @@
+{
+  "$defs": {
+    "CertifiedRuntime": {
+      "description": "A runtime the certifier probes.",
+      "oneOf": [
+        {
+          "const": "claude-code",
+          "description": "Claude Code, driven as `claude -p` by the `cli` driver.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `conformance.certify`: probe the installed runtime\nonce and record its version as certified when every check passes. The\ncertification is the machine's, so the request names no repository.",
+  "properties": {
+    "idempotency_key": {
+      "description": "The key of the request; a probe is never replayed.",
+      "type": "string"
+    },
+    "runtime": {
+      "$ref": "#/$defs/CertifiedRuntime",
+      "description": "The runtime to probe."
+    }
+  },
+  "required": [
+    "runtime",
+    "idempotency_key"
+  ],
+  "title": "CertificationRequest",
+  "type": "object"
+}

@@ -1,0 +1,119 @@
+{
+  "$defs": {
+    "CertifiedRuntime": {
+      "description": "A runtime the certifier probes.",
+      "oneOf": [
+        {
+          "const": "claude-code",
+          "description": "Claude Code, driven as `claude -p` by the `cli` driver.",
+          "type": "string"
+        }
+      ]
+    },
+    "CertifyOutcome": {
+      "description": "The outcome of one probe.",
+      "oneOf": [
+        {
+          "const": "passed",
+          "description": "Every check passed; the version is certified.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "A check failed; the version is not certified.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProbeCheck": {
+      "description": "A check of a probe.",
+      "oneOf": [
+        {
+          "const": "version",
+          "description": "`--version` printed a version.",
+          "type": "string"
+        },
+        {
+          "const": "help_flags",
+          "description": "`--help` lists every flag of the driver's argument vector.",
+          "type": "string"
+        },
+        {
+          "const": "login",
+          "description": "`auth status` names a plan login.",
+          "type": "string"
+        },
+        {
+          "const": "turn",
+          "description": "One turn on the driver's argument vector succeeded on the plan\nlogin with no key source.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProbeFailure": {
+      "additionalProperties": false,
+      "description": "One failed check of a probe.",
+      "properties": {
+        "check": {
+          "$ref": "#/$defs/ProbeCheck",
+          "description": "The check that failed."
+        },
+        "detail": {
+          "description": "What the program gave instead.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "check",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `conformance.certify`: what one probe of the installed\nruntime found and whether its version is now certified.",
+  "properties": {
+    "failures": {
+      "description": "Each failed check, in probe order; empty when the probe passed.",
+      "items": {
+        "$ref": "#/$defs/ProbeFailure"
+      },
+      "type": "array"
+    },
+    "outcome": {
+      "$ref": "#/$defs/CertifyOutcome",
+      "description": "Whether the version is certified now."
+    },
+    "probed_at": {
+      "$ref": "#/$defs/UtcTimestamp",
+      "description": "When the probe ran."
+    },
+    "program": {
+      "description": "The probed program, its links resolved.",
+      "type": "string"
+    },
+    "runtime": {
+      "$ref": "#/$defs/CertifiedRuntime",
+      "description": "The runtime probed."
+    },
+    "version": {
+      "description": "The version the program printed, such as `2.1.355`; empty when it\nprinted none.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "runtime",
+    "version",
+    "program",
+    "outcome",
+    "failures",
+    "probed_at"
+  ],
+  "title": "CertifyStageResult",
+  "type": "object"
+}

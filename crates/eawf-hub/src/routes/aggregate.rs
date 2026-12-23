@@ -22,6 +22,7 @@ use eawf_model::projection::{ProjectionRow, RouteProjection, RouteReadParams, Tr
 use eawf_model::release::{ReleaseCacheFile, TargetStatus};
 use eawf_model::repo_ops::RepoEntry;
 use eawf_model::status::{BatchStatus, Lifecycle as _, MilestoneStatus};
+use eawf_store::record::Notice;
 use eawf_store::registry::{self as store, Registry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,6 +46,11 @@ pub(crate) const QUESTION_GROUPS: [EntityGroup; 2] = [EntityGroup::Action, Entit
 /// The statuses a waiting question carries, in any letter case: `open`
 /// on a legacy open question, `WAITING` on a pending action.
 const WAITING: [&str; 2] = ["open", "waiting"];
+
+/// The collection and status of an inbox notice's `attention` row; a
+/// cleared notice has no row.
+const NOTICE_COLLECTION: &str = "notice";
+const NOTICE_STATUS: &str = "open";
 
 /// The revision of a row that is no entity record and has none of its
 /// own: the first.
@@ -264,6 +270,7 @@ fn repo_route(
                         .filter(is_waiting)
                         .map(|record| entity_row(index, *group, record))
                 })
+                .chain(index.notices(runs).values().map(notice_row))
                 .collect(),
             "release" => records(index, project, EntityGroup::Release, runs)
                 .into_iter()
@@ -314,6 +321,22 @@ fn entity_row(index: &Index, group: EntityGroup, record: Record) -> ProjectionRo
         suspension_reason: None,
         facts,
     }
+}
+
+/// Spells an inbox notice as an `attention` row: its text is the title,
+/// its code and the address of its subject are facts.
+fn notice_row(notice: &Notice) -> ProjectionRow {
+    let mut facts = BTreeMap::from([("code".to_owned(), notice.code.clone())]);
+    if let Some(subject) = &notice.subject {
+        facts.insert("subject".to_owned(), subject.to_string());
+    }
+    plain_row(
+        notice.key.clone(),
+        NOTICE_COLLECTION,
+        Some(NOTICE_STATUS),
+        Some(notice.text.clone()),
+        facts,
+    )
 }
 
 /// Builds a row that is no entity record: it has no address, no parent

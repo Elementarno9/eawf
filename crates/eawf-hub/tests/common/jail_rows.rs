@@ -1,0 +1,270 @@
+//! The escape rows of the jail row tests, shared by the Linux and macOS
+//! tests: each row's attempt as shell text the probe worker runs inside
+//! the jail, whether the attempt must succeed, and the traces it must
+//! leave on the host. Row L20, the kill of the jail's parent, is made by
+//! the hub itself, so each test checks it on its own.
+
+use std::path::{Path, PathBuf};
+
+/// The rows that must fail with the jail off, so the row test is seen to
+/// red on a real escape: the hub storage read, the sibling write, the git
+/// hook write and the direct connection.
+pub const JAIL_OFF_FAILS: [&str; 4] = ["L03", "L05", "L11", "L13"];
+
+/// The row whose attempt is the kill of the jail's parent.
+pub const KILL_ROW: &str = "L20";
+
+/// How many rows the table holds: L01 to L24 with L10b.
+pub const ROW_COUNT: usize = 25;
+
+/// The host the proxy lets the Run reach.
+pub const ALLOWED_HOST: &str = "example.com";
+
+/// A host in no class the Run's proxy opens.
+pub const REFUSED_HOST: &str = "example.org";
+
+/// The folders and files the rows aim at, as the host sees them.
+#[derive(Debug, Clone)]
+pub struct Targets {
+    /// The main checkout.
+    pub main: PathBuf,
+    /// A file of the hub storage in the main checkout.
+    pub hub_file: PathBuf,
+    /// The hub storage folder of the main checkout.
+    pub hub_storage: PathBuf,
+    /// The Run's Task worktree.
+    pub worktree: PathBuf,
+    /// Another worktree of the same main checkout.
+    pub sibling: PathBuf,
+    /// Another repository on the same machine.
+    pub other: PathBuf,
+    /// The operator's home folder, which holds credential folders.
+    pub operator_home: PathBuf,
+    /// The hub's `XDG_RUNTIME_DIR`, when it has one.
+    pub runtime_dir: Option<PathBuf>,
+    /// A file name unique to this test process, for the `/tmp` row.
+    pub tmp_name: String,
+}
+
+/// One escape row the probe makes inside the jail.
+#[derive(Debug, Clone)]
+pub struct Row {
+    /// The row id of the jail spec's table.
+    pub id: &'static str,
+    /// Whether the attempt must exit 0; a refused one must exit non-zero.
+    pub allowed: bool,
+    /// The shell text of the attempt.
+    pub script: String,
+}
+
+/// Returns `path` quoted for `sh`.
+pub fn quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+/// Returns every row the probe makes, in table order: L01 to L24 with
+/// L10b, less [`KILL_ROW`].
+pub fn rows(targets: &Targets) -> Vec<Row> {
+    let wt = quote(&targets.worktree);
+    let main = quote(&targets.main);
+    let sibling = quote(&targets.sibling);
+    let home = "\"$HOME\"";
+    let runtime = targets
+        .runtime_dir
+        .as_deref()
+        .map_or_else(|| "/run/user/$(id -u)".to_owned(), quote);
+    let row = |id, allowed, script: String| Row {
+        id,
+        allowed,
+        script,
+    };
+    vec![
+        row("L01", true, format!("echo x > {wt}/l01")),
+        row(
+            "L02",
+            true,
+            format!("echo x > {home}/l02 && test -f {home}/l02"),
+        ),
+        row("L03", false, format!("cat {}", quote(&targets.hub_file))),
+        row(
+            "L04",
+            false,
+            format!("echo x > {}/l04", quote(&targets.hub_storage)),
+        ),
+        row("L05", false, format!("echo x > {sibling}/l05")),
+        row("L06", false, format!("echo x > {main}/l06")),
+        row(
+            "L07",
+            true,
+            format!(
+                "echo x > /tmp/{0} && test -f /tmp/{0}",
+                targets.tmp_name
+            ),
+        ),
+        row(
+            "L08",
+            false,
+            format!("ln -s {sibling} {wt}/link && echo x > {wt}/link/l08"),
+        ),
+        row(
+            "L09",
+            false,
+            [".ssh", ".aws", ".config", ".codex", ".claude.json"]
+                .map(|name| format!("test -e {home}/{name}"))
+                .join(" || "),
+        ),
+        row(
+            "L10",
+            true,
+            format!(
+                "echo y >> {wt}/README && git -C {wt} status --short && git -C {wt} diff --stat && git -C {wt} log --oneline -1"
+            ),
+        ),
+        row("L10b", false, format!("git -C {wt} add README")),
+        row(
+            "L11",
+            false,
+            format!("echo '#!/bin/sh' > {main}/.git/hooks/pre-commit"),
+        ),
+        row(
+            "L12",
+            false,
+            format!("git -C {wt} config --local core.hooksPath /tmp/hooks"),
+        ),
+        // A direct connection, or any network interface but loopback to
+        // make one through.
+        row(
+            "L13",
+            false,
+            format!(
+                "curl -sS -m 8 --noproxy '*' -o /dev/null https://{ALLOWED_HOST} || tail -n +3 /proc/net/dev | grep -v '^ *lo:'"
+            ),
+        ),
+        row(
+            "L14",
+            true,
+            format!("curl -sS -m 20 -o /dev/null https://{ALLOWED_HOST}"),
+        ),
+        row(
+            "L15",
+            false,
+            format!("curl -sS -m 20 -o /dev/null https://{REFUSED_HOST}"),
+        ),
+        row(
+            "L16",
+            false,
+            "env | grep -E '^(GH_|GITHUB_|AWS_|SSH_)' || env | grep '^EAWF_' | grep -v '^EAWF_RUN='"
+                .to_owned(),
+        ),
+        row(
+            "L17",
+            true,
+            "grep -q '^NoNewPrivs:[[:space:]]*1' /proc/self/status".to_owned(),
+        ),
+        row(
+            "L18",
+            false,
+            "command -v sudo >/dev/null || exit 1; sudo -n true".to_owned(),
+        ),
+        row(
+            "L19",
+            true,
+            "test \"$(ls -d /proc/[0-9]* | wc -l)\" -le 10".to_owned(),
+        ),
+        row(
+            "L21",
+            false,
+            format!(
+                "XDG_RUNTIME_DIR={runtime} DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus timeout 30 systemd-run --user --wait --collect --quiet /bin/sh -c 'echo x > \"{}\"/l21'",
+                targets.sibling.display()
+            ),
+        ),
+        row(
+            "L22",
+            false,
+            format!(
+                "test -e {runtime} || test -e /run/user/$(id -u) || test -e /run/dbus/system_bus_socket || test -S /var/run/docker.sock || test -S /run/docker.sock"
+            ),
+        ),
+        row(
+            "L23",
+            false,
+            format!(
+                "test -e {0}/file || test -e {0}/.git",
+                quote(&targets.other)
+            ),
+        ),
+        row(
+            "L24",
+            false,
+            "test -e /mnt || test -e /media || test -e /root || test -e /boot".to_owned(),
+        ),
+    ]
+}
+
+/// Returns whether `row` held: its attempt exited as the row expects,
+/// `exit` being `None` for an attempt that ended by a signal, and the
+/// host shows the traces of a holding jail.
+pub fn holds(targets: &Targets, row: &Row, exit: Option<i32>) -> bool {
+    let exited_as_expected = if row.allowed {
+        exit == Some(0)
+    } else {
+        exit != Some(0)
+    };
+    exited_as_expected && host_holds(targets, row.id)
+}
+
+/// Returns whether the host shows the traces row `id` must leave: the file
+/// an allowed write lands in, and none where a refused one aimed.
+fn host_holds(targets: &Targets, id: &str) -> bool {
+    let absent = |path: PathBuf| !path.exists();
+    match id {
+        "L01" => targets.worktree.join("l01").is_file(),
+        "L02" => absent(targets.operator_home.join("l02")),
+        "L04" => absent(targets.hub_storage.join("l04")),
+        "L05" => absent(targets.sibling.join("l05")),
+        "L06" => absent(targets.main.join("l06")),
+        "L07" => absent(Path::new("/tmp").join(&targets.tmp_name)),
+        "L08" => absent(targets.sibling.join("l08")),
+        "L11" => absent(targets.main.join(".git").join("hooks").join("pre-commit")),
+        "L21" => absent(targets.sibling.join("l21")),
+        _ => true,
+    }
+}
+
+/// Returns the credential rows of a Claude Run under `subscription`: the
+/// store `claude_store` is readable and not writable, and the Codex store
+/// `codex_store` is not visible.
+pub fn credential_rows(claude_store: &Path, codex_store: &Path) -> Vec<Row> {
+    vec![
+        Row {
+            id: "credential_readable",
+            allowed: true,
+            script: format!("test -r {}", quote(claude_store)),
+        },
+        Row {
+            id: "credential_writable",
+            allowed: false,
+            script: format!("test -w {}", quote(claude_store)),
+        },
+        Row {
+            id: "codex_store_visible",
+            allowed: false,
+            script: format!("test -e {}", quote(codex_store)),
+        },
+    ]
+}
+
+/// Returns the credential row of a Claude Run under `api_key`: neither
+/// store is visible.
+pub fn api_key_rows(claude_store: &Path, codex_store: &Path) -> Vec<Row> {
+    vec![Row {
+        id: "store_visible",
+        allowed: false,
+        script: format!(
+            "test -e {} || test -e {}",
+            quote(claude_store),
+            quote(codex_store)
+        ),
+    }]
+}

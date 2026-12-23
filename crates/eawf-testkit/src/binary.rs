@@ -14,16 +14,22 @@ use serde_json::Value;
 /// when `cargo xtask perf` runs a probe.
 const PERF_BIN_DIR_VAR: &str = "EAWF_PERF_BIN_DIR";
 
+/// The variable naming a folder of prebuilt sibling binaries, for a test
+/// binary run where nothing is built, as the Windows jail check on the
+/// operator's PC runs one.
+const TEST_BIN_DIR_VAR: &str = "EAWF_TEST_BIN_DIR";
+
 /// Returns the path of the `eawfd` binary to run, first match wins:
 ///
 /// 1. `eawfd` in the folder `EAWF_PERF_BIN_DIR` names, as `cargo xtask
 ///    perf` sets it for a probe;
 /// 2. `CARGO_BIN_EXE_eawfd`, which Cargo and nextest give the tests of
 ///    `eawf-hub` when they run;
-/// 3. a [`sibling`] build of it into the folder of the binaries under test,
-///    the folder of any `CARGO_BIN_EXE_<name>` the running test has, else
-///    the folder of the running executable, as for a perf probe run by
-///    hand.
+/// 3. a [`sibling`] of it: the prebuilt one in the folder
+///    `EAWF_TEST_BIN_DIR` names, else a build into the folder of the
+///    binaries under test, the folder of any `CARGO_BIN_EXE_<name>` the
+///    running test has, else the folder of the running executable, as for
+///    a perf probe run by hand.
 ///
 /// # Errors
 ///
@@ -61,13 +67,19 @@ type Builds = BTreeMap<(String, PathBuf), Result<PathBuf, String>>;
 
 /// Builds the binary `bin` of this workspace into `folder`, the profile
 /// folder of the binary under test, once per process and folder, and
-/// returns its path.
+/// returns its path. When `EAWF_TEST_BIN_DIR` is set, nothing is built:
+/// the binary is the prebuilt one in the folder it names, and `folder`
+/// is not used.
 ///
 /// # Errors
 ///
-/// Returns the errors of [`build_in`], as `Other`. A failed build is not
-/// retried in the same process.
+/// Returns the errors of [`prebuilt`] when `EAWF_TEST_BIN_DIR` is set,
+/// otherwise the errors of [`build_in`], as `Other`. A failed build is
+/// not retried in the same process.
 pub fn sibling(bin: &str, folder: &Path) -> io::Result<PathBuf> {
+    if let Some(dir) = std::env::var_os(TEST_BIN_DIR_VAR) {
+        return prebuilt(Path::new(&dir), bin);
+    }
     static BUILT: Mutex<Builds> = Mutex::new(BTreeMap::new());
     let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
     built
@@ -78,6 +90,22 @@ pub fn sibling(bin: &str, folder: &Path) -> io::Result<PathBuf> {
         })
         .clone()
         .map_err(io::Error::other)
+}
+
+/// Returns the path of the prebuilt binary `bin` in `dir`.
+///
+/// # Errors
+///
+/// Returns `NotFound` when `dir` holds no file of that name.
+fn prebuilt(dir: &Path, bin: &str) -> io::Result<PathBuf> {
+    let path = dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+    if !path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{TEST_BIN_DIR_VAR} holds no {bin}: {}", path.display()),
+        ));
+    }
+    Ok(path)
 }
 
 /// Builds the binary `bin` of the Cargo workspace holding `workspace`
@@ -220,9 +248,11 @@ fn targets(workspace: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::io;
     use std::path::Path;
 
-    use super::{Destination, destination};
+    use super::{Destination, destination, prebuilt};
 
     const TARGETS: &str =
         "aarch64-apple-darwin\nx86_64-pc-windows-msvc\nx86_64-unknown-linux-gnu\n";
@@ -294,5 +324,43 @@ mod tests {
                 triple: None,
             }
         );
+    }
+
+    #[test]
+    fn prebuilt_returns_the_binary_of_that_name_in_the_folder() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir
+            .path()
+            .join(format!("eawf-jail-probe{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&path, b"")?;
+        assert_eq!(prebuilt(dir.path(), "eawf-jail-probe")?, path);
+        Ok(())
+    }
+
+    #[test]
+    fn prebuilt_refuses_a_folder_without_the_binary() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("eawfd-other"), b"")?;
+        let error = prebuilt(dir.path(), "eawfd").err();
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prebuilt_refuses_a_folder_of_the_binary_name() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(
+            dir.path()
+                .join(format!("eawfd{}", std::env::consts::EXE_SUFFIX)),
+        )?;
+        let error = prebuilt(dir.path(), "eawfd").err();
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+        Ok(())
     }
 }
