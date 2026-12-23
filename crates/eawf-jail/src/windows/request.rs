@@ -148,6 +148,13 @@ pub enum RequestError {
         /// The tool folder.
         path: String,
     },
+    /// A path the request grants does not exist on the host, so
+    /// ProcessContainer would refuse the whole request.
+    #[error("jail path {path} does not exist")]
+    Missing {
+        /// The granted path.
+        path: String,
+    },
     /// A credential store path, or the value of a variable the Run
     /// receives, is not valid Unicode, which the request's JSON needs.
     #[error("{what} is not valid Unicode")]
@@ -180,16 +187,49 @@ impl Workspace {
     }
 }
 
+/// The folder of a Git for Windows install that holds git's programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitBin {
+    /// `mingw64\bin`, of the x86_64 build.
+    Mingw64,
+    /// `clangarm64\bin`, of the native Arm64 build, which has no
+    /// `mingw64\bin`.
+    ClangArm64,
+}
+
+impl GitBin {
+    /// Returns the folder of the install at `git`: `clangarm64\bin` when
+    /// `exists` finds it, else `mingw64\bin`.
+    #[must_use]
+    pub fn of(git: &PolicyPath, exists: impl Fn(&str) -> bool) -> Self {
+        if exists(git.join(Self::ClangArm64.rel()).as_str()) {
+            Self::ClangArm64
+        } else {
+            Self::Mingw64
+        }
+    }
+
+    fn rel(self) -> &'static str {
+        match self {
+            Self::Mingw64 => r"mingw64\bin",
+            Self::ClangArm64 => r"clangarm64\bin",
+        }
+    }
+}
+
 /// The program folders a Run reads, which eawf lists itself instead of
 /// granting every `PATH` entry of the operator's environment. Git for
-/// Windows contributes `cmd\` and `mingw64\bin\` only: Git Bash cannot
-/// start inside the container, so `bin\bash.exe` and `usr\bin\` stay out.
+/// Windows contributes `cmd\` and its [`GitBin`] folder only: Git Bash
+/// cannot start inside the container, so `bin\bash.exe` and `usr\bin\`
+/// stay out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolList {
     /// The Node install folder, holding `node.exe`.
     pub node: PolicyPath,
     /// The Git for Windows install folder.
     pub git: PolicyPath,
+    /// The install's folder of git's programs.
+    pub git_bin: GitBin,
     /// The folder of the `claude.exe` the Agent SDK bundles, when the Run
     /// can use Claude.
     pub claude: Option<PolicyPath>,
@@ -208,7 +248,7 @@ impl ToolList {
         let mut folders = vec![
             self.node.clone(),
             self.git.join("cmd"),
-            self.git.join(r"mingw64\bin"),
+            self.git.join(self.git_bin.rel()),
         ];
         folders.extend(
             [&self.claude, &self.codex, &self.powershell]
@@ -365,6 +405,31 @@ pub struct UiPolicy {
     pub system_settings: &'static str,
     /// Whether the container may use the input method editor.
     pub ime: bool,
+}
+
+impl ContainerRequest {
+    /// Returns the request as this host can start it: ProcessContainer
+    /// refuses a request naming a path that does not exist, so a denied
+    /// path the host lacks is left out. Nothing is lost by that: the Run
+    /// can create no denied path, since none lies inside a writable path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RequestError::Missing`] naming the first read-write or
+    /// read-only path for which `exists` is `false`.
+    pub fn on_host(mut self, exists: impl Fn(&str) -> bool) -> Result<Self, RequestError> {
+        let filesystem = &mut self.filesystem;
+        if let Some(path) = filesystem
+            .readwrite_paths
+            .iter()
+            .chain(&filesystem.readonly_paths)
+            .find(|path| !exists(path))
+        {
+            return Err(RequestError::Missing { path: path.clone() });
+        }
+        filesystem.denied_paths.retain(|path| exists(path));
+        Ok(self)
+    }
 }
 
 impl RunContainer {
@@ -590,8 +655,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        ContainerRequest, PolicyPath, RequestError, RunContainer, ToolList, UI_POLICY, Workspace,
-        command_line,
+        ContainerRequest, GitBin, PolicyPath, RequestError, RunContainer, ToolList, UI_POLICY,
+        Workspace, command_line,
     };
     use crate::credential::{Credential, Provider};
     use crate::env::HubEnv;
@@ -612,6 +677,7 @@ mod tests {
         Ok(ToolList {
             node: path(r"C:\Program Files\nodejs")?,
             git: path(r"C:\Program Files\Git")?,
+            git_bin: GitBin::Mingw64,
             claude: Some(path(
                 r"C:\Profiles\ABC\AppData\Local\eawf\sdk\claude\1.0.0\node_modules\claude",
             )?),
@@ -780,6 +846,45 @@ mod tests {
             assert!(!lower.contains(r"\usr\bin"), "{entry}");
             assert!(!lower.ends_with(r"\git\bin"), "{entry}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_grants_the_arm64_git_programs_folder() -> TestResult {
+        let mut container = container(claude_login())?;
+        container.tools.git_bin = GitBin::ClangArm64;
+        let request = container.request(&HubEnv::new())?;
+        let arm64 = r"C:\Program Files\Git\clangarm64\bin";
+        assert_eq!(
+            request.filesystem.readonly_paths.get(2).map(String::as_str),
+            Some(arm64)
+        );
+        let path_value = env(&request, "PATH").ok_or("no PATH")?;
+        assert_eq!(path_value.split(';').nth(2), Some(arm64));
+        for entry in request
+            .filesystem
+            .readonly_paths
+            .iter()
+            .map(String::as_str)
+            .chain(path_value.split(';'))
+        {
+            assert!(!entry.contains("mingw64"), "{entry}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_git_bin_prefers_clangarm64_when_the_install_has_it() -> TestResult {
+        let git = path(r"C:\Program Files\Git")?;
+        let arm64 = r"C:\Program Files\Git\clangarm64\bin";
+        let x64 = r"C:\Program Files\Git\mingw64\bin";
+        assert_eq!(GitBin::of(&git, |path| path == arm64), GitBin::ClangArm64);
+        assert_eq!(
+            GitBin::of(&git, |path| path == arm64 || path == x64),
+            GitBin::ClangArm64
+        );
+        assert_eq!(GitBin::of(&git, |path| path == x64), GitBin::Mingw64);
+        assert_eq!(GitBin::of(&git, |_| false), GitBin::Mingw64);
         Ok(())
     }
 
@@ -998,6 +1103,54 @@ mod tests {
                 HUB,
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_on_host_leaves_out_only_the_denied_paths_the_host_lacks() -> TestResult {
+        let request = render(claude_login())?;
+        let unchanged = request.clone().on_host(|_| true)?;
+        assert_eq!(unchanged, request);
+
+        let lacking = [r"C:\Profiles\ABC\.config\gh", r"C:\Profiles\ABC\.kube"];
+        let started = request.clone().on_host(|path| !lacking.contains(&path))?;
+        let mut expected = request.filesystem.denied_paths.clone();
+        expected.retain(|path| !lacking.contains(&path.as_str()));
+        assert_eq!(started.filesystem.denied_paths, expected);
+        assert_eq!(
+            started.filesystem.denied_paths.len(),
+            request.filesystem.denied_paths.len() - 2
+        );
+        assert_eq!(
+            started.filesystem.readwrite_paths,
+            request.filesystem.readwrite_paths
+        );
+        assert_eq!(
+            started.filesystem.readonly_paths,
+            request.filesystem.readonly_paths
+        );
+        assert_eq!(started.process, request.process);
+
+        let denied = request.filesystem.denied_paths.clone();
+        let none = request.on_host(|path| !denied.iter().any(|entry| entry == path))?;
+        assert_eq!(none.filesystem.denied_paths, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_on_host_refuses_a_granted_path_the_host_lacks() -> TestResult {
+        let config = format!(r"{ADMIN}\config.worktree");
+        let cache = r"C:\Profiles\ABC\AppData\Local\eawf\default\cache\toolchains\r1";
+        for lacking in [config.as_str(), cache, WORKTREE] {
+            let refused = render(claude_login())?.on_host(|path| path != lacking);
+            assert_eq!(
+                refused,
+                Err(RequestError::Missing {
+                    path: lacking.to_owned()
+                }),
+                "{lacking}"
+            );
+        }
         Ok(())
     }
 

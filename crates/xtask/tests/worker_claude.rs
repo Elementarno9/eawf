@@ -2,14 +2,15 @@
 //! cargo so every worker gate is a `just test` command.
 //!
 //! Each check that needs the package's tools copies the package into a
-//! temporary folder and installs it there with `npm ci --omit=optional
-//! --ignore-scripts`, so parallel tests never share a `node_modules` and
-//! the checkout stays clean. Node.js and npm are prerequisites: a test
+//! temporary folder under Cargo's target folder and installs it there
+//! with `npm ci --omit=optional --ignore-scripts`, so parallel tests never
+//! share a `node_modules` and the checkout stays clean. Node.js and npm are prerequisites: a test
 //! fails, naming them, when either is missing.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use eawf_model::worker::{AuthSource, CacheTtl, Verdict, WorkerToHub};
@@ -53,7 +54,7 @@ fn read_json(path: &Path) -> Result<Value> {
 ///
 /// Returns an error naming the program when it cannot start, which means
 /// Node.js or npm is not on `PATH`, or when it exits non-zero; the error
-/// carries the program's output.
+/// carries the program's stdout, and its stderr is the test's.
 fn run(dir: &Path, program: &str, args: &[&str]) -> Result<Output> {
     // npm is a batch file on Windows, which a bare name does not find.
     let program = if program == "npm" && cfg!(windows) {
@@ -61,22 +62,49 @@ fn run(dir: &Path, program: &str, args: &[&str]) -> Result<Output> {
     } else {
         program
     };
-    let output = Command::new(program)
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .with_context(|| {
+    let output =
+        timed_output(Command::new(program).args(args).current_dir(dir)).with_context(|| {
             format!("start {program}; the worker checks need Node.js and npm on PATH")
         })?;
     ensure!(
         output.status.success(),
-        "{program} {} exited with {}\nstdout:\n{}\nstderr:\n{}",
+        "{program} {} exited with {}\nstdout:\n{}",
         args.join(" "),
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stdout)
     );
     Ok(output)
+}
+
+/// Runs `command` to completion and returns its status and stdout. Its
+/// stderr is the test's, with npm logging at its verbose level, and the
+/// command with its folder is printed there before it starts and its
+/// status and time after it ends, so a check the test runner stops at its
+/// timeout shows the step it was waiting on and what that step printed.
+///
+/// # Errors
+///
+/// Returns the error of starting `command` or of reading its output.
+fn timed_output(command: &mut Command) -> std::io::Result<Output> {
+    command
+        .env("npm_config_loglevel", "verbose")
+        .stderr(Stdio::inherit());
+    let dir = command
+        .get_current_dir()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_default();
+    eprintln!("worker check: {command:?} in {dir}: started");
+    let start = Instant::now();
+    let output = command.output();
+    let status = match &output {
+        Ok(output) => output.status.to_string(),
+        Err(error) => error.to_string(),
+    };
+    eprintln!(
+        "worker check: {command:?}: {status} after {:.1?}",
+        start.elapsed()
+    );
+    output
 }
 
 /// Copies `from` into `to`, leaving out installed packages and build
@@ -106,7 +134,11 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 ///
 /// Returns an error when the copy fails or `npm ci` cannot run or fails.
 fn staged() -> Result<TempDir> {
-    let dir = tempfile::tempdir().context("create the temporary folder")?;
+    // Not the system temporary folder: on a hosted Windows runner that is
+    // an 8.3 short path on the system drive, unlike the checkout, where
+    // the worker recipes install, and the target folder in it.
+    let dir =
+        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).context("create the temporary folder")?;
     copy_tree(&package_dir()?, dir.path())?;
     let install: Vec<&str> = INSTALL.split(' ').collect();
     run(dir.path(), install[0], &install[1..])?;
@@ -405,14 +437,12 @@ fn node_tests(stage: &Path, file: &str, prefix: &str, env: &[(&str, &Path)]) -> 
     for (name, value) in env {
         command.env(name, value);
     }
-    let output = command
-        .output()
-        .context("start node; the worker checks need Node.js on PATH")?;
+    let output =
+        timed_output(&mut command).context("start node; the worker checks need Node.js on PATH")?;
     let tap = String::from_utf8(output.stdout)?;
     ensure!(
         output.status.success(),
-        "the {prefix} node tests failed:\n{tap}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        "the {prefix} node tests failed:\n{tap}"
     );
     Ok(tap)
 }

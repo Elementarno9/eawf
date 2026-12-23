@@ -2143,6 +2143,52 @@ fn workflow_gate_jail_lanes_linux_fails_a_named_row_that_runs_no_test() -> Resul
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_jail_lanes_linux_passes_a_named_row_whose_result_line_a_child_split() -> Result<()>
+{
+    let (lane, binary, _, _) = JAIL_LANES[0];
+    let (_, setup) = SETUP_JAIL_ROW;
+    let (_, hook) = HOOK_JAIL_ROW;
+    let setup_ok = format!("test {setup} ... ok\n\ntest result: ok. 1 passed");
+    // With one test thread libtest prints the name before the test runs,
+    // so a child's output lands between the name and its result.
+    let split = format!(
+        "running 1 test\ntest {hook} ...     Finished `test` profile [unoptimized + debuginfo] \
+         target(s) in 0.07s\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; \
+         280 filtered out; finished in 0.17s"
+    );
+    let ran = jail_rows(
+        lane,
+        Some(binary),
+        Some((setup, &setup_ok, "0")),
+        Some((hook, &split, "0")),
+        "test result: ok. 3 passed",
+        "0",
+    )?;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(ran.summary, "");
+
+    // An ignored run of the named test leaves cargo green but proves
+    // nothing.
+    let ignored =
+        format!("test {hook} ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored");
+    let ran = jail_rows(
+        lane,
+        Some(binary),
+        Some((setup, &setup_ok, "0")),
+        Some((hook, &ignored, "0")),
+        "test result: ok. 3 passed",
+        "0",
+    )?;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(
+        ran.summary,
+        format!("eawf-hub failed: {hook} did not run\n")
+    );
+    Ok(())
+}
+
 #[test]
 fn workflow_gate_jail_lanes_keep_one_rust_cache_key_per_leg() -> Result<()> {
     let gate = workflow("gate.yaml")?;

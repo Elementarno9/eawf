@@ -2136,7 +2136,18 @@ pub(crate) mod tests {
                     .collect::<Env>(),
                 home: operator,
             };
-            let mut workers = Workers::new(&identity, &user, HubEnv::new());
+            // A coverage run's profile pattern, absolute, so the workers
+            // started in the Task worktree write their profiles beside the
+            // test's and not into the worktree the tests read.
+            let env = std::env::var_os("LLVM_PROFILE_FILE")
+                .map(|profile| {
+                    std::path::absolute(profile)
+                        .map(|path| ("LLVM_PROFILE_FILE".into(), path.into_os_string()))
+                })
+                .transpose()?
+                .into_iter()
+                .collect::<HubEnv>();
+            let mut workers = Workers::new(&identity, &user, env);
             fs::create_dir_all(workers.user_config.parent().ok_or("no parent")?)?;
             fs::write(&workers.user_config, user_layer)?;
             workers.launcher = launcher;

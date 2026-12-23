@@ -253,8 +253,10 @@ jobs:
       # inversion included, then the ignored setup jail row and the ignored
       # hub commit hook row, which need a working bwrap too; each red run
       # names its failing test in the summary, and each runs whatever the
-      # others give. A run given one test's name passes only when that
-      # test ran and passed, as cargo passes a filter that matches nothing.
+      # others give. A run given one test's name passes only when cargo
+      # passed and printed that test's own line not ignored, as cargo
+      # passes a filter that matches nothing. With one test thread a
+      # child's output can split that line from its result.
       - name: jail rows
         if: ${{ !cancelled() && steps.jail-host.outcome == 'success' }}
         env:
@@ -271,7 +273,7 @@ jobs:
             if [ "$run" -ne 0 ]; then
               failed=$(awk '/^test .* \.\.\. FAILED$/ { sub(/^test /, ""); sub(/ \.\.\. FAILED$/, ""); printf "%s%s", sep, $0; sep = ", " }' "$log")
               verdict="$label failed: ${failed:-no row test reported a result}"
-            elif [ -n "$only" ] && ! grep -qxF "test $only ... ok" "$log"; then
+            elif [ -n "$only" ] && ! awk -v want="test $only ... " 'index($0, want) == 1 && substr($0, length(want) + 1) !~ /^ignored/ { found = 1 } END { exit !found }' "$log"; then
               run=1
               verdict="$label failed: $only did not run"
             else

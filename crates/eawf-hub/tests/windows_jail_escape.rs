@@ -52,7 +52,7 @@ use eawf_jail::proxy::rules::{EgressDecision, EgressRules, Grants, Verdict};
 use eawf_jail::proxy::server::{
     DecisionSink, Dial, Endpoint as ProxyEndpoint, Proxy, ProxyHandle, RunEgress, system_resolve,
 };
-use eawf_jail::windows::request::{PolicyPath, RunContainer, ToolList, Workspace};
+use eawf_jail::windows::request::{GitBin, PolicyPath, RunContainer, ToolList, Workspace};
 use eawf_jail::windows::spawn::{Host, JOB_PLAN, Mxc, start};
 use eawf_layout::{Class, Endpoint, Env, GITIGNORE_BLOCK, Instance, Repo, System, User};
 use eawf_model::run::RunBinding;
@@ -153,7 +153,7 @@ fn host_kinds() -> Vec<Kind> {
 }
 
 /// Returns the program folders the Run reads: Node's, the Git for Windows
-/// install holding `cmd\git.exe`, PowerShell 7's where installed, and
+/// install holding `cmd\git.exe` with its programs folder, PowerShell 7's where installed, and
 /// `worker_sdk`.
 fn tools(worker_sdk: &Path) -> Result<ToolList, Box<dyn Error>> {
     let node = found("node").ok_or("no node on PATH")?;
@@ -167,9 +167,11 @@ fn tools(worker_sdk: &Path) -> Result<ToolList, Box<dyn Error>> {
         .and_then(Path::parent)
         .map(policy)
         .transpose()?;
+    let git = policy(git_root)?;
     Ok(ToolList {
         node: policy(node.parent().ok_or("node has no folder")?)?,
-        git: policy(git_root)?,
+        git_bin: GitBin::of(&git, |path| Path::new(path).exists()),
+        git,
         claude: None,
         codex: None,
         powershell,
@@ -361,6 +363,10 @@ impl Fixture {
                 &["worktree", "add", "--quiet", "-b", &branch, &text(path)],
             )?;
         }
+        // The container lists the per-worktree configuration read-only, so
+        // it must exist, as the hub's Task worktrees have it.
+        let git_admin = main.join(".git").join("worktrees").join(&task);
+        fs::write(git_admin.join("config.worktree"), "")?;
         let parent = worktree.parent().ok_or("no parent")?;
         for file in matrix::parent_files() {
             fs::write(parent.join(file), "parent\n")?;
@@ -440,7 +446,7 @@ impl Fixture {
             args: vec![text(&plan)],
             workspace: Workspace::Worktree {
                 path: policy(&worktree)?,
-                git_admin: policy(&main.join(".git").join("worktrees").join(&task))?,
+                git_admin: policy(&git_admin)?,
             },
             run_home: policy(&run_home)?,
             run_tmp: policy(&run_tmp)?,

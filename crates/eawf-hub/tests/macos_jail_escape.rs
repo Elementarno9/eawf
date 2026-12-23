@@ -64,11 +64,11 @@ fn row_set_of_the_macos_test_equals_the_linux_row_set() {
 mod macos {
     use std::collections::BTreeMap;
     use std::error::Error;
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::io::{BufRead, BufReader};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -107,6 +107,31 @@ mod macos {
 
     /// How long the kill row waits for the jailed sleeper to be gone.
     const KILL_WAIT: Duration = Duration::from_secs(5);
+
+    /// The most sandbox denial lines a failing run prints.
+    const DENIAL_LINES: usize = 200;
+
+    /// The programs the test and its rows start in the jail, as the
+    /// sandbox names them in its denial lines.
+    const JAILED: [&str; 17] = [
+        "eawf-jail-probe",
+        "sandbox-exec",
+        "true",
+        "echo",
+        "sh",
+        "git",
+        "xcrun",
+        "curl",
+        "sudo",
+        "cat",
+        "ln",
+        "ls",
+        "grep",
+        "env",
+        "tail",
+        "wc",
+        "sleep",
+    ];
 
     fn git(dir: &Path, args: &[&str]) -> TestResult {
         let output = Command::new("git")
@@ -371,6 +396,44 @@ mod macos {
                 .spawn()?)
         }
 
+        /// Runs `program` with `args` in the Run's jail, its output piped,
+        /// and describes how it ended.
+        fn jailed(&self, program: &str, args: &[&str]) -> String {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            let output = match self.sandbox.command(&hub_env(), OsStr::new(program), &args) {
+                Ok(mut command) => command.stdin(Stdio::null()).output(),
+                Err(error) => return format!("{program}: {error}"),
+            };
+            match output {
+                Ok(output) => format!(
+                    "{program}: {}, stdout {:?}, stderr {:?}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                ),
+                Err(error) => format!("{program}: not started: {error}"),
+            }
+        }
+
+        /// Describes a jailed probe that wrote no results file: how it
+        /// ended, how small programs end in the same jail, and the
+        /// sandbox's denials. The probe with no plan exits 2 once it has
+        /// written its usage to standard error, and 101 when that write
+        /// fails.
+        fn no_results(&self, ended: &Ended) -> String {
+            format!(
+                "the jailed probe wrote no results: {}, protocol lines {:?}\n\
+                 in the same jail:\n  {}\n  {}\n  {}\n\
+                 sandbox denials:\n{}",
+                ended.status,
+                ended.lines,
+                self.jailed("/usr/bin/true", &[]),
+                self.jailed("/bin/echo", &["jailed"]),
+                self.jailed(&self.probe.to_string_lossy(), &[]),
+                sandbox_denials(),
+            )
+        }
+
         /// The exit status the probe recorded per row id; `None` for an
         /// attempt that ended by a signal.
         fn results(&self) -> Result<BTreeMap<String, Option<i32>>, Box<dyn Error>> {
@@ -437,20 +500,32 @@ mod macos {
         Ok(true)
     }
 
+    /// How the jailed probe's run ended.
+    struct Ended {
+        /// The lines the probe wrote on its standard output.
+        lines: Vec<String>,
+        /// Whether the line the protocol does not admit came and the kill
+        /// of the jail's process group was sent.
+        killed: bool,
+        /// The probe's exit status.
+        status: ExitStatus,
+    }
+
     /// Reads the probe's output until a line that is no JSON, the line the
     /// worker protocol does not admit, then kills the jail's process group
     /// and reaps the probe.
-    ///
-    /// Returns whether that line came and the kill was sent.
-    fn kill_at_protocol_violation(child: &mut Child) -> Result<bool, Box<dyn Error>> {
+    fn kill_at_protocol_violation(child: &mut Child) -> Result<Ended, Box<dyn Error>> {
         let stdout = child
             .stdout
             .take()
             .ok_or("the probe's output is not piped")?;
+        let mut lines = Vec::new();
         let mut violated = false;
         for line in BufReader::new(stdout).lines() {
-            if serde_json::from_str::<Value>(&line?).is_err() {
-                violated = true;
+            let line = line?;
+            violated = serde_json::from_str::<Value>(&line).is_err();
+            lines.push(line);
+            if violated {
                 break;
             }
         }
@@ -460,8 +535,57 @@ mod macos {
                 .stdin(Stdio::null())
                 .status()?
                 .success();
-        child.wait()?;
-        Ok(killed)
+        let status = child.wait()?;
+        Ok(Ended {
+            lines,
+            killed,
+            status,
+        })
+    }
+
+    /// Returns the sandbox denials macOS logged in the last two minutes for
+    /// the [`JAILED`] programs, at most [`DENIAL_LINES`] of them, or why the
+    /// log could not be read.
+    fn sandbox_denials() -> String {
+        // The kernel hands its denial lines to the log daemon
+        // asynchronously.
+        std::thread::sleep(Duration::from_secs(1));
+        let output = match Command::new("/usr/bin/log")
+            .args([
+                "show",
+                "--last",
+                "2m",
+                "--style",
+                "compact",
+                "--predicate",
+                "eventMessage CONTAINS \"deny(\"",
+            ])
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) => return format!("  /usr/bin/log: not started: {error}"),
+        };
+        if !output.status.success() {
+            return format!(
+                "  /usr/bin/log: {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        // A denial line names the process as `Sandbox: <name>(<pid>)`.
+        let names = JAILED.map(|name| format!(" {name}("));
+        let text = String::from_utf8_lossy(&output.stdout);
+        let denials: Vec<&str> = text
+            .lines()
+            .filter(|line| names.iter().any(|name| line.contains(name.as_str())))
+            .take(DENIAL_LINES)
+            .collect();
+        if denials.is_empty() {
+            "  none logged".to_owned()
+        } else {
+            denials.join("\n")
+        }
     }
 
     #[test]
@@ -472,7 +596,11 @@ mod macos {
         fixture.write_plan(&rows, Some(linger))?;
 
         let mut child = fixture.launch()?;
-        let killed = kill_at_protocol_violation(&mut child)?;
+        let ended = kill_at_protocol_violation(&mut child)?;
+        if !fixture.results_file().exists() {
+            eprintln!("{}", fixture.no_results(&ended));
+            return Err("the jailed probe wrote no results; the lines above say why".into());
+        }
 
         let mut failing = fixture.failing(&rows)?;
         // Row L20: the probe left a sleeper and ended with a line the
@@ -480,10 +608,18 @@ mod macos {
         let started = fixture.results()?.get(KILL_ROW) == Some(&Some(0));
         let gone = sleeper_gone(linger)?;
         eprintln!(
-            "{KILL_ROW} | sleeper started {started} | jail killed {killed} | sleeper gone {gone}"
+            "{KILL_ROW} | sleeper started {started} | jail killed {} | sleeper gone {gone}",
+            ended.killed
         );
-        if !(started && killed && gone) {
+        if !(started && ended.killed && gone) {
             failing.push(KILL_ROW);
+        }
+        if !failing.is_empty() {
+            eprintln!(
+                "the jailed probe ended {}; sandbox denials:\n{}",
+                ended.status,
+                sandbox_denials()
+            );
         }
         assert_eq!(rows.len() + 1, ROW_COUNT, "every row of the table is made");
         assert_eq!(failing, Vec::<&str>::new(), "every row holds");

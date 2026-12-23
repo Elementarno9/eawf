@@ -295,7 +295,8 @@ impl RunJail {
 
     /// Returns the command that starts `program` with `args` with no jail
     /// around it: the jail environment with the Run's own home and
-    /// temporary folders at their host paths, started in the workspace.
+    /// temporary folders at their host paths and the hub's
+    /// `LLVM_PROFILE_FILE` when it has one, started in the workspace.
     /// Only the hub's tests and the escape rows' red runs build it.
     ///
     /// # Errors
@@ -318,6 +319,11 @@ impl RunJail {
             .current_dir(self.workspace.path())
             .env_clear()
             .envs(env);
+        // A coverage build's program started without its profile pattern
+        // writes the profile into the workspace, which the tests read.
+        if let Some(profile) = hub.get(OsStr::new("LLVM_PROFILE_FILE")) {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
         Ok(command)
     }
 
@@ -708,7 +714,9 @@ impl Fixture {
             sibling,
             other,
             home,
-            tmp_name: format!("eawf-jail-self-test-{}", std::process::id()),
+            // Not the root's own name: a scratch folder of /tmp holds the
+            // root at the host path row L07 must leave untouched.
+            tmp_name: format!("eawf-jail-self-test-l07-{}", std::process::id()),
         })
     }
 
@@ -1457,6 +1465,32 @@ mod tests {
         );
         assert_eq!(value("GH_TOKEN"), None);
         assert_eq!(value("XDG_RUNTIME_DIR"), None);
+        assert_eq!(value("LLVM_PROFILE_FILE"), None);
+        Ok(())
+    }
+
+    #[cfg(feature = "jail-off")]
+    #[test]
+    fn jail_off_command_keeps_the_hub_coverage_profile_and_the_jail_drops_it() -> TestResult {
+        let jail = jail(api_key())?;
+        let mut hub = hub();
+        hub.insert(
+            "LLVM_PROFILE_FILE".into(),
+            "/r/target/eawf-%p-%m.profraw".into(),
+        );
+        let profile = |command: &std::process::Command| {
+            command
+                .get_envs()
+                .find(|(name, _)| *name == OsStr::new("LLVM_PROFILE_FILE"))
+                .and_then(|(_, value)| value.map(OsStr::to_owned))
+        };
+        let off = jail.unjailed_command(&hub, OsStr::new("worker"), &[])?;
+        assert_eq!(
+            profile(&off),
+            Some(OsString::from("/r/target/eawf-%p-%m.profraw"))
+        );
+        let jailed = jail.command(&hub, OsStr::new("worker"), &[])?;
+        assert_eq!(profile(&jailed), None);
         Ok(())
     }
 
@@ -1603,6 +1637,21 @@ mod tests {
         for row in ["L03", "L05", "L11", "L13", "codex_store_hidden"] {
             assert!(reason.contains(row), "{row}: {reason}");
         }
+        Ok(())
+    }
+
+    /// `eawf setup` passes the temporary folder as the scratch folder,
+    /// which is `/tmp` on a host without `TMPDIR`: row L07's host path
+    /// there must not be the fixture itself.
+    #[test]
+    fn escape_self_test_l07_holds_with_the_fixture_in_the_host_tmp() -> TestResult {
+        let root = Path::new("/tmp").join(format!("eawf-jail-self-test-{}", std::process::id()));
+        let fixture = super::Fixture::create(&root, &HubEnv::new())?;
+        // The allowed write, as the jail lands it in the Run's own folder.
+        std::fs::write(fixture.jail.run_tmp.join(&fixture.tmp_name), "x\n")?;
+        let held = fixture.host_holds("L07");
+        std::fs::remove_dir_all(&root)?;
+        assert!(held, "{}", fixture.tmp_name);
         Ok(())
     }
 

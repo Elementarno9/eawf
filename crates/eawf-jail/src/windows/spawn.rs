@@ -54,6 +54,10 @@ pub trait Host {
     /// Reads the hub's own window station.
     fn window_station(&self) -> WindowStation;
 
+    /// Returns whether `path` exists on this host; a path whose state
+    /// cannot be read counts as existing.
+    fn exists(&self, path: &str) -> bool;
+
     /// Starts the container `request` describes, with live stdio pipes.
     ///
     /// # Errors
@@ -81,7 +85,8 @@ pub struct Started<P> {
 
 /// Starts a Run's container through `host`: the hub's window station is
 /// read and decided by [`session::admit`] before any container start, then
-/// the container starts from `request` and goes into a job holding `plan`.
+/// `request` is fitted to the host by [`ContainerRequest::on_host`], and
+/// the container starts from it and goes into a job holding `plan`.
 ///
 /// Returns the started container. A job that does not apply leaves the
 /// container running and is returned as [`KnownLimit::JobLimits`], which
@@ -90,16 +95,23 @@ pub struct Started<P> {
 /// # Errors
 ///
 /// Returns [`LaunchError::JailUnavailable`] when the window station refuses
-/// the Run, and then no container starts, or when the SDK starts no
-/// container.
+/// the Run or a path the request grants does not exist, and then no
+/// container starts, or when the SDK starts no container.
 pub fn start<H: Host>(
     host: &H,
     request: &ContainerRequest,
     plan: JobPlan,
 ) -> Result<Started<H::Process>, LaunchError> {
     session::admit(&host.window_station())?;
+    let request = request
+        .clone()
+        .on_host(|path| host.exists(path))
+        .map_err(|error| LaunchError::JailUnavailable {
+            backend: Backend::Mxc,
+            reason: format!("the MXC container request does not fit this host: {error}"),
+        })?;
     let process = host
-        .start(request)
+        .start(&request)
         .map_err(|error| LaunchError::JailUnavailable {
             backend: Backend::Mxc,
             reason: format!("the MXC container did not start: {error}"),
@@ -155,6 +167,13 @@ impl Host for Mxc {
 
     fn window_station(&self) -> WindowStation {
         hub_station()
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        !matches!(
+            std::fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
     }
 
     fn start(&self, request: &ContainerRequest) -> Result<Self::Process, String> {
@@ -376,18 +395,22 @@ mod tests {
     /// the station reading.
     struct Stub {
         station: WindowStation,
+        missing: Vec<&'static str>,
         start: Result<u32, String>,
         contain: Result<(), String>,
         calls: RefCell<Vec<Call>>,
+        started: RefCell<Vec<ContainerRequest>>,
     }
 
     impl Stub {
         fn new(station: WindowStation) -> Self {
             Self {
                 station,
+                missing: Vec::new(),
                 start: Ok(PID),
                 contain: Ok(()),
                 calls: RefCell::new(Vec::new()),
+                started: RefCell::new(Vec::new()),
             }
         }
     }
@@ -399,10 +422,15 @@ mod tests {
             self.station.clone()
         }
 
+        fn exists(&self, path: &str) -> bool {
+            !self.missing.contains(&path)
+        }
+
         fn start(&self, request: &ContainerRequest) -> Result<u32, String> {
             self.calls
                 .borrow_mut()
                 .push(Call::Start(request.process.command_line.clone()));
+            self.started.borrow_mut().push(request.clone());
             self.start.clone()
         }
 
@@ -526,6 +554,42 @@ mod tests {
         );
         assert_eq!(stub.calls.borrow().len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn windows_spawn_starts_the_container_without_the_denied_paths_the_host_lacks()
+    -> Result<(), String> {
+        let mut request = rendered();
+        request.filesystem.denied_paths = vec![
+            r"C:\Profiles\ABC\.aws".to_owned(),
+            r"C:\Profiles\ABC\.ssh".to_owned(),
+        ];
+        let mut stub = Stub::new(WindowStation::Interactive);
+        stub.missing = vec![r"C:\Profiles\ABC\.aws"];
+        start(&stub, &request, JOB_PLAN).map_err(|error| error.to_string())?;
+        let started = stub.started.borrow();
+        let [sent] = started.as_slice() else {
+            return Err(format!("{} containers started", started.len()));
+        };
+        assert_eq!(sent.filesystem.denied_paths, [r"C:\Profiles\ABC\.ssh"]);
+        assert_eq!(sent.filesystem.readwrite_paths, [r"C:\repo"]);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_spawn_refuses_a_granted_path_the_host_lacks_before_any_start() {
+        let mut stub = Stub::new(WindowStation::Interactive);
+        stub.missing = vec![r"C:\repo"];
+        let refused = start(&stub, &rendered(), JOB_PLAN);
+        assert!(
+            matches!(
+                &refused,
+                Err(LaunchError::JailUnavailable { backend: Backend::Mxc, reason })
+                    if reason == r"the MXC container request does not fit this host: jail path C:\repo does not exist"
+            ),
+            "{refused:?}"
+        );
+        assert!(stub.calls.borrow().is_empty(), "{:?}", stub.calls);
     }
 
     #[test]
