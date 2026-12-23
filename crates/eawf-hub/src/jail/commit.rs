@@ -1,8 +1,11 @@
 //! Committing the paths a Run's report lists, on the hub.
 //!
-//! The hub stages exactly the reported paths, runs the repository's
-//! pre-commit hook in a gate jail, then commits with git plumbing, so no
-//! repository code runs in the hub's process. Every git call of the
+//! The hub first checks that the Task worktree's pointer files still name
+//! its own git directories, so its git reads no configuration the Run
+//! wrote. It then stages exactly the reported paths, takes their tree,
+//! runs the repository's pre-commit hook in a gate jail, checks the
+//! pointer files again and commits that tree onto the Task branch with git
+//! plumbing, so no repository code runs in the hub's process. Every git call of the
 //! commit itself goes through `eawf_git::commit`; the hook's own git runs
 //! inside the jail.
 //!
@@ -17,6 +20,7 @@ use std::process::Child;
 
 use eawf_git::GitError;
 use eawf_git::commit::Trailers;
+use eawf_git::worktree::{TaskWorktree, WorktreeError};
 use eawf_jail::LaunchError;
 #[cfg(target_os = "linux")]
 use eawf_jail::{Confinement, env::HubEnv};
@@ -46,6 +50,10 @@ pub enum CommitError {
     /// not exist, a missing identity or a HEAD that moved.
     #[error(transparent)]
     Git(#[from] GitError),
+    /// A pointer file of the Task worktree was changed, so the hub's git
+    /// would read a configuration the Run wrote.
+    #[error(transparent)]
+    Worktree(#[from] WorktreeError),
     /// The reported paths hold no change against HEAD, so there is
     /// nothing to commit.
     #[error("nothing_to_commit: {task} reported no changed path")]
@@ -89,7 +97,9 @@ impl CommitError {
             Self::Jail(_) => "jail_unavailable",
             Self::PreCommit { .. } | Self::Hook(_) => "pre_commit_failed",
             Self::Store(_) => "commit_unjournalled",
-            Self::Git(_) | Self::ObjectId(_) | Self::Joined(_) => "commit_refused",
+            Self::Git(_) | Self::Worktree(_) | Self::ObjectId(_) | Self::Joined(_) => {
+                "commit_refused"
+            }
         }
     }
 }
@@ -120,9 +130,11 @@ pub struct Reported {
     pub task: TaskKey,
     /// The Run whose report lists the paths.
     pub run: RunKey,
+    /// The main checkout the Task worktree belongs to.
+    pub main: PathBuf,
     /// The Task worktree the commit is made in.
-    pub root: PathBuf,
-    /// The report's `changed_paths`, relative to `root`.
+    pub tree: TaskWorktree,
+    /// The report's `changed_paths`, relative to the worktree.
     pub paths: Vec<RepoPath>,
     /// The commit message before its trailers.
     pub message: String,
@@ -137,7 +149,10 @@ pub struct Reported {
 ///
 /// # Errors
 ///
-/// Returns [`CommitError::Git`] when git refuses to stage or commit,
+/// Returns [`CommitError::Worktree`] when a pointer file of the Task
+/// worktree was changed, before anything is staged or after the hook ran;
+/// [`CommitError::Git`] when git refuses to stage or commit, as for a
+/// branch that moved after its head was read,
 /// [`CommitError::Unchanged`] when the paths hold no change,
 /// [`CommitError::Jail`] when the gate jail does not start,
 /// [`CommitError::PreCommit`] when the hook exits other than 0,
@@ -156,22 +171,36 @@ pub async fn commit_reported(
         batch,
         task,
         run,
-        root,
+        main,
+        tree,
         paths,
         message,
     } = reported;
     let (step_batch, step_task) = (batch.clone(), task.clone());
     let committed = tokio::task::spawn_blocking(move || {
-        if !eawf_git::commit::stage_exactly(&root, &paths)? {
+        eawf_git::worktree::verify_pointers(&tree, &main)?;
+        let root = &tree.path;
+        if !eawf_git::commit::stage_exactly(root, &paths)? {
             return Err(CommitError::Unchanged { task });
         }
-        let objects = eawf_git::commit::object_dir(&root)?;
-        pre_commit(&gate, &root, &task, &objects)?;
+        // The hook runs with the worktree's index and HEAD writable, so the
+        // commit takes its tree and parent from before it, and the pointers
+        // are checked again after it.
+        let snapshot = eawf_git::commit::snapshot(root, &tree.branch)?;
+        let objects = eawf_git::commit::object_dir(root)?;
+        pre_commit(&gate, root, &task, &objects)?;
+        eawf_git::worktree::verify_pointers(&tree, &main)?;
         let trailers = Trailers {
             batch: &batch,
             task: &task,
         };
-        Ok(eawf_git::commit::commit_index(&root, &message, trailers)?)
+        Ok(eawf_git::commit::commit_snapshot(
+            root,
+            &tree.branch,
+            &snapshot,
+            &message,
+            trailers,
+        )?)
     })
     .await
     .map_err(|error| CommitError::Joined(error.to_string()))??;
@@ -276,7 +305,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
 
-    use eawf_git::worktree::TaskWorktree;
+    use eawf_git::worktree::{TaskWorktree, WorktreeError};
     use eawf_jail::credential::{Credential, Provider};
     use eawf_jail::{Confinement, Limits, RunJail, Workspace};
     use eawf_model::rows::RepoPath;
@@ -357,6 +386,7 @@ mod tests {
                     run_home: base.join("home"),
                     run_tmp: self.run_tmp(),
                     proxy_socket: base.join("proxy.sock"),
+                    relay: None,
                     main_checkout: self.fixture.main.clone(),
                     workspace: Workspace::Worktree {
                         path: self.tree.path.clone(),
@@ -381,7 +411,8 @@ mod tests {
                 batch: "BAT-0001".parse()?,
                 task: TASK.parse()?,
                 run: RUN.parse()?,
-                root: self.tree.path.clone(),
+                main: self.fixture.main.clone(),
+                tree: self.tree.clone(),
                 paths: paths
                     .iter()
                     .map(|path| RepoPath::try_from((*path).to_owned()))
@@ -405,21 +436,15 @@ mod tests {
         }
 
         fn git(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
-            let output = eawf_layout::process::command("git")
-                .arg("-C")
-                .arg(&self.tree.path)
-                .args(args)
-                .stdin(Stdio::null())
-                .output()?;
-            if !output.status.success() {
-                return Err(format!(
-                    "git {} failed: {}",
-                    args.join(" "),
-                    String::from_utf8_lossy(&output.stderr)
-                )
-                .into());
-            }
-            Ok(String::from_utf8(output.stdout)?)
+            git_in(&self.tree.path, args)
+        }
+
+        /// Writes the executable `script` at `path`.
+        fn program(path: &Path, script: &str) -> TestResult {
+            fs::create_dir_all(path.parent().ok_or("no parent")?)?;
+            fs::write(path, script)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+            Ok(())
         }
 
         fn batch_steps(&self) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
@@ -431,6 +456,32 @@ mod tests {
                 .map(|record| record["data"].clone())
                 .collect())
         }
+    }
+
+    /// Runs the test's own git in `dir`; the repository's programs stay
+    /// off, so a test that configures them sees only the hub's runs.
+    fn git_in(dir: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        let output = eawf_layout::process::command("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+        Ok(String::from_utf8(output.stdout)?)
     }
 
     /// Every file under `dir`, relative to it.
@@ -596,6 +647,193 @@ mod tests {
         assert_eq!(output, "refused by the stub\n");
         assert_eq!(committing.git(&["rev-parse", "HEAD"])?, base);
         assert!(committing.batch_steps()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hub_commit_refuses_a_redirected_worktree() -> TestResult {
+        let committing = Committing::new().await?;
+        let main = &committing.fixture.main;
+        let branch = format!("refs/heads/{}", committing.tree.branch);
+        let base = git_in(main, &["rev-parse", &branch])?;
+        let index = fs::read(committing.tree.git_dir.join("index"))?;
+        let root = &committing.tree.path;
+        fs::write(root.join("listed.txt"), "listed\n")?;
+        // A git directory the Run made, whose configuration runs a program.
+        let folder = committing.folders.path();
+        let marker = folder.join("fsmonitor-ran");
+        let fsmonitor = folder.join("fsmonitor");
+        Committing::program(
+            &fsmonitor,
+            &format!("#!/bin/sh\necho ran > '{}'\n", marker.display()),
+        )?;
+        let decoy = folder.join("decoy");
+        fs::create_dir_all(&decoy)?;
+        git_in(&decoy, &["init", "--quiet"])?;
+        let program = fsmonitor.to_string_lossy();
+        git_in(&decoy, &["config", "core.fsmonitor", &program])?;
+        let dot_git = root.join(".git");
+        fs::write(
+            &dot_git,
+            format!("gitdir: {}\n", decoy.join(".git").display()),
+        )?;
+
+        let refused = commit_reported(
+            &committing.state,
+            committing.reported(&["listed.txt"])?,
+            committing.gate()?,
+        )
+        .await;
+
+        let Err(CommitError::Worktree(WorktreeError::Redirected { file })) = refused else {
+            return Err(format!("the redirected worktree was not refused: {refused:?}").into());
+        };
+        assert_eq!(file, dot_git);
+        assert_eq!(
+            fs::read(committing.tree.git_dir.join("index"))?,
+            index,
+            "the index is unchanged"
+        );
+        assert_eq!(git_in(main, &["rev-parse", &branch])?, base, "no commit");
+        assert!(!marker.exists(), "the Run's fsmonitor program ran");
+        assert!(committing.batch_steps()?.is_empty());
+        Ok(())
+    }
+
+    /// A Run that pointed its worktree's HEAD at the main checkout's branch
+    /// leaves the next Run of the Task, which makes the worktree again,
+    /// refused, and the main checkout's branch where it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hub_commit_refuses_a_retried_run_whose_worktree_head_names_main() -> TestResult {
+        let committing = Committing::new().await?;
+        let main = &committing.fixture.main;
+        let main_branch = git_in(main, &["symbolic-ref", "HEAD"])?;
+        let main_branch = main_branch.trim();
+        let before = git_in(main, &["rev-parse", main_branch])?;
+        let head = committing.tree.git_dir.join("HEAD");
+        fs::write(&head, format!("ref: {main_branch}\n"))?;
+        fs::write(committing.tree.path.join("listed.txt"), "listed\n")?;
+
+        let again = eawf_git::worktree::ensure(main, &committing.tree.path, &TASK.parse()?);
+        if let Ok(tree) = &again {
+            let mut reported = committing.reported(&["listed.txt"])?;
+            reported.tree = tree.clone();
+            let _ = commit_reported(&committing.state, reported, committing.gate()?).await;
+        }
+
+        assert_eq!(
+            git_in(main, &["rev-parse", main_branch])?,
+            before,
+            "the main checkout's branch moved"
+        );
+        assert!(
+            matches!(&again, Err(WorktreeError::Redirected { file }) if *file == head),
+            "{again:?}"
+        );
+        Ok(())
+    }
+
+    /// The gate jail binds the admin entry writable, so the hook can point
+    /// HEAD elsewhere after the first check; the commit checks again and
+    /// moves no branch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hub_commit_refuses_a_pre_commit_hook_that_rewrites_head() -> TestResult {
+        let committing = Committing::new().await?;
+        let main = &committing.fixture.main;
+        let main_branch = git_in(main, &["symbolic-ref", "HEAD"])?;
+        let main_branch = main_branch.trim().to_owned();
+        let task_branch = format!("refs/heads/{}", committing.tree.branch);
+        let refs = [main_branch.as_str(), task_branch.as_str()];
+        let before = git_in(main, &[&["rev-parse"][..], &refs].concat())?;
+        let head = committing.tree.git_dir.join("HEAD");
+        committing.hook(&format!(
+            "#!/bin/sh\necho 'ref: {main_branch}' > '{}'\n",
+            head.display()
+        ))?;
+        fs::write(committing.tree.path.join("listed.txt"), "listed\n")?;
+
+        let refused = commit_reported(
+            &committing.state,
+            committing.reported(&["listed.txt"])?,
+            committing.gate()?,
+        )
+        .await;
+
+        assert_eq!(
+            git_in(main, &[&["rev-parse"][..], &refs].concat())?,
+            before,
+            "a branch moved"
+        );
+        let Err(CommitError::Worktree(WorktreeError::Redirected { file })) = refused else {
+            return Err(format!("the rewritten HEAD was not refused: {refused:?}").into());
+        };
+        assert_eq!(file, head);
+        assert!(committing.batch_steps()?.is_empty());
+        Ok(())
+    }
+
+    /// The pre-commit hook is the one program the commit runs, in the gate
+    /// jail and the Run's environment, which names `EAWF_RUN`; the hook
+    /// marks a run outside it apart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hub_commit_runs_no_fsmonitor_program_or_hook() -> TestResult {
+        let committing = Committing::new().await?;
+        let main = &committing.fixture.main;
+        let base = committing.git(&["rev-parse", "HEAD"])?;
+        let folder = committing.folders.path();
+        let hooks = folder.join("hooks");
+        let marker = |name: &str| folder.join(format!("{name}-ran"));
+        let gate_ran = committing.run_tmp().join("pre-commit-gate");
+        Committing::program(
+            &hooks.join("pre-commit"),
+            &format!(
+                "#!/bin/sh\nif [ -n \"$EAWF_RUN\" ]; then echo gate > '{}'; \
+                 else echo hub > '{}'; fi\n",
+                gate_ran.display(),
+                marker("pre-commit").display()
+            ),
+        )?;
+        for name in ["fsmonitor", "post-commit", "reference-transaction"] {
+            let path = if name == "fsmonitor" {
+                folder.join(name)
+            } else {
+                hooks.join(name)
+            };
+            Committing::program(
+                &path,
+                &format!("#!/bin/sh\necho ran > '{}'\n", marker(name).display()),
+            )?;
+        }
+        let fsmonitor = folder.join("fsmonitor").to_string_lossy().into_owned();
+        git_in(main, &["config", "core.fsmonitor", &fsmonitor])?;
+        let hooks_path = hooks.to_string_lossy().into_owned();
+        git_in(main, &["config", "core.hooksPath", &hooks_path])?;
+        fs::write(committing.tree.path.join("listed.txt"), "listed\n")?;
+
+        commit_reported(
+            &committing.state,
+            committing.reported(&["listed.txt"])?,
+            committing.gate()?,
+        )
+        .await?;
+
+        assert_eq!(committing.git(&["rev-parse", "HEAD^"])?, base);
+        assert_eq!(
+            committing.git(&["show", "--name-only", "--format=", "HEAD"])?,
+            "listed.txt\n"
+        );
+        assert!(
+            gate_ran.is_file(),
+            "the gate ran the configured pre-commit hook"
+        );
+        for name in [
+            "fsmonitor",
+            "pre-commit",
+            "post-commit",
+            "reference-transaction",
+        ] {
+            assert!(!marker(name).exists(), "the hub ran {name}");
+        }
         Ok(())
     }
 

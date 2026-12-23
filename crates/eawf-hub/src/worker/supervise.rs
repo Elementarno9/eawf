@@ -50,6 +50,8 @@ use tokio::time::Instant;
 
 use crate::index::is_terminal;
 use crate::jail::commit::{GateJail, Reported};
+#[cfg(target_os = "linux")]
+use crate::jail::egress::{self, Egress};
 use crate::jail::judge;
 use crate::jail::record::{Decisions, REFUSAL_FILE};
 use crate::jail::review::{NoReviewerRun, Reviewer, Reviews};
@@ -98,6 +100,10 @@ const CANCEL_WAIT: Duration = Duration::from_secs(30);
 /// The socket the Run's egress proxy listens on, in the Run home.
 #[cfg(target_os = "linux")]
 const PROXY_SOCKET: &str = "proxy.sock";
+
+/// The relay program's name, shipped beside the hub.
+#[cfg(target_os = "linux")]
+const RELAY: &str = "eawf-jail-relay";
 
 /// The memory a worker Run's process tree may use: 4 GiB.
 const MEMORY_MAX_BYTES: u64 = 4 << 30;
@@ -194,6 +200,11 @@ pub struct Workers {
     /// checks it is installed.
     #[cfg(target_os = "linux")]
     pub bwrap: PathBuf,
+    /// The relay a jailed Run starts first in its jail, which forwards the
+    /// worker's connections to the Run's egress proxy; a jailed Run whose
+    /// relay is not installed ends before its worker starts.
+    #[cfg(target_os = "linux")]
+    pub relay: PathBuf,
     /// Where the Claude worker on the Agent SDK is installed.
     pub claude_sdk: claude_sdk::Install,
     /// What starts the reviewer Run of a tier 2 request.
@@ -256,8 +267,9 @@ impl Workers {
     /// The workers of the hub `identity` names, for the operator `user`
     /// with the hub environment `env`: Run homes under the hub home, the
     /// user layer from the instance's configuration folder, every Run
-    /// launched by its provider's driver inside the jail, the Claude
-    /// worker installed for `user` and `env`, and no provider certified.
+    /// launched by its provider's driver inside the jail, the relay beside
+    /// the running executable, the Claude worker installed for `user` and
+    /// `env`, and no provider certified.
     #[must_use]
     pub fn new(identity: &Identity, user: &User, env: HubEnv) -> Self {
         Self {
@@ -273,6 +285,13 @@ impl Workers {
             confinement: Confinement::Jail,
             #[cfg(target_os = "linux")]
             bwrap: PathBuf::from(eawf_jail::linux::BWRAP),
+            // With no executable named, the empty path is never a file, so
+            // a jailed Run ends naming the missing relay.
+            #[cfg(target_os = "linux")]
+            relay: std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|folder| folder.join(RELAY)))
+                .unwrap_or_default(),
             reviewer: Arc::new(NoReviewerRun),
             live: Mutex::new(BTreeMap::new()),
             live_count: watch::Sender::new(0),
@@ -472,6 +491,9 @@ pub(crate) struct Start {
     pub profile: Profile,
     /// The provider credential the jail exposes.
     pub credential: Credential,
+    /// The `origin` host and granted hosts of the Run's egress proxy.
+    #[cfg(target_os = "linux")]
+    pub egress: Egress,
     /// What the Run starts.
     pub program: WorkerProgram,
     /// The first message of a worker that takes a Run contract: the
@@ -761,13 +783,13 @@ async fn supervise_run(
                     Left::default(),
                 ),
                 Ok(folders) => {
-                    let decisions = Decisions::new(
+                    let decisions = Arc::new(Decisions::new(
                         start.run.clone(),
                         store_activity(start.activity),
                         launch.policy_digest.clone(),
                         Arc::clone(state),
                         folders.tmp.join(REFUSAL_FILE),
-                    );
+                    ));
                     let reviews = Reviews::new(
                         Arc::clone(hub),
                         Arc::clone(state),
@@ -785,7 +807,7 @@ async fn supervise_run(
                         scheduler: &hub.scheduler,
                         reviews: &reviews,
                     };
-                    work(&run, launch, retry, &session, &mut controls).await
+                    proxied(&run, launch, retry, &session, &mut controls).await
                 }
             }
         }
@@ -892,9 +914,66 @@ struct RunContext<'a> {
     start: &'a Start,
     folders: &'a RunFolders,
     /// The Run's boundary decisions, across its salvage turn too.
-    decisions: &'a Decisions,
+    decisions: &'a Arc<Decisions>,
     /// The Run's reviews and their verdict cache.
     reviews: &'a Reviews,
+}
+
+/// Serves the egress proxy of `run` at its Run home while [`work`] runs
+/// the Run, and stops it once the Run's last process is gone, before the
+/// Run home goes.
+///
+/// Returns the Run's ending and what its last worker left; a proxy that
+/// cannot listen ends the Run `jail_unavailable` before anything starts.
+#[cfg(target_os = "linux")]
+async fn proxied(
+    run: &RunContext<'_>,
+    launch: RunLaunch,
+    retry: Option<&Retry>,
+    session_id: &str,
+    controls: &mut mpsc::UnboundedReceiver<Control>,
+) -> (Ending, Left) {
+    let start = run.start;
+    let socket = run.folders.dir.join(PROXY_SOCKET);
+    let policy = JailPolicy::compile(
+        start.profile,
+        start.activity,
+        &RunBinding::Task(start.task.clone()),
+    );
+    let provider = match start.route.provider {
+        Provider::Claude => eawf_jail::provider::Provider::Claude,
+        Provider::Codex => eawf_jail::provider::Provider::Codex,
+    };
+    let decisions = Arc::clone(run.decisions);
+    let proxy = match egress::serve(&socket, &policy, provider, &start.egress, decisions) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            let message = format!(
+                "jail_unavailable: the egress proxy cannot listen on {}: {error}",
+                socket.display()
+            );
+            return (
+                Ending::refused("jail_unavailable", message),
+                Left::default(),
+            );
+        }
+    };
+    let worked = work(run, launch, retry, session_id, controls).await;
+    proxy.stop();
+    worked
+}
+
+/// Runs the Run with [`work`]: off Linux no egress proxy is served, as
+/// the launcher refuses every Run while its back end is not built.
+#[cfg(not(target_os = "linux"))]
+async fn proxied(
+    run: &RunContext<'_>,
+    launch: RunLaunch,
+    retry: Option<&Retry>,
+    session_id: &str,
+    controls: &mut mpsc::UnboundedReceiver<Control>,
+) -> (Ending, Left) {
+    work(run, launch, retry, session_id, controls).await
 }
 
 /// Makes the Run's worktree, starts its worker with the provider session
@@ -1022,7 +1101,8 @@ async fn commit(run: &RunContext<'_>, main: &Path, tree: &TaskWorktree, ending: 
         batch,
         task: start.task.clone(),
         run: start.run.clone(),
-        root: tree.path.clone(),
+        main: main.to_path_buf(),
+        tree: tree.clone(),
         paths: report.changed_paths.clone(),
         message: format!("{}\n\n{}", start.title, report.summary),
     };
@@ -1217,7 +1297,13 @@ fn start_process(
     start: &Start,
     program: &WorkerProgram,
 ) -> Result<Child, eawf_jail::LaunchError> {
-    let jail = run_jail(workers, main, folders, tree, start, program);
+    let relay = if workers.confinement == Confinement::Jail {
+        crate::jail::relay_ready(&workers.relay)?;
+        Some(workers.relay.clone())
+    } else {
+        None
+    };
+    let jail = run_jail(workers, main, folders, tree, start, program, relay);
     eawf_jail::launch(
         &jail,
         &workers.env,
@@ -1229,7 +1315,8 @@ fn start_process(
 
 /// Returns the jail of one process of the Run `start`, working in the
 /// Task worktree `tree` of the main checkout `main` with the toolchain
-/// folders of `program`, in a transient scope of its own.
+/// folders of `program`, in a transient scope of its own, started through
+/// `relay` when it is one.
 #[cfg(target_os = "linux")]
 fn run_jail(
     workers: &Workers,
@@ -1238,6 +1325,7 @@ fn run_jail(
     tree: &TaskWorktree,
     start: &Start,
     program: &WorkerProgram,
+    relay: Option<PathBuf>,
 ) -> eawf_jail::RunJail {
     eawf_jail::RunJail {
         run: start.run.clone(),
@@ -1245,6 +1333,7 @@ fn run_jail(
         run_home: folders.home.clone(),
         run_tmp: folders.tmp.clone(),
         proxy_socket: folders.dir.join(PROXY_SOCKET),
+        relay,
         main_checkout: main.to_path_buf(),
         workspace: eawf_jail::Workspace::Worktree {
             path: tree.path.clone(),
@@ -1259,7 +1348,8 @@ fn run_jail(
 }
 
 /// Returns the gate jail the pre-commit hook of the Run `start` runs in:
-/// the Run's own jail over its Task worktree `tree`, in a scope of its own.
+/// the Run's own jail over its Task worktree `tree`, in a scope of its own,
+/// with no relay, as a gate's own egress is not served.
 #[cfg(target_os = "linux")]
 fn gate_jail(
     workers: &Workers,
@@ -1269,7 +1359,7 @@ fn gate_jail(
     start: &Start,
 ) -> GateJail {
     GateJail {
-        jail: run_jail(workers, main, folders, tree, start, &start.program),
+        jail: run_jail(workers, main, folders, tree, start, &start.program, None),
         hub: workers.env.clone(),
         confinement: workers.confinement,
     }
@@ -2722,6 +2812,192 @@ printf 'unlisted\n' > unlisted.txt
         let tree = repo_at(&fixture.main).worktree("abc-0001");
         assert_eq!(git_out(&tree, &["rev-parse", "HEAD"])?, base);
         assert!(fixture.of("batch.step", &run)?.is_empty());
+        Ok(())
+    }
+
+    /// Sends `CONNECT <host>:443` to the egress proxy at `socket` and
+    /// returns the reply head, off the runtime, as the proxy waits on the
+    /// runtime for its decision row.
+    async fn connect_reply(socket: PathBuf, host: &str) -> Result<String, Box<dyn Error>> {
+        let request = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+        let head = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+            use std::io::{Read as _, Write as _};
+            let mut client = std::os::unix::net::UnixStream::connect(&socket)?;
+            client.set_read_timeout(Some(RECORD_WAIT))?;
+            client.write_all(request.as_bytes())?;
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && client.read(&mut byte)? == 1 {
+                head.push(byte[0]);
+            }
+            Ok(String::from_utf8_lossy(&head).into_owned())
+        })
+        .await??;
+        Ok(head)
+    }
+
+    /// The `decision`, `rule_id`, `class` and `target_class` of one
+    /// sandbox decision row.
+    type DecisionRow = (Value, Value, Value, Value);
+
+    /// The [`DecisionRow`] of each sandbox decision row of `run`.
+    fn decision_rows(fixture: &Fixture, run: &str) -> Result<Vec<DecisionRow>, Box<dyn Error>> {
+        Ok(fixture
+            .of("sandbox_decision", run)?
+            .iter()
+            .map(|row| {
+                (
+                    row["decision"].clone(),
+                    row["rule_id"].clone(),
+                    row["class"].clone(),
+                    row["target_class"].clone(),
+                )
+            })
+            .collect())
+    }
+
+    /// Dispatches the sleeping fake worker under `user_layer` in a fixture
+    /// `prepare` adjusts first, and returns the fixture, the Run and its
+    /// proxy socket once the worker said hello.
+    async fn sleeping_run(
+        user_layer: &str,
+        prepare: impl FnOnce(&Path) -> TestResult,
+    ) -> Result<(Fixture, String, PathBuf), Box<dyn Error>> {
+        let fixture = Fixture::new(scenario("sleep")?, user_layer).await?;
+        prepare(&fixture.main)?;
+        let run = fixture.run().await?;
+        fixture
+            .wait_for("run.phase", &run, |data| data["phase"] == "hello")
+            .await?;
+        let socket = fixture.run_home(&run).join("proxy.sock");
+        Ok((fixture, run, socket))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proxy_serves_the_run_socket_while_the_run_lives_and_removes_it_at_the_end()
+    -> TestResult {
+        let (fixture, run, socket) = sleeping_run(SUBSCRIPTION, |_| Ok(())).await?;
+
+        let reply = connect_reply(socket.clone(), "refused.example").await?;
+        assert!(reply.starts_with("HTTP/1.1 403 "), "{reply}");
+        assert!(
+            reply.contains("\r\nX-Eawf-Denial: egress.default_deny host=refused.example\r\n"),
+            "{reply}"
+        );
+        assert_eq!(
+            decision_rows(&fixture, &run)?,
+            [(
+                json!("deny"),
+                json!("egress.default_deny"),
+                json!("egress"),
+                json!("web")
+            )],
+            "the refusal is one row, written before the reply"
+        );
+
+        let cancel = fixture
+            .control(&run, json!({"control": "cancel"}), "cancel")
+            .await?;
+        assert_eq!(cancel["status"], "CANCELLED", "{cancel}");
+        fixture.ended(&run).await?;
+        assert!(!socket.exists(), "the proxy socket is gone with the Run");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proxy_grants_the_hosts_of_network_allow_run() -> TestResult {
+        let layer = format!("{SUBSCRIPTION}[network.allow]\nrun = [\"granted.example\"]\n");
+        let (fixture, run, socket) = sleeping_run(&layer, |_| Ok(())).await?;
+
+        // The granted host is allowed, whether or not it resolves.
+        let reply = connect_reply(socket, "granted.example").await?;
+        assert!(!reply.contains("X-Eawf-Denial"), "{reply}");
+        assert_eq!(
+            decision_rows(&fixture, &run)?,
+            [(
+                json!("allow"),
+                json!("egress.allow_list"),
+                json!("egress"),
+                json!("granted")
+            )]
+        );
+        fixture
+            .control(&run, json!({"control": "cancel"}), "cancel")
+            .await?;
+        fixture.ended(&run).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proxy_refuses_the_host_of_origin_as_git_remote() -> TestResult {
+        // The origin host is refused even where a grant names it.
+        let layer = format!("{SUBSCRIPTION}[network.allow]\nrun = [\"git.example\"]\n");
+        let (fixture, run, socket) = sleeping_run(&layer, |main| {
+            git(
+                main,
+                &["remote", "add", "origin", "https://git.example/a.git"],
+            )
+        })
+        .await?;
+
+        let reply = connect_reply(socket, "git.example").await?;
+        assert!(reply.starts_with("HTTP/1.1 403 "), "{reply}");
+        assert!(
+            reply.contains("\r\nX-Eawf-Denial: egress.git_remote host=git.example\r\n"),
+            "{reply}"
+        );
+        assert_eq!(
+            decision_rows(&fixture, &run)?,
+            [(
+                json!("deny"),
+                json!("egress.git_remote"),
+                json!("egress"),
+                json!("git_remote")
+            )]
+        );
+        fixture
+            .control(&run, json!({"control": "cancel"}), "cancel")
+            .await?;
+        fixture.ended(&run).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proxy_a_jailed_run_without_the_relay_binary_is_refused_jail_unavailable() -> TestResult
+    {
+        let worker = fake_worker()?;
+        let absent = tempfile::tempdir()?;
+        let relay = absent.path().join("eawf-jail-relay");
+        let fixture = Fixture::with(scenario("sleep")?, SUBSCRIPTION, |workers| {
+            workers.confinement = Confinement::Jail;
+            // Any file stands in for bubblewrap: the Run ends before it
+            // would start.
+            workers.bwrap.clone_from(&worker);
+            workers.relay.clone_from(&relay);
+        })
+        .await?;
+        let run = fixture.run().await?;
+
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "FAILED", "{ended}");
+        let errors = fixture.of("run.error", &run)?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], "jail_unavailable", "{errors:?}");
+        assert!(
+            errors[0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(&relay.display().to_string())),
+            "{errors:?}"
+        );
+        assert!(
+            fixture
+                .of("run.phase", &run)?
+                .iter()
+                .all(|phase| phase["phase"] != "spawned"),
+            "no process started"
+        );
+        let tree = repo_at(&fixture.main).worktree("abc-0001");
+        assert!(!runs_in(&worker, &tree), "no worker process runs");
         Ok(())
     }
 }

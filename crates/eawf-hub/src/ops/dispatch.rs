@@ -22,6 +22,8 @@ use eawf_config::model::{
 use eawf_jail::activity::Activity;
 use eawf_jail::credential::{self, Credential, CredentialError, Login};
 use eawf_jail::policy::Profile;
+#[cfg(target_os = "linux")]
+use eawf_jail::proxy::host::Host;
 use eawf_layout::Repo;
 use eawf_model::error::ErrorCode;
 use eawf_model::keys::{RunKey, TaskKey};
@@ -42,6 +44,8 @@ use super::domain::{refusal, refused, stamped};
 use super::{Call, Method, Reply, result};
 use crate::idempotency::prior;
 use crate::index::{CurrentStatus, EntityKind, Index, RunsLoaded};
+#[cfg(target_os = "linux")]
+use crate::jail::egress::Egress;
 use crate::registry::Refusal;
 use crate::repo_state::RepoState;
 use crate::resolve::repo_for;
@@ -357,6 +361,8 @@ pub(crate) fn start_for(
             JailProfile::Trusting => Profile::Trusting,
         },
         credential,
+        #[cfg(target_os = "linux")]
+        egress: egress(&effective, state.repo(), task)?,
         program,
         prompt,
         token_cap: logins.max_tokens,
@@ -647,6 +653,36 @@ pub(crate) fn logins(effective: &Effective) -> Result<Logins, String> {
             .ok_or("providers.claude.driver is unset")?,
         profile: setting(effective, "jail.profile")?.ok_or("jail.profile is unset")?,
         max_tokens: setting(effective, "dispatch.helper_max_tokens")?,
+    })
+}
+
+/// Reads what the egress proxy of a Run of `task` in `repo` decides with:
+/// the host of `origin` and the effective `network.allow.run`.
+///
+/// # Errors
+///
+/// Refuses a `network.allow.run` that is not a list of host patterns with
+/// `schema_validation_failed`, and answers [`Refusal::Internal`] when git
+/// cannot be started.
+#[cfg(target_os = "linux")]
+fn egress(effective: &Effective, repo: &Repo, task: &TaskKey) -> Result<Egress, Refusal> {
+    let granted = setting(effective, "network.allow.run")
+        .map_err(|message| {
+            refusal(
+                ErrorCode::SchemaValidationFailed,
+                task.as_str(),
+                message,
+                "correct the setting, then dispatch again",
+            )
+        })?
+        .unwrap_or_default();
+    let origin = eawf_git::repo::origin_host(&repo.main_root)
+        .map_err(|error| Refusal::Internal(format!("the origin of the repository: {error}")))?;
+    Ok(Egress {
+        // A host that does not canonicalise is refused by the proxy as
+        // malformed, so it needs no rule of its own.
+        git_remote: origin.as_deref().and_then(Host::parse),
+        granted,
     })
 }
 

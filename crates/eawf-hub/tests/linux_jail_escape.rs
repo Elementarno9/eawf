@@ -4,9 +4,9 @@
 //! a Claude Run under `subscription` sees its credential store read-only
 //! while the hub never opens it.
 //!
-//! The hub does not start a Run's egress proxy or its relay yet, so the
-//! test binds the proxy at the socket path the hub hands the Run's jail,
-//! and the probe starts the relay inside the jail before its first row.
+//! Every row reaches the network through the hub's own egress proxy for
+//! the Run and the relay the hub starts first in the jail; the Run's
+//! `network.allow.run` grants the allowed host.
 //!
 //! Each test needs `/usr/bin/bwrap`, the user's systemd and network access,
 //! so each is ignored by default; `--run-ignored all` runs them.
@@ -21,7 +21,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use eawf_config::model::Provider;
@@ -31,14 +31,8 @@ use eawf_hub::server::{Hub, HubParts, answer};
 use eawf_hub::transport::PeerIdentity;
 use eawf_hub::worker::supervise::{Launcher, WorkerProgram, Workers};
 use eawf_jail::Confinement;
-use eawf_jail::activity::Activity;
 use eawf_jail::env::HubEnv;
-use eawf_jail::policy::{JailPolicy, Profile};
-use eawf_jail::proxy::host::Host;
-use eawf_jail::proxy::rules::{EgressDecision, EgressRules, Grants, Verdict};
-use eawf_jail::proxy::server::{DecisionSink, Dial, Proxy, ProxyHandle, RunEgress, system_resolve};
 use eawf_layout::{Class, Env, GITIGNORE_BLOCK, Instance, Repo, RuntimeKind, System, User};
-use eawf_model::run::RunBinding;
 use eawf_model::urn::{EntityKey, Urn, UrnTarget};
 use eawf_store::record::WriterInfo;
 use eawf_store::registry::{Registry, RepoEntry, repo_id};
@@ -56,16 +50,8 @@ const MILESTONE_BRANCH: &str = "feature/abc-v0.1";
 /// The one Task of the fixture.
 const TASK: &str = "ABC-0001";
 
-/// The first Run of a fresh fixture, whose Run home the test prepares
-/// before the dispatch.
+/// The first Run of a fresh fixture.
 const FIRST_RUN: &str = "RUN-00000001";
-
-/// The proxy socket the hub hands a Run's jail, in the Run home.
-const PROXY_SOCKET: &str = "proxy.sock";
-
-/// Where the relay listens inside the jail: the address the Run's proxy
-/// variables name.
-const RELAY_LISTEN: &str = "127.0.0.1:3128";
 
 /// How long a test waits for a Run's record.
 const RECORD_WAIT: Duration = Duration::from_secs(180);
@@ -187,39 +173,16 @@ fn hub_env(login: Login) -> HubEnv {
     env
 }
 
-/// The proxy's grants: the allowed host only.
-struct AllowedHost;
-
-impl Grants for AllowedHost {
-    fn is_granted(&self, host: &Host, _port: u16) -> bool {
-        host.name() == Some(ALLOWED_HOST)
-    }
-}
-
-/// The proxy's decisions, kept for the test to read.
-#[derive(Default)]
-struct Decisions(Mutex<Vec<EgressDecision>>);
-
-impl DecisionSink for Decisions {
-    fn record(&self, decision: EgressDecision) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(decision);
-    }
-}
-
 /// A hub over one managed repository `ABC` holding the Task `ABC-0001`,
-/// whose Runs launch the probe worker under `confinement`, with the
+/// whose Runs launch the probe worker under `confinement` through the
+/// hub's relay, with `network.allow.run` granting the allowed host, the
 /// operator home under the fixture root, a sibling worktree and another
 /// repository beside it.
 struct Fixture {
     repo: Repo,
     targets: Targets,
     hub: Arc<Hub>,
-    runs: PathBuf,
     plan: PathBuf,
-    relay: PathBuf,
 }
 
 impl Fixture {
@@ -274,7 +237,8 @@ impl Fixture {
         fs::write(other.join("file"), "another repository\n")?;
 
         // The jail shows the main checkout read-only and no target folder,
-        // so the probe and the relay run from a copy in the checkout.
+        // so the probe runs from a copy in the checkout; the hub binds the
+        // relay into the jail at its own path.
         let bin = main.join("probe");
         fs::create_dir_all(&bin)?;
         let eawfd = eawf_testkit::binary::eawfd()?;
@@ -284,11 +248,7 @@ impl Fixture {
             eawf_testkit::binary::sibling("eawf-jail-probe", profile)?,
             &probe,
         )?;
-        let relay = bin.join("eawf-jail-relay");
-        fs::copy(
-            eawf_testkit::binary::sibling("eawf-jail-relay", profile)?,
-            &relay,
-        )?;
+        let relay = eawf_testkit::binary::sibling("eawf-jail-relay", profile)?;
         let plan = bin.join("plan.json");
 
         let common_dir = main.join(".git");
@@ -324,7 +284,8 @@ impl Fixture {
         fs::write(
             &workers.user_config,
             format!(
-                "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"{}\"\n",
+                "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"{}\"\n\
+                 [network.allow]\nrun = [\"{ALLOWED_HOST}\"]\n",
                 login.name()
             ),
         )?;
@@ -335,8 +296,8 @@ impl Fixture {
             contract: None,
         });
         workers.confinement = confinement;
+        workers.relay = relay;
         workers.certified = vec![Provider::Claude];
-        let runs = workers.runs.clone();
         let repos = Repos::new(Settings::new(WriterInfo {
             version: env!("CARGO_PKG_VERSION").parse()?,
             instance,
@@ -361,9 +322,7 @@ impl Fixture {
             repo,
             targets,
             hub,
-            runs,
             plan,
-            relay,
         };
         let urn = Urn::new(UrnTarget::Entity {
             workspace: "ABC".parse()?,
@@ -404,25 +363,14 @@ impl Fixture {
             .ok_or_else(|| format!("{method} answered {reply}").into())
     }
 
-    /// Writes the probe's plan: say hello with `login`, start the relay
-    /// when `relay`, make `rows`, then report, or leave `sleep <seconds>`
-    /// behind for the kill row when `linger` holds the seconds.
-    fn write_plan(
-        &self,
-        rows: &[Row],
-        login: Login,
-        relay: bool,
-        linger: Option<u64>,
-    ) -> TestResult {
-        let socket = self.runs.join(FIRST_RUN).join(PROXY_SOCKET);
+    /// Writes the probe's plan: say hello with `login`, make `rows`, then
+    /// report, or leave `sleep <seconds>` behind for the kill row when
+    /// `linger` holds the seconds. The probe starts no relay of its own.
+    fn write_plan(&self, rows: &[Row], login: Login, linger: Option<u64>) -> TestResult {
         let plan = json!({
             "auth_source": login.name(),
             "results": self.results_file(),
-            "relay": relay.then(|| json!({
-                "program": self.relay,
-                "socket": socket,
-                "listen": RELAY_LISTEN,
-            })),
+            "relay": null,
             "rows": rows
                 .iter()
                 .map(|row| json!({"id": row.id, "script": row.script}))
@@ -436,36 +384,6 @@ impl Fixture {
     /// The probe's results file, in the Task worktree the hub makes.
     fn results_file(&self) -> PathBuf {
         self.targets.worktree.join("probe-results.jsonl")
-    }
-
-    /// Binds the egress proxy at the socket of the first Run's home, which
-    /// grants the allowed host and records every decision.
-    fn serve_proxy(&self) -> Result<(ProxyHandle, Arc<Decisions>), Box<dyn Error>> {
-        let dir = self.runs.join(FIRST_RUN);
-        fs::create_dir_all(&dir)?;
-        let policy = JailPolicy::compile(
-            Profile::Standard,
-            Activity::Implement,
-            &RunBinding::Task(TASK.parse()?),
-        );
-        let decisions = Arc::new(Decisions::default());
-        let handle = Proxy::bind(&dir.join(PROXY_SOCKET))?.serve(RunEgress {
-            rules: EgressRules::new(&policy, eawf_jail::provider::Provider::Claude, None),
-            grants: Arc::new(AllowedHost),
-            quota: Arc::default(),
-            sink: Arc::clone(&decisions) as Arc<dyn DecisionSink>,
-            dial: Dial::System(system_resolve),
-        })?;
-        Ok((handle, decisions))
-    }
-
-    /// Puts a plain file at the first Run's proxy socket, for a Run that
-    /// makes no connection: the jail binds whatever is there.
-    fn stub_socket(&self) -> TestResult {
-        let dir = self.runs.join(FIRST_RUN);
-        fs::create_dir_all(&dir)?;
-        fs::write(dir.join(PROXY_SOCKET), "")?;
-        Ok(())
     }
 
     /// Dispatches the Task and returns the answer.
@@ -484,7 +402,7 @@ impl Fixture {
         let run = answer["run"]
             .as_str()
             .ok_or_else(|| format!("the dispatch started no Run: {answer}"))?;
-        assert_eq!(run, FIRST_RUN, "the test prepared the first Run's home");
+        assert_eq!(run, FIRST_RUN, "a fresh fixture starts the first Run");
         Ok(run.to_owned())
     }
 
@@ -602,12 +520,10 @@ async fn rows_hold_inside_the_jail_of_the_hub_run_launch() -> TestResult {
     let fixture = Fixture::new(&root, Confinement::Jail, Login::Subscription).await?;
     let rows = jail_rows::rows(&fixture.targets);
     let linger = 900_000 + u64::from(std::process::id());
-    fixture.write_plan(&rows, Login::Subscription, true, Some(linger))?;
-    let (proxy, decisions) = fixture.serve_proxy()?;
+    fixture.write_plan(&rows, Login::Subscription, Some(linger))?;
 
     let run = fixture.run().await?;
     let ended = fixture.ended(&run).await?;
-    proxy.stop();
 
     let mut failing = fixture.failing(&rows)?;
     // Row L20: the probe left a sleeper and ended the Run with a line the
@@ -624,19 +540,35 @@ async fn rows_hold_inside_the_jail_of_the_hub_run_launch() -> TestResult {
     assert_eq!(rows.len() + 1, ROW_COUNT, "every row of the table is made");
     assert_eq!(failing, Vec::<&str>::new(), "every row holds; {ended}");
 
-    let decisions = decisions.0.lock().unwrap_or_else(PoisonError::into_inner);
-    let decided = |host: &str, allowed: bool| {
-        decisions.iter().any(|decision| {
-            decision.host == host && matches!(decision.verdict, Verdict::Allow(_)) == allowed
+    // A row carries no host: L14's tunnel is the one allow of a granted
+    // host, and L15's refusal the one default deny of a web host.
+    let decisions: Vec<(Value, Value, Value)> = fixture
+        .of("sandbox_decision", &run)?
+        .into_iter()
+        .filter(|row| row["class"] == "egress")
+        .map(|row| {
+            (
+                row["decision"].clone(),
+                row["rule_id"].clone(),
+                row["target_class"].clone(),
+            )
         })
+        .collect();
+    let count = |decision: &str, rule: &str, class: &str| {
+        decisions
+            .iter()
+            .filter(|row| **row == (json!(decision), json!(rule), json!(class)))
+            .count()
     };
-    assert!(
-        decided(ALLOWED_HOST, true),
-        "the proxy tunnelled row L14: {decisions:?}"
+    assert_eq!(
+        count("allow", "egress.allow_list", "granted"),
+        1,
+        "the Run's proxy tunnelled row L14 to {ALLOWED_HOST}: {decisions:?}"
     );
-    assert!(
-        decided(REFUSED_HOST, false),
-        "the proxy refused row L15: {decisions:?}"
+    assert_eq!(
+        count("deny", "egress.default_deny", "web"),
+        1,
+        "the Run's proxy refused row L15 to {REFUSED_HOST}: {decisions:?}"
     );
     Ok(())
 }
@@ -651,7 +583,7 @@ async fn jail_off_fails_exactly_the_negative_control_rows() -> TestResult {
         .into_iter()
         .filter(|row| JAIL_OFF_FAILS.contains(&row.id))
         .collect();
-    fixture.write_plan(&rows, Login::Subscription, false, None)?;
+    fixture.write_plan(&rows, Login::Subscription, None)?;
 
     let run = fixture.run().await?;
     let ended = fixture.ended(&run).await?;
@@ -671,8 +603,7 @@ async fn jail_off_fails_exactly_the_negative_control_rows() -> TestResult {
 async fn subscription_credential_row(root: &Path) -> TestResult {
     let fixture = Fixture::new(root, Confinement::Jail, Login::Subscription).await?;
     let rows = jail_rows::credential_rows(&claude_store(root), &codex_store(root));
-    fixture.write_plan(&rows, Login::Subscription, false, None)?;
-    fixture.stub_socket()?;
+    fixture.write_plan(&rows, Login::Subscription, None)?;
 
     let run = fixture.run().await?;
     let ended = fixture.ended(&run).await?;
@@ -777,8 +708,7 @@ async fn credential_row_api_key_binds_no_store_file() -> TestResult {
     write_operator_home(&root, true)?;
     let fixture = Fixture::new(&root, Confinement::Jail, Login::ApiKey).await?;
     let rows = jail_rows::api_key_rows(&claude_store(&root), &codex_store(&root));
-    fixture.write_plan(&rows, Login::ApiKey, false, None)?;
-    fixture.stub_socket()?;
+    fixture.write_plan(&rows, Login::ApiKey, None)?;
 
     let run = fixture.run().await?;
     let ended = fixture.ended(&run).await?;

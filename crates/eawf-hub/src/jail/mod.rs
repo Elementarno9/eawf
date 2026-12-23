@@ -1,7 +1,10 @@
 //! The hub's side of the jail boundary: judging requests to cross it,
-//! recording each decision, the reviewer and committing a Run's changes.
+//! serving each Run's egress proxy, recording each decision, the reviewer
+//! and committing a Run's changes.
 
 pub mod commit;
+#[cfg(target_os = "linux")]
+pub mod egress;
 pub mod judge;
 pub mod record;
 pub mod review;
@@ -28,6 +31,25 @@ pub fn backend_ready(confinement: Confinement, bwrap: &Path) -> Result<(), Launc
     Err(LaunchError::JailUnavailable {
         backend: Backend::Bwrap,
         reason: format!("{} is not installed", bwrap.display()),
+    })
+}
+
+/// Checks that `relay`, the program a jailed Run starts first to reach
+/// its egress proxy, is installed. A Run is checked before its worker
+/// starts, as a worker started without it would have no network route.
+///
+/// # Errors
+///
+/// Returns [`LaunchError::JailUnavailable`] naming `relay` when it is not
+/// a file.
+#[cfg(target_os = "linux")]
+pub fn relay_ready(relay: &Path) -> Result<(), LaunchError> {
+    if relay.is_file() {
+        return Ok(());
+    }
+    Err(LaunchError::JailUnavailable {
+        backend: Backend::Bwrap,
+        reason: format!("the jail relay {} is not installed", relay.display()),
     })
 }
 

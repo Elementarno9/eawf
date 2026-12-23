@@ -294,7 +294,8 @@ pub struct Process {
 pub struct Filesystem {
     /// The workspace, the Run folders and the toolchain cache.
     pub readwrite_paths: Vec<String>,
-    /// The tool list, the main checkout and the Run's credential store.
+    /// The tool list, the main checkout, the worktree's git pointer files
+    /// and the Run's credential store.
     pub readonly_paths: Vec<String>,
     /// The credential stores, the user configuration and the hub's
     /// storage, each apart from the paths granted above.
@@ -384,6 +385,16 @@ impl RunContainer {
         ]);
         let mut readonly = tool_folders;
         readonly.extend([self.tools.worker_sdk.clone(), self.main_checkout.clone()]);
+        if let Workspace::Worktree { path, git_admin } = &self.workspace {
+            // The files that point git at its directories stay read-only,
+            // so the Run cannot steer the git the hub runs on the worktree.
+            readonly.extend([
+                path.join(".git"),
+                git_admin.join("commondir"),
+                git_admin.join("gitdir"),
+                git_admin.join("config.worktree"),
+            ]);
+        }
         match &self.credential {
             Credential::Claude { file, .. } | Credential::Codex { file } => {
                 readonly.push(PolicyPath::from_store(file)?);
@@ -573,6 +584,7 @@ mod tests {
     const RUN_DIR: &str = r"C:\Profiles\ABC\AppData\Local\eawf\default\runs\RUN-00000007";
     const MAIN: &str = r"C:\Profiles\ABC\src\demo";
     const WORKTREE: &str = r"C:\Profiles\ABC\src\demo-worktrees\demo-0001";
+    const ADMIN: &str = r"C:\Profiles\ABC\src\demo\.git\worktrees\demo-0001";
 
     fn path(text: &str) -> Result<PolicyPath, RequestError> {
         PolicyPath::parse(text)
@@ -730,6 +742,10 @@ mod tests {
                 r"C:\Program Files\PowerShell\7",
                 r"C:\Profiles\ABC\AppData\Local\eawf\sdk\claude\1.0.0",
                 MAIN,
+                format!(r"{WORKTREE}\.git").as_str(),
+                format!(r"{ADMIN}\commondir").as_str(),
+                format!(r"{ADMIN}\gitdir").as_str(),
+                format!(r"{ADMIN}\config.worktree").as_str(),
                 r"C:\Profiles\ABC\.claude\.credentials.json",
             ]
         );
@@ -922,6 +938,30 @@ mod tests {
     }
 
     #[test]
+    fn windows_request_lists_the_worktree_pointer_files_read_only() -> TestResult {
+        let pointers = [
+            format!(r"{WORKTREE}\.git"),
+            format!(r"{ADMIN}\commondir"),
+            format!(r"{ADMIN}\gitdir"),
+            format!(r"{ADMIN}\config.worktree"),
+        ];
+        let filesystem = render(claude_login())?.filesystem;
+        for file in &pointers {
+            assert!(filesystem.readonly_paths.contains(file), "{file}");
+            assert!(!filesystem.readwrite_paths.contains(file), "{file}");
+        }
+
+        let mut job = container(Credential::ApiKey(Provider::Claude))?;
+        job.workspace = Workspace::Output(path(&format!(r"{RUN_DIR}\out"))?);
+        let readonly = job.request(&HubEnv::new())?.filesystem.readonly_paths;
+        assert!(
+            !readonly.iter().any(|path| pointers.contains(path)),
+            "{readonly:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn windows_request_render_denies_credentials_configuration_and_hub_storage() -> TestResult {
         let request = render(claude_login())?;
         assert_eq!(
@@ -961,7 +1001,11 @@ mod tests {
         let api_key = render(Credential::ApiKey(Provider::Claude))?
             .filesystem
             .readonly_paths;
-        assert_eq!(api_key.last().map(String::as_str), Some(MAIN));
+        assert_eq!(
+            api_key.last(),
+            Some(&format!(r"{ADMIN}\config.worktree")),
+            "no store follows the worktree pointer files"
+        );
         Ok(())
     }
 

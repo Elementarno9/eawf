@@ -41,6 +41,11 @@
 (allow file-read* file-write* (subpath "/r/hub home/runs/RUN-00000042/home"))
 (allow file-read* file-write* (subpath "/r/hub home/runs/RUN-00000042/tmp"))
 (allow file-read* file-write* (subpath "/r/cache/toolchains/repo"))
+; worktree pointer files, read-only
+(deny file-write* (literal "/r/main/.ea/worktrees/wt/.git"))
+(deny file-write* (literal "/r/main/.git/worktrees/wt/commondir"))
+(deny file-write* (literal "/r/main/.git/worktrees/wt/gitdir"))
+(deny file-write* (literal "/r/main/.git/worktrees/wt/config.worktree"))
 ; provider credential: the login keychain, read-only
 (allow file-read* (subpath "/r/home/Library/Keychains"))
 ; folders above the granted paths, metadata only

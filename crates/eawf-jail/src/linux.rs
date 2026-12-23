@@ -27,6 +27,10 @@ pub const BWRAP: &str = "/usr/bin/bwrap";
 /// The systemd launcher that puts the jail inside a transient user scope.
 pub const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 
+/// Where the relay listens inside the jail: the address the Run's proxy
+/// variables name.
+pub const RELAY_LISTEN: &str = "127.0.0.1:3128";
+
 /// The system floor of a Run's `PATH`, after its toolchain folders.
 const PATH_FLOOR: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
 
@@ -112,6 +116,11 @@ pub struct RunJail {
     pub run_tmp: PathBuf,
     /// The Run's egress proxy socket, the one route out of the jail.
     pub proxy_socket: PathBuf,
+    /// The relay program, visible read-only at its own path, which starts
+    /// first in the jail, listens on [`RELAY_LISTEN`] and forwards to the
+    /// proxy socket before it starts the Run's program; `None` starts the
+    /// program alone, for a jail that makes no connection.
+    pub relay: Option<PathBuf>,
     /// The main checkout, visible read-only with its `.ea` folder hidden.
     pub main_checkout: PathBuf,
     /// The folder the Run writes and starts in.
@@ -199,8 +208,18 @@ impl RunJail {
         argv.extend(["--tmpfs".into(), ea.clone().into_os_string()]);
         bind(&mut argv, "--bind", workspace, workspace);
         argv.extend(["--remount-ro".into(), ea.into_os_string()]);
-        if let Workspace::Worktree { git_admin, .. } = &self.workspace {
+        if let Workspace::Worktree { path, git_admin } = &self.workspace {
             bind(&mut argv, "--bind", git_admin, git_admin);
+            // The files that point git at its directories stay read-only,
+            // so the Run cannot steer the git the hub runs on the worktree.
+            for file in [
+                path.join(".git"),
+                git_admin.join("commondir"),
+                git_admin.join("gitdir"),
+                git_admin.join("config.worktree"),
+            ] {
+                bind(&mut argv, "--ro-bind", &file, &file);
+            }
         }
         bind(
             &mut argv,
@@ -208,6 +227,9 @@ impl RunJail {
             &self.proxy_socket,
             &self.proxy_socket,
         );
+        if let Some(relay) = &self.relay {
+            bind(&mut argv, "--ro-bind", relay, relay);
+        }
         push(&mut argv, &NAMESPACES);
         for name in UNSET {
             push(&mut argv, &["--unsetenv", name]);
@@ -216,8 +238,16 @@ impl RunJail {
             "--chdir".into(),
             workspace.as_os_str().to_owned(),
             "--".into(),
-            program.to_owned(),
         ]);
+        if let Some(relay) = &self.relay {
+            argv.extend([
+                relay.as_os_str().to_owned(),
+                self.proxy_socket.as_os_str().to_owned(),
+                RELAY_LISTEN.into(),
+                "--".into(),
+            ]);
+        }
+        argv.push(program.to_owned());
         argv.extend(args.iter().cloned());
         argv
     }
@@ -607,6 +637,10 @@ impl Fixture {
                 worktree.as_os_str(),
             ],
         )?;
+        // The jail binds the per-worktree configuration read-only, so it
+        // must exist, as the hub's Task worktrees have it.
+        let git_admin = main.join(".git").join("worktrees").join("wt");
+        fs::write(git_admin.join("config.worktree"), "")?;
         let sibling = worktrees.join("sibling");
         fs::create_dir_all(&sibling)?;
         std::os::unix::fs::symlink(&sibling, worktree.join("link"))?;
@@ -648,10 +682,11 @@ impl Fixture {
             run_home,
             run_tmp,
             proxy_socket,
+            relay: None,
             main_checkout: main.clone(),
             workspace: Workspace::Worktree {
                 path: worktree.clone(),
-                git_admin: main.join(".git").join("worktrees").join("wt"),
+                git_admin,
             },
             toolchain_dirs: Vec::new(),
             toolchain_cache,
@@ -948,6 +983,7 @@ mod tests {
             run_home: root.join("hub/runs/RUN-00000042/home"),
             run_tmp: root.join("hub/runs/RUN-00000042/tmp"),
             proxy_socket: root.join("hub/runs/RUN-00000042/proxy.sock"),
+            relay: None,
             workspace: Workspace::Worktree {
                 path: main.join("wt"),
                 git_admin: main.join(".git/worktrees/wt"),
@@ -1074,9 +1110,18 @@ mod tests {
         want.extend(["--tmpfs".into(), ea()]);
         want.extend(["--bind".into(), path("main/wt"), path("main/wt")]);
         want.extend(["--remount-ro".into(), ea()]);
-        // 8. The worktree's own git admin entry, writable.
+        // 8. The worktree's own git admin entry, writable, and the files
+        // pointing git at its directories, read-only.
         let admin = path("main/.git/worktrees/wt");
         want.extend(["--bind".into(), admin.clone(), admin]);
+        for file in [
+            "main/wt/.git",
+            "main/.git/worktrees/wt/commondir",
+            "main/.git/worktrees/wt/gitdir",
+            "main/.git/worktrees/wt/config.worktree",
+        ] {
+            want.extend(["--ro-bind".into(), path(file), path(file)]);
+        }
         // 9. The proxy socket.
         let socket = path("hub/runs/RUN-00000042/proxy.sock");
         want.extend(["--ro-bind".into(), socket.clone(), socket]);
@@ -1099,6 +1144,86 @@ mod tests {
         want.extend(["--chdir".into(), path("main/wt"), "--".into()]);
         want.extend(strings(&["worker", "--stdio"]));
         assert_eq!(argv.get(bwrap + 1..), Some(want.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn bwrap_render_starts_the_relay_before_the_worker() -> TestResult {
+        let alone = argv(&jail(api_key())?);
+        let mut relayed = jail(api_key())?;
+        let relay = root().join("bin/eawf-jail-relay");
+        relayed.relay = Some(relay.clone());
+        let argv = argv(&relayed);
+        let relay = relay.display().to_string();
+        let socket = path("hub/runs/RUN-00000042/proxy.sock");
+
+        // The relay is bound read-only at its own path, right before the
+        // namespace flags; nothing else of the mounts changes.
+        let namespaces = alone
+            .iter()
+            .position(|arg| arg == "--unshare-pid")
+            .ok_or("the namespace flags are in the command line")?;
+        let chdir = alone
+            .iter()
+            .position(|arg| arg == "--chdir")
+            .ok_or("--chdir is in the command line")?;
+        let mut want = alone.get(..namespaces).ok_or("no mounts")?.to_vec();
+        want.extend(["--ro-bind".into(), relay.clone(), relay.clone()]);
+        want.extend(
+            alone
+                .get(namespaces..chdir)
+                .ok_or("no namespaces")?
+                .iter()
+                .cloned(),
+        );
+        // The relay starts in the workspace and starts the worker.
+        want.extend([
+            "--chdir".into(),
+            path("main/wt"),
+            "--".into(),
+            relay,
+            socket,
+            "127.0.0.1:3128".into(),
+            "--".into(),
+            "worker".into(),
+            "--stdio".into(),
+        ]);
+        assert_eq!(argv, want);
+
+        // With no relay the worker starts alone, as the setup self-test's
+        // jail does.
+        let tail = strings(&["--chdir", &path("main/wt"), "--", "worker", "--stdio"]);
+        assert_eq!(alone.get(chdir..), Some(tail.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn bwrap_render_binds_the_worktree_pointer_files_read_only() -> TestResult {
+        let argv = argv(&jail(api_key())?);
+        let admin = path("main/.git/worktrees/wt");
+        let socket = path("hub/runs/RUN-00000042/proxy.sock");
+        let at = argv
+            .windows(3)
+            .position(|w| w == ["--bind".to_owned(), admin.clone(), admin.clone()])
+            .ok_or("the admin entry is bound writable")?;
+        let mut want = vec!["--bind".to_owned(), admin.clone(), admin];
+        for file in [
+            "main/wt/.git",
+            "main/.git/worktrees/wt/commondir",
+            "main/.git/worktrees/wt/gitdir",
+            "main/.git/worktrees/wt/config.worktree",
+        ] {
+            want.extend(["--ro-bind".into(), path(file), path(file)]);
+        }
+        want.extend(["--ro-bind".into(), socket.clone(), socket]);
+        assert_eq!(argv.get(at..at + want.len()), Some(want.as_slice()));
+
+        let mut output = jail(api_key())?;
+        output.workspace = Workspace::Output(root().join("hub/runs/RUN-00000042/out"));
+        let argv = self::argv(&output);
+        for name in ["commondir", "gitdir", "config.worktree", ".git"] {
+            assert!(!argv.iter().any(|arg| arg.ends_with(name)), "{argv:?}");
+        }
         Ok(())
     }
 

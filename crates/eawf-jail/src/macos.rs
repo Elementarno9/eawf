@@ -218,6 +218,20 @@ impl RunSandbox {
             rule(&mut profile, READ_WRITE, "subpath", dir);
             granted.push(dir);
         }
+        if let Workspace::Worktree { path, git_admin } = &self.workspace {
+            // Seatbelt applies the last matching rule, so these deny
+            // writes inside the read-write workspace and admin entry: the
+            // Run cannot steer the git the hub runs on the worktree.
+            section(&mut profile, "worktree pointer files, read-only");
+            for file in [
+                path.join(".git"),
+                git_admin.join("commondir"),
+                git_admin.join("gitdir"),
+                git_admin.join("config.worktree"),
+            ] {
+                rule(&mut profile, "deny file-write*", "literal", &file);
+            }
+        }
         let keychains = self.operator_home.join("Library/Keychains");
         match &self.credential {
             Credential::Claude { .. } => {
@@ -580,6 +594,38 @@ mod tests {
             "(allow file-read-metadata (literal \"{worktrees}\"))"
         ))?;
         assert!(checkout < hidden && hidden < workspace && hidden < above);
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_denies_writes_to_the_worktree_pointer_files() -> TestResult {
+        let worktree = format!("/r/main/{}", Repo::WORKTREES_DIR_REL.trim_end_matches('/'));
+        let denied = [
+            format!("{worktree}/wt/.git"),
+            "/r/main/.git/worktrees/wt/commondir".to_owned(),
+            "/r/main/.git/worktrees/wt/gitdir".to_owned(),
+            "/r/main/.git/worktrees/wt/config.worktree".to_owned(),
+        ]
+        .map(|file| format!("(deny file-write* (literal \"{file}\"))"));
+        for credential in [claude(), codex(), api_key()] {
+            let profile = sandbox(credential)?.profile();
+            let rules = lines(&profile);
+            let last_read_write = rules
+                .iter()
+                .rposition(|line| line.starts_with("(allow file-read* file-write* (subpath "))
+                .ok_or("no read-write subpath rule")?;
+            let at = rules
+                .iter()
+                .position(|line| *line == denied[0])
+                .ok_or_else(|| format!("{} missing from {profile}", denied[0]))?;
+            assert!(last_read_write < at, "{profile}");
+            let want: Vec<&str> = denied.iter().map(String::as_str).collect();
+            assert_eq!(rules.get(at..at + want.len()), Some(want.as_slice()));
+        }
+
+        let mut output = sandbox(api_key())?;
+        output.workspace = Workspace::Output(root().join("hub home/runs/RUN-00000042/out"));
+        assert!(!output.profile().contains("(deny file-write*"));
         Ok(())
     }
 
