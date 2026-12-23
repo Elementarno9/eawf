@@ -14,17 +14,14 @@ use eawf_platform::supervisor::{RUN_KEY, read_run_value, remove_run_value};
 use eawf_testkit::TestHome;
 use serde_json::Value;
 
+use crate::hub_install_windows::output_once_exited;
 use crate::pipe_windows::{Fixture, describe, document, pipe_exists, test_instance};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn eawf(home: &TestHome, args: &[&str]) -> Result<Output, Box<dyn Error>> {
     let mut command = eawf_layout::process::command(env!("CARGO_BIN_EXE_eawf"));
-    Ok(home
-        .select(&mut command)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()?)
+    output_once_exited(home.select(&mut command).args(args).stdin(Stdio::null()))
 }
 
 /// Whether a hub holds the lock on the home's `hub.json`.
@@ -96,10 +93,11 @@ fn hub_start_windows_with_the_autostart_value_the_hub_outlives_its_starter() -> 
     let home = TestHome::new()?;
     let name = format!("eawf-hub-{}", home.instance());
 
-    let output = eawf(&home, &["hub", "install"])?;
+    let output = eawf(&home, &["hub", "install"]);
     let outlives = hub_runs(&home);
     stop_hub(&home);
     remove_run_value(RUN_KEY, &name)?;
+    let output = output?;
 
     assert_eq!(
         output.status.code(),

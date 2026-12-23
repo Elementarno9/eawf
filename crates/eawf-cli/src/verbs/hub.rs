@@ -546,6 +546,7 @@ mod windows {
 
     use eawf_layout::Endpoint;
     use eawf_platform::supervisor::{HubService, RUN_KEY, write_run_value};
+    use eawf_platform::windows::inherit::StdStreamsUninherited;
 
     use super::{Activated, HUB_WAIT, POLL, Target, Unsupervised, running};
 
@@ -569,7 +570,10 @@ mod windows {
             message: format!("cannot write the autostart value {}: {error}", value.name),
             remediation: format!("check write access to HKCU\\{RUN_KEY}"),
         })?;
+        // The hub outlives this process; a copy of a pipe eawf's caller
+        // reads would keep that pipe open until the hub ends.
         let start = |flags: u32| {
+            let _streams = StdStreamsUninherited::hold()?;
             eawf_layout::process::command(service.eawfd_exe())
                 .args(["--instance", target.instance.as_str(), "--background"])
                 .creation_flags(flags)
