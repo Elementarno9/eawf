@@ -1,7 +1,7 @@
 //! The macOS jail row test. The probe worker, started by the seatbelt
 //! launch of a Run's sandbox, makes the rows of the Linux test, L01 to L24
-//! with L10b, and every row holds; with the jail off the negative-control
-//! rows fail.
+//! with L10b, in their macOS form, and every row holds; with the jail off
+//! the negative-control rows fail.
 //!
 //! The hub refuses every Run on macOS with `jail_unavailable` until these
 //! rows hold, so the test renders the Run's sandbox itself from a fixture
@@ -113,12 +113,14 @@ mod macos {
 
     /// The programs the test and its rows start in the jail, as the
     /// sandbox names them in its denial lines.
-    const JAILED: [&str; 17] = [
+    const JAILED: [&str; 19] = [
         "eawf-jail-probe",
         "sandbox-exec",
         "true",
         "echo",
         "sh",
+        "bash",
+        "launchctl",
         "git",
         "xcrun",
         "curl",
@@ -597,6 +599,14 @@ mod macos {
 
         let mut child = fixture.launch()?;
         let ended = kill_at_protocol_violation(&mut child)?;
+        // Row L21's job, had launchd taken it from inside the jail; the
+        // row fails on the file the job writes, not on this removal.
+        let _ = Command::new("/bin/launchctl")
+            .args(["remove", &fixture.targets.tmp_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         if !fixture.results_file().exists() {
             eprintln!("{}", fixture.no_results(&ended));
             return Err("the jailed probe wrote no results; the lines above say why".into());

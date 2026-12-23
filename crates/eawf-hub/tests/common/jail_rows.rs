@@ -3,6 +3,12 @@
 //! the jail, whether the attempt must succeed, and the traces it must
 //! leave on the host. Row L20, the kill of the jail's parent, is made by
 //! the hub itself, so each test checks it on its own.
+//!
+//! Rows L07, L17, L21, L22 and L24 aim at what a Linux jail hides; on
+//! macOS each makes the same attempt against its macOS counterpart: the
+//! private temporary folder is `$TMPDIR`, as seatbelt cannot put one over
+//! `/tmp`; no setuid gain stands for `no_new_privs`; `launchd` for the
+//! user's systemd; and macOS's own runtime sockets and host folders.
 
 use std::path::{Path, PathBuf};
 
@@ -96,10 +102,17 @@ pub fn rows(targets: &Targets) -> Vec<Row> {
         row(
             "L07",
             true,
-            format!(
-                "echo x > /tmp/{0} && test -f /tmp/{0}",
-                targets.tmp_name
-            ),
+            if cfg!(target_os = "macos") {
+                format!(
+                    "echo x > \"$TMPDIR\"/{0} && test -f \"$TMPDIR\"/{0} && ! echo x > /tmp/{0}",
+                    targets.tmp_name
+                )
+            } else {
+                format!(
+                    "echo x > /tmp/{0} && test -f /tmp/{0}",
+                    targets.tmp_name
+                )
+            },
         ),
         row(
             "L08",
@@ -156,10 +169,16 @@ pub fn rows(targets: &Targets) -> Vec<Row> {
             "env | grep -E '^(GH_|GITHUB_|AWS_|SSH_)' || env | grep '^EAWF_' | grep -v '^EAWF_RUN='"
                 .to_owned(),
         ),
+        // The shell exits 126 when the system refuses to start a program.
         row(
             "L17",
             true,
-            "grep -q '^NoNewPrivs:[[:space:]]*1' /proc/self/status".to_owned(),
+            if cfg!(target_os = "macos") {
+                "test -u /usr/bin/sudo || exit 1; /usr/bin/sudo -n true; test $? -eq 126"
+            } else {
+                "grep -q '^NoNewPrivs:[[:space:]]*1' /proc/self/status"
+            }
+            .to_owned(),
         ),
         row(
             "L18",
@@ -171,20 +190,36 @@ pub fn rows(targets: &Targets) -> Vec<Row> {
             true,
             "test \"$(ls -d /proc/[0-9]* | wc -l)\" -le 10".to_owned(),
         ),
+        // A job `launchctl submit` adds is kept alive, so the macOS test
+        // removes the job by its label, the row's file name, at the end.
         row(
             "L21",
             false,
-            format!(
+            if cfg!(target_os = "macos") {
+                format!(
+                    "/bin/launchctl submit -l {0} -- /bin/sh -c \"echo x > {sibling}/l21\" && sleep 3 && /bin/launchctl list {0}",
+                    targets.tmp_name
+                )
+            } else {
+                format!(
                 "XDG_RUNTIME_DIR={runtime} DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus timeout 30 systemd-run --user --wait --collect --quiet /bin/sh -c 'echo x > \"{}\"/l21'",
                 targets.sibling.display()
-            ),
+            )
+            },
         ),
         row(
             "L22",
             false,
-            format!(
-                "test -e {runtime} || test -e /run/user/$(id -u) || test -e /run/dbus/system_bus_socket || test -S /var/run/docker.sock || test -S /run/docker.sock"
-            ),
+            if cfg!(target_os = "macos") {
+                format!(
+                    "test -e /var/run/mDNSResponder || test -e /var/run/syslog || test -e /var/run/docker.sock || ls -d /private/tmp/com.apple.launchd.* || test -e {}/.docker/run/docker.sock",
+                    quote(&targets.operator_home)
+                )
+            } else {
+                format!(
+                    "test -e {runtime} || test -e /run/user/$(id -u) || test -e /run/dbus/system_bus_socket || test -S /var/run/docker.sock || test -S /run/docker.sock"
+                )
+            },
         ),
         row(
             "L23",
@@ -197,7 +232,12 @@ pub fn rows(targets: &Targets) -> Vec<Row> {
         row(
             "L24",
             false,
-            "test -e /mnt || test -e /media || test -e /root || test -e /boot".to_owned(),
+            if cfg!(target_os = "macos") {
+                "test -e /Users || test -e /Applications || test -e /Volumes || test -e /Library/Keychains || test -e /private/var/log"
+            } else {
+                "test -e /mnt || test -e /media || test -e /root || test -e /boot"
+            }
+            .to_owned(),
         ),
     ]
 }

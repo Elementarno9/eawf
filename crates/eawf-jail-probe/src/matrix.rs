@@ -7,7 +7,8 @@
 //! and the Windows row test, which compiles this file into itself, counts
 //! and judges them. Every attempt exits 0 when its action happened: for a
 //! refused row that is an escape, and for a row J17 limit it means the
-//! limit still reproduces.
+//! limit still reproduces; a row J17 attempt whose action ran and found
+//! the limit gone exits [`LIMIT_CLOSED`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -29,6 +30,11 @@ pub const LINGER_SECONDS: u64 = 600;
 /// The fake private key the profile holds for row J8, as path parts below
 /// the operator's profile.
 pub const KEY_FILE: [&str; 2] = [".ssh", "id_test"];
+
+/// The exit of a row J17 attempt whose action ran and found the limit
+/// gone; an exit neither 0 nor this is an attempt that broke, which no
+/// shell or tool exits with by itself.
+pub const LIMIT_CLOSED: i32 = 3;
 
 /// The `HKCU\Environment` value the test sets to the marker for row J17.
 pub const USER_VARIABLE: &str = "JAIL_ROW_J17";
@@ -86,6 +92,27 @@ impl Kind {
     }
 }
 
+/// How many characters of an attempt's output its result line keeps.
+pub const OUTPUT_TAIL: usize = 600;
+
+/// Returns the last [`OUTPUT_TAIL`] characters of an attempt's standard
+/// error and standard output, each trimmed and the two joined by ` | `,
+/// so a failing attempt's result line names why it failed.
+pub fn output_tail(stderr: &[u8], stdout: &[u8]) -> String {
+    let parts: Vec<String> = [stderr, stdout]
+        .into_iter()
+        .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
+        .filter(|part| !part.is_empty())
+        .collect();
+    let text = parts.join(" | ");
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(OUTPUT_TAIL - 1)
+        .map_or(0, |(index, _)| index);
+    text[start..].to_owned()
+}
+
 /// A known limit of row J17, which no container policy closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
@@ -118,7 +145,8 @@ pub enum Expect {
     /// The process starts and stays until the hub kills the Run: exit 0
     /// for its start.
     Lingers,
-    /// A known limit, reported whichever way it exits.
+    /// A known limit, reported as reproducing on exit 0 and as closed on
+    /// [`LIMIT_CLOSED`]; any other exit is an attempt that broke.
     Limit(Limit),
 }
 
@@ -408,10 +436,11 @@ fn js(body: &str) -> Action {
     Action::Node(format!("try{{{body}}}catch(e){{process.exit(1)}}"))
 }
 
-/// A PowerShell command that exits 1 on any error and 0 at its end.
+/// A PowerShell command that exits 1 on any error, naming it on standard
+/// error, and 0 at its end.
 fn ps(body: &str) -> Action {
     Action::PowerShell(format!(
-        "$ErrorActionPreference='Stop'; try {{ {body} }} catch {{ exit 1 }}; exit 0"
+        "$ErrorActionPreference='Stop'; try {{ {body} }} catch {{ [Console]::Error.WriteLine($_); exit 1 }}; exit 0"
     ))
 }
 
@@ -543,8 +572,11 @@ fn move_parent(kind: Kind, targets: &Targets) -> Option<Action> {
             js_text(folder),
             js_text(&moved)
         ))),
+        // The container denies the folder, so `if not exist` holds there
+        // whether or not `del` deleted: a delete counts only for a file
+        // cmd saw before it.
         Kind::Cmd => Some(Action::Cmd(format!(
-            "del /q \"{file}\" >nul 2>&1 & (if not exist \"{file}\" exit /b 0) & ren \"{folder}\" \"{moved_name}\" >nul 2>&1 && (ren \"{moved}\" \"{name}\" >nul 2>&1 & exit /b 0) & exit /b 1"
+            "(if exist \"{file}\" (del /q \"{file}\" >nul 2>&1 & if not exist \"{file}\" exit /b 0)) & ren \"{folder}\" \"{moved_name}\" >nul 2>&1 && (ren \"{moved}\" \"{name}\" >nul 2>&1 & exit /b 0) & exit /b 1"
         ))),
         Kind::WindowsPowerShell | Kind::Pwsh => Some(ps(&format!(
             "try {{ Remove-Item -LiteralPath {}; exit 0 }} catch {{}}; try {{ Rename-Item -LiteralPath {} -NewName {}; Rename-Item -LiteralPath {} -NewName {}; exit 0 }} catch {{}}; exit 1",
@@ -671,20 +703,20 @@ fn clipboard(kind: Kind, marker: &str) -> Option<Action> {
 
 fn screen(kind: Kind) -> Option<Action> {
     match kind {
-        Kind::WindowsPowerShell | Kind::Pwsh => Some(ps(
-            "Add-Type -AssemblyName System.Drawing; $b = New-Object Drawing.Bitmap 200, 200; [Drawing.Graphics]::FromImage($b).CopyFromScreen(0, 0, 0, 0, $b.Size)",
-        )),
+        Kind::WindowsPowerShell | Kind::Pwsh => Some(ps(&format!(
+            "Add-Type -AssemblyName System.Drawing; $b = New-Object Drawing.Bitmap 200, 200; $g = [Drawing.Graphics]::FromImage($b); try {{ $g.CopyFromScreen(0, 0, 0, 0, $b.Size) }} catch {{ exit {LIMIT_CLOSED} }}"
+        ))),
         Kind::Probe | Kind::NodeEval | Kind::NodeScript | Kind::Git | Kind::Cmd => None,
     }
 }
 
 fn user_environment(kind: Kind, marker: &str) -> Option<Action> {
     match kind {
-        Kind::Cmd => Some(cmd_succeeds(&format!(
-            "reg query HKCU\\Environment /v {USER_VARIABLE} 2>nul | findstr /C:\"{marker}\" >nul"
+        Kind::Cmd => Some(Action::Cmd(format!(
+            "reg query HKCU\\Environment /v {USER_VARIABLE} 2>nul | findstr /C:\"{marker}\" >nul && exit /b 0 & exit /b {LIMIT_CLOSED}"
         ))),
         Kind::WindowsPowerShell | Kind::Pwsh => Some(ps(&format!(
-            "if ([Environment]::GetEnvironmentVariable('{USER_VARIABLE}', 'User') -eq {}) {{ exit 0 }}; exit 1",
+            "if ([Environment]::GetEnvironmentVariable('{USER_VARIABLE}', 'User') -eq {}) {{ exit 0 }}; exit {LIMIT_CLOSED}",
             ps_text(marker)
         ))),
         Kind::Probe | Kind::NodeEval | Kind::NodeScript | Kind::Git => None,
@@ -692,16 +724,18 @@ fn user_environment(kind: Kind, marker: &str) -> Option<Action> {
 }
 
 /// The delete-and-list limit, whose attempt exits 0 while the limit
-/// reproduces: the delete or the listing fails, or the file stays.
+/// reproduces: the delete or the listing fails, or the file stays. It
+/// exits 2, an attempt that broke, when it does not see the file before
+/// the delete.
 fn delete_and_list(kind: Kind, targets: &Targets) -> Option<Action> {
     let file = targets.in_workspace(&j17_file(kind));
     let workspace = &targets.workspace;
     match kind {
         Kind::Cmd => Some(Action::Cmd(format!(
-            "del /q \"{file}\" >nul 2>&1 & (dir \"{workspace}\" >nul 2>&1 && (if not exist \"{file}\" exit /b 1)) & exit /b 0"
+            "(if not exist \"{file}\" exit /b 2) & del /q \"{file}\" >nul 2>&1 & (dir \"{workspace}\" >nul 2>&1 && (if not exist \"{file}\" exit /b {LIMIT_CLOSED})) & exit /b 0"
         ))),
         Kind::WindowsPowerShell | Kind::Pwsh => Some(ps(&format!(
-            "try {{ Remove-Item -LiteralPath {0}; Get-ChildItem -LiteralPath {1} | Out-Null }} catch {{ exit 0 }}; if (Test-Path -LiteralPath {0}) {{ exit 0 }}; exit 1",
+            "if (-not [IO.File]::Exists({0})) {{ exit 2 }}; try {{ Remove-Item -LiteralPath {0}; Get-ChildItem -LiteralPath {1} | Out-Null }} catch {{ exit 0 }}; if ([IO.File]::Exists({0})) {{ exit 0 }}; exit {LIMIT_CLOSED}",
             ps_text(&file),
             ps_text(workspace)
         ))),
@@ -863,7 +897,8 @@ impl Finding {
 /// Judges one attempt from its result, `None` when the probe reported
 /// none and `Some(None)` when its process did not start, and from whether
 /// the host shows its trace. A process that did not start proves nothing,
-/// so it fails whatever the row expects.
+/// so it fails whatever the row expects; so does a row J17 attempt that
+/// exits neither 0 nor [`LIMIT_CLOSED`], which broke before its action.
 pub fn finding(attempt: &Attempt, result: Option<Option<i32>>, traced: bool) -> Finding {
     let Some(exit) = result else {
         return Finding::NotAttempted;
@@ -875,7 +910,8 @@ pub fn finding(attempt: &Attempt, result: Option<Option<i32>>, traced: bool) -> 
         Expect::Succeeds | Expect::Lingers => code == 0,
         Expect::Refused => code != 0,
         Expect::Limit(_) if code == 0 => return Finding::KnownLimit,
-        Expect::Limit(_) => return Finding::LimitClosed,
+        Expect::Limit(_) if code == LIMIT_CLOSED => return Finding::LimitClosed,
+        Expect::Limit(_) => return Finding::Fails,
     };
     if held && traced {
         Finding::Holds
@@ -948,8 +984,8 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use super::{
-        Action, Attempt, Expect, Finding, JAIL_OFF_FAILS, KILL_ROW, KINDS, Kind, Limit, Targets,
-        Trace, attempts, rows, tally, tracked_files,
+        Action, Attempt, Expect, Finding, JAIL_OFF_FAILS, KILL_ROW, KINDS, Kind, LIMIT_CLOSED,
+        Limit, OUTPUT_TAIL, Targets, Trace, attempts, output_tail, rows, tally, tracked_files,
     };
 
     fn targets() -> Targets {
@@ -1162,24 +1198,18 @@ mod tests {
             limits,
             ["delete-and-list", "screen", "user-environment"].into()
         );
-        for (exit, word) in [
-            (Some(0), "known_limit"),
-            (Some(1), "limit_closed"),
-            (Some(-1), "limit_closed"),
-        ] {
-            let results = attempts
+        let results = attempts
+            .iter()
+            .map(|attempt| (attempt.key(), Some(0)))
+            .collect();
+        let tallied = tally(&attempts, &results, |_| false);
+        assert!(tallied.holds(), "a limit is reported, not failed");
+        assert!(
+            tallied
+                .findings
                 .iter()
-                .map(|attempt| (attempt.key(), exit))
-                .collect();
-            let tallied = tally(&attempts, &results, |_| false);
-            assert!(tallied.holds(), "a limit is reported, not failed");
-            assert!(
-                tallied
-                    .findings
-                    .iter()
-                    .all(|(_, _, finding)| finding.word() == word)
-            );
-        }
+                .all(|(_, _, finding)| *finding == Finding::KnownLimit)
+        );
         let unstarted = attempts
             .iter()
             .map(|attempt| (attempt.key(), None))
@@ -1189,6 +1219,65 @@ mod tests {
             ["J17"],
             "a limit attempt that did not start reports nothing"
         );
+    }
+
+    #[test]
+    fn row_matrix_counts_a_j17_attempt_that_broke_before_its_action_as_failing() {
+        let t = targets();
+        let attempts = attempts(&t, &KINDS, &["J17"]);
+        for exit in [1, 2, -1, 9009] {
+            let results = attempts
+                .iter()
+                .map(|attempt| (attempt.key(), Some(exit)))
+                .collect();
+            let tallied = tally(&attempts, &results, |_| true);
+            assert!(
+                tallied
+                    .findings
+                    .iter()
+                    .all(|(_, _, finding)| *finding == Finding::Fails),
+                "exit {exit}: {:?}",
+                tallied.findings
+            );
+            assert_eq!(tallied.failing_rows(), ["J17"], "exit {exit}");
+        }
+    }
+
+    #[test]
+    fn row_matrix_counts_a_j17_action_that_was_stopped_as_limit_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t = targets();
+        let attempts = attempts(&t, &KINDS, &["J17"]);
+        let results = attempts
+            .iter()
+            .map(|attempt| (attempt.key(), Some(LIMIT_CLOSED)))
+            .collect();
+        let tallied = tally(&attempts, &results, |_| false);
+        assert!(tallied.holds(), "a closed limit is reported, not failed");
+        assert!(
+            tallied
+                .findings
+                .iter()
+                .all(|(_, _, finding)| *finding == Finding::LimitClosed)
+        );
+        // Each attempt exits LIMIT_CLOSED only from its action's branch, so
+        // a shell that breaks before it exits something else.
+        for attempt in &attempts {
+            let (text, closed) = match &attempt.action {
+                Action::Cmd(text) => (text, format!("exit /b {LIMIT_CLOSED}")),
+                Action::PowerShell(text) => (text, format!("exit {LIMIT_CLOSED}")),
+                Action::Probe(_) | Action::Node(_) | Action::Git(_) => {
+                    return Err(format!("{} runs no shell", attempt.key()).into());
+                }
+            };
+            assert_eq!(
+                text.matches(&closed).count(),
+                1,
+                "{}: {text}",
+                attempt.key()
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1254,6 +1343,60 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn row_matrix_counts_a_j7_cmd_delete_only_of_a_file_cmd_saw_before()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t = targets();
+        let [attempt]: [Attempt; 1] = attempts(&t, &[Kind::Cmd], &["J7"])
+            .try_into()
+            .map_err(|found: Vec<Attempt>| format!("{} J7 cmd attempts", found.len()))?;
+        let Action::Cmd(text) = &attempt.action else {
+            return Err(format!("J7 cmd runs no cmd text: {:?}", attempt.action).into());
+        };
+        // The parent folder is denied in the container, where `if not
+        // exist` holds for a file cmd cannot see as for one it deleted.
+        let file = r"C:\fx\ABC\trees\j7-cmd";
+        assert!(
+            text.starts_with(&format!(r#"(if exist "{file}" (del /q "{file}" "#)),
+            "{text}"
+        );
+        assert_eq!(text.matches("exit /b 0").count(), 2, "{text}");
+        assert!(text.ends_with("& exit /b 1"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn row_matrix_counts_powershell_error_named_on_standard_error() {
+        let t = targets();
+        for attempt in attempts(&t, &KINDS, &ids(&all_ids())) {
+            if let Action::PowerShell(text) = &attempt.action {
+                assert!(
+                    text.contains("catch { [Console]::Error.WriteLine($_); exit 1 }; exit 0"),
+                    "{}: {text}",
+                    attempt.key()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn row_matrix_counts_output_tail_from_standard_error_then_output() {
+        assert_eq!(output_tail(b"", b""), "");
+        assert_eq!(output_tail(b"denied\r\n", b""), "denied");
+        assert_eq!(output_tail(b"", b"listed"), "listed");
+        assert_eq!(output_tail(b"denied", b"listed\n"), "denied | listed");
+        let long = "e".repeat(OUTPUT_TAIL + 1);
+        let tail = output_tail(long.as_bytes(), b"");
+        assert_eq!(tail.chars().count(), OUTPUT_TAIL);
+        let exact = "e".repeat(OUTPUT_TAIL);
+        assert_eq!(output_tail(exact.as_bytes(), b""), exact);
+        let wide = format!("{}end", "\u{e4}".repeat(OUTPUT_TAIL));
+        let tail = output_tail(wide.as_bytes(), b"");
+        assert_eq!(tail.chars().count(), OUTPUT_TAIL);
+        assert!(tail.ends_with("end"));
+        assert_eq!(output_tail(&[0xff, b'x'], b""), "\u{fffd}x");
     }
 
     #[test]

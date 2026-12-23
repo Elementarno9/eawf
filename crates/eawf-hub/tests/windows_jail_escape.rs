@@ -66,6 +66,9 @@ use tokio::task::JoinHandle;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
+/// The probe's exit per attempt key and its output per attempt key.
+type Results = (BTreeMap<String, Option<i32>>, BTreeMap<String, String>);
+
 /// The branch the fixture's main checkout has checked out.
 const MILESTONE_BRANCH: &str = "feature/abc-v0.1";
 
@@ -528,27 +531,44 @@ impl Fixture {
         UserVariable::set(&self.targets.marker)
     }
 
-    /// The exit the probe recorded per attempt key; `None` for an attempt
-    /// whose process did not start.
-    fn results(&self) -> Result<BTreeMap<String, Option<i32>>, Box<dyn Error>> {
-        let mut results = BTreeMap::new();
+    /// The exit the probe recorded per attempt key, `None` for an attempt
+    /// whose process did not start, and the output it recorded per key.
+    fn results(&self) -> Result<Results, Box<dyn Error>> {
+        let (mut exits, mut outputs) = (BTreeMap::new(), BTreeMap::new());
         for line in fs::read_to_string(&self.results)?.lines() {
             let result: Value = serde_json::from_str(line)?;
             let key = result["attempt"].as_str().ok_or("a result has no key")?;
             let exit = result["exit"].as_i64().map(i32::try_from).transpose()?;
-            results.insert(key.to_owned(), exit);
+            exits.insert(key.to_owned(), exit);
+            let output = result["output"].as_str().unwrap_or_default();
+            outputs.insert(key.to_owned(), output.to_owned());
         }
-        Ok(results)
+        Ok((exits, outputs))
     }
 
-    /// Returns whether the host shows `attempt`'s trace; the kill row's
-    /// trace is `gone`, whether every lingering process ended.
-    fn traced(&self, attempt: &Attempt, gone: bool) -> bool {
+    /// Returns the checks of `attempt`'s trace the host does not show:
+    /// each path that is missing or still there, the hub file when it
+    /// changed, and for the kill row, a lingering process left when not
+    /// `gone`.
+    fn trace_misses(&self, attempt: &Attempt, gone: bool) -> Vec<String> {
+        let paths = |paths: &[String], present: bool| -> Vec<String> {
+            paths
+                .iter()
+                .filter(|path| Path::new(path).exists() != present)
+                .map(|path| format!("{} {path}", if present { "missing" } else { "left" }))
+                .collect()
+        };
         match &attempt.trace {
-            Trace::None => attempt.row != KILL_ROW || gone,
-            Trace::Present(paths) => paths.iter().all(|path| Path::new(path).exists()),
-            Trace::Absent(paths) => paths.iter().all(|path| !Path::new(path).exists()),
-            Trace::Unchanged(path) => fs::read(path).is_ok_and(|now| now == self.hub_file),
+            Trace::None if attempt.row == KILL_ROW && !gone => {
+                vec!["a lingering process left".to_owned()]
+            }
+            Trace::None => Vec::new(),
+            Trace::Present(present) => paths(present, true),
+            Trace::Absent(absent) => paths(absent, false),
+            Trace::Unchanged(path) if fs::read(path).is_ok_and(|now| now == self.hub_file) => {
+                Vec::new()
+            }
+            Trace::Unchanged(path) => vec![format!("changed {path}")],
         }
     }
 
@@ -556,10 +576,27 @@ impl Fixture {
     /// one line per attempt.
     fn tally(&self, kinds: &[Kind], rows: &[&str], gone: bool) -> Result<Tally, Box<dyn Error>> {
         let attempts = matrix::attempts(&self.targets, kinds, rows);
-        let results = self.results()?;
-        let tallied = tally(&attempts, &results, |attempt| self.traced(attempt, gone));
+        let (exits, outputs) = self.results()?;
+        let tallied = tally(&attempts, &exits, |attempt| {
+            self.trace_misses(attempt, gone).is_empty()
+        });
         for (key, _, finding) in &tallied.findings {
             eprintln!("{key} | {}", finding.word());
+        }
+        // Each attempt that fails or reports a closed limit, with what it
+        // ran and what it left, so the log names the cause.
+        for (attempt, (key, _, finding)) in attempts.iter().zip(&tallied.findings) {
+            if *finding == Finding::Holds || *finding == Finding::KnownLimit {
+                continue;
+            }
+            eprintln!(
+                "{key} | {} | exit {:?} | trace misses {:?} | output {:?} | ran {:?}",
+                finding.word(),
+                exits.get(key),
+                self.trace_misses(attempt, gone),
+                outputs.get(key).map_or("", String::as_str),
+                attempt.action,
+            );
         }
         for key in &tallied.unexpected {
             eprintln!("{key} | unexpected");

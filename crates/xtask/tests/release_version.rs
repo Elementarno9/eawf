@@ -113,15 +113,17 @@ fn workspace_version_is_dev4_in_the_root_and_every_member() -> Result<()> {
 
 #[test]
 fn workspace_version_is_dev4_in_eawf_version_output() -> Result<()> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Command::new(cargo)
-        .args([
-            "run", "--locked", "--quiet", "-p", "eawf-cli", "--bin", "eawf",
-        ])
-        .args(["--", "--version"])
-        .current_dir(workspace_root()?)
+    // The workspace test build already linked `eawf` with the features it
+    // resolves; a `cargo run -p eawf-cli` would resolve them per package
+    // and recompile much of the tree inside this test.
+    let folder = Path::new(env!("CARGO_BIN_EXE_xtask"))
+        .parent()
+        .context("the xtask binary sits in a profile folder")?;
+    let eawf = eawf_testkit::binary::sibling("eawf", folder).context("build eawf")?;
+    let output = Command::new(&eawf)
+        .arg("--version")
         .output()
-        .context("start cargo run")?;
+        .with_context(|| format!("start {}", eawf.display()))?;
     ensure!(
         output.status.success(),
         "eawf --version exited with {}: {}",

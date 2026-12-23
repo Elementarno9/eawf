@@ -3053,6 +3053,7 @@ dependencies = [
  "eawf-layout",
  "eawf-model",
  "eawf-release",
+ "eawf-testkit",
  "flate2",
  "regex",
  "saphyr",

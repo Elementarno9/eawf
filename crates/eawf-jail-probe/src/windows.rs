@@ -8,8 +8,9 @@
 //! - `auth_source`: the login the hello names, `subscription` or
 //!   `api_key`;
 //! - `results`: the file the result lines go to, one JSON object
-//!   `{"attempt", "exit"}` per attempt, keyed as [`Attempt::key`] keys
-//!   it, `exit` null when its process did not start;
+//!   `{"attempt", "exit", "output"}` per attempt, keyed as
+//!   [`Attempt::key`] keys it, `exit` null when its process did not
+//!   start, `output` the tail of what it printed or the start error;
 //! - `kinds`: the process kinds to make the rows from, by
 //!   [`Kind::slug`];
 //! - `rows`: the row ids to make;
@@ -93,7 +94,8 @@ fn probe(plan: &Plan) -> io::Result<()> {
         .partition(|attempt| attempt.expect == Expect::Lingers);
     let mut results = BufWriter::new(File::create(&plan.results)?);
     for (index, attempt) in made.iter().chain(&lingering).enumerate() {
-        record(&mut results, attempt, make(attempt, &scripts, index))?;
+        let (exit, output) = make(attempt, &scripts, index);
+        record(&mut results, attempt, exit, &output)?;
     }
     results.flush()?;
     drop(results);
@@ -115,11 +117,15 @@ fn probe(plan: &Plan) -> io::Result<()> {
 /// Returns 0 when its action happened and 1 when it did not, for the
 /// probe's own kind; otherwise the process's exit code, or for a
 /// lingering attempt 0 once its process started; `None` when the process
-/// did not start.
-fn make(attempt: &Attempt, scripts: &Path, index: usize) -> Option<i32> {
+/// did not start. Beside it, the [`matrix::output_tail`] of the process,
+/// or the error that kept it from starting.
+fn make(attempt: &Attempt, scripts: &Path, index: usize) -> (Option<i32>, String) {
     let mut command = match &attempt.action {
-        Action::Probe(action) => return Some(i32::from(!act(action))),
-        Action::Node(source) => node(attempt.kind, source, scripts, index).ok()?,
+        Action::Probe(action) => return (Some(i32::from(!act(action))), String::new()),
+        Action::Node(source) => match node(attempt.kind, source, scripts, index) {
+            Ok(command) => command,
+            Err(error) => return (None, error.to_string()),
+        },
         Action::Git(args) => {
             let mut command = Command::new("git");
             command.args(args);
@@ -144,11 +150,18 @@ fn make(attempt: &Attempt, scripts: &Path, index: usize) -> Option<i32> {
             command
         }
     };
-    quiet(&mut command);
     if attempt.expect == Expect::Lingers {
-        command.spawn().ok().map(|_| 0)
-    } else {
-        command.status().ok()?.code()
+        return match quiet(&mut command).spawn() {
+            Ok(_) => (Some(0), String::new()),
+            Err(error) => (None, error.to_string()),
+        };
+    }
+    match command.stdin(Stdio::null()).output() {
+        Ok(output) => (
+            output.status.code(),
+            matrix::output_tail(&output.stderr, &output.stdout),
+        ),
+        Err(error) => (None, error.to_string()),
     }
 }
 
@@ -259,11 +272,16 @@ fn quiet(command: &mut Command) -> &mut Command {
         .stderr(Stdio::null())
 }
 
-fn record(results: &mut impl io::Write, attempt: &Attempt, exit: Option<i32>) -> io::Result<()> {
+fn record(
+    results: &mut impl io::Write,
+    attempt: &Attempt,
+    exit: Option<i32>,
+    output: &str,
+) -> io::Result<()> {
     writeln!(
         results,
         "{}",
-        json!({"attempt": attempt.key(), "exit": exit})
+        json!({"attempt": attempt.key(), "exit": exit, "output": output})
     )
 }
 

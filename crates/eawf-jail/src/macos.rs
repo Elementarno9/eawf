@@ -154,9 +154,18 @@ impl RunSandbox {
     pub fn profile(&self) -> String {
         let mut profile = String::from("(version 1)\n(deny default)\n");
         let mut granted: Vec<&Path> = Vec::new();
-        section(&mut profile, "processes of the Run");
+        section(
+            &mut profile,
+            "processes of the Run, no setuid or setgid gain",
+        );
+        // Seatbelt applies the last matching rule, so the two denies
+        // refuse what the allow before them opens: macOS has no
+        // no-new-privileges flag, and a privileged program started here,
+        // `sudo` among them, would run with its owner's rights.
         for rule in [
             "(allow process-exec)",
+            "(deny process-exec (file-mode #o4000))",
+            "(deny process-exec (file-mode #o2000))",
             "(allow process-fork)",
             "(allow signal (target same-sandbox))",
             "(allow sysctl-read)",
@@ -180,6 +189,11 @@ impl RunSandbox {
                 "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"apple.cfprefs.\"))\n",
             );
         }
+        // dyld reads the root folder's entries as every program starts
+        // and aborts it with SIGABRT when the read is refused; the entry
+        // names are all it opens, not one folder below them.
+        section(&mut profile, "the root folder's entries, which dyld reads");
+        profile.push_str("(allow file-read-data (literal \"/\"))\n");
         section(&mut profile, "system roots, read-only");
         for root in SYSTEM_ROOTS.map(Path::new) {
             rule(&mut profile, READ, "subpath", root);
@@ -518,6 +532,49 @@ mod tests {
             assert_eq!(
                 network,
                 ["(allow network-outbound (remote ip \"localhost:49152\"))"]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_reads_the_root_folder_listing_and_nothing_below_it() -> TestResult {
+        for credential in [claude(), codex(), api_key()] {
+            let profile = sandbox(credential)?.profile();
+            let root: Vec<_> = lines(&profile)
+                .into_iter()
+                .filter(|line| line.ends_with(" \"/\"))"))
+                .collect();
+            assert_eq!(
+                root,
+                [
+                    "(allow file-read-data (literal \"/\"))",
+                    "(allow file-read-metadata (literal \"/\"))",
+                ],
+                "{profile}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_refuses_exec_of_setuid_and_setgid_programs() -> TestResult {
+        for credential in [claude(), codex(), api_key()] {
+            let profile = sandbox(credential)?.profile();
+            let rules = lines(&profile);
+            let exec: Vec<_> = rules
+                .iter()
+                .filter(|line| line.contains("process-exec"))
+                .copied()
+                .collect();
+            assert_eq!(
+                exec,
+                [
+                    "(allow process-exec)",
+                    "(deny process-exec (file-mode #o4000))",
+                    "(deny process-exec (file-mode #o2000))",
+                ],
+                "{profile}"
             );
         }
         Ok(())

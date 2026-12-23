@@ -28,6 +28,7 @@ toml = { workspace = true }
 
 [dev-dependencies]
 eawf-model = { workspace = true }
+eawf-testkit = { workspace = true }
 saphyr = { workspace = true }
 tempfile = { workspace = true }
 
