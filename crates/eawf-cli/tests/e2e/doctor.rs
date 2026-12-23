@@ -296,6 +296,11 @@ fn doctor_checks_list_every_table_check_by_name() -> TestResult {
             // The fixture's own hub home runs no hub.
             assert_eq!(check["status"], "skip", "{check}");
             assert_eq!(check["message"], "the hub is not running");
+        } else if cfg!(windows) && name == Some("modes") {
+            // No hub resolved the fixture, so its folders inherit the
+            // temporary folder's access list instead of the owner-only one.
+            assert_eq!(check["status"], "warn", "{check}");
+            assert_eq!(check["remediation"], "run eawf doctor --fix", "{check}");
         } else {
             assert_eq!(check["status"], "skip", "{check}");
             assert_eq!(check["message"], format!("not built in {VERSION}"));

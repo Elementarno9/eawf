@@ -413,6 +413,28 @@ fn paths_runtime_path_names_the_runtime_folder_and_creates_nothing() -> TestResu
 }
 
 #[test]
+fn paths_cache_path_names_the_cache_folder_and_creates_nothing() -> TestResult {
+    let scratch = Scratch::new("cache-path")?;
+    let main = scratch.path("main");
+    fs::create_dir_all(&main)?;
+    let repo = Repo {
+        main_root: main.clone(),
+        class: Class::Managed,
+    };
+    for kind in CACHE_KINDS {
+        assert_eq!(
+            repo.cache_path(kind),
+            main.join(".ea/local/cache").join(cache_dir(kind))
+        );
+    }
+    assert_eq!(fs::read_dir(&main)?.count(), 0);
+    for kind in CACHE_KINDS {
+        assert_eq!(repo.cache_path(kind), repo.cache(kind)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn paths_local_kinds_are_exactly_the_five_agent_folders() -> TestResult {
     let scratch = Scratch::new("kinds")?;
     let repo = Repo {

@@ -290,7 +290,7 @@ mod modes {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use eawf_layout::{CacheFile, Repo, RuntimeKind, UserRoots};
+    use eawf_layout::{CacheKind, Repo, RuntimeKind, UserRoots};
     use eawf_platform::acl::{self, Folder};
     use eawf_platform::windows::acl as dacl;
     use eawf_store::doctor::{CheckReport, CheckStatus};
@@ -308,16 +308,14 @@ mod modes {
     /// folder below with an entry of its own beyond the plan, is a warning
     /// naming the folder; with `fix` the list is rewritten instead, a
     /// folder below to inherit from its parent, and only a folder that
-    /// cannot be rewritten warns. No Run folder is in scope yet.
-    ///
-    /// The `cache/` folder is created when missing, as every reader of the
-    /// repository's cache does.
+    /// cannot be rewritten warns. No Run folder is in scope yet. A folder
+    /// in scope that does not exist is left uncreated.
     ///
     /// # Errors
     ///
     /// Returns the usage error of an instance name that does not parse, and
-    /// a defect when the home folder is unknown, the current user's SID
-    /// cannot be read or `cache/` cannot be created.
+    /// a defect when the home folder is unknown or the current user's SID
+    /// cannot be read.
     pub(super) fn check(
         repo: &Repo,
         fix: bool,
@@ -326,7 +324,7 @@ mod modes {
         let (_, roots) = hub_call::instance(invocation)?;
         let owner = eawf_platform::sid::current_user_sid()
             .map_err(|error| Failure::Defect(format!("cannot read the user's SID: {error}")))?;
-        let (folders, mut problems) = folders(repo, &roots)?;
+        let (folders, mut problems) = folders(repo, &roots);
         let mut fixed = 0_usize;
         for (folder, kind) in &folders {
             let (repair, found) = match dacl::read(folder) {
@@ -399,11 +397,9 @@ mod modes {
     /// Lists the folders in scope that exist, parents before children, and
     /// a problem line for each folder below `runtime/` or `cache/` that
     /// cannot be listed.
-    fn folders(repo: &Repo, roots: &UserRoots) -> Result<(Folders, Vec<String>), Failure> {
+    fn folders(repo: &Repo, roots: &UserRoots) -> (Folders, Vec<String>) {
         let runtime = repo.runtime_path(RuntimeKind::Log);
-        let cache = repo
-            .cache_file(CacheFile::Index)
-            .map_err(|error| Failure::Defect(format!("cannot create the cache folder: {error}")))?;
+        let cache = repo.cache_path(CacheKind::Snapshot);
         let mut folders = Vec::new();
         let mut problems = Vec::new();
         for tree in [runtime.parent(), cache.parent()].into_iter().flatten() {
@@ -416,7 +412,7 @@ mod modes {
                 folders.push((root.clone(), Folder::Private));
             }
         }
-        Ok((folders, problems))
+        (folders, problems)
     }
 
     /// Adds the root `top` and every folder below it, in name order, to
