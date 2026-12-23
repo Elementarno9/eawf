@@ -188,7 +188,7 @@ mod sdk {
         NetworkIngressPolicy, NetworkPolicy, NetworkRuntimeConfig, UiPolicy,
     };
 
-    use crate::windows::request::{ContainerRequest, Direction};
+    use crate::windows::request::ContainerRequest;
 
     /// Maps `rendered` onto the SDK's request, with the ProcessContainer
     /// backend named outright so no other backend can be picked, and the
@@ -229,13 +229,16 @@ mod sdk {
         });
         sdk.network = Some(NetworkPolicy {
             egress: Some(NetworkEgressPolicy {
-                default: Some(action("network.egress.default", network.egress)?),
+                default: Some(action("network.egress.default", network.egress.default)?),
                 allow: None,
                 deny: None,
             }),
             ingress: Some(NetworkIngressPolicy {
-                default: Some(action("network.ingress.default", network.ingress)?),
-                host_loopback: None,
+                default: Some(action("network.ingress.default", network.ingress.default)?),
+                host_loopback: Some(action(
+                    "network.ingress.hostLoopback",
+                    network.ingress.host_loopback,
+                )?),
             }),
             runtime_config: Some(NetworkRuntimeConfig {
                 network_proxy: Some(network.runtime_config.network_proxy.clone()),
@@ -254,8 +257,8 @@ mod sdk {
         format!("the rendered {field} {value:?} has no MXC SDK value")
     }
 
-    fn action(field: &str, direction: Direction) -> Result<NetworkAction, String> {
-        match direction.default {
+    fn action(field: &str, value: &str) -> Result<NetworkAction, String> {
+        match value {
             "allow" => Ok(NetworkAction::Allow),
             "deny" => Ok(NetworkAction::Deny),
             other => Err(unmapped(field, other)),
@@ -318,10 +321,9 @@ mod sdk {
                 network.egress.and_then(|egress| egress.default),
                 Some(NetworkAction::Deny)
             );
-            assert_eq!(
-                network.ingress.and_then(|ingress| ingress.default),
-                Some(NetworkAction::Allow)
-            );
+            let ingress = network.ingress.ok_or("no ingress")?;
+            assert_eq!(ingress.default, Some(NetworkAction::Allow));
+            assert_eq!(ingress.host_loopback, Some(NetworkAction::Allow));
             assert_eq!(
                 network
                     .runtime_config
@@ -355,7 +357,8 @@ mod tests {
 
     use super::{Host, JOB_PLAN, JobPlan, KnownLimit, Started, start};
     use crate::windows::request::{
-        ContainerRequest, Direction, Filesystem, Network, Process, RuntimeConfig, UI_POLICY,
+        ContainerRequest, Direction, Filesystem, Ingress, Network, Process, RuntimeConfig,
+        UI_POLICY,
     };
     use crate::windows::session::WindowStation;
     use crate::{Backend, LaunchError};
@@ -424,7 +427,10 @@ mod tests {
             },
             network: Network {
                 egress: Direction { default: "deny" },
-                ingress: Direction { default: "allow" },
+                ingress: Ingress {
+                    default: "allow",
+                    host_loopback: "allow",
+                },
                 runtime_config: RuntimeConfig {
                     network_proxy: "http://127.0.0.1:9".to_owned(),
                 },

@@ -223,11 +223,18 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
+    use eawf_layout::Repo;
     use eawf_model::keys::TaskKey;
 
     use super::{TaskWorktree, WorktreeError, ensure, task_branch, verify_pointers};
 
     type TestResult = Result<(), Box<dyn Error>>;
+
+    /// The canonical path of the temporary folder `root`, without the
+    /// Windows `\\?\` prefix, under which git cannot add a linked worktree.
+    fn plain_root(root: &tempfile::TempDir) -> std::io::Result<PathBuf> {
+        fs::canonicalize(root.path()).map(Repo::without_verbatim_prefix)
+    }
 
     fn git(dir: &Path, args: &[&str]) -> TestResult {
         let status = Command::new("git")
@@ -273,7 +280,7 @@ mod tests {
     #[test]
     fn ensure_adds_the_task_branch_from_the_checked_out_branch_then_reuses_it() -> TestResult {
         let root = tempfile::tempdir()?;
-        let main = fs::canonicalize(root.path())?.join("main");
+        let main = plain_root(&root)?.join("main");
         repository(&main, "feature/abc-v0.1")?;
         let task: TaskKey = "ABC-0001".parse()?;
         let path = main.join("trees").join("abc-0001");
@@ -298,7 +305,7 @@ mod tests {
     #[test]
     fn ensure_refuses_a_detached_main_checkout_and_a_plain_folder() -> TestResult {
         let root = tempfile::tempdir()?;
-        let main = fs::canonicalize(root.path())?.join("main");
+        let main = plain_root(&root)?.join("main");
         repository(&main, "main")?;
         let task: TaskKey = "ABC-0001".parse()?;
 
@@ -321,7 +328,7 @@ mod tests {
     /// [`ensure`], and a second linked worktree a Run could point at.
     fn trees() -> Result<(tempfile::TempDir, PathBuf, TaskWorktree, TaskWorktree), Box<dyn Error>> {
         let root = tempfile::tempdir()?;
-        let main = fs::canonicalize(root.path())?.join("main");
+        let main = plain_root(&root)?.join("main");
         repository(&main, "main")?;
         let tree = ensure(
             &main,
@@ -385,7 +392,7 @@ mod tests {
     #[test]
     fn verify_pointers_refuses_a_rewritten_commondir() -> TestResult {
         let (root, main, tree, _other) = trees()?;
-        let elsewhere = fs::canonicalize(root.path())?.join("elsewhere");
+        let elsewhere = plain_root(&root)?.join("elsewhere");
         repository(&elsewhere, "main")?;
         let commondir = tree.git_dir.join("commondir");
         fs::write(

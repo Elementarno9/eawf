@@ -310,18 +310,33 @@ pub struct Filesystem {
 pub struct Network {
     /// `{default: "deny"}`.
     pub egress: Direction,
-    /// `{default: "allow"}`, which the loopback route to the proxy needs.
-    pub ingress: Direction,
+    /// `{default: "allow", hostLoopback: "allow"}`, which the loopback
+    /// route to the proxy needs.
+    pub ingress: Ingress,
     /// The proxy the container's WinHTTP setting and proxy variables name.
     pub runtime_config: RuntimeConfig,
 }
 
-/// One direction of the [`Network`] policy.
+/// The egress direction of the [`Network`] policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Direction {
     /// `"allow"` or `"deny"`.
     pub default: &'static str,
+}
+
+/// The ingress direction of the [`Network`] policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Ingress {
+    /// `"allow"` or `"deny"`.
+    pub default: &'static str,
+    /// `"allow"` or `"deny"`. The SDK refuses a proxy whose host is not
+    /// named by `allowedProxyPeer` unless this is `"allow"`; the hub's
+    /// proxy runs in the hub, which has no package or AppContainer
+    /// identity to name, and the per-container filter still opens only
+    /// the proxy port on loopback.
+    pub host_loopback: &'static str,
 }
 
 /// The `runtimeConfig` of the [`Network`] policy.
@@ -424,7 +439,10 @@ impl RunContainer {
             },
             network: Network {
                 egress: Direction { default: "deny" },
-                ingress: Direction { default: "allow" },
+                ingress: Ingress {
+                    default: "allow",
+                    host_loopback: "allow",
+                },
                 runtime_config: RuntimeConfig {
                     network_proxy: self.proxy_url(),
                 },
@@ -898,7 +916,7 @@ mod tests {
             serde_json::to_value(&request.network)?,
             json!({
                 "egress": {"default": "deny"},
-                "ingress": {"default": "allow"},
+                "ingress": {"default": "allow", "hostLoopback": "allow"},
                 "runtimeConfig": {"networkProxy": "http://127.0.0.1:49731"},
             })
         );

@@ -753,7 +753,8 @@ pub(crate) mod testing {
             adjust: impl FnOnce(&mut Workers),
         ) -> Result<Self, Box<dyn Error>> {
             let root = tempfile::tempdir()?;
-            let base = fs::canonicalize(root.path())?;
+            // git cannot add a worktree under a Windows verbatim path.
+            let base = Repo::without_verbatim_prefix(fs::canonicalize(root.path())?);
             let main = base.join("ABC");
             fs::create_dir_all(&main)?;
             git(

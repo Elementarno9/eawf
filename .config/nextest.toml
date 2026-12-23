@@ -29,9 +29,12 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 # test builds three fixture repositories and runs git and cargo metadata
 # in each, and process starts are slow there too: 14 s to 17 s. The shadow
 # registration refusals take 12 s there, and the statusline padding golden
-# took 20 s under load. They get 120 s there only.
+# took 20 s under load. The two entity route reads pass 20 s there too, and
+# the Claude worker checks that install the worker package with npm and run
+# Node or tsc take 5 s to 17 s on Linux and pass 20 s there. They get 120 s
+# there only.
 [[profile.default.overrides]]
-filter = "test(=lifecycle_mutations_apply_every_edge_of_each_entity) | test(=entity_reads_show_and_list_every_group_with_typed_refusals) | test(=preflight_z5_seal_p3_refuses_each_legacy_state_path_naming_the_first_commit) | test(=import_git_convert_stopped_after_step_8_resumes_and_finishes_steps_9_to_11) | test(=affected_selection_selects_every_crate_for_a_build_configuration_change) | test(=shadow_registration_refuses_registering_or_moving_onto_a_shadow_folder) | test(=statusline::statusline_goldens_fit_columns_less_the_settings_padding)"
+filter = "test(=lifecycle_mutations_apply_every_edge_of_each_entity) | test(=entity_reads_show_and_list_every_group_with_typed_refusals) | test(=preflight_z5_seal_p3_refuses_each_legacy_state_path_naming_the_first_commit) | test(=import_git_convert_stopped_after_step_8_resumes_and_finishes_steps_9_to_11) | test(=affected_selection_selects_every_crate_for_a_build_configuration_change) | test(=shadow_registration_refuses_registering_or_moving_onto_a_shadow_folder) | test(=statusline::statusline_goldens_fit_columns_less_the_settings_padding) | test(=entity_routes_answer_the_ten_routes_with_rows_and_a_cursor) | test(=entity_routes_imported_seals_read_released_or_accepted_whatever_the_tag) | test(=worker_claude_types_equal_those_generated_from_the_committed_schemas) | test(=worker_claude_types_go_stale_when_a_schema_file_changes) | test(=worker_claude_types_pass_tsc_over_the_package) | test(=worker_claude_lockfile_bundle_leaves_the_sdk_external) | test(=worker_claude_hello_relays_a_recorded_session_as_hello_events_and_report) | test(=worker_claude_isolation_passes_no_settings_source_memory_or_sandbox) | test(=worker_claude_judge_sends_guard_judge_and_obeys_the_hub_or_its_timeout) | test(=worker_claude_steer_queues_steering_interrupts_and_forwards_eawf_tools)"
 platform = "cfg(windows)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 

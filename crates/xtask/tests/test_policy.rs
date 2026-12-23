@@ -143,8 +143,8 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
         Some(4)
     );
     assert_eq!(replay_timeout.len(), 2, "period and terminate-after only");
-    // The seven tests slowed by synced store writes or process starts get a
-    // longer timeout, on Windows only.
+    // The seventeen tests slowed by synced store writes, process starts or
+    // npm installs get a longer timeout, on Windows only.
     let walk = overrides[2]
         .1
         .as_table()
@@ -162,7 +162,17 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
              | test(=import_git_convert_stopped_after_step_8_resumes_and_finishes_steps_9_to_11) \
              | test(=affected_selection_selects_every_crate_for_a_build_configuration_change) \
              | test(=shadow_registration_refuses_registering_or_moving_onto_a_shadow_folder) \
-             | test(=statusline::statusline_goldens_fit_columns_less_the_settings_padding)"
+             | test(=statusline::statusline_goldens_fit_columns_less_the_settings_padding) \
+             | test(=entity_routes_answer_the_ten_routes_with_rows_and_a_cursor) \
+             | test(=entity_routes_imported_seals_read_released_or_accepted_whatever_the_tag) \
+             | test(=worker_claude_types_equal_those_generated_from_the_committed_schemas) \
+             | test(=worker_claude_types_go_stale_when_a_schema_file_changes) \
+             | test(=worker_claude_types_pass_tsc_over_the_package) \
+             | test(=worker_claude_lockfile_bundle_leaves_the_sdk_external) \
+             | test(=worker_claude_hello_relays_a_recorded_session_as_hello_events_and_report) \
+             | test(=worker_claude_isolation_passes_no_settings_source_memory_or_sandbox) \
+             | test(=worker_claude_judge_sends_guard_judge_and_obeys_the_hub_or_its_timeout) \
+             | test(=worker_claude_steer_queues_steering_interrupts_and_forwards_eawf_tools)"
         )
     );
     assert_eq!(

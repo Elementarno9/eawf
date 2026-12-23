@@ -23,9 +23,10 @@ use crate::{Backend, LaunchError};
 /// Run's program under it.
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
-/// The shell that sets the limits by `ulimit` and then replaces itself
-/// with `sandbox-exec`, so the limits hold for the whole tree. bash, not
-/// `/bin/sh`, because `/bin/sh` may be dash, whose `ulimit` has no `-u`.
+/// The shell that sets the process limit by `ulimit` and then replaces
+/// itself with `sandbox-exec`, so the limit holds for the whole tree.
+/// bash, not `/bin/sh`, because `/bin/sh` may be dash, whose `ulimit` has
+/// no `-u`.
 pub const LIMIT_SHELL: &str = "/bin/bash";
 
 /// The system floor of a Run's `PATH`, after its toolchain folders.
@@ -72,11 +73,12 @@ const TRUST_SERVICES: [&str; 4] = [
 const PREFERENCE_SERVICES: [&str; 2] = ["com.apple.cfprefsd.daemon", "com.apple.cfprefsd.agent"];
 
 /// The process envelope of a Run, set by `setrlimit` on the launcher
-/// shell and inherited by every process of the tree.
+/// shell and inherited by every process of the tree. It holds no memory
+/// limit: macOS refuses to set `RLIMIT_DATA`, and it accepts `RLIMIT_AS`
+/// and `RLIMIT_RSS` (one limit there) without enforcing them, so no
+/// `setrlimit` bounds the tree's memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// `RLIMIT_DATA` in bytes, rounded down to whole KiB.
-    pub memory_max_bytes: u64,
     /// `RLIMIT_NPROC`: the most processes the operator's user may hold
     /// while the Run lives.
     pub tasks_max: u32,
@@ -280,17 +282,13 @@ impl RunSandbox {
     }
 
     /// Returns the whole command line that starts `program` with `args`
-    /// in the jail: `/bin/bash` sets the limits by `ulimit`, which calls
-    /// `setrlimit`, then replaces itself with `sandbox-exec`, which
+    /// in the jail: `/bin/bash` sets the process limit by `ulimit`, which
+    /// calls `setrlimit`, then replaces itself with `sandbox-exec`, which
     /// applies the profile and starts the program. The command line holds
     /// no variable value, so no secret shows in a process listing.
     #[must_use]
     pub fn argv(&self, program: &OsStr, args: &[OsString]) -> Vec<OsString> {
-        let limits = format!(
-            "ulimit -u {} && ulimit -d {} && exec \"$0\" \"$@\"",
-            self.limits.tasks_max,
-            self.limits.memory_max_bytes / 1024
-        );
+        let limits = format!("ulimit -u {} && exec \"$0\" \"$@\"", self.limits.tasks_max);
         let mut argv: Vec<OsString> = [LIMIT_SHELL, "-c", &limits, SANDBOX_EXEC, "-p"]
             .map(OsString::from)
             .into();
@@ -471,10 +469,7 @@ mod tests {
             toolchain_dirs: vec![root.join("home/.cargo/bin"), root.join("home/.rustup")],
             toolchain_cache: root.join("cache/toolchains/repo"),
             credential,
-            limits: Limits {
-                memory_max_bytes: 4 << 30,
-                tasks_max: 1024,
-            },
+            limits: Limits { tasks_max: 1024 },
         })
     }
 
@@ -660,7 +655,7 @@ mod tests {
     fn seatbelt_argv_sets_the_limits_before_sandbox_exec() -> TestResult {
         let sandbox = sandbox(api_key())?;
         let argv = sandbox.argv(OsStr::new("worker"), &[OsString::from("--stdio")]);
-        let script = "ulimit -u 1024 && ulimit -d 4194304 && exec \"$0\" \"$@\"";
+        let script = "ulimit -u 1024 && exec \"$0\" \"$@\"";
         let profile = sandbox.profile();
         let expected: Vec<&OsStr> = [
             LIMIT_SHELL,

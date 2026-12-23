@@ -14,10 +14,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use eawf_git::worktree::{TaskWorktree, WorktreeError};
 use eawf_layout::RuntimeKind;
 use eawf_model::keys::{RunKey, TaskKey};
 use eawf_model::run::{RunBinding, RunExitClass, WorktreeDisposition};
@@ -25,7 +26,8 @@ use eawf_model::status::RunStatus;
 use eawf_store::error::StoreError;
 use eawf_store::log::NewRecord;
 use eawf_store::record::{
-    BatchStep, BatchStepDone, Body, EntityRow, ObjectId, Payload, RunStatusCause, RunStatusSet,
+    BatchStep, BatchStepDone, Body, EntityRow, ErrorSide, ObjectId, Payload, RunError,
+    RunStatusCause, RunStatusSet,
 };
 
 use crate::journal::{self, Continuation};
@@ -33,6 +35,7 @@ use crate::notice::{self, Cause};
 use crate::repo_state::RepoState;
 use crate::server::Hub;
 use crate::worker::exit;
+use crate::worker::supervise::Start;
 
 /// The actor of every record recovery writes.
 const HUB_ACTOR: &str = "hub";
@@ -168,16 +171,22 @@ pub enum RecoveryError {
 /// interrupted Run's worktree, resumes or dispatches again, reads where
 /// each Batch loop continues and files the notice of a hub restart.
 ///
-/// A Run whose worktree cannot be saved, or that cannot be launched
-/// again, is logged and left as it is, for the next start to try again.
+/// The Runs that resume or are dispatched again reach the scheduler only
+/// after every interrupted Run of the repository is decided and the
+/// notice is filed, so no Run of it is admitted before recovery's last
+/// decision. A Run whose worktree cannot be saved, or that cannot be
+/// launched again, is logged and left as it is, for the next start to try
+/// again.
 ///
 /// Returns what was done.
 ///
 /// # Errors
 ///
-/// Returns [`RecoveryError::Store`] when the run stream cannot be read or
-/// a mark cannot be written, and [`RecoveryError::Joined`] when the read
-/// panicked; nothing after the failing step is done then.
+/// Returns [`RecoveryError::Store`] when the run stream cannot be read, a
+/// mark cannot be written or the notice not filed, and
+/// [`RecoveryError::Joined`] when the read panicked. After a failed read
+/// or mark nothing more is done; after a failed notice the decided Runs
+/// still reach the scheduler.
 pub async fn recover(hub: &Arc<Hub>, state: &Arc<RepoState>) -> Result<Recovered, RecoveryError> {
     let mut recovered = Recovered::default();
     let (facts, interrupted) = {
@@ -245,8 +254,11 @@ pub async fn recover(hub: &Arc<Hub>, state: &Arc<RepoState>) -> Result<Recovered
     {
         tracing::warn!(%error, "the reap did not finish");
     }
+    let mut starts = Vec::new();
     for (run, binding) in interrupted {
-        decide(hub, state, &facts, &run, &binding, &mut recovered).await;
+        if let Some(start) = decide(hub, state, &facts, &run, &binding, &mut recovered).await {
+            starts.push(start);
+        }
     }
     recovered.continuations = journal::continuations(&facts.steps);
     for continuation in &recovered.continuations {
@@ -258,7 +270,9 @@ pub async fn recover(hub: &Arc<Hub>, state: &Arc<RepoState>) -> Result<Recovered
             "a Batch loop continues"
         );
     }
-    if !recovered.marked.is_empty() {
+    let reported = if recovered.marked.is_empty() {
+        Ok(())
+    } else {
         let text = format!(
             "the hub restarted at {}; resumed {} Runs, dispatched {} again, {} worktrees reset (patches kept)",
             now_seconds(),
@@ -266,9 +280,29 @@ pub async fn recover(hub: &Arc<Hub>, state: &Arc<RepoState>) -> Result<Recovered
             recovered.dispatched.len(),
             recovered.reset.len(),
         );
-        notice::file(state, Cause::HubRestarted, None, text).await?;
-    }
+        notice::file(state, Cause::HubRestarted, None, text)
+            .await
+            .map(drop)
+    };
+    admit(hub, state, starts).await;
+    reported?;
     Ok(recovered)
+}
+
+/// Hands each Run of `starts` to the scheduler, in decision order. A Run
+/// the scheduler refuses now stays queued and is logged.
+async fn admit(hub: &Arc<Hub>, state: &Arc<RepoState>, starts: Vec<Start>) {
+    for start in starts {
+        let run = start.run.clone();
+        let channels = hub.workers.register(run.clone(), state.project().clone());
+        if let Err(refusal) = hub
+            .scheduler
+            .submit(hub, Arc::clone(state), start, channels)
+            .await
+        {
+            tracing::info!(run = run.as_str(), ?refusal, "the Run waits for admission");
+        }
+    }
 }
 
 /// Stops every transient user scope of `run` under `instance` that
@@ -300,6 +334,9 @@ const fn reap(_instance: &eawf_layout::Instance, _run: &RunKey) {}
 /// a provider session resumes; any other gets its worktree saved and
 /// reset where it has one, fails `hub_restart`, and a Task Run's Task is
 /// dispatched once more.
+///
+/// Returns the start of the Run that resumes or dispatches the Task once
+/// more, for the scheduler; `None` when no Run is to start.
 async fn decide(
     hub: &Arc<Hub>,
     state: &Arc<RepoState>,
@@ -307,18 +344,18 @@ async fn decide(
     run: &RunKey,
     binding: &RunBinding,
     recovered: &mut Recovered,
-) {
+) -> Option<Start> {
     let RunBinding::Task(task) = binding else {
         if let Err(error) = fail(state, run, WorktreeDisposition::NoWorktree).await {
             tracing::error!(run = run.as_str(), %error, "the interrupted Run was not ended");
         }
-        return;
+        return None;
     };
     if let Some(session) = facts.session(run)
-        && resume(hub, state, facts, task, run, session).await
+        && let Some(start) = resume(hub, state, facts, task, run, session)
     {
         recovered.resumed.push(run.clone());
-        return;
+        return Some(start);
     }
     let tree = state.repo().worktree(&task.as_str().to_lowercase());
     let disposition = if tree.exists() {
@@ -326,27 +363,35 @@ async fn decide(
             Ok(folder) => folder.join(format!("{run}.patch")),
             Err(error) => {
                 tracing::error!(run = run.as_str(), %error, "the recovery folder cannot be made");
-                return;
+                return None;
             }
         };
         let main = state.repo().main_root.clone();
         let target = facts.committed(task).cloned();
         let saved = {
-            let (tree, run) = (tree.clone(), run.clone());
+            let (tree, task, run) = (tree.clone(), task.clone(), run.clone());
             tokio::task::spawn_blocking(move || {
-                save_and_reset(&main, &tree, target.as_ref(), &run, &patch)
+                save_and_reset(&main, &tree, &task, target.as_ref(), &run, &patch)
             })
             .await
         };
         match saved {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => {
+            Ok(Err(Unsaved::Redirected(file))) => {
+                // A retry would be refused the same worktree, so the Task is
+                // not dispatched again.
+                if let Err(error) = refuse_redirected(state, run, &file).await {
+                    tracing::error!(run = run.as_str(), %error, "the interrupted Run was not ended");
+                }
+                return None;
+            }
+            Ok(Err(Unsaved::Failed(error))) => {
                 tracing::error!(run = run.as_str(), %error, "the worktree was not saved; it stays as it is");
-                return;
+                return None;
             }
             Err(error) => {
                 tracing::error!(run = run.as_str(), %error, "the worktree save did not finish");
-                return;
+                return None;
             }
         }
         recovered.reset.push(run.clone());
@@ -356,92 +401,72 @@ async fn decide(
     };
     if let Err(error) = fail(state, run, disposition).await {
         tracing::error!(run = run.as_str(), %error, "the interrupted Run was not ended");
-        return;
+        return None;
     }
     match dispatch_again(hub, state, task, run).await {
-        Ok(again) => recovered.dispatched.push(again),
+        Ok(again) => {
+            recovered.dispatched.push(again.run.clone());
+            Some(again)
+        }
         Err(error) => {
             tracing::error!(run = run.as_str(), %error, "the Task was not dispatched again");
+            None
         }
     }
 }
 
-/// Hands the interrupted Run `run` of `task` back to admission under its
-/// own key, resuming the provider session `session` on the provider it
-/// opened on; its supervisor writes the return to RUNNING with
-/// disposition `keep`.
+/// Builds the start that hands the interrupted Run `run` of `task` back
+/// to admission under its own key, resuming the provider session
+/// `session` on the provider it opened on; its supervisor writes the
+/// return to RUNNING with disposition `keep`.
 ///
-/// Returns whether it was handed back; `false` when no route of that
-/// provider can take it now, which leaves it for a dispatch once more.
-async fn resume(
-    hub: &Arc<Hub>,
-    state: &Arc<RepoState>,
+/// Returns the start; `None` when no route of that provider can take the
+/// Run now, which leaves it for a dispatch once more.
+fn resume(
+    hub: &Hub,
+    state: &RepoState,
     facts: &Facts,
     task: &TaskKey,
     run: &RunKey,
     session: &str,
-) -> bool {
+) -> Option<Start> {
     let mut start = match crate::ops::dispatch::start_for(hub, state, task, run.clone()) {
         Ok(start) => start,
         Err(no_start) => {
             tracing::info!(run = run.as_str(), ?no_start, "no route resumes the Run");
-            return false;
+            return None;
         }
     };
     let opened = facts.providers.get(run.as_str()).copied();
     if opened.is_some_and(|provider| provider != store_provider(start.route.provider)) {
         tracing::info!(run = run.as_str(), "the Run's provider takes no Run now");
-        return false;
+        return None;
     }
     start.resume = Some(session.to_owned());
-    let channels = hub.workers.register(run.clone(), state.project().clone());
-    if let Err(refusal) = hub
-        .scheduler
-        .submit(hub, Arc::clone(state), start, channels)
-        .await
-    {
-        tracing::info!(
-            run = run.as_str(),
-            ?refusal,
-            "the resumed Run waits for admission"
-        );
-    }
-    true
+    Some(start)
 }
 
-/// Dispatches `task` once more as a new Run that retries `failed`, which
-/// ended `hub_restart`; this is the Task's one infrastructure retry.
+/// Opens a new Run that dispatches `task` once more, retrying `failed`,
+/// which ended `hub_restart`; this is the Task's one infrastructure
+/// retry.
 ///
-/// Returns the new Run.
+/// Returns the new Run's start, for the scheduler.
 ///
 /// # Errors
 ///
 /// Returns why no route can take the Task now or the new Run was not
 /// written.
 async fn dispatch_again(
-    hub: &Arc<Hub>,
-    state: &Arc<RepoState>,
+    hub: &Hub,
+    state: &RepoState,
     task: &TaskKey,
     failed: &RunKey,
-) -> Result<RunKey, String> {
+) -> Result<Start, String> {
     let mut start = crate::ops::dispatch::start_for(hub, state, task, failed.clone())
         .map_err(|no_start| format!("{no_start:?}"))?;
-    let run = exit::open_retry(state, task, failed).await?;
-    start.run = run.clone();
+    start.run = exit::open_retry(state, task, failed).await?;
     start.retry_of = Some((failed.clone(), RunExitClass::HubRestart));
-    let channels = hub.workers.register(run.clone(), state.project().clone());
-    if let Err(refusal) = hub
-        .scheduler
-        .submit(hub, Arc::clone(state), start, channels)
-        .await
-    {
-        tracing::info!(
-            run = run.as_str(),
-            ?refusal,
-            "the new Run waits for admission"
-        );
-    }
-    Ok(run)
+    Ok(start)
 }
 
 /// Writes the end of the interrupted Run `run`: FAILED with exit class
@@ -461,6 +486,40 @@ async fn fail(
     let _alone = state.mutating().await;
     write(state, Body::RunStatus(set)).await
 }
+
+/// Ends the interrupted Run `run` whose worktree pointer file `file` was
+/// changed: a `run.error` with code [`WORKTREE_REDIRECTED`] naming the
+/// file, then FAILED with exit class `hub_restart` and disposition `keep`,
+/// the worktree left as it is for the operator.
+///
+/// # Errors
+///
+/// Returns the store's refusal of a record.
+async fn refuse_redirected(state: &RepoState, run: &RunKey, file: &Path) -> Result<(), StoreError> {
+    let mut set = RunStatusSet::moved(run.clone(), RunStatus::Failed, None);
+    set.exit_class = Some(RunExitClass::HubRestart);
+    set.worktree_disposition = Some(WorktreeDisposition::Keep);
+    let _alone = state.mutating().await;
+    write(
+        state,
+        Body::RunError(RunError {
+            run: run.clone(),
+            code: WORKTREE_REDIRECTED.to_owned(),
+            class: ErrorSide::Hub,
+            message: format!(
+                "{WORKTREE_REDIRECTED}: {} was changed, so recovery left the worktree as it is",
+                file.display()
+            ),
+            diagnostic_ref: None,
+        }),
+    )
+    .await?;
+    write(state, Body::RunStatus(set)).await
+}
+
+/// The `run.error` code of an interrupted Run whose worktree pointer files
+/// were changed.
+const WORKTREE_REDIRECTED: &str = "worktree_redirected";
 
 /// Writes `body` and waits for its acknowledgement.
 ///
@@ -546,28 +605,75 @@ async fn read_facts(state: &RepoState) -> Result<Facts, RecoveryError> {
     .map_err(RecoveryError::from)
 }
 
-/// Saves the uncommitted work of the worktree `tree` of `run`, its
-/// untracked files included, as one patch file `patch`, then resets the
-/// worktree to `target`, the Task's last committed step, or to the point
-/// where its branch left the branch the main checkout `main` has checked
-/// out when the Task has none.
+/// Why an interrupted Run's worktree was not saved and reset.
+#[derive(Debug)]
+enum Unsaved {
+    /// A pointer file of the worktree, its HEAD among them, no longer
+    /// names the Task's own git directory or branch, so no git ran on the
+    /// worktree.
+    Redirected(PathBuf),
+    /// The worktree could not be read, a git call failed or the patch
+    /// could not be written.
+    Failed(String),
+}
+
+/// Saves the uncommitted work of the worktree at `path` of `run`, a Run of
+/// `task`, its untracked files included, as one patch file `patch`, then
+/// resets the worktree and its Task branch to `target`, the Task's last
+/// committed step, or to the point where the Task branch left the branch
+/// the main checkout `main` has checked out when the Task has none.
+///
+/// The worktree's pointer files are checked first, and its HEAD must name
+/// the Task branch. The reset moves the Task branch by its full name and
+/// rewrites the index and the files with `read-tree`, which moves no ref,
+/// so no other branch can move whatever the worktree's HEAD says.
 ///
 /// The patch names the untracked files first, then holds the diff against
-/// the worktree's HEAD with every untracked file as a new file, so
-/// `git apply` restores the whole work.
+/// the Task branch with every untracked file as a new file, so `git apply`
+/// restores the whole work.
 ///
 /// # Errors
 ///
-/// Returns git's message when a call fails and the file system's when the
-/// patch cannot be written; the worktree is reset only after the patch is
-/// written.
+/// Returns [`Unsaved::Redirected`] naming the changed pointer file before
+/// any git call on the worktree, and [`Unsaved::Failed`] with git's message
+/// when a call fails, as for a Task branch that moved meanwhile, or the
+/// file system's when the patch cannot be written; the worktree is reset
+/// only after the patch is written.
 fn save_and_reset(
     main: &Path,
-    tree: &Path,
+    path: &Path,
+    task: &TaskKey,
+    target: Option<&ObjectId>,
+    run: &RunKey,
+    patch: &Path,
+) -> Result<(), Unsaved> {
+    let tree = match eawf_git::worktree::ensure(main, path, task) {
+        Ok(tree) => tree,
+        Err(WorktreeError::Redirected { file }) => return Err(Unsaved::Redirected(file)),
+        Err(error) => return Err(Unsaved::Failed(error.to_string())),
+    };
+    save_and_reset_branch(main, &tree, target, run, patch).map_err(Unsaved::Failed)
+}
+
+/// Saves and resets the verified Task worktree `tree`, as
+/// [`save_and_reset`] says.
+///
+/// # Errors
+///
+/// As [`save_and_reset`]'s [`Unsaved::Failed`].
+fn save_and_reset_branch(
+    main: &Path,
+    tree: &TaskWorktree,
     target: Option<&ObjectId>,
     run: &RunKey,
     patch: &Path,
 ) -> Result<(), String> {
+    let branch = format!("refs/heads/{}", tree.branch);
+    let current = text(&git(
+        &tree.path,
+        &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
+    )?);
+    let tree = tree.path.as_path();
     let untracked = git(tree, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let untracked: Vec<String> = untracked
         .split(|byte| *byte == 0)
@@ -577,12 +683,12 @@ fn save_and_reset(
     if !untracked.is_empty() {
         git(tree, &["add", "--intent-to-add", "--all"])?;
     }
-    let diff = git(tree, &["diff", "--binary", "HEAD"])?;
+    let diff = git(tree, &["diff", "--binary", &current])?;
     let target = match target {
         Some(target) => target.as_str().to_owned(),
         None => {
             let head = text(&git(main, &["rev-parse", "--verify", "HEAD"])?);
-            text(&git(tree, &["merge-base", "HEAD", &head])?)
+            text(&git(tree, &["merge-base", &current, &head])?)
         }
     };
     let mut saved = format!(
@@ -599,10 +705,15 @@ fn save_and_reset(
     bytes.extend_from_slice(&diff);
     fs::write(patch, bytes)
         .map_err(|error| format!("cannot write {}: {error}", patch.display()))?;
-    git(tree, &["reset", "--hard", "--quiet", &target]).map(drop)
+    git(
+        tree,
+        &["update-ref", "--no-deref", &branch, &target, &current],
+    )?;
+    git(tree, &["read-tree", "--reset", "-u", &target]).map(drop)
 }
 
-/// Runs `git -C <dir> <args>` and returns its standard output.
+/// Runs `git -C <dir> <args>` with the repository's file system monitor
+/// and hook folder off, and returns its standard output.
 ///
 /// # Errors
 ///
@@ -611,7 +722,7 @@ fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String> {
     let output = eawf_layout::process::command("git")
         .arg("-C")
         .arg(dir)
-        .args(args)
+        .args(eawf_git::commit::without_repository_programs(args))
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| format!("cannot run git: {error}"))?;
@@ -885,6 +996,10 @@ mod tests {
         )?;
         fs::write(tree.path.join("untracked.txt"), "new work\n")?;
         fs::write(tree.path.join(".gitignore"), "edited\n")?;
+        // Saving this file keeps the second Run's decision busy well past
+        // the time the first Run, handed to the scheduler, needs to be
+        // admitted, so an admission before the last decision shows here.
+        fs::write(tree.path.join("bulk.bin"), incompressible(BULK_BYTES))?;
         kill(&fixture, state).await?;
 
         at_boot(&fixture.hub).await;
@@ -969,6 +1084,22 @@ mod tests {
         Ok(())
     }
 
+    /// The size of the untracked file that slows a worktree's save.
+    const BULK_BYTES: usize = 8 << 20;
+
+    /// `len` bytes git cannot compress, from a fixed xorshift sequence.
+    fn incompressible(len: usize) -> Vec<u8> {
+        let mut word: u64 = 0x9e37_79b9_7f4a_7c15;
+        (0..len)
+            .map(|_| {
+                word ^= word << 13;
+                word ^= word >> 7;
+                word ^= word << 17;
+                word.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
     fn state_patch(main: &Path, run: &str) -> std::path::PathBuf {
         crate::worker::supervise::tests::repo_at(main)
             .runtime_path(eawf_layout::RuntimeKind::Recovery)
@@ -1035,6 +1166,80 @@ mod tests {
             "no step before the gates is repeated"
         );
         assert!(of_kind(&fixture, "notice")?.is_empty());
+        Ok(())
+    }
+
+    /// A Run that pointed its worktree's HEAD at the main checkout's branch
+    /// before the hub stopped leaves that branch where it was: recovery
+    /// runs no git on the worktree and ends the Run as redirected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hub_restart_leaves_main_where_it_was_when_the_worktree_head_names_it() -> TestResult {
+        let fixture = fixture("report").await?;
+        let state = state(&fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        let tree = eawf_git::worktree::ensure(
+            &fixture.main,
+            &state.repo().worktree("abc-0001"),
+            &TASK.parse()?,
+        )?;
+        fs::write(tree.path.join("work.txt"), "task work\n")?;
+        git(&tree.path, &["add", "work.txt"])?;
+        git(
+            &tree.path,
+            &[
+                "-c",
+                "user.name=eawf fixture",
+                "-c",
+                "user.email=",
+                "commit",
+                "--quiet",
+                "-m",
+                "task work",
+            ],
+        )?;
+        let sha = git(&tree.path, &["rev-parse", "HEAD"])?;
+        let committed_tree = git(&tree.path, &["rev-parse", "HEAD^{tree}"])?;
+        journal::append(
+            &state,
+            "BAT-0001".parse()?,
+            Some(TASK.parse()?),
+            Some(run.clone()),
+            BatchStepDone::Committed(CommittedRef {
+                sha: ObjectId::try_from(sha)?,
+                tree: ObjectId::try_from(committed_tree)?,
+            }),
+        )
+        .await?;
+        let main_branch = git(&fixture.main, &["symbolic-ref", "HEAD"])?;
+        let before = git(&fixture.main, &["rev-parse", &main_branch])?;
+        let head = tree.git_dir.join("HEAD");
+        fs::write(&head, format!("ref: {main_branch}\n"))?;
+        fs::write(tree.path.join("unsaved.txt"), "unsaved\n")?;
+        kill(&fixture, state).await?;
+
+        let state = self::state(&fixture).await?;
+        let recovered = recover(&fixture.hub, &state).await?;
+
+        assert_eq!(
+            git(&fixture.main, &["rev-parse", &main_branch])?,
+            before,
+            "the main checkout's branch moved"
+        );
+        assert!(recovered.reset.is_empty() && recovered.dispatched.is_empty());
+        assert!(
+            tree.path.join("unsaved.txt").is_file(),
+            "the worktree was touched"
+        );
+        let moves = statuses(&fixture, run.as_str())?;
+        let ended = moves.last().ok_or("no status")?;
+        assert_eq!(ended["status"], "FAILED", "{moves:?}");
+        assert_eq!(ended["exit_class"], "hub_restart", "{moves:?}");
+        assert_eq!(ended["worktree_disposition"], "keep", "{moves:?}");
+        let errors = fixture.of("run.error", run.as_str())?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], "worktree_redirected");
+        let message = errors[0]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(&head.display().to_string()), "{message}");
         Ok(())
     }
 

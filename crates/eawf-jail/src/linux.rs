@@ -490,9 +490,14 @@ impl OsRelease {
     }
 }
 
-/// The Ubuntu 24.04 command that loads the AppArmor profile later releases
-/// ship loaded, which lets `/usr/bin/bwrap` create namespaces.
-const UBUNTU_2404_APPARMOR: &str = "sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict";
+/// The Ubuntu 24.04 commands, in order, that write and load an AppArmor
+/// profile letting `/usr/bin/bwrap` alone create user namespaces. The
+/// profile is written inline because a 24.04 host need not carry the one
+/// later releases ship.
+const UBUNTU_2404_APPARMOR: [&str; 2] = [
+    r"printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/bwrap > /dev/null",
+    "sudo apparmor_parser -r /etc/apparmor.d/bwrap",
+];
 
 fn backend_status(ran: io::Result<Output>, os: &OsRelease) -> CheckStatus {
     match ran {
@@ -527,7 +532,8 @@ fn install_fix(os: &OsRelease) -> String {
 fn namespace_fix(os: &OsRelease) -> String {
     match (os.id.as_str(), os.version_id.as_str()) {
         ("ubuntu", "24.04") => format!(
-            "load the AppArmor profile that lets {BWRAP} create namespaces, once: {UBUNTU_2404_APPARMOR}"
+            "load an AppArmor profile that lets {BWRAP} create namespaces, once: {}",
+            UBUNTU_2404_APPARMOR.join(" && ")
         ),
         ("ubuntu", _) => format!(
             "reload the AppArmor profile that lets {BWRAP} create namespaces: sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
@@ -960,8 +966,8 @@ mod tests {
     use std::process::{ExitStatus, Output};
 
     use super::{
-        BWRAP, CheckStatus, Limits, OsRelease, RunJail, SYSTEMD_RUN, Workspace, backend_status,
-        ea_dir,
+        BWRAP, CheckStatus, Limits, OsRelease, RunJail, SYSTEMD_RUN, UBUNTU_2404_APPARMOR,
+        Workspace, backend_status, ea_dir,
     };
     use crate::credential::{Credential, Provider};
     use crate::env::HubEnv;
@@ -1488,11 +1494,12 @@ mod tests {
             reason.contains("setting up uid map: Permission denied"),
             "{reason}"
         );
+        let [write, load] = UBUNTU_2404_APPARMOR;
+        assert!(fix.ends_with(&format!("once: {write} && {load}")), "{fix}");
         assert!(
-            fix.ends_with(
-                "sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
-            ),
-            "{fix}"
+            write.ends_with("| sudo tee /etc/apparmor.d/bwrap > /dev/null")
+                && load.ends_with(" /etc/apparmor.d/bwrap"),
+            "the load reads the profile the write wrote: {write}"
         );
         Ok(())
     }

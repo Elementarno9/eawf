@@ -103,10 +103,7 @@ mod macos {
     const RUN: &str = "RUN-00000001";
 
     /// The process envelope the hub gives every worker Run.
-    const LIMITS: Limits = Limits {
-        memory_max_bytes: 4 << 30,
-        tasks_max: 1024,
-    };
+    const LIMITS: Limits = Limits { tasks_max: 1024 };
 
     /// How long the kill row waits for the jailed sleeper to be gone.
     const KILL_WAIT: Duration = Duration::from_secs(5);

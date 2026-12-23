@@ -7,7 +7,7 @@ use std::io::{self, Read as _};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -244,9 +244,16 @@ fn socket_folder_connect_socket_drops_the_stream_through_a_folder_planted_during
     ));
     let listener = planted.ok_or_else(|| io::Error::other("the connect never ran"))?;
     let (mut accepted, _) = listener.accept()?;
-    accepted.set_nonblocking(false)?;
-    accepted.set_read_timeout(Some(Duration::from_secs(5)))?;
-    assert_eq!(accepted.read(&mut [0; 1])?, 0, "the client kept its stream");
+    // No read timeout: macOS refuses any socket option on a socket whose
+    // peer has closed (EINVAL). The client's end is closed or kept by the
+    // time the connect returns, so a nonblocking read tells them apart: end
+    // of file if it was dropped, `WouldBlock` if it was kept.
+    accepted.set_nonblocking(true)?;
+    assert_eq!(
+        accepted.read(&mut [0; 1]).map_err(|error| error.kind()),
+        Ok(0),
+        "the client kept its stream"
+    );
     Ok(())
 }
 

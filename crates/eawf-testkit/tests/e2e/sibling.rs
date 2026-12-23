@@ -6,7 +6,7 @@
 use std::error::Error;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -66,15 +66,52 @@ fn sibling_build_after_the_workspace_test_build_leaves_its_binary_in_place() -> 
     assert!(status.success(), "the workspace test build exited {status}");
     let folder = target.join("debug");
     let app = folder.join("app");
-    let linked = fs::metadata(&app)?.ino();
+    let linked = linked_artifact(&folder, &app)?;
+    let inode = fs::metadata(&linked)?.ino();
 
     let built = eawf_testkit::binary::build_in(&root, "app", &folder)?;
 
     assert_eq!(built, app);
     assert_eq!(
-        fs::metadata(Path::new(&app))?.ino(),
-        linked,
+        fs::metadata(&linked)?.ino(),
+        inode,
         "the sibling build re-linked the binary the test build linked"
     );
+    assert!(
+        fs::read(&app)? == fs::read(&linked)?,
+        "the binary in place is not the one the test build linked"
+    );
     Ok(())
+}
+
+/// Returns the file below `folder` that the linker wrote and Cargo put in
+/// place as `app`, found by its bytes, so the search holds for any layout
+/// of Cargo's build folder. Cargo hard-links it into place on Linux but
+/// copies it on macOS, anew on every build, so there the binary in place
+/// keeps no inode: the linker's own output does.
+fn linked_artifact(folder: &Path, app: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let bytes = fs::read(app)?;
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file()
+                && path != app
+                && entry.metadata()?.len() == bytes.len() as u64
+                && fs::read(&path)? == bytes
+            {
+                return Ok(path);
+            }
+        }
+    }
+    Err(format!(
+        "no file below {} holds the bytes of {}",
+        folder.display(),
+        app.display()
+    )
+    .into())
 }

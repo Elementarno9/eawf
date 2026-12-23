@@ -400,18 +400,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     #[test]
     fn claude_sdk_launch_shows_the_folder_of_an_absolute_node() -> TestResult {
         let mut fake = FakeInstall::new(true)?;
-        fake.install.node = PathBuf::from("/opt/node/bin/node");
+        // A temporary folder is absolute on every platform; `/opt` is not
+        // on Windows.
+        let node_bin = fake
+            .bundle()
+            .parent()
+            .ok_or("the bundle has no parent")?
+            .join("node")
+            .join("bin");
+        fake.install.node = node_bin.join("node");
 
         let program = launch(&fake.install, &route())?;
 
-        assert_eq!(program.program, OsString::from("/opt/node/bin/node"));
+        assert_eq!(program.program, fake.install.node.as_os_str());
         assert_eq!(
             program.folders,
-            [
-                PathBuf::from("/opt/node/bin"),
-                fake.bundle().to_path_buf(),
-                fake.folder()
-            ]
+            [node_bin, fake.bundle().to_path_buf(), fake.folder()]
         );
         Ok(())
     }

@@ -1389,18 +1389,46 @@ fn launch_stamp() -> u64 {
 }
 
 /// Starts `program`, the worker program of a Run, in its jail off Linux,
-/// whose launcher refuses every Run while its back end is not built.
+/// whose launcher refuses every Run while its back end is not built. A
+/// test build with `Confinement::Off` starts it with no jail in the Task
+/// worktree `tree`, so the hub's scheduling tests get a live worker; a
+/// release build has no such path.
 #[cfg(not(target_os = "linux"))]
 fn start_process(
-    _workers: &Workers,
+    #[cfg_attr(
+        not(test),
+        expect(unused_variables, reason = "only a test build turns the jail off")
+    )]
+    workers: &Workers,
     _main: &Path,
     _folders: &RunFolders,
-    _tree: &TaskWorktree,
+    #[cfg_attr(
+        not(test),
+        expect(unused_variables, reason = "only a test build turns the jail off")
+    )]
+    tree: &TaskWorktree,
     _start: &Start,
     program: &WorkerProgram,
 ) -> Result<Child, eawf_jail::LaunchError> {
     let mut command = eawf_layout::process::command(&program.program);
     command.args(&program.args);
+    #[cfg(test)]
+    if workers.confinement != Confinement::Jail {
+        use std::process::Stdio;
+        return command
+            .current_dir(&tree.path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| eawf_jail::LaunchError::JailUnavailable {
+                backend: eawf_jail::Backend::for_host(),
+                reason: format!(
+                    "cannot start {}: {error}",
+                    command.get_program().to_string_lossy()
+                ),
+            });
+    }
     eawf_jail::launch(&command)
 }
 

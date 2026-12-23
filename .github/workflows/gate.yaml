@@ -223,7 +223,10 @@ jobs:
       # The jail rows of each leg run after the suite and also when it
       # failed, so a leg always carries its jail verdict. Ubuntu 24.04
       # restricts unprivileged user namespaces to binaries an AppArmor
-      # profile allows; the profile command is the one eawf prints on 24.04.
+      # profile allows, and the runner image ships no profile for bwrap:
+      # the step loads one that allows /usr/bin/bwrap alone, which keeps
+      # the restriction for every other binary, as later releases do. The
+      # two profile commands are the ones eawf prints on 24.04.
       # The jail's scope needs the runner user's systemd, which a lingering
       # user manager provides. A host that cannot start a scoped jail fails
       # here, apart from a row that escaped.
@@ -234,7 +237,8 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap strace
-          sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/bwrap > /dev/null
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
           sudo loginctl enable-linger "$(id -un)"
           sudo systemctl start "user@$(id -u).service"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
@@ -249,7 +253,8 @@ jobs:
       # inversion included, then the ignored setup jail row and the ignored
       # hub commit hook row, which need a working bwrap too; each red run
       # names its failing test in the summary, and each runs whatever the
-      # others give.
+      # others give. A run given one test's name passes only when that
+      # test ran and passed, as cargo passes a filter that matches nothing.
       - name: jail rows
         if: ${{ !cancelled() && steps.jail-host.outcome == 'success' }}
         env:
@@ -259,21 +264,27 @@ jobs:
         run: |
           set -euo pipefail
           rows() {
-            local label="$1" log run=0 failed verdict
-            shift
+            local label="$1" only="$2" log run=0 failed verdict
+            shift 2
             log="$RUNNER_TEMP/jail-rows-$label.log"
-            just jail-rows "$@" 2>&1 | tee "$log" || run=$?
-            if [ "$run" -eq 0 ]; then return 0; fi
-            failed=$(awk '/^test .* \.\.\. FAILED$/ { sub(/^test /, ""); sub(/ \.\.\. FAILED$/, ""); printf "%s%s", sep, $0; sep = ", " }' "$log")
-            verdict="$label failed: ${failed:-no row test reported a result}"
+            just jail-rows "$@" ${only:+"$only"} 2>&1 | tee "$log" || run=$?
+            if [ "$run" -ne 0 ]; then
+              failed=$(awk '/^test .* \.\.\. FAILED$/ { sub(/^test /, ""); sub(/ \.\.\. FAILED$/, ""); printf "%s%s", sep, $0; sep = ", " }' "$log")
+              verdict="$label failed: ${failed:-no row test reported a result}"
+            elif [ -n "$only" ] && ! grep -qxF "test $only ... ok" "$log"; then
+              run=1
+              verdict="$label failed: $only did not run"
+            else
+              return 0
+            fi
             echo "::error::$verdict"
             echo "$verdict" >> "$GITHUB_STEP_SUMMARY"
             return "$run"
           }
           status=0
-          rows "$ROWS" --test "$ROWS" || status=$?
-          rows e2e --test e2e "$SETUP_ROW" || status=$?
-          rows eawf-hub --lib "$HOOK_ROW" || status=$?
+          rows "$ROWS" "" --test "$ROWS" || status=$?
+          rows e2e "$SETUP_ROW" --test e2e || status=$?
+          rows eawf-hub "$HOOK_ROW" --lib || status=$?
           exit "$status"
 
   gate-macos:

@@ -1879,8 +1879,8 @@ fn workflow_gate_jail_lanes_linux_runs_the_ignored_setup_jail_row_after_its_rows
             .with_context(|| format!("{lane} runs {line}: {script}"))
     };
     assert!(
-        position("rows \"$ROWS\" --test \"$ROWS\" || status=$?")?
-            < position("rows e2e --test e2e \"$SETUP_ROW\" || status=$?")?
+        position("rows \"$ROWS\" \"\" --test \"$ROWS\" || status=$?")?
+            < position("rows e2e \"$SETUP_ROW\" --test e2e || status=$?")?
     );
 
     // The filter names one ignored test, compiled on Linux, in a module
@@ -1922,8 +1922,8 @@ fn workflow_gate_jail_lanes_linux_runs_the_ignored_hub_commit_hook_row_after_the
             .with_context(|| format!("{lane} runs {line}: {script}"))
     };
     assert!(
-        position("rows e2e --test e2e \"$SETUP_ROW\" || status=$?")?
-            < position("rows eawf-hub --lib \"$HOOK_ROW\" || status=$?")?
+        position("rows e2e \"$SETUP_ROW\" --test e2e || status=$?")?
+            < position("rows eawf-hub \"$HOOK_ROW\" --lib || status=$?")?
     );
 
     // The filter names one ignored test in the tests module of the source
@@ -1970,15 +1970,22 @@ fn workflow_gate_jail_lanes_linux_host_installs_bubblewrap_and_loads_the_apparmo
         lines.contains("sudo apt-get install -y --no-install-recommends bubblewrap strace"),
         "{script}"
     );
-    // The command eawf prints on Ubuntu 24.04 is the one the gate runs, so
-    // a wrong command reds the gate.
+    // The commands eawf prints on Ubuntu 24.04 are the ones the gate runs,
+    // each on its own line, so a wrong command reds the gate.
     let jail = fs::read_to_string(workspace_root()?.join("crates/eawf-jail/src/linux.rs"))?;
-    let apparmor = Regex::new(r#"const UBUNTU_2404_APPARMOR: &str = "([^"]+)";"#)?
-        .captures(&jail)
-        .and_then(|captures| captures.get(1))
-        .context("eawf-jail names the Ubuntu 24.04 AppArmor command")?
-        .as_str();
-    assert!(lines.contains(apparmor), "{script}");
+    let apparmor = Regex::new(
+        r#"const UBUNTU_2404_APPARMOR: \[&str; 2\] = \[\s*r?"([^"]+)",\s*r?"([^"]+)",\s*\];"#,
+    )?
+    .captures(&jail)
+    .context("eawf-jail names the Ubuntu 24.04 AppArmor commands")?;
+    let ordered: Vec<&str> = script.lines().map(str::trim).collect();
+    let commands = [1, 2].map(|group| apparmor.get(group).map(|found| found.as_str()));
+    assert!(
+        ordered
+            .windows(2)
+            .any(|pair| commands == [Some(pair[0]), Some(pair[1])]),
+        "{commands:?}: {script}"
+    );
     for line in [
         "sudo loginctl enable-linger \"$(id -un)\"",
         "sudo systemctl start \"user@$(id -u).service\"",
@@ -2005,6 +2012,137 @@ fn workflow_gate_jail_lanes_linux_host_installs_bubblewrap_and_loads_the_apparmo
     Ok(())
 }
 
+/// The AppArmor profile the jail host step loads, which lets only
+/// `/usr/bin/bwrap` create user namespaces on Ubuntu 24.04.
+#[cfg(target_os = "linux")]
+const BWRAP_PROFILE: &str = "abi <abi/4.0>,\ninclude <tunables/global>\n\
+                             profile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n";
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_jail_lanes_linux_host_stops_at_its_first_failing_command() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let gate = workflow("gate.yaml")?;
+    let host = step(job(&gate, "gate-linux")?, "jail-host")?;
+    let scratch = tempfile::tempdir()?;
+    let bin = scratch.path().join("bin");
+    fs::create_dir(&bin)?;
+    // Stand-ins for the host's commands: each logs its call and appends its
+    // stdin to FAKE_HOST_INPUT, and the call numbered FAKE_HOST_FAIL fails.
+    for tool in ["sudo", "systemd-run"] {
+        let target = bin.join(tool);
+        fs::write(
+            &target,
+            "#!/usr/bin/env bash\nprintf '%s %s\\n' \"${0##*/}\" \"$*\" >> \"$FAKE_HOST_LOG\"\n\
+             cat >> \"$FAKE_HOST_INPUT\"\n\
+             [ \"$(wc -l < \"$FAKE_HOST_LOG\")\" -ne \"$FAKE_HOST_FAIL\" ]\n",
+        )?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+    }
+    let mut path = vec![bin];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path = std::env::join_paths(path)?;
+    let path = path.to_str().context("PATH is UTF-8")?;
+    let log = scratch.path().join("host.log");
+    let input = scratch.path().join("host-input");
+    let github_env = scratch.path().join("github-env");
+    let (log_var, input_var, env_var) = (
+        log.display().to_string(),
+        input.display().to_string(),
+        github_env.display().to_string(),
+    );
+    let run = |fail: usize| -> Result<(Ran, Vec<String>, String)> {
+        for file in [&log, &input, &github_env] {
+            fs::write(file, "")?;
+        }
+        let fail = fail.to_string();
+        let ran = run_step(
+            host,
+            scratch.path(),
+            &[
+                ("PATH", path),
+                ("GITHUB_ENV", env_var.as_str()),
+                ("FAKE_HOST_LOG", log_var.as_str()),
+                ("FAKE_HOST_INPUT", input_var.as_str()),
+                ("FAKE_HOST_FAIL", fail.as_str()),
+            ],
+        )?;
+        let calls = fs::read_to_string(&log)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        Ok((ran, calls, fs::read_to_string(&input)?))
+    };
+
+    let (ran, calls, profile) = run(0)?;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    // A failing command stops the step at once, so the jail rows never run
+    // on a host that skipped part of its setup.
+    for fail in 1..=calls.len() {
+        let (ran, made, _) = run(fail)?;
+        let failing = &calls[fail - 1];
+        assert_ne!(ran.code, Some(0), "the step goes on past {failing}");
+        assert_eq!(made, calls[..fail], "the step stops at {failing}");
+    }
+
+    assert_eq!(profile, BWRAP_PROFILE);
+    assert_eq!(
+        calls[..4],
+        [
+            "sudo apt-get update",
+            "sudo apt-get install -y --no-install-recommends bubblewrap strace",
+            "sudo tee /etc/apparmor.d/bwrap",
+            "sudo apparmor_parser -r /etc/apparmor.d/bwrap",
+        ]
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_jail_lanes_linux_fails_a_named_row_that_runs_no_test() -> Result<()> {
+    let (lane, binary, _, _) = JAIL_LANES[0];
+    let (_, setup) = SETUP_JAIL_ROW;
+    let (_, hook) = HOOK_JAIL_ROW;
+    let passed = |test: &str| format!("test {test} ... ok\n\ntest result: ok. 1 passed");
+    let (setup_ok, hook_ok) = (passed(setup), passed(hook));
+    let rows_ok = "test result: ok. 3 passed";
+    let ran = jail_rows(
+        lane,
+        Some(binary),
+        Some((setup, &setup_ok, "0")),
+        Some((hook, &hook_ok, "0")),
+        rows_ok,
+        "0",
+    )?;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+
+    // A filter that matches no test, or only a longer-named one, leaves
+    // cargo green; the step fails and names the row that did not run.
+    let none = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 12 filtered out";
+    let other = passed(&format!("{hook}_too"));
+    for (setup_output, hook_output, label, test) in [
+        (none, hook_ok.as_str(), "e2e", setup),
+        (setup_ok.as_str(), none, "eawf-hub", hook),
+        (setup_ok.as_str(), other.as_str(), "eawf-hub", hook),
+    ] {
+        let ran = jail_rows(
+            lane,
+            Some(binary),
+            Some((setup, setup_output, "0")),
+            Some((hook, hook_output, "0")),
+            rows_ok,
+            "0",
+        )?;
+        assert_eq!(ran.code, Some(1), "{label}: {hook_output}");
+        assert_eq!(ran.summary, format!("{label} failed: {test} did not run\n"));
+    }
+    Ok(())
+}
+
 #[test]
 fn workflow_gate_jail_lanes_keep_one_rust_cache_key_per_leg() -> Result<()> {
     let gate = workflow("gate.yaml")?;
@@ -2027,10 +2165,12 @@ fn workflow_gate_jail_lanes_keep_one_rust_cache_key_per_leg() -> Result<()> {
 fn workflow_gate_jail_lanes_report_the_failing_row_tests_of_each_lane() -> Result<()> {
     let (setup_lane, filter) = SETUP_JAIL_ROW;
     let (hook_lane, hook_filter) = HOOK_JAIL_ROW;
+    let setup_ok = format!("test {filter} ... ok\n\ntest result: ok. 1 passed");
+    let hook_ok = format!("test {hook_filter} ... ok\n\ntest result: ok. 1 passed");
     for (name, binary, _, [rows, jail_off]) in JAIL_LANES {
         // The setup and hook rows pass here, so only the rows decide.
-        let setup = (name == setup_lane).then_some((filter, "test result: ok. 1 passed", "0"));
-        let hook = (name == hook_lane).then_some((hook_filter, "test result: ok. 1 passed", "0"));
+        let setup = (name == setup_lane).then_some((filter, setup_ok.as_str(), "0"));
+        let hook = (name == hook_lane).then_some((hook_filter, hook_ok.as_str(), "0"));
         let passed = jail_rows(
             name,
             Some(binary),
@@ -2082,7 +2222,7 @@ fn workflow_gate_jail_lanes_report_the_failing_row_tests_of_each_lane() -> Resul
     let (_, binary, _, [rows, _]) = JAIL_LANES[0];
     let red = format!("test {filter} ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed");
     let setup = Some((filter, red.as_str(), "101"));
-    let hook = Some((hook_filter, "test result: ok. 1 passed", "0"));
+    let hook = Some((hook_filter, hook_ok.as_str(), "0"));
     let ran = jail_rows(
         setup_lane,
         Some(binary),
@@ -2109,7 +2249,7 @@ fn workflow_gate_jail_lanes_report_the_failing_row_tests_of_each_lane() -> Resul
     let ran = jail_rows(
         hook_lane,
         Some(binary),
-        Some((filter, "test result: ok. 1 passed", "0")),
+        Some((filter, setup_ok.as_str(), "0")),
         Some((hook_filter, red_hook.as_str(), "101")),
         "test result: ok. 3 passed",
         "0",

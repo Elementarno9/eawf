@@ -27,8 +27,10 @@ const HOOKS_OFF: &str = "core.hooksPath=/dev/null";
 #[cfg(windows)]
 const HOOKS_OFF: &str = "core.hooksPath=NUL";
 
-/// Returns `args` after [`NO_REPOSITORY_PROGRAMS`].
-fn without_repository_programs<S: AsRef<OsStr>>(args: &[S]) -> Vec<OsString> {
+/// Returns `args` after `-c core.fsmonitor=false -c core.hooksPath=<null
+/// device>`, so the git call they make runs no program the repository's
+/// configuration names.
+pub fn without_repository_programs<S: AsRef<OsStr>>(args: &[S]) -> Vec<OsString> {
     NO_REPOSITORY_PROGRAMS
         .iter()
         .map(OsString::from)
@@ -242,6 +244,7 @@ mod tests {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
+    use eawf_layout::Repo;
     use eawf_model::rows::RepoPath;
 
     use super::{Trailers, commit_snapshot, object_dir, snapshot, stage_exactly};
@@ -267,7 +270,8 @@ mod tests {
     /// A repository with the tracked files `kept` and `gone`.
     fn repository() -> Result<(tempfile::TempDir, std::path::PathBuf), Box<dyn Error>> {
         let root = tempfile::tempdir()?;
-        let dir = fs::canonicalize(root.path())?.join("main");
+        // git cannot add a linked worktree under a Windows `\\?\` path.
+        let dir = Repo::without_verbatim_prefix(fs::canonicalize(root.path())?).join("main");
         fs::create_dir_all(&dir)?;
         git(&dir, &["init", "--quiet", "--initial-branch=main"])?;
         git(&dir, &["config", "user.name", "eawf fixture"])?;

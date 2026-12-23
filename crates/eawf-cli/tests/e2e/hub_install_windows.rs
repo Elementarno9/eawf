@@ -78,6 +78,16 @@ pub(crate) fn output_once_exited(command: &mut Command) -> Result<Output, Box<dy
     })
 }
 
+/// The hub log of `home`, or why it cannot be read, for the message of a
+/// failed assertion: a hub started in the background logs only there.
+pub(crate) fn hub_log(home: &TestHome) -> String {
+    let path = home.roots().hub_home.join("log").join("hub.log");
+    match fs::read_to_string(&path) {
+        Ok(text) => format!("hub log {}:\n{text}", path.display()),
+        Err(error) => format!("no hub log at {}: {error}", path.display()),
+    }
+}
+
 /// Ends the hub the install started, by the pid of its `hub.json`.
 fn stop_hub(home: &TestHome) {
     let pid = fs::read(&home.roots().hub_json)
@@ -106,6 +116,7 @@ fn hub_install_windows_writes_the_autostart_value_naming_the_records_bin_dir() -
             .stdin(Stdio::null()),
     );
     let value = read_run_value(RUN_KEY, &name);
+    let log = hub_log(&home);
     stop_hub(&home);
     remove_run_value(RUN_KEY, &name)?;
     let output = output?;
@@ -113,7 +124,7 @@ fn hub_install_windows_writes_the_autostart_value_naming_the_records_bin_dir() -
     assert_eq!(
         output.status.code(),
         Some(0),
-        "{}",
+        "{}\n{log}",
         String::from_utf8_lossy(&output.stderr)
     );
     let record: Value =
