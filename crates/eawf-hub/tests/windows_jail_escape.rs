@@ -443,6 +443,8 @@ impl Fixture {
         };
 
         let env = hub_env(&marker);
+        let modules = Path::new(&std::env::var("ProgramFiles").map_err(|_| "no ProgramFiles")?)
+            .join(r"WindowsPowerShell\Modules");
         let container = RunContainer {
             run: RUN.parse()?,
             program: policy(&probe)?,
@@ -461,6 +463,7 @@ impl Fixture {
             system_root: PolicyPath::parse(
                 &std::env::var("SYSTEMROOT").map_err(|_| "no SYSTEMROOT")?,
             )?,
+            powershell_modules: modules.is_dir().then(|| policy(&modules)).transpose()?,
             tools: tools(&worker_sdk)?,
             credential: Credential::resolve(Provider::Claude, Login::Subscription, &env, &home)?,
             proxy_port: proxy_address.port(),

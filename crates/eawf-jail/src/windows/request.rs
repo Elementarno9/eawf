@@ -295,6 +295,12 @@ pub struct RunContainer {
     pub hub_home: PolicyPath,
     /// `%SYSTEMROOT%`, which ProcessContainer needs in the environment.
     pub system_root: PolicyPath,
+    /// The machine's module folder of Windows PowerShell 5.1,
+    /// `%ProgramFiles%\WindowsPowerShell\Modules`, when the host has it.
+    /// Windows PowerShell searches it whatever `PSModulePath` says, and one
+    /// module there whose access list leaves out app containers ends the
+    /// search, so that no cmdlet is found.
+    pub powershell_modules: Option<PolicyPath>,
     /// The program folders the Run reads.
     pub tools: ToolList,
     /// The provider credential store granted read-only.
@@ -441,8 +447,8 @@ impl RunContainer {
     /// `hub` is the hub's own environment, read through the jail's
     /// allow-list; the Windows rows are set on top of it: the per-Run
     /// profile (`USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA`,
-    /// `GIT_CONFIG_GLOBAL`), `TEMP` and `TMP`, `SYSTEMROOT`, `PSModulePath`
-    /// naming the Windows PowerShell module folder, the Node flags,
+    /// `GIT_CONFIG_GLOBAL`), `TEMP` and `TMP`, `SYSTEMROOT`, `PATHEXT`,
+    /// `PSModulePath` naming the Windows PowerShell module folder, the Node flags,
     /// the proxy variables naming the Run's endpoint and, for a Claude Run,
     /// `CLAUDE_CODE_USE_POWERSHELL_TOOL=1`. `CLAUDE_CODE_GIT_BASH_PATH` is
     /// never set.
@@ -473,6 +479,7 @@ impl RunContainer {
             self.tools.worker_sdk.clone(),
             self.main_checkout.clone(),
         ]);
+        readonly.extend(self.powershell_modules.clone());
         if let Workspace::Worktree { path, git_admin } = &self.workspace {
             // The files that point git at its directories stay read-only,
             // so the Run cannot steer the git the hub runs on the worktree.
@@ -575,7 +582,7 @@ impl RunContainer {
         // The allow-list joins its folder values with the build host's
         // separator and names the Linux relay's proxy address; both are
         // set again here in Windows form.
-        let windows: [(&str, String); 15] = [
+        let windows: [(&str, String); 16] = [
             ("HTTPS_PROXY", proxy.clone()),
             ("HTTP_PROXY", proxy.clone()),
             ("ALL_PROXY", proxy),
@@ -589,6 +596,9 @@ impl RunContainer {
             ("TEMP", tmp.0.clone()),
             ("TMP", tmp.0.clone()),
             ("SYSTEMROOT", self.system_root.0.clone()),
+            // Without it PowerShell starts no program by a name that
+            // leaves out the extension, such as `git`.
+            ("PATHEXT", ".COM;.EXE;.BAT;.CMD".to_owned()),
             // Without it Windows PowerShell builds its module path from
             // the registry, whose entries name variables the Run does not
             // set; PowerShell 7 puts its own module folders before it.
@@ -730,6 +740,7 @@ mod tests {
             user_config: path(r"C:\Profiles\ABC\AppData\Roaming\eawf")?,
             hub_home: path(HUB)?,
             system_root: path(r"C:\Windows")?,
+            powershell_modules: None,
             tools: tools()?,
             credential,
             proxy_port: 49_731,
@@ -885,6 +896,17 @@ mod tests {
     }
 
     #[test]
+    fn windows_request_render_lets_a_shell_start_a_program_without_its_extension() -> TestResult {
+        for credential in [claude_login(), Credential::ApiKey(Provider::Codex)] {
+            assert_eq!(
+                env(&render(credential)?, "PATHEXT").as_deref(),
+                Some(".COM;.EXE;.BAT;.CMD")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn windows_request_render_grants_the_windows_powershell_folder_read_only() -> TestResult {
         let mut container = container(claude_login())?;
         container.system_root = path(r"D:\OS")?;
@@ -895,6 +917,21 @@ mod tests {
             "{filesystem:?}"
         );
         assert!(!filesystem.readwrite_paths.contains(&folder));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_grants_the_machine_powershell_modules_read_only() -> TestResult {
+        let folder = r"C:\Program Files\WindowsPowerShell\Modules";
+        let mut container = container(claude_login())?;
+        let without = container.request(&HubEnv::new())?.filesystem;
+        assert!(!without.readonly_paths.iter().any(|path| path == folder));
+
+        container.powershell_modules = Some(path(folder)?);
+        let filesystem = container.request(&HubEnv::new())?.filesystem;
+        assert!(filesystem.readonly_paths.iter().any(|path| path == folder));
+        assert_eq!(filesystem.readwrite_paths, without.readwrite_paths);
+        assert_eq!(filesystem.denied_paths, without.denied_paths);
         Ok(())
     }
 
