@@ -16,7 +16,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eawf_config::model::{ClaudeAuth, ClaudeDriver, FallbackCause, Provider};
 use eawf_jail::credential::Credential;
-use eawf_model::question::{Gate, QuestionStatus};
 use eawf_model::run::RunExitClass;
 use eawf_model::urn::{Urn, UrnTarget};
 use eawf_store::log::NewRecord;
@@ -33,7 +32,7 @@ use crate::repo_state::RepoState;
 use crate::route::{self, Outcome, Role, RouteQuery, RouteSettings};
 use crate::server::Hub;
 use crate::worker::codex::types::{AccountRateLimitsUpdatedNotification, method};
-use crate::worker::login;
+use crate::worker::login::{self, Asked};
 use crate::worker::supervise::{self, Start};
 
 /// How long a rate limit pauses its login when the provider names no
@@ -309,7 +308,7 @@ pub(crate) async fn observe(
 
 /// Before the retry of a Run of `start` that ended with `class`: an
 /// expired Claude login pauses admission on its login with no end and
-/// raises the login question in `state`'s repository, unless a pause
+/// raises the login question from `state`'s repository, unless a pause
 /// holds the login already. Then waits while the Run's login is paused,
 /// so no retry starts on a paused login.
 pub(crate) async fn before_retry(
@@ -326,7 +325,7 @@ pub(crate) async fn before_retry(
     {
         paused(state, provider, auth, None, PauseCause::LoginExpired).await;
         match login::raise(hub, &state.repo().main_root).await {
-            Ok(()) => {
+            Ok(asked) => {
                 {
                     let mut pauses = logins.shared.lock();
                     pauses.retain(|pause| !pause.is(provider, auth));
@@ -340,9 +339,8 @@ pub(crate) async fn before_retry(
                     });
                 }
                 logins.shared.bump();
-                let shared = Arc::clone(&logins.shared);
-                let state = Arc::clone(state);
-                tokio::spawn(async move { end_on_answer(&shared, &state, provider, auth).await });
+                let hub = Arc::clone(hub);
+                tokio::spawn(async move { end_on_answer(&hub, provider, auth, &asked).await });
             }
             // With no question to answer the pause would never end, so
             // admission goes on.
@@ -468,24 +466,17 @@ async fn end_rate_limit(shared: &Shared, provider: Provider, auth: LoginAuth) {
     shared.bump();
 }
 
-/// Ends the expired-login pause of `provider` with `auth` once no login
-/// question of `state`'s repository waits for its answer.
-async fn end_on_answer(shared: &Shared, state: &RepoState, provider: Provider, auth: LoginAuth) {
+/// Ends the expired-login pause of `provider` with `auth` once the login
+/// question `asked`, which may be in another repository of `hub`, is known
+/// to wait no longer.
+async fn end_on_answer(hub: &Arc<Hub>, provider: Provider, auth: LoginAuth, asked: &Asked) {
     loop {
         tokio::time::sleep(QUESTION_POLL).await;
-        let waiting = state.read(|index| {
-            index
-                .question_sets()
-                .values()
-                .flat_map(|opened| &opened.questions)
-                .any(|question| {
-                    question.gate == Gate::Login && question.status == QuestionStatus::Waiting
-                })
-        });
-        if !waiting {
+        if !login::still_waits(hub, asked).await {
             break;
         }
     }
+    let shared = &hub.scheduler.logins.shared;
     shared
         .lock()
         .retain(|pause| !(pause.is(provider, auth) && pause.until.is_none()));
@@ -719,13 +710,15 @@ mod admission_tests {
     use eawf_config::model::Provider;
     use eawf_model::question::{Gate, QuestionStatus};
     use eawf_store::log::NewRecord;
-    use eawf_store::record::{Body, LoginAuth, RequestStamp};
+    use eawf_store::record::{Body, LoginAuth, RequestStamp, WriterInfo};
     use serde_json::{Value, json};
 
-    use super::observe;
+    use super::{QUESTION_POLL, end_on_answer, observe};
     use crate::repo_state::RepoState;
     use crate::resolve::repo_for;
     use crate::scheduler::queue::testing::{Fixture, SUBSCRIPTION, TestResult, WAIT, task};
+    use crate::worker::login::tests::managed;
+    use crate::worker::login::{Asked, raise};
 
     /// Claude on the plan login and Codex on an API key.
     const BOTH: &str = "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"subscription\"\n[accounts.codex]\nauth = \"api_key\"\n";
@@ -960,6 +953,128 @@ mod admission_tests {
         Ok(())
     }
 
+    /// Writes the first question set of `state` with every question sealed,
+    /// as the record of its answer would.
+    async fn answer(state: &RepoState) -> TestResult {
+        let mut opened = state
+            .read(|index| index.question_sets().values().next().cloned())
+            .ok_or("no question set")?;
+        for question in &mut opened.questions {
+            question.status = QuestionStatus::Sealed;
+        }
+        opened.request = RequestStamp::new("question.answer", "test-answer", &json!({}))?;
+        state
+            .submit(NewRecord {
+                actor: "operator:OP-0001".to_owned(),
+                body: Body::QuestionSet(Box::new(opened)),
+            })?
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_login_pause_holds_while_its_question_waits_in_another_repository() -> TestResult
+    {
+        let fixture = Fixture::new("auth_failure", SUBSCRIPTION, 1, PLENTY_MB).await?;
+        let hub = &fixture.hub;
+        let folder = tempfile::tempdir()?;
+        let other = fs::canonicalize(folder.path())?.join("OTHER");
+        let writer = WriterInfo {
+            version: env!("CARGO_PKG_VERSION").parse()?,
+            instance: hub.workers.instance.clone(),
+        };
+        let entry = managed(&other, "OTHER", &writer)?;
+        hub.registry
+            .update(|registry| {
+                registry.repos.insert("OTHER".to_owned(), entry);
+                Ok(())
+            })
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        crate::worker::login::raise(hub, &other)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+
+        run_of(&fixture.dispatch(&task(1)).await?)?;
+        let logins = &hub.scheduler.logins;
+        let paused = || logins.paused(Provider::Claude, LoginAuth::Subscription);
+        until("the expired pause", || Ok(paused())).await?;
+        let state = repository(&fixture).await?;
+        assert!(
+            state.read(|index| index.question_sets().is_empty()),
+            "the expired login joined the waiting question"
+        );
+        // Long enough for a look at the question after the pause began.
+        tokio::time::sleep(2 * QUESTION_POLL).await;
+        assert!(paused(), "the pause ended before the answer");
+        assert_eq!(fixture.of("run.launch")?.len(), 1);
+
+        let asked = repo_for(hub, &other)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        answer(&asked).await?;
+        until("the retry after the answer", || {
+            Ok(fixture.of("run.launch")?.len() == 2)
+        })
+        .await
+    }
+
+    /// Whether an expired login's pause that waits on `asked` ends within
+    /// several looks at the question, on a clock that skips the waits.
+    async fn ends(fixture: &Fixture, asked: &Asked) -> bool {
+        tokio::time::pause();
+        let (provider, auth) = (Provider::Claude, LoginAuth::Subscription);
+        let end = end_on_answer(&fixture.hub, provider, auth, asked);
+        let ended = tokio::time::timeout(4 * QUESTION_POLL, end).await.is_ok();
+        tokio::time::resume();
+        ended
+    }
+
+    /// Raises the login question in the fixture's repository.
+    async fn asked(fixture: &Fixture) -> Result<Asked, Box<dyn Error>> {
+        raise(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}").into())
+    }
+
+    #[tokio::test]
+    async fn expired_login_pause_holds_through_a_drain() -> TestResult {
+        let fixture = Fixture::new("report", SUBSCRIPTION, 0, PLENTY_MB).await?;
+        let asked = asked(&fixture).await?;
+        fixture.hub.repos.drain().await;
+        assert!(!ends(&fixture, &asked).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_login_pause_holds_while_its_repository_is_closed() -> TestResult {
+        let fixture = Fixture::new("report", SUBSCRIPTION, 0, PLENTY_MB).await?;
+        let asked = asked(&fixture).await?;
+        let closed = fixture.hub.repos.close(&"ABC".parse()?).await?;
+        assert!(!ends(&fixture, &asked).await, "closed");
+        drop(closed);
+        assert!(fixture.hub.repos.loaded().is_empty());
+        assert!(!ends(&fixture, &asked).await, "not loaded");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_login_pause_ends_once_its_repository_is_removed() -> TestResult {
+        let fixture = Fixture::new("report", SUBSCRIPTION, 0, PLENTY_MB).await?;
+        let asked = asked(&fixture).await?;
+        let closed = fixture.hub.repos.close(&"ABC".parse()?).await?;
+        fixture
+            .hub
+            .registry
+            .update(|registry| {
+                registry.repos.remove("ABC");
+                Ok(())
+            })
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        drop(closed);
+        assert!(ends(&fixture, &asked).await);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn expired_login_pauses_admission_until_its_one_question_is_answered() -> TestResult {
         let fixture = Fixture::new("auth_failure", SUBSCRIPTION, 2, PLENTY_MB).await?;
@@ -992,20 +1107,7 @@ mod admission_tests {
         assert_eq!(fixture.of("run.launch")?.len(), 1);
         assert_eq!(launched_on(&fixture, &first)?, ["claude"]);
 
-        // The answer seals the question as its record would.
-        let mut opened = state
-            .read(|index| index.question_sets().values().next().cloned())
-            .ok_or("no question set")?;
-        for question in &mut opened.questions {
-            question.status = QuestionStatus::Sealed;
-        }
-        opened.request = RequestStamp::new("question.answer", "test-answer", &json!({}))?;
-        state
-            .submit(NewRecord {
-                actor: "operator:OP-0001".to_owned(),
-                body: Body::QuestionSet(Box::new(opened)),
-            })?
-            .await?;
+        answer(&state).await?;
         until("the launch after the answer", || {
             Ok(!launched_on(&fixture, &second)?.is_empty())
         })

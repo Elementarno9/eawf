@@ -10,10 +10,11 @@
 //! turn's final message becomes the report. The app-server's output is
 //! untrusted: each line is read by the generated closed model.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use eawf_jail::env::HubEnv;
 use eawf_jail::provider::CODEX_SETTINGS;
 use eawf_model::keys::RunKey;
 use eawf_model::worker::{
@@ -27,7 +28,6 @@ use tokio::io::{
     Lines, ReadHalf, WriteHalf,
 };
 
-use crate::route::Launch;
 use crate::worker::codex::requests::{self, Action, Approvals};
 use crate::worker::codex::types::{
     Account, AskForApproval, ClientInfo, GetAccountParams, GetAccountResponse, InitializeParams,
@@ -37,8 +37,19 @@ use crate::worker::codex::types::{
 };
 use crate::worker::supervise::{DriverNotCertified, WorkerProgram};
 
-/// The program a Codex worker runs, and its arguments.
-const PROGRAM: &str = "codex";
+/// The name `driver_not_certified` gives this driver.
+const DRIVER: &str = "codex";
+
+/// The file name of the program a Codex worker runs, and its arguments.
+const PROGRAM: &str = if cfg!(windows) { "codex.exe" } else { "codex" };
+/// Codex's npm package, below a `node_modules` folder, and the script in it
+/// that the package's `codex` links to.
+const NPM_PACKAGE: &str = "@openai/codex";
+const NPM_ENTRY: &str = "bin/codex.js";
+
+/// The file name of the Node.js program.
+const NODE: &str = if cfg!(windows) { "node.exe" } else { "node" };
+
 const ARGS: [&str; 4] = ["app-server", "--listen", "stdio://", "--strict-config"];
 
 /// The bytes the pipe between a session and the supervisor buffers.
@@ -74,23 +85,92 @@ skill_mcp_dependency_install = false
 tool_suggest = false
 ";
 
-/// Returns the program that runs a Codex worker for the route `route`:
-/// `codex app-server` on its standard streams, which refuses a
-/// configuration field this Codex does not know, so the private home's
-/// settings cannot be dropped silently. The supervisor puts [`attach`]
-/// between it and the worker protocol.
+/// Returns the program that runs a Codex worker: the first `codex` on the
+/// `PATH` of the hub's environment `env`, its links resolved and the
+/// folders it starts from visible in the jail, as `codex app-server` on its
+/// standard streams, which refuses a configuration field this Codex does
+/// not know, so the private home's settings cannot be dropped silently. The
+/// supervisor puts [`attach`] between it and the worker protocol.
 ///
 /// # Errors
 ///
-/// Never returns an error; the result is the shape every driver's launch
-/// has, whose error makes the route fall back.
-pub fn launch(_route: &Launch) -> Result<WorkerProgram, DriverNotCertified> {
+/// Returns [`DriverNotCertified`] when no absolute folder of that `PATH`
+/// holds a `codex`; the route then falls back.
+pub fn launch(env: &HubEnv) -> Result<WorkerProgram, DriverNotCertified> {
+    let codex = resolve(env).ok_or(DriverNotCertified { driver: DRIVER })?;
     Ok(WorkerProgram {
-        program: OsString::from(PROGRAM),
+        folders: folders(&codex, env),
+        program: codex.into_os_string(),
         args: ARGS.map(OsString::from).to_vec(),
-        folders: Vec::new(),
         contract: None,
     })
+}
+
+/// Returns the first `codex` on the `PATH` of the hub's environment `env`,
+/// its links resolved. A relative `PATH` folder is not searched.
+fn resolve(env: &HubEnv) -> Option<PathBuf> {
+    on_hub_path(env, PROGRAM)
+}
+
+/// Returns the first file `program` in an absolute folder of the `PATH` of
+/// the hub's environment `env`, its links resolved.
+fn on_hub_path(env: &HubEnv, program: &str) -> Option<PathBuf> {
+    env.get(OsStr::new("PATH"))
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(program))
+        .find(|path| path.is_file())
+        .and_then(|path| std::fs::canonicalize(path).ok())
+}
+
+/// Returns the folders the program `codex`, a resolved path, starts from:
+/// its own folder for a plain binary. The npm package's `bin/codex.js` is a
+/// Node.js script that reads its package's `package.json` and starts the
+/// binary of the platform package, so it gets its package, the platform
+/// package where Node.js finds it outside that one, and the folder of the
+/// `node` on the `PATH` of the hub's environment `env`, which the jail's
+/// own `PATH` may lack.
+fn folders(codex: &Path, env: &HubEnv) -> Vec<PathBuf> {
+    let package = codex
+        .ancestors()
+        .nth(2)
+        .filter(|package| package.ends_with(NPM_PACKAGE) && codex.ends_with(NPM_ENTRY));
+    let Some(package) = package else {
+        return codex.parent().map(Path::to_path_buf).into_iter().collect();
+    };
+    let platform = platform_package(package).filter(|platform| !platform.starts_with(package));
+    let node = on_hub_path(env, NODE).and_then(|node| node.parent().map(Path::to_path_buf));
+    std::iter::once(package.to_path_buf())
+        .chain(platform)
+        .chain(node)
+        .collect()
+}
+
+/// Returns the folder of Codex's package for this platform, as Node.js
+/// resolves it from the npm package `package`: in the `node_modules` of the
+/// nearest folder at or above it that holds one.
+fn platform_package(package: &Path) -> Option<PathBuf> {
+    let name = platform_name();
+    package
+        .ancestors()
+        .map(|folder| folder.join("node_modules").join(&name))
+        .find(|platform| platform.is_dir())
+}
+
+/// Returns the name of Codex's npm package for this platform.
+fn platform_name() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    format!("{NPM_PACKAGE}-{os}-{arch}")
 }
 
 /// Starts the Codex session of `run` on its own task, over the app-server's
@@ -561,14 +641,18 @@ pub(super) fn closed<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T,
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use eawf_model::worker::{AuthSource, CacheTtl, Verdict, WorkerToHub};
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 
-    use super::{CONFIG_FILE, CodexRun, SessionError, auth_source, drive, launch, write_home};
-    use crate::route::Launch;
+    use eawf_jail::env::HubEnv;
+
+    use super::{
+        CONFIG_FILE, CodexRun, PROGRAM, SessionError, auth_source, drive, launch, write_home,
+    };
+    use crate::worker::supervise::DriverNotCertified;
 
     /// The app-server's output of one Run, recorded from codex 0.179.0 up
     /// to `thread/start` and shaped by its schema for the turn.
@@ -1152,24 +1236,126 @@ pub(crate) mod tests {
         );
     }
 
+    /// A hub environment whose `PATH` lists `folders` in order.
+    fn on_path(folders: &[&Path]) -> HubEnv {
+        let path = std::env::join_paths(folders).unwrap();
+        [("PATH".into(), path)].into_iter().collect()
+    }
+
     #[test]
-    fn worker_codex_session_launch_starts_app_server_on_stdio_with_strict_config() {
-        let route = Launch {
-            provider: eawf_config::model::Provider::Codex,
-            model: "gpt-5.5".to_owned(),
-            effort_requested: "max".to_owned(),
-            effort: "high".to_owned(),
-            max_turns: None,
-            fallback: None,
-        };
-        let program = launch(&route).unwrap();
-        assert_eq!(program.program, "codex");
+    fn codex_launch_resolves_codex_on_the_hub_path_and_refuses_without_one() {
+        let root = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(root.path()).unwrap();
+        let [empty, first, second] = ["empty", "first", "second"].map(|name| base.join(name));
+        for folder in [&empty, &first, &second] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(first.join(PROGRAM), "").unwrap();
+        fs::write(second.join(PROGRAM), "").unwrap();
+        // The tests run in the crate folder, from which this climbs to the
+        // root, so the relative folder does hold a codex.
+        let relative = std::env::current_dir()
+            .unwrap()
+            .ancestors()
+            .skip(1)
+            .map(|_| "..")
+            .collect::<PathBuf>()
+            .join(
+                first
+                    .strip_prefix(first.ancestors().last().unwrap())
+                    .unwrap(),
+            );
+        #[cfg(unix)]
+        assert!(relative.join(PROGRAM).is_file(), "{}", relative.display());
+
+        let program = launch(&on_path(&[&relative, &empty, &first, &second])).unwrap();
+        assert_eq!(program.program, first.join(PROGRAM).as_os_str());
         assert_eq!(
             program.args,
             ["app-server", "--listen", "stdio://", "--strict-config"]
         );
-        assert!(program.folders.is_empty());
+        assert_eq!(program.folders, std::slice::from_ref(&first));
         assert!(program.contract.is_none());
+
+        let refused = Err(DriverNotCertified { driver: "codex" });
+        assert_eq!(launch(&on_path(&[&empty])), refused);
+        assert_eq!(launch(&on_path(&[&relative])), refused);
+        assert_eq!(launch(&HubEnv::new()), refused);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_launch_starts_the_file_a_link_on_the_path_names() {
+        let root = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(root.path()).unwrap();
+        let [bin, release] = ["bin", "release"].map(|name| base.join(name));
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&release).unwrap();
+        fs::write(release.join("codex-0.179.0"), "").unwrap();
+        std::os::unix::fs::symlink(release.join("codex-0.179.0"), bin.join(PROGRAM)).unwrap();
+
+        let program = launch(&on_path(&[&bin])).unwrap();
+        assert_eq!(program.program, release.join("codex-0.179.0").as_os_str());
+        assert_eq!(program.folders, [release]);
+    }
+
+    /// Codex's npm package below the prefix `prefix`, linked from its
+    /// `bin`, with the platform package in the `node_modules` of `holder`,
+    /// a path below the prefix's `lib`. Returns the npm package's folder
+    /// and the platform package's.
+    #[cfg(unix)]
+    fn npm_install(prefix: &Path, holder: &str) -> (PathBuf, PathBuf) {
+        let lib = prefix.join("lib");
+        let package = lib.join("node_modules/@openai/codex");
+        let platform = super::platform_name();
+        let platform = lib.join(holder).join("node_modules").join(platform);
+        fs::create_dir_all(package.join("bin")).unwrap();
+        fs::create_dir_all(&platform).unwrap();
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        let script = package.join("bin/codex.js");
+        fs::write(&script, "").unwrap();
+        std::os::unix::fs::symlink(&script, prefix.join("bin/codex")).unwrap();
+        (package, platform)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_launch_shows_an_npm_install_its_packages_and_node() {
+        let root = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(root.path()).unwrap();
+        let node = base.join("node-v24/bin");
+        fs::create_dir_all(&node).unwrap();
+        fs::write(node.join("node"), "").unwrap();
+
+        let nested = base.join("nested");
+        let (package, platform) = npm_install(&nested, "node_modules/@openai/codex");
+        assert!(platform.starts_with(&package));
+        let program = launch(&on_path(&[&nested.join("bin"), &node])).unwrap();
+        assert_eq!(program.program, package.join("bin/codex.js").as_os_str());
+        assert_eq!(program.folders, [package.clone(), node.clone()]);
+        // With no node found, the jail's own PATH may still hold one.
+        let program = launch(&on_path(&[&nested.join("bin")])).unwrap();
+        assert_eq!(program.folders, [package]);
+
+        let hoisted = base.join("hoisted");
+        let (package, platform) = npm_install(&hoisted, "");
+        let program = launch(&on_path(&[&hoisted.join("bin"), &node])).unwrap();
+        assert_eq!(program.program, package.join("bin/codex.js").as_os_str());
+        assert_eq!(program.folders, [package, platform, node]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_launch_shows_a_script_outside_the_npm_package_its_own_folder_only() {
+        let root = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(root.path()).unwrap();
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("codex.js"), "").unwrap();
+        std::os::unix::fs::symlink(bin.join("codex.js"), bin.join("codex")).unwrap();
+
+        let program = launch(&on_path(&[&bin])).unwrap();
+        assert_eq!(program.folders, [bin]);
     }
 
     /// A fake app-server for the supervisor: it refuses to start without

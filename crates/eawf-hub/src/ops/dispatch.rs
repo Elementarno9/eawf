@@ -208,6 +208,16 @@ async fn dispatched(
         .map_err(|error| store_refusal(&state, &error))?;
     let channels = hub.workers.register(run.clone(), state.project().clone());
     drop(alone);
+    if start.route.fallback == Some(Cause::LoginUnset) {
+        // The Run starts on the other provider whether or not the question
+        // opens, so it does not wait for `claude auth status` either.
+        let (hub, cwd) = (Arc::clone(hub), request.cwd);
+        tokio::spawn(async move {
+            if let Err(refusal) = login::raise(&hub, &cwd).await {
+                tracing::error!(?refusal, "the login question was not raised");
+            }
+        });
+    }
     hub.scheduler.submit(hub, state, start, channels).await?;
     Ok(TaskDispatchAnswer {
         task,
@@ -233,7 +243,8 @@ impl From<Refusal> for NoStart {
 
 /// Resolves what the Run `run` of `task`, in the repository `state`,
 /// launches on the repository's effective settings and `hub`'s workers,
-/// falling back past a driver that cannot start here. Nothing is written.
+/// falling back past a driver that cannot start here and past a fall-back
+/// whose login is missing. Nothing is written.
 ///
 /// Returns the Run's [`Start`], a first launch with no resume or retry.
 ///
@@ -276,7 +287,7 @@ pub(crate) fn start_for(
     };
     let mut availability = hub.workers.availability();
     let mut not_launchable = None;
-    let (launch, program, selector) = loop {
+    let (launch, program, selector, auth, credential) = loop {
         let resolution = route::resolve(&settings, &availability, &query);
         let outcome =
             resolution.outcomes.into_iter().next().ok_or_else(|| {
@@ -292,17 +303,47 @@ pub(crate) fn start_for(
                 )
                 .map_err(Refusal::Domain)?;
                 match prepared {
-                    Ok(program) => break (launch, program, resolution.selector),
+                    Ok(program) => {
+                        let (auth, login) = login_of(task, launch.provider, &logins)?;
+                        let credential = Credential::resolve(
+                            jail_provider(launch.provider),
+                            login,
+                            &hub.workers.env,
+                            &hub.workers.operator_home,
+                        );
+                        match credential {
+                            Ok(credential) => {
+                                break (launch, program, resolution.selector, auth, credential);
+                            }
+                            // The route fell back to a provider that is not
+                            // signed in here, so it goes on without it.
+                            Err(CredentialError::LoginMissing { .. })
+                                if launch.fallback.is_some() => {}
+                            Err(error @ CredentialError::LoginMissing { .. }) => {
+                                return Err(refusal(
+                                    ErrorCode::LoginMissing,
+                                    task.as_str(),
+                                    error.to_string(),
+                                    "sign in with the provider's own program, then dispatch again",
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                    // An exposed home is what the operator has to repair, so
+                    // no later driver's reason takes its place.
                     Err(unlaunchable) => {
-                        // A driver that cannot start here holds its
-                        // provider for this dispatch, so the route falls
-                        // back as for an uncertified runtime.
-                        availability
-                            .held
-                            .push((launch.provider, FallbackCause::Unavailable));
-                        not_launchable = Some(unlaunchable);
+                        if !matches!(not_launchable, Some(NotLaunchable::HomeExposed { .. })) {
+                            not_launchable = Some(unlaunchable);
+                        }
                     }
                 }
+                // A provider that cannot start here is held for this
+                // dispatch, so the route falls back as for an uncertified
+                // runtime.
+                availability
+                    .held
+                    .push((launch.provider, FallbackCause::Unavailable));
             }
             Outcome::Session { cause } => return Err(NoStart::Session(cause)),
             Outcome::Held { cause } => {
@@ -319,27 +360,18 @@ pub(crate) fn start_for(
                         missing.to_string(),
                         "install the Claude worker SDK with eawf setup, or run the Task in your session",
                     ),
+                    Some(exposed @ NotLaunchable::HomeExposed { .. }) => refusal(
+                        ErrorCode::DriverNotCertified,
+                        task.as_str(),
+                        exposed.to_string(),
+                        "move the program into a folder of its own, then dispatch again",
+                    ),
                     None => held(task, cause),
                 }
                 .into());
             }
         }
     };
-    let (auth, login) = login_of(task, launch.provider, &logins)?;
-    let credential = Credential::resolve(
-        jail_provider(launch.provider),
-        login,
-        &hub.workers.env,
-        &hub.workers.operator_home,
-    )
-    .map_err(|error| match error {
-        CredentialError::LoginMissing { .. } => refusal(
-            ErrorCode::LoginMissing,
-            task.as_str(),
-            error.to_string(),
-            "sign in with the provider's own program, then dispatch again",
-        ),
-    })?;
     Ok(Start {
         run,
         task: task.clone(),

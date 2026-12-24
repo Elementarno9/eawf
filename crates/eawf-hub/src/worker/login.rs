@@ -7,16 +7,18 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use eawf_config::model::ClaudeAuth;
 use eawf_jail::env::HubEnv;
+use eawf_layout::{Class, Repo};
 use eawf_model::error::{DomainError, ErrorCode};
+use eawf_model::keys::ProjectCode;
 use eawf_model::question::{Gate, QuestionStatus, login_question};
 use eawf_model::question_read::QuestionOpenParams;
-use eawf_store::record::RequestStamp;
+use eawf_store::record::{LoginAuth, RequestStamp};
 
 use crate::ops::domain::Stop;
 use crate::ops::question::opened;
 use crate::registry::Refusal;
+use crate::repo_state::{Phase, RepoState};
 use crate::resolve::repo_for;
 use crate::server::Hub;
 
@@ -46,19 +48,27 @@ const RAISE_KEY: &str = "hub-login-question";
 /// login it holds.
 const API_KEY: &str = "ANTHROPIC_API_KEY";
 
-/// Checks that a Claude worker may launch on the login `auth`, the value of
-/// `accounts.claude.auth`, with the hub's environment `env`, which the jail
-/// passes the `ANTHROPIC_*` names of to the worker.
+/// The login question a caller of [`raise`] waits on.
+#[derive(Debug)]
+pub(crate) struct Asked {
+    /// The repository it was opened in.
+    project: ProjectCode,
+    /// The key of its question set.
+    set: String,
+}
+
+/// Checks that a Claude worker may launch on the login `auth` of its route
+/// with the hub's environment `env`, which the jail passes the
+/// `ANTHROPIC_*` names of to the worker.
 ///
 /// # Errors
 ///
-/// Returns `login_unset` for `none`, under which the hub starts no Claude
-/// worker, and `auth_source_mismatch` for `subscription` while `env` holds
+/// Returns `auth_source_mismatch` for `subscription` while `env` holds
 /// `ANTHROPIC_API_KEY`, which the worker would use in place of the plan
 /// login.
-pub fn gate(auth: ClaudeAuth, env: &HubEnv) -> Result<(), DomainError> {
+pub fn gate(auth: LoginAuth, env: &HubEnv) -> Result<(), DomainError> {
     match auth {
-        ClaudeAuth::Subscription if env.contains_key(OsStr::new(API_KEY)) => Err(DomainError {
+        LoginAuth::Subscription if env.contains_key(OsStr::new(API_KEY)) => Err(DomainError {
             code: ErrorCode::AuthSourceMismatch,
             message: format!(
                 "auth_source_mismatch: the hub environment sets {API_KEY}, accounts.claude.auth is subscription"
@@ -69,42 +79,36 @@ pub fn gate(auth: ClaudeAuth, env: &HubEnv) -> Result<(), DomainError> {
                 "unset {API_KEY} where the hub starts, or run eawf config set --user accounts.claude.auth api_key"
             ),
         }),
-        ClaudeAuth::Subscription | ClaudeAuth::ApiKey => Ok(()),
-        ClaudeAuth::None => Err(DomainError {
-            code: ErrorCode::LoginUnset,
-            message: "accounts.claude.auth chose no Claude workers".to_owned(),
-            entity_ref: None,
-            guard: None,
-            remediation: "run the Task in your own session, or answer the login question again with eawf config set --user accounts.claude.auth subscription".to_owned(),
-        }),
+        LoginAuth::Subscription | LoginAuth::ApiKey => Ok(()),
     }
 }
 
 /// Opens the login question in the repository `cwd` lies in, unless one
-/// opened there still waits for its answer, which this dispatch then
-/// joins. The question names the `authMethod` that `claude auth status`
-/// prints, run with the hub's environment.
+/// still waits for its answer in any repository the hub holds, which the
+/// caller then joins: one answer sets the login for all of them. A
+/// repository that cannot be read now joins nobody, as a second question
+/// is better than none. The question names the `authMethod` that
+/// `claude auth status` prints, run with the hub's environment.
+///
+/// Returns the question opened or joined.
 ///
 /// # Errors
 ///
-/// Refuses with the refusal of the repository lookup and the first
-/// refusal of `question.open`, and with an internal error when the
-/// request does not encode or `question.open` fails.
-pub(crate) async fn raise(hub: &Arc<Hub>, cwd: &Path) -> Result<(), Refusal> {
+/// Refuses with the refusal of the repository lookup, of the registry read
+/// and the first refusal of `question.open`, and with an internal error
+/// when the request does not encode or `question.open` fails.
+pub(crate) async fn raise(hub: &Arc<Hub>, cwd: &Path) -> Result<Asked, Refusal> {
     let state = repo_for(hub, cwd).await?;
-    let (waiting, asked) = state.read(|index| {
-        let logins: Vec<QuestionStatus> = index
-            .question_sets()
-            .values()
-            .flat_map(|opened| &opened.questions)
-            .filter(|question| question.gate == Gate::Login)
-            .map(|question| question.status)
-            .collect();
-        (logins.contains(&QuestionStatus::Waiting), logins.len())
-    });
-    if waiting {
-        return Ok(());
+    raise_in(hub, &state, cwd).await
+}
+
+/// [`raise`] in the repository `state`, which `cwd` lies in.
+async fn raise_in(hub: &Arc<Hub>, state: &RepoState, cwd: &Path) -> Result<Asked, Refusal> {
+    let _raising = hub.workers.raising_login.lock().await;
+    if let Some(asked) = waiting(hub).await? {
+        return Ok(asked);
     }
+    let asked = logins(state).len();
     let method = signed_in_with(&hub.workers.env).await;
     let (set, question) = login_question(&method).map_err(Refusal::Domain)?;
     let request = QuestionOpenParams {
@@ -119,7 +123,10 @@ pub(crate) async fn raise(hub: &Arc<Hub>, cwd: &Path) -> Result<(), Refusal> {
         .map_err(|error| Refusal::Internal(error.to_string()))?;
     opened(hub, request, stamp)
         .await
-        .map(drop)
+        .map(|answer| Asked {
+            project: state.project().clone(),
+            set: answer.set_key.to_string(),
+        })
         .map_err(|stop| match stop {
             Stop::Refused(errors) => errors.into_iter().next().map_or_else(
                 || Refusal::Internal(format!("{OPEN} refused with no error")),
@@ -127,6 +134,96 @@ pub(crate) async fn raise(hub: &Arc<Hub>, cwd: &Path) -> Result<(), Refusal> {
             ),
             Stop::Internal(message) => Refusal::Internal(message),
         })
+}
+
+/// Returns the question set and the status of each login question opened in
+/// the repository `state`.
+fn logins(state: &RepoState) -> Vec<(String, QuestionStatus)> {
+    state.read(|index| {
+        index
+            .question_sets()
+            .iter()
+            .flat_map(|(set, opened)| opened.questions.iter().map(move |asked| (set, asked)))
+            .filter(|(_, question)| question.gate == Gate::Login)
+            .map(|(set, question)| (set.clone(), question.status))
+            .collect()
+    })
+}
+
+/// Returns a login question that waits for its answer in a registered
+/// repository `hub` has open and ready; `None` when none does.
+///
+/// # Errors
+///
+/// Refuses as the registry read does.
+async fn waiting(hub: &Arc<Hub>) -> Result<Option<Asked>, Refusal> {
+    let ready: Vec<ProjectCode> = hub
+        .repos
+        .loaded()
+        .into_iter()
+        .filter(|(_, phase)| *phase == Phase::Ready)
+        .map(|(code, _)| code)
+        .collect();
+    for entry in hub.registry.list()? {
+        if !ready.contains(&entry.code) {
+            continue;
+        }
+        let repo = Repo {
+            main_root: entry.main_root,
+            class: Class::Managed,
+        };
+        // A repository closed since the look above is no longer held.
+        let Ok(state) = hub.repos.open(&entry.code, &repo).await else {
+            continue;
+        };
+        let asked = logins(&state)
+            .into_iter()
+            .find(|(_, status)| *status == QuestionStatus::Waiting);
+        if let Some((set, _)) = asked {
+            return Ok(Some(Asked {
+                project: entry.code,
+                set,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Returns whether the login question `asked` may still wait for its
+/// answer: `false` only once its repository, open and ready, holds it
+/// answered, or the registry no longer names the repository, as after its
+/// removal or its handover to another hub. While the registry or the
+/// repository cannot be read, as in a drain, the question counts as
+/// waiting. A repository not loaded is opened again to look.
+pub(crate) async fn still_waits(hub: &Arc<Hub>, asked: &Asked) -> bool {
+    let Ok(entries) = hub.registry.list() else {
+        return true;
+    };
+    let Some(entry) = entries
+        .into_iter()
+        .find(|entry| entry.code == asked.project)
+    else {
+        return false;
+    };
+    let phase = hub
+        .repos
+        .loaded()
+        .into_iter()
+        .find_map(|(code, phase)| (code == asked.project).then_some(phase));
+    let state = match phase {
+        // Waiting here for a repository that is being closed could open one
+        // that is being removed, so the next look sees to it.
+        Some(Phase::Recovering) => return true,
+        Some(Phase::Ready) => {
+            let repo = Repo {
+                main_root: entry.main_root,
+                class: Class::Managed,
+            };
+            hub.repos.open(&entry.code, &repo).await.ok()
+        }
+        None => repo_for(hub, &entry.main_root).await.ok(),
+    };
+    state.is_none_or(|state| logins(&state).contains(&(asked.set.clone(), QuestionStatus::Waiting)))
 }
 
 /// Returns the `authMethod` that `claude auth status` prints, run with the
@@ -166,21 +263,27 @@ fn auth_method(status: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::error::Error;
     use std::ffi::OsString;
     use std::fs;
     use std::path::PathBuf;
+    use std::pin::pin;
     use std::process::Command;
+    use std::task::Poll;
 
-    use eawf_layout::{Class, Instance, Repo};
+    use eawf_jail::Confinement;
+    use eawf_layout::Instance;
     use eawf_model::question::{OnSeal, Question};
+    use eawf_model::urn::{EntityKey, Urn, UrnTarget};
     use eawf_store::log::Log;
     use eawf_store::record::WriterInfo;
     use eawf_store::registry::{Registry, RepoEntry, repo_id};
+    use serde_json::{Value, json};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::ops::Call;
     use crate::registry::{Identity, REGISTRY_FILE, RegistryTask};
     use crate::repo_state::{Repos, Settings};
     use crate::server::HubParts;
@@ -188,15 +291,60 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn Error>>;
 
-    /// The project code of the test repository.
-    const CODE: &str = "LOGIN";
+    /// The project codes of the test repositories.
+    const CODES: [&str; 2] = ["LOGIN", "OTHER"];
 
-    /// One registered managed repository and the hub serving it.
+    /// Creates the managed repository `code` at `repo`, with its log
+    /// written by `writer`, and returns its registry entry.
+    pub(crate) fn managed(
+        repo: &Path,
+        code: &str,
+        writer: &WriterInfo,
+    ) -> Result<RepoEntry, Box<dyn Error>> {
+        fs::create_dir_all(repo.join("sub"))?;
+        let layout = Repo {
+            main_root: repo.to_owned(),
+            class: Class::Managed,
+        };
+        fs::create_dir_all(layout.decisions().parent().ok_or("no parent")?)?;
+        fs::write(
+            layout.config(),
+            format!("schema_version = \"2.0\"\n\n[project]\ncode = \"{code}\"\n"),
+        )?;
+        drop(Log::open(&layout, code.parse()?, writer.clone(), |_| {})?);
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["init", "--quiet", "--initial-branch=main"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err("git init failed".into());
+        }
+        let common_dir = repo.join(".git");
+        Ok(RepoEntry {
+            code: code.parse()?,
+            repo_id: repo_id(&common_dir)?,
+            main_root: repo.to_owned(),
+            common_dir: Some(common_dir),
+            workspace: None,
+            registered_at: "2026-01-01T00:00:00Z".parse()?,
+        })
+    }
+
+    /// Two registered managed repositories and the hub serving them, whose
+    /// user layer sets no login.
     struct Fixture {
         _root: TempDir,
         /// The only folder on the hub's `PATH`.
+        #[cfg(unix)]
         bin: PathBuf,
         repo: PathBuf,
+        other: PathBuf,
         hub: Arc<Hub>,
     }
 
@@ -204,51 +352,20 @@ mod tests {
         fn new() -> Result<Self, Box<dyn Error>> {
             let root = tempfile::tempdir()?;
             let base = fs::canonicalize(root.path())?;
-            let repo = base.join("repo");
             let home = base.join("home");
             fs::create_dir_all(&home)?;
-            fs::create_dir_all(repo.join("sub"))?;
-            let layout = Repo {
-                main_root: repo.clone(),
-                class: Class::Managed,
-            };
-            fs::create_dir_all(layout.decisions().parent().ok_or("no parent")?)?;
-            fs::write(
-                layout.config(),
-                format!("schema_version = \"2.0\"\n\n[project]\ncode = \"{CODE}\"\n"),
-            )?;
             let writer = WriterInfo {
                 version: env!("CARGO_PKG_VERSION").parse()?,
                 instance: Instance::parse("test-login")?,
             };
-            drop(Log::open(&layout, CODE.parse()?, writer.clone(), |_| {})?);
-            let status = Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(["init", "--quiet", "--initial-branch=main"])
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?;
-            if !status.success() {
-                return Err("git init failed".into());
+            let [repo, other] = CODES.map(|code| base.join(code));
+            let mut registry = Registry::default();
+            for (path, code) in [&repo, &other].into_iter().zip(CODES) {
+                registry
+                    .repos
+                    .insert(code.to_owned(), managed(path, code, &writer)?);
             }
-            let common_dir = repo.join(".git");
-            let entry = RepoEntry {
-                code: CODE.parse()?,
-                repo_id: repo_id(&common_dir)?,
-                main_root: repo.clone(),
-                common_dir: Some(common_dir),
-                workspace: None,
-                registered_at: "2026-01-01T00:00:00Z".parse()?,
-            };
-            Registry {
-                repos: [(CODE.to_owned(), entry)].into_iter().collect(),
-                ..Registry::default()
-            }
-            .write(&home.join(REGISTRY_FILE))?;
+            registry.write(&home.join(REGISTRY_FILE))?;
             let mut parts = HubParts::new(
                 PeerIdentity::Uid(0),
                 Repos::new(Settings::new(writer)),
@@ -260,17 +377,48 @@ mod tests {
             parts.workers.env = [(OsString::from("PATH"), bin.clone().into_os_string())]
                 .into_iter()
                 .collect();
+            parts.workers.user_config = base.join("config.toml");
+            parts.workers.confinement = Confinement::Off;
             Ok(Self {
                 _root: root,
+                #[cfg(unix)]
                 bin,
                 repo,
+                other,
                 hub: Arc::new(Hub::new(parts)),
             })
         }
 
-        /// The login questions the repository's question sets hold.
-        async fn logins(&self) -> Result<Vec<Question>, Box<dyn Error>> {
-            let state = repo_for(&self.hub, &self.repo)
+        /// Writes `script` as the `claude` on the hub's `PATH`.
+        #[cfg(unix)]
+        fn claude(&self, script: &str) -> TestResult {
+            use std::os::unix::fs::PermissionsExt;
+
+            let claude = self.bin.join(CLAUDE);
+            fs::write(&claude, script)?;
+            fs::set_permissions(&claude, fs::Permissions::from_mode(0o755))?;
+            Ok(())
+        }
+
+        /// Calls `method` with `params` from the checkout `cwd`.
+        async fn call(
+            &self,
+            method: &str,
+            cwd: &Path,
+            mut params: Value,
+        ) -> Result<Value, Box<dyn Error>> {
+            params["cwd"] = json!(cwd);
+            let call = Call {
+                hub: Arc::clone(&self.hub),
+                params,
+            };
+            Ok(self.hub.dispatch.call(method, call).await?)
+        }
+
+        /// The login questions the question sets of the repository at
+        /// `repo` hold.
+        async fn logins(&self, repo: &Path) -> Result<Vec<Question>, Box<dyn Error>> {
+            let state = repo_for(&self.hub, repo)
                 .await
                 .map_err(|refusal| format!("{refusal:?}"))?;
             Ok(state.read(|index| {
@@ -285,6 +433,80 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn login_question_opens_once_per_hub_instance() -> TestResult {
+        let fixture = Fixture::new()?;
+        for (repo, code) in [&fixture.repo, &fixture.other].into_iter().zip(CODES) {
+            let task = format!("{code}-0001");
+            let urn = Urn::new(UrnTarget::Entity {
+                workspace: code.parse()?,
+                project: code.parse()?,
+                repository: code.parse()?,
+                key: EntityKey::Task(task.parse()?),
+            })?;
+            let created = fixture
+                .call(
+                    "domain.task.create",
+                    repo,
+                    json!({
+                        "urn": urn.to_string(),
+                        "expected_revision": 0,
+                        "idempotency_key": "task",
+                        "actor": "operator:OP-0001",
+                        "spec": {"key": task, "title": "Do the work", "intent": "The work."},
+                    }),
+                )
+                .await?;
+            assert_eq!(created["status"], "ok", "{created}");
+
+            let answer = fixture
+                .call(
+                    "runtime.task.dispatch",
+                    repo,
+                    json!({"task": task, "idempotency_key": "dispatch"}),
+                )
+                .await?;
+            assert_eq!(
+                answer["driver_fallback"],
+                json!({"driver": "session", "cause": "login_unset"}),
+                "{answer}"
+            );
+        }
+        let first = fixture.logins(&fixture.repo).await?;
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].status, QuestionStatus::Waiting);
+        assert_eq!(fixture.logins(&fixture.other).await?, []);
+        Ok(())
+    }
+
+    /// Polls `future` once and returns whether it is still running.
+    async fn pends<F: Future>(mut future: std::pin::Pin<&mut F>) -> bool {
+        std::future::poll_fn(|context| Poll::Ready(future.as_mut().poll(context).is_pending()))
+            .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn login_question_opens_once_when_two_repositories_raise_it_together() -> TestResult {
+        let fixture = Fixture::new()?;
+        let (hub, repo, other) = (&fixture.hub, &fixture.repo, &fixture.other);
+        let refused = |refusal: Refusal| format!("{refusal:?}");
+        let first_state = repo_for(hub, repo).await.map_err(refused)?;
+        let second_state = repo_for(hub, other).await.map_err(refused)?;
+        let mut first = pin!(raise_in(hub, &first_state, repo));
+        let mut second = pin!(raise_in(hub, &second_state, other));
+        // With both repositories loaded, the look for a waiting question
+        // suspends nowhere: one poll takes each raise past its look, or to
+        // the wait for the other, before either has opened a question.
+        assert!(pends(first.as_mut()).await);
+        assert!(pends(second.as_mut()).await);
+
+        first.await.map_err(refused)?;
+        second.await.map_err(refused)?;
+        let opened = fixture.logins(repo).await?.len() + fixture.logins(other).await?.len();
+        assert_eq!(opened, 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn raise_opens_one_login_question_and_a_second_dispatch_joins_it() -> TestResult {
         let fixture = Fixture::new()?;
         raise(&fixture.hub, &fixture.repo)
@@ -293,7 +515,7 @@ mod tests {
         raise(&fixture.hub, &fixture.repo.join("sub"))
             .await
             .map_err(|refusal| format!("{refusal:?}"))?;
-        let logins = fixture.logins().await?;
+        let logins = fixture.logins(&fixture.repo).await?;
         assert_eq!(logins.len(), 1);
         let question = &logins[0];
         assert_eq!(question.status, QuestionStatus::Waiting);
@@ -307,22 +529,34 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raise_opens_its_own_question_while_the_repository_of_another_is_closed() -> TestResult
+    {
+        let fixture = Fixture::new()?;
+        let refused = |refusal: Refusal| format!("{refusal:?}");
+        raise(&fixture.hub, &fixture.other).await.map_err(refused)?;
+        let closed = fixture.hub.repos.close(&CODES[1].parse()?).await?;
+        raise(&fixture.hub, &fixture.repo).await.map_err(refused)?;
+        drop(closed);
+        for repo in [&fixture.repo, &fixture.other] {
+            let logins = fixture.logins(repo).await?;
+            assert_eq!(logins.len(), 1, "{logins:?}");
+            assert_eq!(logins[0].status, QuestionStatus::Waiting);
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn raise_shows_only_the_auth_method_claude_auth_status_prints() -> TestResult {
-        use std::os::unix::fs::PermissionsExt;
-
         let fixture = Fixture::new()?;
-        let claude = fixture.bin.join(CLAUDE);
-        fs::write(
-            &claude,
+        fixture.claude(
             "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] || exit 2\necho '{\"authMethod\":\"claude.ai\",\"apiKeySource\":\"none\",\"subscriptionType\":\"max\"}'\nexit 1\n",
         )?;
-        fs::set_permissions(&claude, fs::Permissions::from_mode(0o755))?;
         raise(&fixture.hub, &fixture.repo)
             .await
             .map_err(|refusal| format!("{refusal:?}"))?;
-        let logins = fixture.logins().await?;
+        let logins = fixture.logins(&fixture.repo).await?;
         assert_eq!(logins.len(), 1);
         let shown = serde_json::to_string(&logins[0].display)?;
         assert!(shown.contains("signed in with: claude.ai\""), "{shown}");
@@ -372,38 +606,26 @@ mod tests {
 
     #[test]
     fn gate_refuses_an_api_key_in_the_environment_under_subscription() {
-        let refused = gate(ClaudeAuth::Subscription, &env(&[API_KEY])).unwrap_err();
+        let refused = gate(LoginAuth::Subscription, &env(&[API_KEY])).unwrap_err();
         assert_eq!(refused.code, ErrorCode::AuthSourceMismatch);
         let mut empty = env(&[]);
         empty.insert(OsString::from(API_KEY), OsString::new());
         assert_eq!(
-            gate(ClaudeAuth::Subscription, &empty).unwrap_err().code,
+            gate(LoginAuth::Subscription, &empty).unwrap_err().code,
             ErrorCode::AuthSourceMismatch
         );
     }
 
     #[test]
     fn gate_passes_subscription_without_an_api_key_and_api_key_with_one() {
-        assert_eq!(gate(ClaudeAuth::Subscription, &env(&[])), Ok(()));
+        assert_eq!(gate(LoginAuth::Subscription, &env(&[])), Ok(()));
         let others = env(&[
             "ANTHROPIC_BASE_URL",
             "anthropic_api_key",
             "ANTHROPIC_API_KEY_FILE",
         ]);
-        assert_eq!(gate(ClaudeAuth::Subscription, &others), Ok(()));
-        assert_eq!(gate(ClaudeAuth::ApiKey, &env(&[API_KEY])), Ok(()));
-        assert_eq!(gate(ClaudeAuth::ApiKey, &env(&[])), Ok(()));
-    }
-
-    #[test]
-    fn gate_starts_no_claude_worker_under_none() {
-        assert_eq!(
-            gate(ClaudeAuth::None, &env(&[])).unwrap_err().code,
-            ErrorCode::LoginUnset
-        );
-        assert_eq!(
-            gate(ClaudeAuth::None, &env(&[API_KEY])).unwrap_err().code,
-            ErrorCode::LoginUnset
-        );
+        assert_eq!(gate(LoginAuth::Subscription, &others), Ok(()));
+        assert_eq!(gate(LoginAuth::ApiKey, &env(&[API_KEY])), Ok(()));
+        assert_eq!(gate(LoginAuth::ApiKey, &env(&[])), Ok(()));
     }
 }

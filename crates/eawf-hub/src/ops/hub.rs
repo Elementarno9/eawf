@@ -22,21 +22,23 @@ pub const METHODS: &[Method] = &[
     },
 ];
 
-/// Serves `hub.drain`. The hub runs no Run yet, so no Run is live and
-/// the drain proceeds at once, `now` or not.
+/// Serves `hub.drain`: answers with the number of Runs live when it began
+/// once every repository is closed. A live Run holds its repository, so the
+/// drain waits for its end, `now` or not.
 fn drain(call: Call) -> Reply {
     Box::pin(async move {
         let HubDrainParams { now: _ } = params(call.params)?;
+        let live = *call.hub.workers.live_runs().borrow();
         call.hub.repos.drain().await;
         result(&HubDrainAnswer {
-            live_runs: 0,
+            live_runs: u32::try_from(live).unwrap_or(u32::MAX),
             drained_at: Some(timestamp()?),
         })
     })
 }
 
-/// Serves `daemon.shutdown`: as `hub.drain`; with no Run live, every Run
-/// has ended.
+/// Serves `daemon.shutdown`: as `hub.drain`, so every Run has ended when it
+/// answers.
 fn shutdown(call: Call) -> Reply {
     Box::pin(async move {
         let ShutdownParams { idempotency_key: _ } = params(call.params)?;

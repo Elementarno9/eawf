@@ -395,6 +395,22 @@ pub enum LoginAuth {
     ApiKey,
 }
 
+/// Why a Run launched on another provider than its configured route's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchFallback {
+    /// The configured provider's login is not chosen yet.
+    LoginUnset,
+    /// The operator chose no workers for the configured provider.
+    LoginNone,
+    /// The configured provider's login is paused for a rate limit.
+    RateLimited,
+    /// The configured provider's worker cannot start on this machine.
+    Unavailable,
+    /// The configured provider's login lacks the entitlement.
+    Entitlement,
+}
+
 /// `run.open`: a Run began; the first record of every Run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -468,6 +484,11 @@ pub struct RunLaunch {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(required)]
     pub max_turns: Option<u32>,
+    /// Why the Run left its configured route; null when it launched as
+    /// configured.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub fallback: Option<LaunchFallback>,
     /// The login kind the Run uses.
     pub auth: LoginAuth,
     /// The digest of the rules projection.

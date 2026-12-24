@@ -58,7 +58,7 @@ use crate::jail::review::{NoReviewerRun, Reviewer, Reviews};
 use crate::ops::stalls::{Fired, StallWatch};
 use crate::registry::Identity;
 use crate::repo_state::RepoState;
-use crate::route::{Availability, Launch};
+use crate::route::{Availability, Cause, Launch};
 use crate::scheduler::queue::Scheduler;
 use crate::server::Hub;
 use crate::worker::exit::{self, After, Exit, Observed, OomWatch, Stop};
@@ -156,6 +156,16 @@ pub enum NotLaunchable {
     /// The Claude worker SDK is not installed for the bundled worker.
     #[error(transparent)]
     Sdk(#[from] SdkMissing),
+    /// The jail shows a program's folders whole, after it hides the
+    /// operator's home, so one that holds the home would show all of it.
+    #[error(
+        "driver_not_certified: the worker's program folder {} holds the operator's home, which its jail would show; move the program into a folder of its own",
+        folder.display()
+    )]
+    HomeExposed {
+        /// The program's folder.
+        folder: PathBuf,
+    },
 }
 
 /// What a Run's launch starts.
@@ -186,8 +196,9 @@ pub struct Workers {
     pub operator_home: PathBuf,
     /// The hub's own environment, read by name only.
     pub env: HubEnv,
-    /// The providers with a certified worker runtime on this machine; none
-    /// until the runtime certifier records one.
+    /// The providers whose drivers this hub builds. Whether a driver can
+    /// start here is checked at each dispatch, so a runtime installed or
+    /// certified while the hub runs is used by the next one.
     pub certified: Vec<Provider>,
     /// `<hub home>/certifications.json`: the Claude Code versions whose
     /// probe passed, which alone start `cli` Runs.
@@ -209,6 +220,9 @@ pub struct Workers {
     pub claude_sdk: claude_sdk::Install,
     /// What starts the reviewer Run of a tier 2 request.
     pub reviewer: Arc<dyn Reviewer>,
+    /// Held while the login question is looked for and opened, so two
+    /// repositories that raise it together open one.
+    pub(crate) raising_login: tokio::sync::Mutex<()>,
     /// The live Runs by key.
     live: Mutex<BTreeMap<String, LiveRun>>,
     /// The size of `live`, published at each change under its lock.
@@ -269,7 +283,7 @@ impl Workers {
     /// user layer from the instance's configuration folder, every Run
     /// launched by its provider's driver inside the jail, the relay beside
     /// the running executable, the Claude worker installed for `user` and
-    /// `env`, and no provider certified.
+    /// `env`, and both providers listed.
     #[must_use]
     pub fn new(identity: &Identity, user: &User, env: HubEnv) -> Self {
         Self {
@@ -279,7 +293,7 @@ impl Workers {
             user_config: user.roots(&identity.instance).config.join(USER_FILE),
             operator_home: user.home.clone(),
             env,
-            certified: Vec::new(),
+            certified: vec![Provider::Claude, Provider::Codex],
             certifications: identity.hub_home.join(cli::certify::FILE),
             launcher: Launcher::Drivers,
             confinement: Confinement::Jail,
@@ -293,6 +307,7 @@ impl Workers {
                 .and_then(|exe| exe.parent().map(|folder| folder.join(RELAY)))
                 .unwrap_or_default(),
             reviewer: Arc::new(NoReviewerRun),
+            raising_login: tokio::sync::Mutex::new(()),
             live: Mutex::new(BTreeMap::new()),
             live_count: watch::Sender::new(0),
         }
@@ -443,10 +458,19 @@ pub(crate) fn prepare(
                 .to_owned(),
         }
     })?;
-    if route.provider == Provider::Claude {
-        login::gate(auth, &workers.env)?;
+    // `none` comes only with a Codex route: route resolution answers a
+    // Claude route without a login first.
+    let login = match auth {
+        ClaudeAuth::Subscription => Some(LoginAuth::Subscription),
+        ClaudeAuth::ApiKey => Some(LoginAuth::ApiKey),
+        ClaudeAuth::None => None,
+    };
+    if route.provider == Provider::Claude
+        && let Some(login) = login
+    {
+        login::gate(login, &workers.env)?;
     }
-    Ok(match &workers.launcher {
+    let prepared = match &workers.launcher {
         Launcher::Drivers => match (route.provider, driver) {
             (Provider::Claude, ClaudeDriver::Sdk) => {
                 claude_sdk::launch(&workers.claude_sdk, route).map_err(NotLaunchable::from)
@@ -456,11 +480,38 @@ pub(crate) fn prepare(
                     .map_err(NotLaunchable::from)
             }
             (Provider::Codex, ClaudeDriver::Sdk | ClaudeDriver::Cli) => {
-                codex::session::launch(route).map_err(NotLaunchable::from)
+                codex::session::launch(&workers.env).map_err(NotLaunchable::from)
             }
         },
         Launcher::Program(program) => Ok(program.clone()),
-    })
+    };
+    let exposed = prepared
+        .as_ref()
+        .ok()
+        .and_then(|program| exposing(program, &workers.operator_home));
+    let Some(folder) = exposed else {
+        return Ok(prepared);
+    };
+    // The route may still fall back, and its answer then names no reason.
+    let exposed = NotLaunchable::HomeExposed { folder };
+    tracing::warn!(%exposed, "the driver starts no worker");
+    Ok(Err(exposed))
+}
+
+/// Returns the first folder the jail would show for `program` that is
+/// `home` or a folder above it, links resolved. The program's own folder
+/// counts too: the `cli` driver names it only once the Run home exists.
+fn exposing(program: &WorkerProgram, home: &Path) -> Option<PathBuf> {
+    let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let home = resolved(home);
+    let own = Path::new(&program.program);
+    program
+        .folders
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(own.parent().filter(|_| own.is_absolute()))
+        .find(|folder| home.starts_with(resolved(folder)))
+        .map(Path::to_path_buf)
 }
 
 /// Everything a dispatch resolved for one Run before its supervisor
@@ -883,6 +934,7 @@ async fn open(
             .route
             .max_turns
             .and_then(|turns| u32::try_from(turns.get()).ok()),
+        fallback: start.route.fallback.map(store_fallback),
         auth: start.auth,
         rules_digest: empty.clone(),
         rules_bytes: 0,
@@ -1936,6 +1988,17 @@ const fn store_provider(provider: Provider) -> record::Provider {
     }
 }
 
+/// The stored form of the fall-back cause `cause`.
+const fn store_fallback(cause: Cause) -> record::LaunchFallback {
+    match cause {
+        Cause::LoginUnset => record::LaunchFallback::LoginUnset,
+        Cause::LoginNone => record::LaunchFallback::LoginNone,
+        Cause::RateLimited => record::LaunchFallback::RateLimited,
+        Cause::Unavailable => record::LaunchFallback::Unavailable,
+        Cause::Entitlement => record::LaunchFallback::Entitlement,
+    }
+}
+
 const fn store_activity(activity: Activity) -> record::Activity {
     match activity {
         Activity::Research => record::Activity::Research,
@@ -2055,9 +2118,9 @@ pub(crate) mod tests {
     }
 
     /// A hub over one managed repository `ABC` holding the Task
-    /// `ABC-0001`, whose Runs launch `launcher` with the jail off and
-    /// Claude certified, the `claude` on the workers' `PATH` included,
-    /// under the user layer `user_layer`.
+    /// `ABC-0001`, whose Runs launch `launcher` with the jail off, on the
+    /// production provider list, with the `claude` on the workers' `PATH`
+    /// certified, under the user layer `user_layer`.
     pub(crate) struct Fixture {
         _root: TempDir,
         pub(crate) main: PathBuf,
@@ -2152,7 +2215,6 @@ pub(crate) mod tests {
             fs::write(&workers.user_config, user_layer)?;
             workers.launcher = launcher;
             workers.confinement = Confinement::Off;
-            workers.certified = vec![Provider::Claude];
             adjust(&mut workers);
             if let Some(claude) = crate::worker::cli::adapter::resolve(&workers.env) {
                 crate::worker::cli::certify::record_for_test(&workers.certifications, &claude)?;
@@ -2690,27 +2752,140 @@ wait
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn uncertified_drivers_refuse_the_dispatch_and_start_no_run() -> TestResult {
-        let cli = format!("{SUBSCRIPTION}[providers.claude]\ndriver = \"cli\"\n");
-        let fixture = Fixture::new(Launcher::Drivers, &cli).await?;
+    /// A folder holding a `codex` that plays one recorded turn.
+    fn fake_codex() -> Result<TempDir, Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
 
-        let answer = fixture.dispatch("dispatch").await?;
-        assert_eq!(codes(&answer), ["driver_not_certified"], "{answer}");
+        use crate::worker::codex::session::tests::FAKE_APP_SERVER;
+
+        let folder = tempfile::tempdir()?;
+        let codex = folder.path().join("codex");
+        let transcript =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex/turn-report.jsonl");
+        fs::write(
+            &codex,
+            format!(
+                "#!/bin/sh\nset -- '{}'\n{FAKE_APP_SERVER}",
+                transcript.display()
+            ),
+        )?;
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755))?;
+        Ok(folder)
+    }
+
+    /// Puts the folder `codex` on the `PATH` of `workers` and signs their
+    /// operator in to Codex.
+    fn with_codex(workers: &mut Workers, codex: &TempDir) -> std::io::Result<()> {
+        workers
+            .env
+            .insert("PATH".into(), codex.path().as_os_str().to_owned());
+        let store = workers.operator_home.join(".codex");
+        fs::create_dir_all(&store)?;
+        fs::write(store.join("auth.json"), "{}")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_workers_list_both_providers_and_prepare_gates_each_driver() -> TestResult {
+        let cli = format!(
+            "{SUBSCRIPTION}[providers.claude]\ndriver = \"cli\"\n\
+             [routing.fallback]\non = [\"unavailable\"]\nto = [\"codex\"]\n"
+        );
+        let none = Fixture::new(Launcher::Drivers, &cli).await?;
+        assert_eq!(
+            none.hub.workers.availability().certified,
+            [Provider::Claude, Provider::Codex]
+        );
+        let refused = none.dispatch("dispatch").await?;
+        assert_eq!(codes(&refused), ["driver_not_certified"], "{refused}");
         assert!(
-            fixture
-                .records()?
+            none.records()?
                 .iter()
                 .all(|record| record["kind"] != "run.open"),
             "no Run opened"
         );
+
+        let folder = fake_codex()?;
+        let fixture = Fixture::with(Launcher::Drivers, &cli, |workers| {
+            with_codex(workers, &folder).unwrap();
+        })
+        .await?;
+        let run = fixture.run().await?;
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        assert_eq!(fixture.of("run.open", &run)?.len(), 1);
+        let launch = fixture.of("run.launch", &run)?;
+        assert_eq!(launch.len(), 1, "{launch:?}");
+        assert_eq!(launch[0]["provider"], "codex", "{launch:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_workers_start_an_sdk_run_when_the_worker_sdk_is_installed() -> TestResult {
+        let fake = crate::worker::claude_sdk::tests::FakeInstall::new(true)?;
+        let install = fake.install.clone();
+        let fixture = Fixture::with(Launcher::Drivers, SUBSCRIPTION, |workers| {
+            workers.claude_sdk = install;
+            workers.env.insert("PATH".into(), "/usr/bin".into());
+        })
+        .await?;
+
+        let answer = fixture.dispatch("dispatch").await?;
+        assert_eq!(answer["driver_fallback"], Value::Null, "{answer}");
+        let run = answer["run"].as_str().ok_or("no Run")?;
+        fixture.ended(run).await?;
+        assert_eq!(fixture.of("run.open", run)?.len(), 1);
+        let launch = fixture.of("run.launch", run)?;
+        assert_eq!(launch.len(), 1, "{launch:?}");
+        assert_eq!(launch[0]["provider"], "claude", "{launch:?}");
+        assert_eq!(launch[0]["driver"], "sdk", "{launch:?}");
+        assert_eq!(launch[0].get("fallback"), Some(&Value::Null), "{launch:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unset_claude_login_starts_a_codex_run_and_opens_one_login_question() -> TestResult {
+        let codex = fake_codex()?;
+        let fixture = Fixture::with(Launcher::Drivers, "schema_version = \"2.0\"\n", |workers| {
+            with_codex(workers, &codex).unwrap()
+        })
+        .await?;
+        for key in ["first", "second"] {
+            let answer = fixture.dispatch(key).await?;
+            let run = answer["run"].as_str().ok_or("no Run")?;
+            let ended = fixture.ended(run).await?;
+            assert_eq!(ended["status"], "COMPLETED", "{ended}");
+            let launch = fixture.of("run.launch", run)?;
+            assert_eq!(launch.len(), 1, "{launch:?}");
+            assert_eq!(launch[0]["provider"], "codex", "{launch:?}");
+            assert_eq!(launch[0]["fallback"], "login_unset", "{launch:?}");
+        }
+        let questions = || -> Result<usize, Box<dyn Error>> {
+            Ok(fixture
+                .records()?
+                .iter()
+                .filter(|record| record["kind"] == "question.set")
+                .count())
+        };
+        // The question opens beside the Run, so it may come after its end.
+        let deadline = tokio::time::Instant::now() + RECORD_WAIT;
+        while questions()? == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no login question came"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // The lock is held through each raise, so none is half done here.
+        drop(fixture.hub.workers.raising_login.lock().await);
+        assert_eq!(questions()?, 1);
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unset_login_answers_the_session_fallback_and_an_unknown_task_is_refused()
     -> TestResult {
-        let fixture = Fixture::new(scenario("report")?, "schema_version = \"2.0\"\n").await?;
+        // With no codex on the hub's `PATH` the route has no provider left.
+        let fixture = Fixture::new(Launcher::Drivers, "schema_version = \"2.0\"\n").await?;
 
         let answer = fixture.dispatch("dispatch").await?;
         assert_eq!(answer["run"], Value::Null, "{answer}");
@@ -2726,6 +2901,190 @@ wait
             )
             .await?;
         assert_eq!(codes(&unknown), ["identity_not_found"], "{unknown}");
+        Ok(())
+    }
+
+    /// A user layer whose Tasks run on Codex.
+    const ON_CODEX: &str = "schema_version = \"2.0\"\n[routing.routes]\n\
+         implement = { provider = \"codex\", model = \"gpt-6.1-sol\", effort = \"high\" }\n\
+         [routing.fallback]\non = [\"unavailable\"]\nto = [\"codex\"]\n";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fallback_without_its_login_answers_the_session_and_opens_the_login_question()
+    -> TestResult {
+        let codex = fake_codex()?;
+        let signed_out = |workers: &mut Workers| {
+            with_codex(workers, &codex).unwrap();
+            fs::remove_file(workers.operator_home.join(".codex/auth.json")).unwrap();
+        };
+        let fixture =
+            Fixture::with(Launcher::Drivers, "schema_version = \"2.0\"\n", signed_out).await?;
+        let answer = fixture.dispatch("dispatch").await?;
+        assert_eq!(
+            answer["driver_fallback"],
+            json!({"driver": "session", "cause": "login_unset"}),
+            "{answer}"
+        );
+        let records = fixture.records()?;
+        let count = |kind: &str| {
+            records
+                .iter()
+                .filter(|record| record["kind"] == kind)
+                .count()
+        };
+        assert_eq!(count("question.set"), 1);
+        assert_eq!(count("run.open"), 0);
+
+        let named = Fixture::with(Launcher::Drivers, ON_CODEX, signed_out).await?;
+        let refused = named.dispatch("dispatch").await?;
+        assert_eq!(codes(&refused), ["login_missing"], "{refused}");
+        Ok(())
+    }
+
+    /// Writes an executable file at `path`, with its folders.
+    fn executable(path: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::create_dir_all(path.parent().unwrap_or(path))?;
+        fs::write(path, "#!/bin/sh\nexit 1\n")?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+    }
+
+    /// Signs the operator of `workers` in to Codex and puts the folders
+    /// `path` on their `PATH`.
+    fn signed_in(workers: &mut Workers, path: &[&Path]) -> std::io::Result<()> {
+        let path = std::env::join_paths(path).map_err(std::io::Error::other)?;
+        workers.env.insert("PATH".into(), path);
+        let store = workers.operator_home.join(".codex");
+        fs::create_dir_all(&store)?;
+        fs::write(store.join("auth.json"), "{}")
+    }
+
+    /// Dispatches on a hub whose workers `install` changed, and checks that
+    /// the refusal names the folder `install` returned and no Run opened.
+    async fn refuses_the_folder(
+        user_layer: &str,
+        install: impl FnOnce(&mut Workers) -> std::io::Result<PathBuf>,
+    ) -> TestResult {
+        let mut folder = Ok(PathBuf::new());
+        let fixture = Fixture::with(Launcher::Drivers, user_layer, |workers| {
+            folder = install(workers);
+        })
+        .await?;
+        let folder = folder?;
+        let refused = fixture.dispatch("dispatch").await?;
+        assert_eq!(codes(&refused), ["driver_not_certified"], "{refused}");
+        let message = refused["errors"][0]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains(&format!("{} ", folder.display()))
+                && message.contains("into a folder of its own"),
+            "{message}"
+        );
+        assert!(
+            fixture
+                .records()?
+                .iter()
+                .all(|record| record["kind"] != "run.open"),
+            "no Run opened"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_program_in_or_above_the_operator_home_starts_no_run() -> TestResult {
+        refuses_the_folder(ON_CODEX, |workers| {
+            let home = workers.operator_home.clone();
+            executable(&home.join("codex"))?;
+            signed_in(workers, &[&home])?;
+            Ok(home)
+        })
+        .await?;
+        refuses_the_folder(ON_CODEX, |workers| {
+            let above = fs::canonicalize(workers.operator_home.join(".."))?;
+            executable(&above.join("codex"))?;
+            signed_in(workers, &[&above])?;
+            Ok(above)
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_program_linked_into_the_operator_home_starts_no_run() -> TestResult {
+        refuses_the_folder(ON_CODEX, |workers| {
+            let home = workers.operator_home.clone();
+            let binary = home.join("codex-x86_64-unknown-linux-musl");
+            executable(&binary)?;
+            let bin = home.join(".local/bin");
+            fs::create_dir_all(&bin)?;
+            std::os::unix::fs::symlink(&binary, bin.join("codex"))?;
+            signed_in(workers, &[&bin])?;
+            Ok(home)
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_in_the_operator_home_starts_no_codex_run() -> TestResult {
+        refuses_the_folder(ON_CODEX, |workers| {
+            let home = workers.operator_home.clone();
+            let entry = home.join("npm/lib/node_modules/@openai/codex/bin/codex.js");
+            executable(&entry)?;
+            executable(&home.join("node"))?;
+            let bin = home.join("npm/bin");
+            fs::create_dir_all(&bin)?;
+            std::os::unix::fs::symlink(&entry, bin.join("codex"))?;
+            signed_in(workers, &[&bin, &home])?;
+            Ok(home)
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_in_the_operator_home_starts_no_claude_run() -> TestResult {
+        // The route falls back to a Codex that is not installed; the answer
+        // still names the folder.
+        let fake = crate::worker::claude_sdk::tests::FakeInstall::new(true)?;
+        refuses_the_folder(SUBSCRIPTION, |workers| {
+            let home = workers.operator_home.clone();
+            executable(&home.join("node"))?;
+            workers.claude_sdk = fake.install.clone();
+            workers.claude_sdk.node = home.join("node");
+            Ok(home)
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_reports_the_runs_live_when_it_began() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let finish = folder.path().join("finish");
+        let script = "until [ -e \"$1\" ]; do sleep 0.05; done; exec \"$0\" report";
+        let launcher = Launcher::Program(WorkerProgram {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                fake_worker()?.into_os_string(),
+                finish.clone().into_os_string(),
+            ],
+            folders: Vec::new(),
+            contract: None,
+        });
+        let fixture = Fixture::new(launcher, SUBSCRIPTION).await?;
+        fixture.run().await?;
+        assert_eq!(*fixture.hub.workers.live_runs().borrow(), 1);
+
+        let call = Call {
+            hub: Arc::clone(&fixture.hub),
+            params: json!({"now": false}),
+        };
+        let mut drain = std::pin::pin!(fixture.hub.dispatch.call("hub.drain", call));
+        // One poll begins the drain, which then waits for the Run.
+        let begun = tokio::time::timeout(Duration::ZERO, drain.as_mut()).await;
+        assert!(begun.is_err(), "the drain did not wait: {begun:?}");
+        fs::write(&finish, "")?;
+        let answer = tokio::time::timeout(RECORD_WAIT, drain).await??;
+        assert_eq!(answer["live_runs"], 1, "{answer}");
         Ok(())
     }
 
