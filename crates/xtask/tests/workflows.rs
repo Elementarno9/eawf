@@ -898,6 +898,122 @@ fn workflow_gate_lane_keeps_the_dist_build_and_dist_jobs() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn workflow_dist_build_ships_a_static_relay_on_linux() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let build = job(&gate, "dist-build")?;
+    let target = step(build, "relay target")?;
+    assert_eq!(text(target, "if"), Some("runner.os == 'Linux'"));
+    assert_eq!(
+        text(target, "run"),
+        Some("rustup target add \"${TARGET%-gnu}-musl\"")
+    );
+    let check = step(build, "static relay")?;
+    assert_eq!(text(check, "if"), Some("runner.os == 'Linux'"));
+    let order = [
+        "toolchain",
+        "relay target",
+        "build",
+        "binaries",
+        "static relay",
+    ]
+    .iter()
+    .map(|key| step_index(build, key))
+    .collect::<Result<Vec<_>>>()?;
+    assert!(order.is_sorted(), "{order:?}");
+    let upload = steps(build)?
+        .iter()
+        .position(|step| {
+            text(step, "uses").is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
+        })
+        .context("dist-build uploads the binaries")?;
+    assert!(step_index(build, "static relay")? < upload);
+
+    // The relay is named only in a branch for the Linux gnu targets.
+    let recipes = recipes()?;
+    let recipe = |name: &str| recipes.get(name).with_context(|| format!("recipe {name}"));
+    assert_eq!(
+        recipe("build-release")?.dependencies,
+        ["(build-eawf-jail-relay", "target)"]
+    );
+    for name in ["build-eawf-jail-relay", "dist-binaries"] {
+        let lines: Vec<&String> = recipe(name)?
+            .body
+            .iter()
+            .filter(|line| line.contains("eawf-jail-relay"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{name}: {lines:?}");
+        assert!(
+            lines[0].starts_with("case \"$1\" in *-linux-gnu) ")
+                && lines[0].ends_with(" ;; esac")
+                && lines[0].contains("${1%-gnu}-musl"),
+            "{name}: {lines:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A minimal x86_64 ELF executable with one empty program header of each
+/// type in `segments`.
+#[cfg(target_os = "linux")]
+fn elf(segments: &[u32]) -> Result<Vec<u8>> {
+    let mut bytes = b"\x7fELF\x02\x01\x01".to_vec();
+    bytes.resize(16, 0);
+    bytes.extend(2_u16.to_le_bytes()); // an executable
+    bytes.extend(62_u16.to_le_bytes()); // for x86_64
+    bytes.extend(1_u32.to_le_bytes());
+    bytes.extend(0_u64.to_le_bytes()); // entry point
+    bytes.extend(64_u64.to_le_bytes()); // program headers follow this header
+    bytes.extend(0_u64.to_le_bytes()); // no section headers
+    bytes.extend(0_u32.to_le_bytes());
+    for size in [64, 56, u16::try_from(segments.len())?, 64, 0, 0] {
+        bytes.extend(size.to_le_bytes());
+    }
+    for segment in segments {
+        bytes.extend(segment.to_le_bytes());
+        bytes.resize(bytes.len() + 52, 0);
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_dist_build_static_relay_check_refuses_anything_but_a_static_executable() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const LOAD: u32 = 1;
+    const INTERP: u32 = 3;
+    let gate = workflow("gate.yaml")?;
+    let check = step(job(&gate, "dist-build")?, "static relay")?;
+    // The test binary itself is a real dynamically linked executable.
+    let dynamic = fs::read(std::env::current_exe()?)?;
+    for (case, relay, mode, passes) in [
+        ("static", Some(elf(&[LOAD])?), 0o755, true),
+        ("static, not executable", Some(elf(&[LOAD])?), 0o644, false),
+        ("an interpreter", Some(elf(&[LOAD, INTERP])?), 0o755, false),
+        ("no loadable segment", Some(elf(&[])?), 0o755, false),
+        ("dynamic", Some(dynamic), 0o755, false),
+        ("a script", Some(b"#!/bin/sh\n".to_vec()), 0o755, false),
+        ("missing", None, 0o755, false),
+    ] {
+        let scratch = tempfile::tempdir()?;
+        let folder = scratch.path().join("out/x86_64-unknown-linux-gnu");
+        fs::create_dir_all(&folder)?;
+        if let Some(bytes) = relay {
+            let path = folder.join("eawf-jail-relay");
+            fs::write(&path, bytes)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        }
+        let ran = run_step(
+            check,
+            scratch.path(),
+            &[("TARGET", "x86_64-unknown-linux-gnu")],
+        )?;
+        assert_eq!(ran.code == Some(0), passes, "{case}: {ran:?}");
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn workflow_gate_lane_gate_ok_fails_without_a_dist_success() -> Result<()> {

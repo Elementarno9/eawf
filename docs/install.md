@@ -1,6 +1,6 @@
 # Install Eä
 
-Eä is an agent-driven development framework. You install three programs: `eawf`, the command line; `eawfd`, the hub daemon that keeps the project state and runs in the background; and `eawf-hook`, the small program that draws the Claude Code status line and that the Claude Code and Codex plugins call once they ship.
+Eä is an agent-driven development framework. You install three programs: `eawf`, the command line; `eawfd`, the hub daemon that keeps the project state and runs in the background; and `eawf-hook`, the small program that draws the Claude Code status line and that the Claude Code and Codex plugins call once they ship. On Linux you also get `eawf-jail-relay`, a helper that `eawfd` starts inside the jail of a confined Run and that you never run yourself.
 
 ## What 0.1.0-dev.3 does
 
@@ -15,7 +15,7 @@ Eä is an agent-driven development framework. You install three programs: `eawf`
 | macOS arm64 (Apple silicon) | `@elementarno/eawf-darwin-arm64` | `elementarno-eawf-darwin-arm64-<version>.tgz` |
 | Windows x86_64 | `@elementarno/eawf-win32-x64` | `elementarno-eawf-win32-x64-<version>.tgz` |
 
-No other platform is supported, including macOS on Intel. Each platform ships one release file, the tarball of its npm platform package, which holds the three binaries under `package/bin/` (with `.exe` on Windows). npm and both install scripts install that same file. Each GitHub Release carries these tarballs, the tarball of the `@elementarno/eawf` launcher package, a `SHA256SUMS` file, `release-manifest.json`, `install.sh` and `install.ps1`.
+No other platform is supported, including macOS on Intel. Each platform ships one release file, the tarball of its npm platform package, which holds `eawf`, `eawfd` and `eawf-hook` under `package/bin/` (with `.exe` on Windows) and, on Linux only, `eawf-jail-relay`. npm and both install scripts install that same file. Each GitHub Release carries these tarballs, the tarball of the `@elementarno/eawf` launcher package, a `SHA256SUMS` file, `release-manifest.json`, `install.sh` and `install.ps1`.
 
 ## Channels
 
@@ -36,7 +36,7 @@ curl -fsSL https://github.com/Elementarno9/eawf/releases/download/v<version>/ins
 
 From 0.1.0 on, the stable command is `curl -fsSL https://github.com/Elementarno9/eawf/releases/latest/download/install.sh | sh`.
 
-`install.sh` takes `--channel latest|next` (default `latest`), `--version <semver>` (overrides the channel), `--prefix <dir>` (default `~/.local/bin`) and `--no-setup`. It detects the platform, reads `release-manifest.json` to find the tarball of the platform's npm package, downloads the tarball and `SHA256SUMS`, and checks the tarball's SHA-256 sum before it installs anything. A mismatch stops it with `checksum mismatch for <file>; nothing installed`. When the GitHub command line `gh` is on your `PATH`, it also verifies the build attestation; otherwise it prints `build attestation not checked: gh not found`. It then unpacks the tarball with `tar`, moves `eawf`, `eawfd` and `eawf-hook` from its `package/bin/` into the prefix and prints `eawf --version`. When the prefix is not on your `PATH`, it prints the line to add to your shell. Pass `--no-setup` with 0.1.0-dev.3, because `eawf setup` is not part of this build.
+`install.sh` takes `--channel latest|next` (default `latest`), `--version <semver>` (overrides the channel), `--prefix <dir>` (default `~/.local/bin`) and `--no-setup`. It detects the platform, reads `release-manifest.json` to find the tarball of the platform's npm package, downloads the tarball and `SHA256SUMS`, and checks the tarball's SHA-256 sum before it installs anything. A mismatch stops it with `checksum mismatch for <file>; nothing installed`. When the GitHub command line `gh` is on your `PATH`, it also verifies the build attestation; otherwise it prints `build attestation not checked: gh not found`. It then unpacks the tarball with `tar`, moves `eawf`, `eawfd`, `eawf-hook` and, on Linux, `eawf-jail-relay` from its `package/bin/` into the prefix and prints `eawf --version`. When the prefix is not on your `PATH`, it prints the line to add to your shell. Pass `--no-setup` with 0.1.0-dev.3, because `eawf setup` is not part of this build.
 
 ### Install script on Windows
 
@@ -56,7 +56,7 @@ From 0.1.0 on, the stable command is `& ([scriptblock]::Create((irm https://gith
 npm install -g @elementarno/eawf@next
 ```
 
-From 0.1.0 on, `npm install -g @elementarno/eawf` installs the `latest` dist-tag. The package pulls in one optional dependency per platform, which carries that platform's three binaries. Versions 0.7.x and earlier of `@elementarno/eawf` are the older Python product, not this one.
+From 0.1.0 on, `npm install -g @elementarno/eawf` installs the `latest` dist-tag. The package pulls in one optional dependency per platform, which carries that platform's binaries. Versions 0.7.x and earlier of `@elementarno/eawf` are the older Python product, not this one.
 
 ### From source
 
@@ -163,9 +163,10 @@ Then delete the instance's folders listed under [Instances](#instances): the con
 
 If you ran `eawf statusline install`, remove the `statusLine` entry it wrote from `~/.claude/settings.json`, or from `.claude/settings.local.json` in the repository for `--scope local`. Repositories you ran `eawf init` or `eawf import` in keep their `.ea/` folder and the managed blocks of `.gitignore` and `.gitattributes`; remove them with a commit of your own.
 
-Last, remove the three binaries:
+Last, remove the binaries:
 
-- Install script on Linux and macOS: `rm ~/.local/bin/eawf ~/.local/bin/eawfd ~/.local/bin/eawf-hook`, or the same three names under the `--prefix` you chose.
+- Install script on Linux: `rm ~/.local/bin/eawf ~/.local/bin/eawfd ~/.local/bin/eawf-hook ~/.local/bin/eawf-jail-relay`, or the same four names under the `--prefix` you chose.
+- Install script on macOS: `rm ~/.local/bin/eawf ~/.local/bin/eawfd ~/.local/bin/eawf-hook`, or the same three names under the `--prefix` you chose.
 - Install script on Windows: delete the folder `%LOCALAPPDATA%\Programs\eawf\` (or your `-Prefix`), then remove that folder from your user `Path` under "Edit environment variables for your account".
 - npm: `npm uninstall -g @elementarno/eawf`.
 - From source: `cargo uninstall eawf-cli eawf-hub eawf-hook`.

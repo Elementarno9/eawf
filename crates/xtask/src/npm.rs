@@ -3,10 +3,11 @@
 //!
 //! `@elementarno/eawf` carries only the launcher `bin/eawf.js` and pins one
 //! optional dependency per platform; npm installs the one whose `os` and
-//! `cpu` match the machine. Each platform package carries the three release
-//! binaries of its target triple under `bin/`. The static fields come from the templates under
-//! `npm/`; the names, `os`, `cpu` and every version come from the platform
-//! map and `--version`, so one release cannot publish mismatched packages.
+//! `cpu` match the machine. Each platform package carries the release
+//! binaries of its target triple under `bin/`, the Linux ones the jail
+//! relay too. The static fields come from the templates under `npm/`; the
+//! names, `os`, `cpu` and every version come from the platform map and
+//! `--version`, so one release cannot publish mismatched packages.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,10 @@ use serde_json::{Map, Value, json};
 
 /// The binaries every platform package carries.
 const BINARIES: [&str; 3] = ["eawf", "eawfd", "eawf-hook"];
+
+/// The binary only the Linux packages carry: a jailed Run on macOS and
+/// Windows reaches the proxy on a loopback port with no relay.
+const LINUX_RELAY: &str = "eawf-jail-relay";
 
 /// Arguments of `cargo xtask npm-stage`.
 #[derive(Debug, clap::Args)]
@@ -112,12 +117,13 @@ fn stage(args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Finds the three binaries of `platform` in `<binaries>/<triple>/`, with
+/// Finds the binaries of `platform` in `<binaries>/<triple>/`, with
 /// `.exe` on Windows.
 ///
 /// # Returns
 ///
-/// Each binary's file name and path, in the order of [`BINARIES`].
+/// Each binary's file name and path, in the order of [`BINARIES`],
+/// then [`LINUX_RELAY`] on Linux.
 ///
 /// # Errors
 ///
@@ -126,7 +132,8 @@ fn find_binaries(binaries: &Path, platform: &Platform) -> Result<Vec<(String, Pa
     let suffix = if platform.os == "win32" { ".exe" } else { "" };
     let dir = binaries.join(platform.triple);
     BINARIES
-        .iter()
+        .into_iter()
+        .chain((platform.os == "linux").then_some(LINUX_RELAY))
         .map(|binary| {
             let name = format!("{binary}{suffix}");
             let path = dir.join(&name);

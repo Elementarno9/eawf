@@ -49,10 +49,30 @@ fn exe_suffix(platform: &Platform) -> &'static str {
 
 #[cfg(unix)]
 fn binary_names(platform: &Platform) -> Vec<String> {
-    ["eawf", "eawfd", "eawf-hook"]
+    let mut names: Vec<String> = ["eawf", "eawfd", "eawf-hook"]
         .iter()
         .map(|name| format!("{name}{}", exe_suffix(platform)))
-        .collect()
+        .collect();
+    if platform.os == "linux" {
+        names.push(RELAY.to_owned());
+    }
+    names
+}
+
+/// The jail relay, which only the Linux platforms ship.
+#[cfg(unix)]
+const RELAY: &str = "eawf-jail-relay";
+
+/// The target `name` of `platform` is built for: the matching musl target
+/// for the relay, which links it statically, and the platform's own for
+/// every other binary.
+#[cfg(unix)]
+fn build_triple(platform: &Platform, name: &str) -> String {
+    if name == RELAY {
+        platform.triple.replace("-gnu", "-musl")
+    } else {
+        platform.triple.to_owned()
+    }
 }
 
 /// Distinct per platform and binary, and not valid UTF-8, so a mix-up or a
@@ -98,17 +118,23 @@ impl TargetDir {
     fn new(omit: Option<(&str, &str)>) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         for platform in &PLATFORMS {
-            let release = dir
-                .path()
-                .join("target")
-                .join(platform.triple)
-                .join("release");
-            fs::create_dir_all(&release)?;
             for name in binary_names(platform) {
+                let release = dir
+                    .path()
+                    .join("target")
+                    .join(build_triple(platform, &name))
+                    .join("release");
+                fs::create_dir_all(&release)?;
                 if omit != Some((platform.triple, name.as_str())) {
                     fs::write(release.join(&name), binary_bytes(platform, &name))?;
                 }
             }
+        }
+        // A workspace build also leaves a dynamic relay among the gnu
+        // binaries, which must not be the one shipped.
+        for platform in PLATFORMS.iter().filter(|p| p.os == "linux") {
+            let release = dir.path().join("target").join(platform.triple);
+            fs::write(release.join("release").join(RELAY), "dynamic relay")?;
         }
         Ok(Self { dir })
     }
@@ -141,7 +167,7 @@ impl TargetDir {
 
 #[cfg(unix)]
 #[test]
-fn dist_binaries_recipe_copies_the_three_binaries_of_each_platform() -> Result<()> {
+fn dist_binaries_recipe_copies_the_binaries_of_each_platform() -> Result<()> {
     let target = TargetDir::new(None)?;
     for platform in &PLATFORMS {
         let output = target.binaries(platform.triple)?;
@@ -589,8 +615,8 @@ fn dist_no_mxc_routing_manifest_refuses_a_tarball_whose_binary_embeds_the_routin
     Ok(())
 }
 
-/// Runs the `build-release` recipe for `triple` as just runs it, each line
-/// in its own `sh -cu`, with a cargo stand-in that records whether
+/// Runs the `build-release` recipe for `triple` as just runs it, the recipe
+/// it depends on first and each line in its own `sh -cu`, with a cargo stand-in that records whether
 /// `MXC_TELEMETRY_COMPONENT_PATH` is set and empty, and writes one mxc-sdk
 /// build script output per value of `eligible`, as cargo lays them out.
 #[cfg(unix)]
@@ -627,7 +653,11 @@ fn build_release(triple: &str, eligible: &[&str]) -> Result<(Output, String)> {
     ));
 
     let mut last = None;
-    for line in recipe_lines("build-release target:")? {
+    let mut lines = recipe_lines("build-eawf-jail-relay target:")?;
+    lines.extend(recipe_lines(
+        "build-release target: (build-eawf-jail-relay target)",
+    )?);
+    for line in lines {
         let output = Command::new("sh")
             .args(["-cu", &line, "build-release", triple])
             .env("PATH", std::env::join_paths(&path)?)
@@ -689,6 +719,34 @@ fn dist_no_mxc_routing_build_release_builds_unrouted_and_requires_collection_eli
             platform.triple,
             stderr(&output)
         );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dist_build_release_builds_the_relay_for_the_musl_target_of_each_linux_target() -> Result<()> {
+    for (triple, relay) in [
+        (
+            "x86_64-unknown-linux-gnu",
+            Some("x86_64-unknown-linux-musl"),
+        ),
+        (
+            "aarch64-unknown-linux-gnu",
+            Some("aarch64-unknown-linux-musl"),
+        ),
+        ("aarch64-apple-darwin", None),
+        ("x86_64-pc-windows-msvc", None),
+    ] {
+        let (output, log) = build_release(triple, &["0"])?;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let calls: Vec<&str> = log.lines().filter(|l| l.starts_with("build ")).collect();
+        let mut wanted: Vec<String> = relay
+            .iter()
+            .map(|musl| format!("build --locked --release -p {RELAY} --target {musl}"))
+            .collect();
+        wanted.push(format!("build --locked --release --bins --target {triple}"));
+        assert_eq!(calls, wanted, "{triple}");
     }
     Ok(())
 }

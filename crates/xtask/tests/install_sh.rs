@@ -26,6 +26,17 @@ use tempfile::TempDir;
 const SUPPORTED: &str = "linux x86_64, linux arm64, macos arm64, windows x86_64";
 const LINUX_X64: &str = "linux-x64";
 const BINARIES: [&str; 3] = ["eawf", "eawfd", "eawf-hook"];
+const RELAY: &str = "eawf-jail-relay";
+
+/// The binaries the platform package `platform` carries: the jail relay
+/// only on Linux.
+fn shipped(platform: &str) -> Vec<&'static str> {
+    let mut bins = BINARIES.to_vec();
+    if platform.starts_with("linux-") {
+        bins.push(RELAY);
+    }
+    bins
+}
 
 /// The tools the script calls; each is linked into the sandbox `PATH`.
 const TOOLS: [&str; 12] = [
@@ -269,16 +280,16 @@ impl Fixture {
     /// package of each of `platforms`, its `release-manifest.json` and its
     /// `SHA256SUMS`.
     fn release(&mut self, version: &str, platforms: &[&str]) -> Result<&mut Self> {
-        self.release_with(version, platforms, &BINARIES)
+        self.release_with(version, platforms, shipped)
     }
 
-    /// Adds release `version` as [`Fixture::release`] does, with only
-    /// `bins` in each platform tarball.
+    /// Adds release `version` as [`Fixture::release`] does, with the
+    /// binaries `bins` gives for a platform name in that platform's tarball.
     fn release_with(
         &mut self,
         version: &str,
         platforms: &[&str],
-        bins: &[&str],
+        bins: fn(&str) -> Vec<&'static str>,
     ) -> Result<&mut Self> {
         // The launcher package and the Windows package are listed but not
         // served, so the manifest has the shape the gate writes, with the
@@ -303,7 +314,7 @@ impl Fixture {
             let Platform {
                 package, triple, ..
             } = platform(name)?;
-            let bytes = npm_tarball(&package, version, bins)?;
+            let bytes = npm_tarball(&package, version, &bins(name))?;
             tarballs.push((package, triple, bytes, true));
         }
         let mut artefacts = Vec::new();
@@ -520,18 +531,19 @@ fn assert_exit(output: &Output, code: i32) {
     assert_eq!(output.status.code(), Some(code), "{output:?}");
 }
 
-/// Asserts the prefix holds exactly the three binaries of `version`, each
-/// executable and byte-equal to the release's.
-fn assert_installed(sandbox: &Sandbox, version: &str) -> Result<()> {
+/// Asserts the prefix holds exactly the binaries the package of `platform`
+/// carries at `version`, each executable and byte-equal to the release's.
+fn assert_installed(sandbox: &Sandbox, platform: &str, version: &str) -> Result<()> {
+    let bins = shipped(platform);
     let names: BTreeSet<String> = fs::read_dir(sandbox.prefix())?
         .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_>>()?;
     assert_eq!(
         names,
-        BINARIES.iter().map(|b| (*b).to_owned()).collect(),
-        "the prefix holds the three binaries and nothing else"
+        bins.iter().map(|b| (*b).to_owned()).collect(),
+        "the prefix holds the platform's binaries and nothing else"
     );
-    for bin in BINARIES {
+    for bin in bins {
         let path = sandbox.prefix().join(bin);
         assert_eq!(fs::read_to_string(&path)?, fake_binary(bin, version));
         assert_ne!(fs::metadata(&path)?.permissions().mode() & 0o111, 0);
@@ -571,7 +583,7 @@ fn install_sh_fixture_manifest_names_each_platform_tarball_by_its_triple() -> Re
 }
 
 #[test]
-fn install_sh_installs_the_three_binaries_from_a_fixture_release() -> Result<()> {
+fn install_sh_installs_the_binaries_from_a_fixture_release() -> Result<()> {
     let version = "0.1.0-dev.1";
     let mut fixture = Fixture::new();
     fixture.release(version, &[LINUX_X64])?;
@@ -590,7 +602,7 @@ fn install_sh_installs_the_three_binaries_from_a_fixture_release() -> Result<()>
              {prefix} is not on PATH; add this line to ~/.bashrc:\n  export PATH=\"{prefix}:$PATH\"\n"
         )
     );
-    assert_installed(&sandbox, version)?;
+    assert_installed(&sandbox, LINUX_X64, version)?;
     assert!(!sandbox.calls().exists(), "--no-setup runs no eawf setup");
     let tarball = platform(LINUX_X64)?.tarball(version);
     assert_eq!(
@@ -633,7 +645,7 @@ fn install_sh_installs_after_gh_verifies_the_build_attestation() -> Result<()> {
     assert_eq!(fields[..2], ["attestation", "verify"]);
     assert!(fields[2].ends_with(&format!("/{tarball}")), "{args:?}");
     assert_eq!(fields[3..], ["--repo", "Elementarno9/eawf"]);
-    assert_installed(&sandbox, version)
+    assert_installed(&sandbox, LINUX_X64, version)
 }
 
 #[test]
@@ -716,7 +728,7 @@ fn install_sh_refuses_a_tarball_missing_a_binary_and_keeps_the_old_install() -> 
     let version = "0.1.0-dev.1";
     let tarball = platform(LINUX_X64)?.tarball(version);
     let mut fixture = Fixture::new();
-    fixture.release_with(version, &[LINUX_X64], &["eawf", "eawf-hook"])?;
+    fixture.release_with(version, &[LINUX_X64], |_| vec!["eawf", "eawf-hook", RELAY])?;
     let server = fixture.serve()?;
     let sandbox = Sandbox::new("Linux", "x86_64")?;
     fs::create_dir_all(sandbox.prefix())?;
@@ -729,6 +741,60 @@ fn install_sh_refuses_a_tarball_missing_a_binary_and_keeps_the_old_install() -> 
     assert_eq!(
         text(&output.stderr)?,
         format!("tarball {tarball} has no package/bin/eawfd; nothing installed\n")
+    );
+    assert_eq!(snapshot(&sandbox.prefix())?, before);
+    Ok(())
+}
+
+#[test]
+fn install_sh_relay_is_replaced_by_an_upgrade_on_linux() -> Result<()> {
+    let versions = ["0.1.0-dev.1", "0.1.0-dev.2"];
+    let mut fixture = Fixture::new();
+    for version in versions {
+        fixture.release(version, &[LINUX_X64])?;
+    }
+    let server = fixture.serve()?;
+    let sandbox = Sandbox::new("Linux", "x86_64")?;
+    for version in versions {
+        assert_exit(&sandbox.install_version(&server, version)?, 0);
+        let relay = sandbox.prefix().join(RELAY);
+        assert_eq!(fs::read_to_string(&relay)?, fake_binary(RELAY, version));
+        assert_ne!(fs::metadata(&relay)?.permissions().mode() & 0o111, 0);
+        assert_installed(&sandbox, LINUX_X64, version)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn install_sh_relay_is_not_installed_on_macos() -> Result<()> {
+    let version = "0.1.0-dev.1";
+    let mut fixture = Fixture::new();
+    fixture.release(version, &["darwin-arm64"])?;
+    let server = fixture.serve()?;
+    let sandbox = Sandbox::new("Darwin", "arm64")?;
+    assert_exit(&sandbox.install_version(&server, version)?, 0);
+    assert!(!sandbox.prefix().join(RELAY).exists());
+    assert_installed(&sandbox, "darwin-arm64", version)
+}
+
+#[test]
+fn install_sh_relay_missing_from_a_linux_tarball_stops_the_install() -> Result<()> {
+    let version = "0.1.0-dev.1";
+    let tarball = platform(LINUX_X64)?.tarball(version);
+    let mut fixture = Fixture::new();
+    fixture.release_with(version, &[LINUX_X64], |_| BINARIES.to_vec())?;
+    let server = fixture.serve()?;
+    let sandbox = Sandbox::new("Linux", "x86_64")?;
+    fs::create_dir_all(sandbox.prefix())?;
+    fs::write(sandbox.prefix().join("eawfd"), "old eawfd\n")?;
+    let before = snapshot(&sandbox.prefix())?;
+
+    let output = sandbox.install_version(&server, version)?;
+
+    assert_exit(&output, 1);
+    assert_eq!(
+        text(&output.stderr)?,
+        format!("tarball {tarball} has no package/bin/{RELAY}; nothing installed\n")
     );
     assert_eq!(snapshot(&sandbox.prefix())?, before);
     Ok(())
@@ -783,7 +849,7 @@ fn install_sh_unsupported_platform_check_accepts_each_supported_uname_pair() -> 
         let seen = server.requests().len();
         let output = sandbox.install_version(&server, version)?;
         assert_exit(&output, 0);
-        assert_installed(&sandbox, version)?;
+        assert_installed(&sandbox, name, version)?;
         let tarball = platform(name)?.tarball(version);
         assert_eq!(
             server.requests()[seen + 1],
@@ -849,7 +915,7 @@ fn install_sh_channel_resolution_defaults_to_the_latest_release() -> Result<()> 
     assert_exit(&output, 0);
     assert_eq!(installed_version(&output)?.as_deref(), Some("0.2.0"));
     assert_eq!(server.requests()[0], "/api/releases/latest");
-    assert_installed(&sandbox, "0.2.0")
+    assert_installed(&sandbox, LINUX_X64, "0.2.0")
 }
 
 #[test]
@@ -866,7 +932,7 @@ fn install_sh_channel_resolution_next_takes_the_highest_non_draft_release() -> R
     assert_exit(&output, 0);
     assert_eq!(installed_version(&output)?.as_deref(), Some("0.3.0-dev.10"));
     assert_eq!(server.requests()[0], "/api/releases?per_page=30");
-    assert_installed(&sandbox, "0.3.0-dev.10")
+    assert_installed(&sandbox, LINUX_X64, "0.3.0-dev.10")
 }
 
 #[test]
@@ -921,7 +987,7 @@ fn install_sh_channel_resolution_version_overrides_the_channel() -> Result<()> {
         "--version reads no releases API: {:?}",
         server.requests()
     );
-    assert_installed(&sandbox, "0.1.0-dev.1")
+    assert_installed(&sandbox, LINUX_X64, "0.1.0-dev.1")
 }
 
 #[test]

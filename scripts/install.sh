@@ -118,6 +118,9 @@ case "$os $arch" in
     *) die "unsupported platform: $os $arch; supported: $SUPPORTED" ;;
 esac
 package=@elementarno/eawf-$platform
+bins='eawf eawfd eawf-hook'
+# A jailed Run on Linux starts the relay beside eawfd; macOS needs none.
+[ "$os" != Linux ] || bins="$bins eawf-jail-relay"
 
 command -v curl >/dev/null 2>&1 || die "curl not found; install curl and run the installer again"
 if command -v sha256sum >/dev/null 2>&1; then
@@ -202,10 +205,10 @@ mkdir -p "$prefix"
 stage=$(mktemp -d "$prefix/.eawf-install.XXXXXX")
 tar -xzf "$work/$tarball" -C "$stage"
 folder=$stage/package/bin
-for bin in eawf eawfd eawf-hook; do
+for bin in $bins; do
     [ -f "$folder/$bin" ] || die "tarball $tarball has no package/bin/$bin; nothing installed"
 done
-for bin in eawf eawfd eawf-hook; do
+for bin in $bins; do
     mv -f "$folder/$bin" "$prefix/$bin"
 done
 

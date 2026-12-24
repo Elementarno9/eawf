@@ -38,8 +38,12 @@ lint: fmt-check clippy deny shear
 check *args:
     cargo check --locked --workspace --all-targets "$@"
 
+# Build the jail relay for the musl target that matches a Linux gnu target, which links it statically; nothing for any other target, where a jail needs no relay.
+build-eawf-jail-relay target:
+    case "$1" in *-linux-gnu) cargo build --locked --release -p eawf-jail-relay --target "${1%-gnu}-musl" ;; esac
+
 # Build the release binaries for one target triple, compiled in instance `default`, with mxc-sdk unrouted: a Windows build fails unless every mxc-sdk build reports itself ineligible for Required telemetry collection.
-build-release target:
+build-release target: (build-eawf-jail-relay target)
     EAWF_BUILD_INSTANCE=default MXC_TELEMETRY_COMPONENT_PATH= cargo build --locked --release --bins --target "$1"
     if [ "${1%-windows-msvc}" != "$1" ]; then e=$(cat "${CARGO_TARGET_DIR:-target}/$1"/release/build/mxc-sdk/*/run/stdout | sed -n 's/^cargo::rustc-env=MXC_BUILD_REQUIRED_COLLECTION_ELIGIBLE=//p' | sort -u); [ "$e" = 0 ] || { echo "build-release: mxc-sdk reports MXC_BUILD_REQUIRED_COLLECTION_ELIGIBLE=[$e], expected 0" >&2; exit 1; }; fi
 
@@ -47,6 +51,7 @@ build-release target:
 dist-binaries target out:
     mkdir -p "$2/$1"
     if [ "${1%-windows-msvc}" != "$1" ]; then s=.exe; else s=; fi; r="${CARGO_TARGET_DIR:-target}/$1/release"; cp "$r/eawf$s" "$r/eawfd$s" "$r/eawf-hook$s" "$2/$1/"
+    case "$1" in *-linux-gnu) cp "${CARGO_TARGET_DIR:-target}/${1%-gnu}-musl/release/eawf-jail-relay" "$2/$1/" ;; esac
 
 # Run jail row tests one at a time, ignored ones included: the Windows rows J-1 and J-2 (no test off Windows) and each test target or name filter given, e.g. `just jail-rows --test linux_jail_escape` or `just jail-rows --target x86_64-pc-windows-msvc`.
 jail-rows *args:

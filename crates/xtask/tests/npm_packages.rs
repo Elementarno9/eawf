@@ -20,10 +20,6 @@ fn npm_templates() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../npm")
 }
 
-fn exe_suffix(platform: &Platform) -> &'static str {
-    if platform.os == "win32" { ".exe" } else { "" }
-}
-
 /// The bytes the fixture binary `binary` of `platform` holds; distinct per
 /// platform and binary, and not valid UTF-8, so a mix-up or a text
 /// conversion shows.
@@ -33,11 +29,14 @@ fn binary_bytes(platform: &Platform, binary: &str) -> Vec<u8> {
     bytes
 }
 
-fn binary_names(platform: &Platform) -> Vec<String> {
-    ["eawf", "eawfd", "eawf-hook"]
-        .iter()
-        .map(|name| format!("{name}{}", exe_suffix(platform)))
-        .collect()
+/// The binaries the package of `platform` carries: the jail relay only on
+/// Linux.
+fn binary_names(platform: &Platform) -> &'static [&'static str] {
+    match platform.os {
+        "linux" => &["eawf", "eawfd", "eawf-hook", "eawf-jail-relay"],
+        "win32" => &["eawf.exe", "eawfd.exe", "eawf-hook.exe"],
+        _ => &["eawf", "eawfd", "eawf-hook"],
+    }
 }
 
 /// Writes each platform's release binaries into `dir/<triple>/`, as the
@@ -50,9 +49,9 @@ fn write_binaries(dir: &Path, omit: Option<(&str, &str)>) -> Result<()> {
         let folder = dir.join(platform.triple);
         fs::create_dir(&folder)?;
         for name in binary_names(platform) {
-            if omit != Some((platform.triple, name.as_str())) {
-                let path = folder.join(&name);
-                fs::write(&path, binary_bytes(platform, &name))?;
+            if omit != Some((platform.triple, *name)) {
+                let path = folder.join(name);
+                fs::write(&path, binary_bytes(platform, name))?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -236,11 +235,14 @@ fn npm_stage_binaries_are_byte_identical_to_the_built_binaries() -> Result<()> {
             .collect::<Result<_>>()?;
         assert_eq!(
             listed,
-            binary_names(platform).into_iter().collect::<BTreeSet<_>>()
+            binary_names(platform)
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<BTreeSet<_>>()
         );
         for name in binary_names(platform) {
-            let path = bin.join(&name);
-            assert_eq!(fs::read(&path)?, binary_bytes(platform, &name), "{name}");
+            let path = bin.join(name);
+            assert_eq!(fs::read(&path)?, binary_bytes(platform, name), "{name}");
             #[cfg(unix)]
             if platform.os != "win32" {
                 use std::os::unix::fs::PermissionsExt;
@@ -258,6 +260,8 @@ fn npm_stage_binaries_refuses_a_missing_binary() -> Result<()> {
         ("aarch64-unknown-linux-gnu", "eawfd"),
         ("x86_64-pc-windows-msvc", "eawf-hook.exe"),
         ("x86_64-unknown-linux-gnu", "eawf"),
+        ("x86_64-unknown-linux-gnu", "eawf-jail-relay"),
+        ("aarch64-unknown-linux-gnu", "eawf-jail-relay"),
     ] {
         let staging = Staging::new(Some((triple, binary)))?;
         let output = staging.stage(VERSION)?;

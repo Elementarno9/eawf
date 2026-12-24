@@ -530,6 +530,12 @@ jobs:
           persist-credentials: false
       - name: toolchain
         run: rustup toolchain install && rustup target add "$TARGET"
+      # The jail relay is built for musl. It has no C code and Rust ships
+      # the musl start files and libc, so the image's cc links it and no
+      # musl package is needed.
+      - name: relay target
+        if: runner.os == 'Linux'
+        run: rustup target add "${TARGET%-gnu}-musl"
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: just
@@ -538,6 +544,20 @@ jobs:
         run: just build-release "$TARGET"
       - name: binaries
         run: just dist-binaries "$TARGET" out
+      # A static executable has loadable segments and neither an
+      # interpreter nor a needed library.
+      - name: static relay
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          relay=out/$TARGET/eawf-jail-relay
+          [ -x "$relay" ] || { echo "::error::$relay is not an executable file"; exit 1; }
+          headers=$(LC_ALL=C readelf --wide --program-headers --dynamic "$relay")
+          if ! grep -q '^ *LOAD ' <<<"$headers" || grep -Eq '^ *INTERP |\(NEEDED\)' <<<"$headers"; then
+            echo "::error::$relay is not statically linked"
+            echo "$headers"
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-build-${{ needs.plan.outputs.sha }}-${{ matrix.target }}
