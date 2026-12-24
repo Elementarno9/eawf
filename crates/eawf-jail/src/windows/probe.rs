@@ -5,17 +5,26 @@
 //! user-level variable names and the Smart App Control state, and hands
 //! them in, so each verdict is tested on every platform.
 
-use super::request::{UI_POLICY, UiPolicy};
+use super::request::{PolicyPath, UI_POLICY, UiPolicy};
 use crate::{Backend, LaunchError};
 
-/// The one container the backend probe starts: it proves a container
-/// starts and exits with the Run's UI policy, which no reported flag or
-/// build number does.
-pub const PROBE_COMMAND: &str = "cmd.exe /d /c exit 0";
+/// The hidden argument of `eawfd` that makes it resolve its own folder and
+/// exit: the program of the one container the backend probe starts. It
+/// proves that a container starts under the Run's UI policy and that paths
+/// resolve inside it, which no reported flag or build number does.
+pub const PATH_CHECK: &str = "--path-check";
+
+/// The exit status of [`PATH_CHECK`] when the folder does not resolve. It
+/// lies outside eawf's own exit statuses, so no other failure reads as it.
+pub const PATH_HIDDEN: u8 = 64;
 
 /// The fix of a failing `jail.backend` row: the builds whose
 /// ProcessContainer runs the jail.
 const BUILD_FIX: &str = "jailed Runs need MXC ProcessContainer, which Windows 11 24H2 build 26100.9278 or later, 25H2 build 26200.9278 or later and 26H2 build 26300.9550 or later provide; update Windows, then run eawf doctor again";
+
+/// The fix of a host whose containers start but cannot map a path back to
+/// its drive letter, a Windows defect a cumulative update repairs.
+const PATH_FIX: &str = "install the latest Windows cumulative update (KB5135566 of December 8, 2026 or later), then run eawf doctor again";
 
 /// The secret-looking parts of a user-level variable name, matched
 /// anywhere in the name, ignoring case.
@@ -66,41 +75,65 @@ pub trait MxcProbe {
     /// Returns the SDK's `baseContainerApiPresent` flag.
     fn base_container_api_present(&self) -> bool;
 
-    /// Starts one ProcessContainer running `command_line` under `ui` and
-    /// waits for it.
+    /// Starts one ProcessContainer running `command_line` under `ui`, with
+    /// `readonly` as its only granted folder, no network and none of the
+    /// hub's variables beyond what a Windows program needs to start, and
+    /// returns its exit status.
     ///
     /// # Errors
     ///
-    /// Returns the SDK's error text when no container starts.
-    fn run_container(&self, command_line: &str, ui: &UiPolicy) -> Result<i32, String>;
+    /// Returns the error text when no container starts, or when it ends
+    /// without an exit status, as at a timeout.
+    fn run_container(
+        &self,
+        command_line: &str,
+        readonly: &str,
+        ui: &UiPolicy,
+    ) -> Result<i32, String>;
 }
 
 /// Runs the `jail.backend` probe through `probe`: `baseContainerApiPresent`
-/// is `true` and one container runs [`PROBE_COMMAND`] with [`UI_POLICY`]
-/// to exit 0. The build number never passes it, because a numeric floor
+/// is `true` and one container runs the hub binary `eawfd` with
+/// [`PATH_CHECK`] under [`UI_POLICY`] to exit 0, reading `eawfd`'s own
+/// folder. The build number decides nothing, because a numeric floor
 /// accepts builds whose ProcessContainer cannot run the jail.
 ///
 /// Returns [`CheckStatus::Ok`] when both steps pass, else
-/// [`CheckStatus::Missing`] naming the failing step and the build, with
-/// the build table as the fix. No container starts when the API is
-/// absent.
+/// [`CheckStatus::Missing`] naming the failing step and the build. The fix
+/// is the cumulative update when the container hides drive letters
+/// ([`PATH_HIDDEN`]), else the build table. No container starts when the
+/// API is absent.
 #[must_use]
-pub fn backend_status(probe: &impl MxcProbe) -> CheckStatus {
-    let missing = |step: String| CheckStatus::Missing {
+pub fn backend_status(probe: &impl MxcProbe, eawfd: &PolicyPath) -> CheckStatus {
+    let missing = |step: String, fix: &str| CheckStatus::Missing {
         reason: format!("{step} on Windows build {}", probe.build()),
-        fix: BUILD_FIX.to_owned(),
+        fix: fix.to_owned(),
     };
     if !probe.base_container_api_present() {
-        return missing("the MXC probe step baseContainerApiPresent is false".to_owned());
+        return missing(
+            "the MXC probe step baseContainerApiPresent is false".to_owned(),
+            BUILD_FIX,
+        );
     }
-    match probe.run_container(PROBE_COMMAND, &UI_POLICY) {
+    let program = eawfd.as_str();
+    let folder = program
+        .rsplit_once('\\')
+        .map_or(program, |(folder, _)| folder);
+    match probe.run_container(&format!("\"{program}\" {PATH_CHECK}"), folder, &UI_POLICY) {
         Ok(0) => CheckStatus::Ok,
-        Ok(code) => missing(format!(
-            "the MXC probe container {PROBE_COMMAND} exited {code}"
-        )),
-        Err(error) => missing(format!(
-            "the MXC probe container {PROBE_COMMAND} did not start: {error}"
-        )),
+        Ok(code) if code == i32::from(PATH_HIDDEN) => missing(
+            "the container hides drive letters, so git, Node realpath and Rust canonicalize fail"
+                .to_owned(),
+            PATH_FIX,
+        ),
+        Ok(code) => missing(
+            format!("the MXC probe container eawfd {PATH_CHECK} exited {code}"),
+            BUILD_FIX,
+        ),
+        Err(error) => missing(
+            format!("the MXC probe container eawfd {PATH_CHECK} did not run: {error}"),
+            BUILD_FIX,
+        ),
     }
 }
 
@@ -196,12 +229,13 @@ pub fn smart_app_control_status(state: SmartAppControl) -> CheckStatus {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::error::Error;
 
     use super::{
-        CheckStatus, MxcProbe, PROBE_COMMAND, SmartAppControl, admit, backend_status,
+        CheckStatus, MxcProbe, PATH_CHECK, PATH_HIDDEN, SmartAppControl, admit, backend_status,
         smart_app_control_status, user_env_status,
     };
-    use crate::windows::request::{UI_POLICY, UiPolicy};
+    use crate::windows::request::{PolicyPath, RequestError, UI_POLICY, UiPolicy};
     use crate::{Backend, LaunchError};
 
     /// A probe answering from fixed values and recording each container
@@ -210,7 +244,7 @@ mod tests {
         build: &'static str,
         api: bool,
         container: Result<i32, String>,
-        started: RefCell<Vec<(String, UiPolicy)>>,
+        started: RefCell<Vec<(String, String, UiPolicy)>>,
     }
 
     impl Stub {
@@ -233,16 +267,25 @@ mod tests {
             self.api
         }
 
-        fn run_container(&self, command_line: &str, ui: &UiPolicy) -> Result<i32, String> {
+        fn run_container(
+            &self,
+            command_line: &str,
+            readonly: &str,
+            ui: &UiPolicy,
+        ) -> Result<i32, String> {
             self.started
                 .borrow_mut()
-                .push((command_line.to_owned(), *ui));
+                .push((command_line.to_owned(), readonly.to_owned(), *ui));
             self.container.clone()
         }
     }
 
     /// A build above every floor of the build table.
     const HIGH_BUILD: &str = "10.0.29999.9999";
+
+    fn eawfd() -> Result<PolicyPath, RequestError> {
+        PolicyPath::parse(r"C:\Program Files\eawf\eawfd.exe")
+    }
 
     fn reason(status: &CheckStatus) -> &str {
         match status {
@@ -252,9 +295,10 @@ mod tests {
     }
 
     #[test]
-    fn windows_backend_probe_fails_without_the_container_api_on_a_high_build() {
+    fn windows_backend_probe_fails_without_the_container_api_on_a_high_build()
+    -> Result<(), RequestError> {
         let probe = Stub::new(HIGH_BUILD, false, Ok(0));
-        let status = backend_status(&probe);
+        let status = backend_status(&probe, &eawfd()?);
         assert!(matches!(status, CheckStatus::Missing { .. }), "{status:?}");
         assert!(
             reason(&status).contains("baseContainerApiPresent"),
@@ -273,13 +317,15 @@ mod tests {
             ),
             "{refused:?}"
         );
+        Ok(())
     }
 
     #[test]
-    fn windows_backend_probe_refusal_names_the_step_and_the_build_table() -> Result<(), String> {
-        let status = backend_status(&Stub::new(HIGH_BUILD, false, Ok(0)));
+    fn windows_backend_probe_refusal_names_the_step_and_the_build_table()
+    -> Result<(), Box<dyn Error>> {
+        let status = backend_status(&Stub::new(HIGH_BUILD, false, Ok(0)), &eawfd()?);
         let Err(refused) = admit(&status) else {
-            return Err("a failing backend row admitted a Run".to_owned());
+            return Err("a failing backend row admitted a Run".into());
         };
         let text = refused.to_string();
         assert!(text.starts_with("jail_unavailable: "), "{text}");
@@ -290,25 +336,52 @@ mod tests {
     }
 
     #[test]
-    fn windows_backend_probe_never_passes_on_the_build_number_alone() {
+    fn windows_backend_probe_never_passes_on_the_build_number_alone() -> Result<(), RequestError> {
         for container in [Ok(1), Err("UnsupportedContainment".to_owned())] {
-            let status = backend_status(&Stub::new(HIGH_BUILD, true, container));
+            let status = backend_status(&Stub::new(HIGH_BUILD, true, container), &eawfd()?);
             assert!(matches!(status, CheckStatus::Missing { .. }), "{status:?}");
-            assert!(reason(&status).contains(PROBE_COMMAND), "{status:?}");
+            assert!(reason(&status).contains(PATH_CHECK), "{status:?}");
+            assert!(!reason(&status).contains("drive letters"), "{status:?}");
             assert!(admit(&status).is_err());
         }
+        Ok(())
     }
 
     #[test]
-    fn windows_backend_probe_passes_when_one_container_exits_zero_with_the_run_ui_policy() {
-        let probe = Stub::new("10.0.26100.9278", true, Ok(0));
-        let status = backend_status(&probe);
-        assert_eq!(status, CheckStatus::Ok);
-        assert!(admit(&status).is_ok());
-        assert_eq!(
-            *probe.started.borrow(),
-            [(PROBE_COMMAND.to_owned(), UI_POLICY)]
-        );
+    fn windows_backend_probe_refuses_a_container_that_hides_drive_letters()
+    -> Result<(), Box<dyn Error>> {
+        let hidden = Ok(i32::from(PATH_HIDDEN));
+        let status = backend_status(&Stub::new(HIGH_BUILD, true, hidden), &eawfd()?);
+        let Err(refused) = admit(&status) else {
+            return Err("a container hiding drive letters admitted a Run".into());
+        };
+        let text = refused.to_string();
+        assert!(text.starts_with("jail_unavailable: "), "{text}");
+        for part in ["hides drive letters", "git", "KB5135566", HIGH_BUILD] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("26100.9278"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_backend_probe_passes_when_one_container_resolves_the_hubs_folder()
+    -> Result<(), RequestError> {
+        for build in ["10.0.26100.9278", "10.0.20348.1"] {
+            let probe = Stub::new(build, true, Ok(0));
+            let status = backend_status(&probe, &eawfd()?);
+            assert_eq!(status, CheckStatus::Ok);
+            assert!(admit(&status).is_ok());
+            assert_eq!(
+                *probe.started.borrow(),
+                [(
+                    r#""C:\Program Files\eawf\eawfd.exe" --path-check"#.to_owned(),
+                    r"C:\Program Files\eawf".to_owned(),
+                    UI_POLICY
+                )]
+            );
+        }
+        Ok(())
     }
 
     #[test]

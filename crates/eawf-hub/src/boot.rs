@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use eawf_jail::windows::probe::{PATH_CHECK, PATH_HIDDEN};
 use eawf_layout::{
     BUILD_INSTANCE, Endpoint, HomeNotFound, Instance, InstanceError, Repo, Selection,
     TEST_INSTANCE, User, UserRoots,
@@ -212,7 +213,15 @@ pub enum BootError {
 /// Runs `eawfd` with the process arguments and returns its exit status: 0
 /// when it served until idle or another hub of the instance runs, 1 for a
 /// command line it does not accept, 5 when it could not start.
+///
+/// With [`PATH_CHECK`] as its only argument it starts no hub: it exits 0
+/// when its own folder resolves, else [`PATH_HIDDEN`]. The Windows jail's
+/// backend probe runs that form inside a container.
 pub fn main(args: impl IntoIterator<Item = OsString>) -> std::process::ExitCode {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if matches!(args.as_slice(), [_, word] if word == PATH_CHECK) {
+        return std::process::ExitCode::from(path_check(env::current_exe()));
+    }
     let code = match Args::parse(args) {
         Ok(args) => match run(&args) {
             Ok(()) => ExitCode::Ok,
@@ -227,6 +236,20 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> std::process::ExitCode 
         }
     };
     std::process::ExitCode::from(code.code())
+}
+
+/// Returns the exit status of [`PATH_CHECK`] for the program `exe`: 0 when
+/// its folder canonicalizes, which on Windows maps the folder back to its
+/// drive letter, else [`PATH_HIDDEN`].
+fn path_check(exe: io::Result<PathBuf>) -> u8 {
+    let resolved = exe.and_then(|exe| fs::canonicalize(exe.parent().unwrap_or(&exe)));
+    match resolved {
+        Ok(_) => 0,
+        Err(error) => {
+            eprintln!("eawfd: cannot resolve its own folder: {error}");
+            PATH_HIDDEN
+        }
+    }
 }
 
 /// Boots the hub and serves until it is idle.
@@ -518,5 +541,37 @@ async fn serve_until_idle<L: crate::transport::Listener>(
             tokio::time::sleep(DRAIN_ANSWER_GRACE).await;
             tracing::info!("drained: exiting");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::ffi::OsString;
+    use std::io;
+
+    use eawf_jail::windows::probe::{PATH_CHECK, PATH_HIDDEN};
+
+    use super::{Args, USAGE, path_check};
+
+    #[test]
+    fn path_check_exits_zero_only_when_the_programs_folder_resolves() -> io::Result<()> {
+        assert_eq!(path_check(env::current_exe()), 0);
+        let absent = env::current_exe()?.with_file_name("no-such-folder");
+        assert_eq!(path_check(Ok(absent.join("eawfd"))), PATH_HIDDEN);
+        let unknown = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert_eq!(path_check(Err(unknown)), PATH_HIDDEN);
+        Ok(())
+    }
+
+    #[test]
+    fn path_check_argument_starts_no_hub_and_stays_out_of_the_usage() {
+        let args = ["eawfd", PATH_CHECK].map(OsString::from);
+        assert!(Args::parse(args.clone()).is_err());
+        assert_eq!(
+            format!("{:?}", super::main(args)),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
+        assert!(!USAGE.contains(PATH_CHECK), "{USAGE}");
     }
 }
