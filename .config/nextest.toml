@@ -5,7 +5,8 @@
 retries = 0
 fail-fast = false
 # A test slower than 5 s outside the end-to-end and live tests is a defect:
-# it is reported slow at 5 s and terminated at 20 s.
+# it is reported slow at 5 s and terminated at 20 s, on a hosted runner at
+# 120 s (profiles ci and nightly).
 slow-timeout = { period = "5s", terminate-after = 4 }
 
 # The fire proof of the slow-test timeout runs a nested nextest run that
@@ -54,8 +55,18 @@ threads-required = "num-test-threads"
 filter = "binary(e2e)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
+# The hub's own tests that start the fake worker, directly or through a
+# shared fixture, build it on first use, as the end-to-end tests build
+# eawfd, so a clean target needs the same limit.
+[[profile.default.overrides]]
+filter = "package(eawf-hub) & test(/^(budget|jail::commit|ops::scheduler|ops::stalls|recovery|route|scheduler::admission|scheduler::login|scheduler::queue|server|worker::exit|worker::supervise)::/)"
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.ci]
 retries = 0
+# A hosted runner can stall: tests that take 4 s to 17 s there have run past
+# 20 s on one. They still report slow at 5 s, and a hung test ends at 120 s.
+slow-timeout = { period = "5s", terminate-after = 24 }
 
 [profile.ci.junit]
 path = "junit.xml"
@@ -63,6 +74,8 @@ path = "junit.xml"
 [profile.nightly]
 # A test that fails, then passes, is a flake candidate in the JUnit output.
 retries = 2
+# The nightly runs use the same hosted runners as profile ci.
+slow-timeout = { period = "5s", terminate-after = 24 }
 
 [profile.nightly.junit]
 path = "junit.xml"

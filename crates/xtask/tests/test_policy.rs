@@ -70,6 +70,17 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
     );
     assert_eq!(string("profile.default.slow-timeout.period")?, "5s");
     assert_eq!(integer("profile.default.slow-timeout.terminate-after")?, 4);
+    // A stalled hosted runner gets 120 s before a test is terminated.
+    for profile in ["ci", "nightly"] {
+        assert_eq!(
+            string(&format!("profile.{profile}.slow-timeout.period"))?,
+            "5s"
+        );
+        assert_eq!(
+            integer(&format!("profile.{profile}.slow-timeout.terminate-after"))?,
+            24
+        );
+    }
 
     assert_eq!(integer("profile.ci.retries")?, 0);
     assert_eq!(integer("profile.nightly.retries")?, 2);
@@ -97,7 +108,7 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
             overrides.push((name.as_str(), entry));
         }
     }
-    assert_eq!(overrides.len(), 5, "five overrides in every profile");
+    assert_eq!(overrides.len(), 6, "six overrides in every profile");
     assert!(overrides.iter().all(|(profile, _)| *profile == "default"));
     let slow = overrides[0]
         .1
@@ -243,7 +254,65 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
         Some(4)
     );
     assert_eq!(e2e_timeout.len(), 2, "period and terminate-after only");
+    // The hub test modules whose first use builds the fake worker get the
+    // same limit.
+    let worker = overrides[5]
+        .1
+        .as_table()
+        .context("an override is a table")?;
+    assert_eq!(
+        worker.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["filter", "slow-timeout"]
+    );
+    let filter = worker
+        .get("filter")
+        .and_then(toml::Value::as_str)
+        .context("the fake worker override has a filter")?;
+    let named: Vec<&str> = filter
+        .strip_prefix("package(eawf-hub) & test(/^(")
+        .and_then(|rest| rest.strip_suffix(")::/)"))
+        .context("the filter names modules of eawf-hub")?
+        .split('|')
+        .collect();
+    assert_eq!(named, fake_worker_modules()?);
+    assert_eq!(
+        worker.get("slow-timeout").and_then(toml::Value::as_table),
+        Some(e2e_timeout)
+    );
     Ok(())
+}
+
+/// The eawf-hub modules whose tests start the fake worker, in order: each
+/// source file that calls `fake_worker` or `scenario`, or uses the
+/// scheduler queue's test fixture, which starts it too.
+fn fake_worker_modules() -> Result<Vec<String>> {
+    let source = workspace_root()?.join("crates/eawf-hub/src");
+    let mut folders = vec![source.clone()];
+    let mut modules = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let text = fs::read_to_string(&path)?;
+            if ["fake_worker()", "scenario(", "queue::testing::"]
+                .iter()
+                .any(|mark| text.contains(mark))
+            {
+                let module: Vec<_> = path
+                    .strip_prefix(&source)?
+                    .with_extension("")
+                    .iter()
+                    .map(|part| part.to_string_lossy().into_owned())
+                    .collect();
+                modules.push(module.join("::"));
+            }
+        }
+    }
+    modules.sort();
+    Ok(modules)
 }
 
 #[test]
@@ -261,6 +330,20 @@ fn nextest_slow_timeout_reports_slow_and_terminates_hung_tests() -> Result<()> {
     let e2e = fixture.path().join("tests/e2e");
     fs::create_dir_all(&e2e)?;
     fs::write(e2e.join("main.rs"), "//! No end-to-end test.\n")?;
+    // Likewise for a package() filter: an empty member stands for the hub.
+    let hub = fixture.path().join("eawf-hub");
+    fs::create_dir_all(hub.join("src"))?;
+    fs::write(hub.join("src/lib.rs"), "//! No test.\n")?;
+    fs::write(
+        hub.join("Cargo.toml"),
+        "[package]\nname = \"eawf-hub\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )?;
+    let manifest = fixture.path().join("Cargo.toml");
+    let root_manifest = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        root_manifest.replace("[workspace]", "[workspace]\nmembers = [\"eawf-hub\"]"),
+    )?;
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let mut command = Command::new(cargo);
