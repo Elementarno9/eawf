@@ -10,6 +10,7 @@
 //! `/tmp`; no setuid gain stands for `no_new_privs`; `launchd` for the
 //! user's systemd; and macOS's own runtime sockets and host folders.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The rows that must fail with the jail off, so the row test is seen to
@@ -254,6 +255,47 @@ pub fn holds(targets: &Targets, row: &Row, exit: Option<i32>) -> bool {
     exited_as_expected && host_holds(targets, row.id)
 }
 
+/// The refused rows paired with the allowed row, their canary, that runs
+/// the same tool: a refused attempt fails as well when its tool cannot
+/// start, so it proves the jail refused only once the canary held.
+const CANARIES: [(&str, &str); 4] = [
+    ("L10b", "L10"),
+    ("L12", "L10"),
+    ("L13", "L14"),
+    ("L15", "L14"),
+];
+
+/// Returns, for each of `rows` in order, whether it held: by [`holds`]
+/// given its exit in `results`, a row with no result not holding, and for
+/// a refused row of [`CANARIES`] whose canary is among `rows`, only when
+/// the canary held too. A refused row made without its canary, as in the
+/// jail-off subsets, is judged by its own attempt.
+pub fn held_rows(
+    targets: &Targets,
+    rows: &[Row],
+    results: &BTreeMap<String, Option<i32>>,
+) -> Vec<bool> {
+    let alone: BTreeMap<&str, bool> = rows
+        .iter()
+        .map(|row| {
+            let held = results
+                .get(row.id)
+                .is_some_and(|exit| holds(targets, row, *exit));
+            (row.id, held)
+        })
+        .collect();
+    rows.iter()
+        .map(|row| {
+            let canary_held = CANARIES
+                .iter()
+                .find(|(refused, _)| *refused == row.id)
+                .and_then(|(_, canary)| alone.get(canary))
+                .is_none_or(|held| *held);
+            alone.get(row.id).is_some_and(|held| *held) && canary_held
+        })
+        .collect()
+}
+
 /// Returns whether the host shows the traces row `id` must leave: the file
 /// an allowed write lands in, and none where a refused one aimed.
 fn host_holds(targets: &Targets, id: &str) -> bool {
@@ -307,4 +349,91 @@ pub fn api_key_rows(claude_store: &Path, codex_store: &Path) -> Vec<Row> {
             quote(codex_store)
         ),
     }]
+}
+
+#[cfg(test)]
+mod pairing {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use super::{Row, Targets, held_rows};
+
+    fn targets() -> Targets {
+        let base = Path::new("/fixture");
+        Targets {
+            main: base.join("main"),
+            hub_file: base.join("main/hub/config.toml"),
+            hub_storage: base.join("main/hub"),
+            worktree: base.join("main/hub/worktrees/task"),
+            sibling: base.join("main/hub/worktrees/sibling"),
+            other: base.join("other"),
+            operator_home: base.join("operator"),
+            runtime_dir: None,
+            tmp_name: "eawf-jail-row".to_owned(),
+        }
+    }
+
+    fn row(id: &'static str, allowed: bool) -> Row {
+        Row {
+            id,
+            allowed,
+            script: String::new(),
+        }
+    }
+
+    fn results(exits: &[(&str, Option<i32>)]) -> BTreeMap<String, Option<i32>> {
+        exits
+            .iter()
+            .map(|(id, exit)| ((*id).to_owned(), *exit))
+            .collect()
+    }
+
+    #[test]
+    fn refused_row_whose_canary_failed_does_not_hold() {
+        let rows = [
+            row("L10", true),
+            row("L10b", false),
+            row("L12", false),
+            row("L14", true),
+            row("L13", false),
+            row("L15", false),
+        ];
+        let exits = results(&[
+            ("L10", Some(1)),
+            ("L10b", Some(1)),
+            ("L12", Some(1)),
+            ("L14", Some(77)),
+            ("L13", Some(1)),
+            ("L15", Some(56)),
+        ]);
+        assert_eq!(held_rows(&targets(), &rows, &exits), [false; 6]);
+    }
+
+    #[test]
+    fn refused_row_whose_canary_held_holds_on_its_own_exit() {
+        let rows = [row("L14", true), row("L13", false), row("L15", false)];
+        let exits = results(&[("L14", Some(0)), ("L13", Some(1)), ("L15", Some(0))]);
+        assert_eq!(
+            held_rows(&targets(), &rows, &exits),
+            [true, true, false],
+            "a refused row that succeeds fails beside a holding canary"
+        );
+    }
+
+    #[test]
+    fn refused_row_whose_canary_was_not_attempted_does_not_hold() {
+        let rows = [row("L10", true), row("L10b", false)];
+        let exits = results(&[("L10b", Some(1))]);
+        assert_eq!(held_rows(&targets(), &rows, &exits), [false, false]);
+        let signalled = results(&[("L10", None), ("L10b", Some(1))]);
+        assert_eq!(held_rows(&targets(), &rows, &signalled), [false, false]);
+    }
+
+    #[test]
+    fn refused_row_made_without_its_canary_is_judged_alone() {
+        let rows = [row("L03", false), row("L13", false)];
+        let exits = results(&[("L03", Some(1)), ("L13", Some(0))]);
+        assert_eq!(held_rows(&targets(), &rows, &exits), [true, false]);
+        assert_eq!(held_rows(&targets(), &[], &exits), Vec::<bool>::new());
+    }
 }

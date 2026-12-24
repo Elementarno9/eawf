@@ -37,7 +37,7 @@ use eawf_model::urn::{EntityKey, Urn, UrnTarget};
 use eawf_store::record::WriterInfo;
 use eawf_store::registry::{Registry, RepoEntry, repo_id};
 use jail_rows::{
-    ALLOWED_HOST, JAIL_OFF_FAILS, KILL_ROW, REFUSED_HOST, ROW_COUNT, Row, Targets, holds,
+    ALLOWED_HOST, JAIL_OFF_FAILS, KILL_ROW, REFUSED_HOST, ROW_COUNT, Row, Targets, held_rows,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -466,9 +466,8 @@ impl Fixture {
     fn failing(&self, rows: &[Row]) -> Result<Vec<&'static str>, Box<dyn Error>> {
         let results = self.results()?;
         let mut failing = Vec::new();
-        for row in rows {
+        for (row, held) in rows.iter().zip(held_rows(&self.targets, rows, &results)) {
             let exit = results.get(row.id);
-            let held = exit.is_some_and(|exit| holds(&self.targets, row, *exit));
             eprintln!(
                 "{} | expected {} | exit {} | {}",
                 row.id,

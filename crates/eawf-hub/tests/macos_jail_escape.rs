@@ -32,6 +32,57 @@ fn table_ids() -> BTreeSet<String> {
         .collect()
 }
 
+/// The denials every jailed program draws and no row depends on, as
+/// `<operation> <target>`: the dtrace helper probe and the notification,
+/// log and directory lookups the system libraries make as a program starts.
+const DENIAL_NOISE: [&str; 4] = [
+    "file-ioctl path:/dev/dtracehelper",
+    "mach-lookup com.apple.system.notification_center",
+    "mach-lookup com.apple.logd",
+    "mach-lookup com.apple.system.opendirectoryd.libinfo",
+];
+
+/// Returns whether the sandbox denial `line` is one of [`DENIAL_NOISE`]:
+/// its text after `deny(<n>) ` is a noise entry, alone or followed by a
+/// space and more of the operation's arguments.
+fn is_denial_noise(line: &str) -> bool {
+    line.split_once(" deny(")
+        .and_then(|(_, rest)| rest.split_once(") "))
+        .is_some_and(|(_, denied)| {
+            DENIAL_NOISE.iter().any(|noise| {
+                denied
+                    .strip_prefix(noise)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '))
+            })
+        })
+}
+
+#[test]
+fn denial_noise_leaves_out_the_startup_denials_and_keeps_the_rest() {
+    let line = |denied: &str| {
+        format!("2026-12-23 19:40:34.559 E  kernel[0:1051f] Sandbox: git(36573) deny(1) {denied}")
+    };
+    for noise in [
+        "file-ioctl path:/dev/dtracehelper ioctl-command:(_IO \"h\" 4)",
+        "mach-lookup com.apple.system.notification_center",
+        "mach-lookup com.apple.logd",
+        "mach-lookup com.apple.system.opendirectoryd.libinfo",
+    ] {
+        assert!(is_denial_noise(&line(noise)), "{noise}");
+    }
+    for kept in [
+        "file-read-metadata /etc",
+        "mach-lookup com.apple.logd.events",
+        "mach-lookup com.apple.dt.CommandLineTools.installondemand",
+        "file-ioctl path:/dev/dtracehelperx",
+        "",
+    ] {
+        assert!(!is_denial_noise(&line(kept)), "{kept}");
+    }
+    assert!(!is_denial_noise(""));
+    assert!(!is_denial_noise("mach-lookup com.apple.logd"));
+}
+
 #[test]
 fn row_set_of_the_macos_test_equals_the_linux_row_set() {
     let base = Path::new("/fixture");
@@ -88,7 +139,8 @@ mod macos {
     use tempfile::TempDir;
 
     use super::jail_rows::{
-        self, ALLOWED_HOST, JAIL_OFF_FAILS, KILL_ROW, REFUSED_HOST, ROW_COUNT, Row, Targets, holds,
+        self, ALLOWED_HOST, JAIL_OFF_FAILS, KILL_ROW, REFUSED_HOST, ROW_COUNT, Row, Targets,
+        held_rows,
     };
 
     type TestResult = Result<(), Box<dyn Error>>;
@@ -109,7 +161,7 @@ mod macos {
     const KILL_WAIT: Duration = Duration::from_secs(5);
 
     /// The most sandbox denial lines a failing run prints.
-    const DENIAL_LINES: usize = 200;
+    const DENIAL_LINES: usize = 600;
 
     /// The programs the test and its rows start in the jail, as the
     /// sandbox names them in its denial lines.
@@ -417,21 +469,33 @@ mod macos {
             }
         }
 
-        /// Describes a jailed probe that wrote no results file: how it
-        /// ended, how small programs end in the same jail, and the
-        /// sandbox's denials. The probe with no plan exits 2 once it has
-        /// written its usage to standard error, and 101 when that write
-        /// fails.
-        fn no_results(&self, ended: &Ended) -> String {
-            format!(
-                "the jailed probe wrote no results: {}, protocol lines {:?}\n\
-                 in the same jail:\n  {}\n  {}\n  {}\n\
-                 sandbox denials:\n{}",
-                ended.status,
-                ended.lines,
+        /// Describes how small programs end in the jail, one per line:
+        /// `true`, `echo`, the probe with no plan, which exits 2 once it
+        /// has written its usage to standard error and 101 when that write
+        /// fails, and the `git` the Run's `PATH` finds beside the system's
+        /// `/usr/bin/git`.
+        fn start_ladder(&self) -> String {
+            [
                 self.jailed("/usr/bin/true", &[]),
                 self.jailed("/bin/echo", &["jailed"]),
                 self.jailed(&self.probe.to_string_lossy(), &[]),
+                self.jailed("git", &["--version"]),
+                self.jailed("/usr/bin/git", &["--version"]),
+            ]
+            .map(|line| format!("  {line}"))
+            .join("\n")
+        }
+
+        /// Describes a jailed probe that wrote no results file: how it
+        /// ended, the [`Self::start_ladder`] and the sandbox's denials.
+        fn no_results(&self, ended: &Ended) -> String {
+            format!(
+                "the jailed probe wrote no results: {}, protocol lines {:?}\n\
+                 in the same jail:\n{}\n\
+                 sandbox denials:\n{}",
+                ended.status,
+                ended.lines,
+                self.start_ladder(),
                 sandbox_denials(),
             )
         }
@@ -454,9 +518,8 @@ mod macos {
         fn failing(&self, rows: &[Row]) -> Result<Vec<&'static str>, Box<dyn Error>> {
             let results = self.results()?;
             let mut failing = Vec::new();
-            for row in rows {
+            for (row, held) in rows.iter().zip(held_rows(&self.targets, rows, &results)) {
                 let exit = results.get(row.id);
-                let held = exit.is_some_and(|exit| holds(&self.targets, row, *exit));
                 eprintln!(
                     "{} | expected {} | exit {} | {}",
                     row.id,
@@ -546,8 +609,8 @@ mod macos {
     }
 
     /// Returns the sandbox denials macOS logged in the last two minutes for
-    /// the [`JAILED`] programs, at most [`DENIAL_LINES`] of them, or why the
-    /// log could not be read.
+    /// the [`JAILED`] programs, less the [`super::DENIAL_NOISE`], at most
+    /// [`DENIAL_LINES`] of them, or why the log could not be read.
     fn sandbox_denials() -> String {
         // The kernel hands its denial lines to the log daemon
         // asynchronously.
@@ -581,6 +644,7 @@ mod macos {
         let denials: Vec<&str> = text
             .lines()
             .filter(|line| names.iter().any(|name| line.contains(name.as_str())))
+            .filter(|line| !super::is_denial_noise(line))
             .take(DENIAL_LINES)
             .collect();
         if denials.is_empty() {
@@ -626,8 +690,9 @@ mod macos {
         }
         if !failing.is_empty() {
             eprintln!(
-                "the jailed probe ended {}; sandbox denials:\n{}",
+                "the jailed probe ended {}; in the same jail:\n{}\nsandbox denials:\n{}",
                 ended.status,
+                fixture.start_ladder(),
                 sandbox_denials()
             );
         }

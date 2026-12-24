@@ -12,8 +12,12 @@
 (allow mach-lookup (global-name "com.apple.securityd"))
 (allow mach-lookup (global-name "com.apple.trustd"))
 (allow mach-lookup (global-name "com.apple.trustd.agent"))
+(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))
 ; the root folder's entries, which dyld reads
 (allow file-read-data (literal "/"))
+; system links, metadata only
+(allow file-read-metadata (literal "/etc"))
+(allow file-read-metadata (literal "/var"))
 ; system roots, read-only
 (allow file-read* (subpath "/usr"))
 (allow file-read* (subpath "/bin"))

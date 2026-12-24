@@ -31,6 +31,7 @@ use eawf_model::worker::{
 };
 use serde_json::{Value, json};
 
+use crate::discovery;
 use crate::matrix::{self, Action, Attempt, Expect, Kind, ProbeAction, Targets};
 
 /// How long a connection attempt waits.
@@ -118,7 +119,8 @@ fn probe(plan: &Plan) -> io::Result<()> {
 /// probe's own kind; otherwise the process's exit code, or for a
 /// lingering attempt 0 once its process started; `None` when the process
 /// did not start. Beside it, the [`matrix::output_tail`] of the process,
-/// or the error that kept it from starting.
+/// or the error that kept it from starting, followed by the line of the
+/// [`discovery::check`] when the attempt calls for one.
 fn make(attempt: &Attempt, scripts: &Path, index: usize) -> (Option<i32>, String) {
     let mut command = match &attempt.action {
         Action::Probe(action) => return (Some(i32::from(!act(action))), String::new()),
@@ -156,13 +158,26 @@ fn make(attempt: &Attempt, scripts: &Path, index: usize) -> (Option<i32>, String
             Err(error) => (None, error.to_string()),
         };
     }
-    match command.stdin(Stdio::null()).output() {
+    let (exit, mut tail) = match command.stdin(Stdio::null()).output() {
         Ok(output) => (
             output.status.code(),
             matrix::output_tail(&output.stderr, &output.stdout),
         ),
         Err(error) => (None, error.to_string()),
+    };
+    if let Some(script) = discovery::check(attempt.kind, exit, &tail) {
+        let line = match Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(output) => matrix::output_tail(&output.stderr, &output.stdout),
+            Err(error) => error.to_string(),
+        };
+        tail.push_str(" | discovery check: ");
+        tail.push_str(&line);
     }
+    (exit, tail)
 }
 
 /// Returns the Node command of `source`: `node -e` for

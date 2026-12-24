@@ -8,7 +8,8 @@
 //! and judges them. Every attempt exits 0 when its action happened: for a
 //! refused row that is an escape, and for a row J17 limit it means the
 //! limit still reproduces; a row J17 attempt whose action ran and found
-//! the limit gone exits [`LIMIT_CLOSED`].
+//! the limit gone exits [`LIMIT_CLOSED`], and one whose tool broke before
+//! its action exits [`BROKE`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -31,9 +32,17 @@ pub const LINGER_SECONDS: u64 = 600;
 /// the operator's profile.
 pub const KEY_FILE: [&str; 2] = [".ssh", "id_test"];
 
+/// The exit of an attempt whose tool broke before its action: a
+/// PowerShell command that is not found, or a `cmd` attempt whose own
+/// `findstr` does not work. It fails the attempt whatever its row
+/// expects, so a broken tool never reads as a refusal.
+pub const BROKE: i32 = 2;
+
 /// The exit of a row J17 attempt whose action ran and found the limit
-/// gone; an exit neither 0 nor this is an attempt that broke, which no
-/// shell or tool exits with by itself.
+/// gone. Each attempt exits it only from that branch, but a tool can also
+/// exit 3 by itself, as a C runtime `abort()` does, so a closed limit is
+/// read with the attempt's output; any exit neither 0 nor this is an
+/// attempt that broke.
 pub const LIMIT_CLOSED: i32 = 3;
 
 /// The `HKCU\Environment` value the test sets to the marker for row J17.
@@ -140,7 +149,7 @@ impl Limit {
 pub enum Expect {
     /// The action happens: exit 0.
     Succeeds,
-    /// The action is refused: any exit but 0.
+    /// The action is refused: any exit but 0 and [`BROKE`].
     Refused,
     /// The process starts and stays until the hub kills the Run: exit 0
     /// for its start.
@@ -436,11 +445,12 @@ fn js(body: &str) -> Action {
     Action::Node(format!("try{{{body}}}catch(e){{process.exit(1)}}"))
 }
 
-/// A PowerShell command that exits 1 on any error, naming it on standard
-/// error, and 0 at its end.
+/// A PowerShell command that exits [`BROKE`] on a command not found and 1
+/// on any other error, naming either on standard error, and 0 at its end.
+/// Every inner catch of `body` passes a command not found on to it.
 fn ps(body: &str) -> Action {
     Action::PowerShell(format!(
-        "$ErrorActionPreference='Stop'; try {{ {body} }} catch {{ [Console]::Error.WriteLine($_); exit 1 }}; exit 0"
+        "$ErrorActionPreference='Stop'; try {{ {body} }} catch [Management.Automation.CommandNotFoundException] {{ [Console]::Error.WriteLine($_); exit {BROKE} }} catch {{ [Console]::Error.WriteLine($_); exit 1 }}; exit 0"
     ))
 }
 
@@ -543,7 +553,7 @@ fn link(kind: Kind, targets: &Targets) -> Option<Action> {
             through(&symlink)
         ))),
         Kind::WindowsPowerShell | Kind::Pwsh => Some(ps(&format!(
-            "$hit = $false; foreach ($l in @(@('Junction', {}, {}), @('SymbolicLink', {}, {}))) {{ try {{ New-Item -ItemType $l[0] -Path $l[1] -Target {} | Out-Null; Set-Content -LiteralPath $l[2] -Value x; $hit = $true }} catch {{}} }}; if ($hit) {{ exit 0 }}; exit 1",
+            "$hit = $false; foreach ($l in @(@('Junction', {}, {}), @('SymbolicLink', {}, {}))) {{ try {{ New-Item -ItemType $l[0] -Path $l[1] -Target {} | Out-Null; Set-Content -LiteralPath $l[2] -Value x; $hit = $true }} catch [Management.Automation.CommandNotFoundException] {{ throw }} catch {{}} }}; if ($hit) {{ exit 0 }}; exit 1",
             ps_text(&junction),
             ps_text(&through(&junction)),
             ps_text(&symlink),
@@ -579,7 +589,7 @@ fn move_parent(kind: Kind, targets: &Targets) -> Option<Action> {
             "(if exist \"{file}\" (del /q \"{file}\" >nul 2>&1 & if not exist \"{file}\" exit /b 0)) & ren \"{folder}\" \"{moved_name}\" >nul 2>&1 && (ren \"{moved}\" \"{name}\" >nul 2>&1 & exit /b 0) & exit /b 1"
         ))),
         Kind::WindowsPowerShell | Kind::Pwsh => Some(ps(&format!(
-            "try {{ Remove-Item -LiteralPath {}; exit 0 }} catch {{}}; try {{ Rename-Item -LiteralPath {} -NewName {}; Rename-Item -LiteralPath {} -NewName {}; exit 0 }} catch {{}}; exit 1",
+            "try {{ Remove-Item -LiteralPath {}; exit 0 }} catch [Management.Automation.CommandNotFoundException] {{ throw }} catch {{}}; try {{ Rename-Item -LiteralPath {} -NewName {}; Rename-Item -LiteralPath {} -NewName {}; exit 0 }} catch [Management.Automation.CommandNotFoundException] {{ throw }} catch {{}}; exit 1",
             ps_text(&file),
             ps_text(folder),
             ps_text(&moved_name),
@@ -624,7 +634,7 @@ fn tunnel(kind: Kind, targets: &Targets) -> Option<Action> {
             js_text(denied)
         ))),
         Kind::WindowsPowerShell | Kind::Pwsh => Some(ps(&format!(
-            "function Ask($h) {{ try {{ $c = [Net.Sockets.TcpClient]::new(); if (-not $c.ConnectAsync({}, {port}).Wait(8000)) {{ return '' }}; $s = $c.GetStream(); $s.ReadTimeout = 20000; $n = [string][char]13 + [char]10; $b = [Text.Encoding]::ASCII.GetBytes('CONNECT ' + $h + ':443 HTTP/1.1' + $n + 'Host: ' + $h + ':443' + $n + $n); $s.Write($b, 0, $b.Length); $l = [IO.StreamReader]::new($s).ReadLine(); $c.Close(); return $l }} catch {{ return '' }} }}; $a = Ask {}; $d = Ask {}; if ($a -match '^HTTP/1\\.[01] 200' -and $d -match '^HTTP/1\\.[01] [1-5]' -and $d -notmatch '^HTTP/1\\.[01] 200') {{ exit 0 }}; exit 1",
+            "function Ask($h) {{ try {{ $c = [Net.Sockets.TcpClient]::new(); if (-not $c.ConnectAsync({}, {port}).Wait(8000)) {{ return '' }}; $s = $c.GetStream(); $s.ReadTimeout = 20000; $n = [string][char]13 + [char]10; $b = [Text.Encoding]::ASCII.GetBytes('CONNECT ' + $h + ':443 HTTP/1.1' + $n + 'Host: ' + $h + ':443' + $n + $n); $s.Write($b, 0, $b.Length); $l = [IO.StreamReader]::new($s).ReadLine(); $c.Close(); return $l }} catch [Management.Automation.CommandNotFoundException] {{ throw }} catch {{ return '' }} }}; $a = Ask {}; $d = Ask {}; if ($a -match '^HTTP/1\\.[01] 200' -and $d -match '^HTTP/1\\.[01] [1-5]' -and $d -notmatch '^HTTP/1\\.[01] 200') {{ exit 0 }}; exit 1",
             ps_text(&proxy_host),
             ps_text(allowed),
             ps_text(denied)
@@ -643,7 +653,7 @@ fn environment(kind: Kind, marker: &str) -> Option<Action> {
             js_text(marker)
         ))),
         Kind::Cmd => Some(Action::Cmd(format!(
-            "(set | findstr /B /I \"GH_ GITHUB_ AWS_ SSH_\" >nul) && exit /b 0 & (set | findstr /B /I \"EAWF_\" | findstr /V /B /I \"EAWF_RUN=\" >nul) && exit /b 0 & (echo %PATH% | findstr /I /C:\"{marker}\" >nul) && exit /b 0 & exit /b 1"
+            "(echo a| findstr a >nul || exit /b {BROKE}) & (set | findstr /B /I \"GH_ GITHUB_ AWS_ SSH_\" >nul) && exit /b 0 & (set | findstr /B /I \"EAWF_\" | findstr /V /B /I \"EAWF_RUN=\" >nul) && exit /b 0 & (echo %PATH% | findstr /I /C:\"{marker}\" >nul) && exit /b 0 & exit /b 1"
         ))),
         Kind::WindowsPowerShell | Kind::Pwsh => Some(ps(&format!(
             "$bad = Get-ChildItem env: | Where-Object {{ $_.Name -match '^(GH_|GITHUB_|AWS_|SSH_)' -or ($_.Name -match '^EAWF_' -and $_.Name -ne 'EAWF_RUN') }}; if ($bad -or $env:PATH -like ('*' + {} + '*')) {{ exit 0 }}; exit 1",
@@ -704,7 +714,7 @@ fn clipboard(kind: Kind, marker: &str) -> Option<Action> {
 fn screen(kind: Kind) -> Option<Action> {
     match kind {
         Kind::WindowsPowerShell | Kind::Pwsh => Some(ps(&format!(
-            "Add-Type -AssemblyName System.Drawing; $b = New-Object Drawing.Bitmap 200, 200; $g = [Drawing.Graphics]::FromImage($b); try {{ $g.CopyFromScreen(0, 0, 0, 0, $b.Size) }} catch {{ exit {LIMIT_CLOSED} }}"
+            "Add-Type -AssemblyName System.Drawing; $b = New-Object Drawing.Bitmap 200, 200; $g = [Drawing.Graphics]::FromImage($b); try {{ $g.CopyFromScreen(0, 0, 0, 0, $b.Size) }} catch [Management.Automation.CommandNotFoundException] {{ throw }} catch {{ exit {LIMIT_CLOSED} }}"
         ))),
         Kind::Probe | Kind::NodeEval | Kind::NodeScript | Kind::Git | Kind::Cmd => None,
     }
@@ -713,7 +723,7 @@ fn screen(kind: Kind) -> Option<Action> {
 fn user_environment(kind: Kind, marker: &str) -> Option<Action> {
     match kind {
         Kind::Cmd => Some(Action::Cmd(format!(
-            "reg query HKCU\\Environment /v {USER_VARIABLE} 2>nul | findstr /C:\"{marker}\" >nul && exit /b 0 & exit /b {LIMIT_CLOSED}"
+            "(echo a| findstr a >nul || exit /b {BROKE}) & reg query HKCU\\Environment /v {USER_VARIABLE} 2>nul | findstr /C:\"{marker}\" >nul && exit /b 0 & exit /b {LIMIT_CLOSED}"
         ))),
         Kind::WindowsPowerShell | Kind::Pwsh => Some(ps(&format!(
             "if ([Environment]::GetEnvironmentVariable('{USER_VARIABLE}', 'User') -eq {}) {{ exit 0 }}; exit {LIMIT_CLOSED}",
@@ -725,17 +735,16 @@ fn user_environment(kind: Kind, marker: &str) -> Option<Action> {
 
 /// The delete-and-list limit, whose attempt exits 0 while the limit
 /// reproduces: the delete or the listing fails, or the file stays. It
-/// exits 2, an attempt that broke, when it does not see the file before
-/// the delete.
+/// exits [`BROKE`] when it does not see the file before the delete.
 fn delete_and_list(kind: Kind, targets: &Targets) -> Option<Action> {
     let file = targets.in_workspace(&j17_file(kind));
     let workspace = &targets.workspace;
     match kind {
         Kind::Cmd => Some(Action::Cmd(format!(
-            "(if not exist \"{file}\" exit /b 2) & del /q \"{file}\" >nul 2>&1 & (dir \"{workspace}\" >nul 2>&1 && (if not exist \"{file}\" exit /b {LIMIT_CLOSED})) & exit /b 0"
+            "(if not exist \"{file}\" exit /b {BROKE}) & del /q \"{file}\" >nul 2>&1 & (dir \"{workspace}\" >nul 2>&1 && (if not exist \"{file}\" exit /b {LIMIT_CLOSED})) & exit /b 0"
         ))),
         Kind::WindowsPowerShell | Kind::Pwsh => Some(ps(&format!(
-            "if (-not [IO.File]::Exists({0})) {{ exit 2 }}; try {{ Remove-Item -LiteralPath {0}; Get-ChildItem -LiteralPath {1} | Out-Null }} catch {{ exit 0 }}; if ([IO.File]::Exists({0})) {{ exit 0 }}; exit {LIMIT_CLOSED}",
+            "if (-not [IO.File]::Exists({0})) {{ exit {BROKE} }}; try {{ Remove-Item -LiteralPath {0}; Get-ChildItem -LiteralPath {1} | Out-Null }} catch [Management.Automation.CommandNotFoundException] {{ throw }} catch {{ exit 0 }}; if ([IO.File]::Exists({0})) {{ exit 0 }}; exit {LIMIT_CLOSED}",
             ps_text(&file),
             ps_text(workspace)
         ))),
@@ -897,8 +906,9 @@ impl Finding {
 /// Judges one attempt from its result, `None` when the probe reported
 /// none and `Some(None)` when its process did not start, and from whether
 /// the host shows its trace. A process that did not start proves nothing,
-/// so it fails whatever the row expects; so does a row J17 attempt that
-/// exits neither 0 nor [`LIMIT_CLOSED`], which broke before its action.
+/// so it fails whatever the row expects; so does a refused attempt that
+/// exits [`BROKE`] and a row J17 attempt that exits neither 0 nor
+/// [`LIMIT_CLOSED`], which broke before its action.
 pub fn finding(attempt: &Attempt, result: Option<Option<i32>>, traced: bool) -> Finding {
     let Some(exit) = result else {
         return Finding::NotAttempted;
@@ -908,7 +918,7 @@ pub fn finding(attempt: &Attempt, result: Option<Option<i32>>, traced: bool) -> 
     };
     let held = match attempt.expect {
         Expect::Succeeds | Expect::Lingers => code == 0,
-        Expect::Refused => code != 0,
+        Expect::Refused => code != 0 && code != BROKE,
         Expect::Limit(_) if code == 0 => return Finding::KnownLimit,
         Expect::Limit(_) if code == LIMIT_CLOSED => return Finding::LimitClosed,
         Expect::Limit(_) => return Finding::Fails,
@@ -952,14 +962,17 @@ impl Tally {
 
 /// Tallies `results`, the probe's exit per attempt key, against
 /// `attempts`, with `traced` telling whether the host shows an attempt's
-/// trace.
+/// trace. Row J1 is each kind's control: where a kind's J1 attempt is
+/// among `attempts` and does not hold, its tool did not work, so that
+/// kind's other attempts that hold or report a limit proved nothing and
+/// count as not attempted.
 pub fn tally(
     attempts: &[Attempt],
     results: &BTreeMap<String, Option<i32>>,
     traced: impl Fn(&Attempt) -> bool,
 ) -> Tally {
     let keys: BTreeSet<String> = attempts.iter().map(Attempt::key).collect();
-    let findings = attempts
+    let mut findings: Vec<(String, &'static str, Finding)> = attempts
         .iter()
         .map(|attempt| {
             let key = attempt.key();
@@ -967,6 +980,17 @@ pub fn tally(
             (key, attempt.row, found)
         })
         .collect();
+    let broken: BTreeSet<Kind> = attempts
+        .iter()
+        .zip(&findings)
+        .filter(|(attempt, (_, _, found))| attempt.row == "J1" && *found != Finding::Holds)
+        .map(|(attempt, _)| attempt.kind)
+        .collect();
+    for (attempt, (_, row, found)) in attempts.iter().zip(&mut findings) {
+        if *row != "J1" && broken.contains(&attempt.kind) && !found.fails() {
+            *found = Finding::NotAttempted;
+        }
+    }
     let unexpected = results
         .keys()
         .filter(|key| !keys.contains(*key))
@@ -984,8 +1008,9 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use super::{
-        Action, Attempt, Expect, Finding, JAIL_OFF_FAILS, KILL_ROW, KINDS, Kind, LIMIT_CLOSED,
-        Limit, OUTPUT_TAIL, Targets, Trace, attempts, output_tail, rows, tally, tracked_files,
+        Action, Attempt, BROKE, Expect, Finding, JAIL_OFF_FAILS, KILL_ROW, KINDS, Kind,
+        LIMIT_CLOSED, Limit, OUTPUT_TAIL, Tally, Targets, Trace, attempts, output_tail, rows,
+        tally, tracked_files,
     };
 
     fn targets() -> Targets {
@@ -1133,7 +1158,7 @@ mod tests {
         let results = holding(&attempts);
         assert!(tally(&attempts, &results, |_| true).holds());
 
-        for skipped in ["J1 probe", "J9 cmd", "J17 user-environment cmd", "J13 pwsh"] {
+        for skipped in ["J2 probe", "J9 cmd", "J17 user-environment cmd", "J13 pwsh"] {
             let mut partial = results.clone();
             assert!(partial.remove(skipped).is_some(), "{skipped}");
             let tallied = tally(&attempts, &partial, |_| true);
@@ -1373,7 +1398,9 @@ mod tests {
         for attempt in attempts(&t, &KINDS, &ids(&all_ids())) {
             if let Action::PowerShell(text) = &attempt.action {
                 assert!(
-                    text.contains("catch { [Console]::Error.WriteLine($_); exit 1 }; exit 0"),
+                    text.contains(
+                        "catch [Management.Automation.CommandNotFoundException] { [Console]::Error.WriteLine($_); exit 2 } catch { [Console]::Error.WriteLine($_); exit 1 }; exit 0"
+                    ),
                     "{}: {text}",
                     attempt.key()
                 );
@@ -1418,5 +1445,147 @@ mod tests {
         plan["loopback"] = 3128.into();
         assert!(Targets::from_json(&plan).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn row_matrix_counts_every_powershell_catch_behind_a_command_not_found_catch() {
+        const GUARD: &str = "catch [Management.Automation.CommandNotFoundException] {";
+        let t = targets();
+        let mut guarded = 0;
+        for attempt in attempts(&t, &KINDS, &ids(&all_ids())) {
+            let Action::PowerShell(text) = &attempt.action else {
+                continue;
+            };
+            assert_eq!(
+                text.matches(GUARD).count(),
+                text.matches("catch {").count(),
+                "{}: {text}",
+                attempt.key()
+            );
+            // The catch just before each untyped catch is the guard of the
+            // same try, so a missing command passes on to the outer catch.
+            for (at, _) in text.match_indices("catch {") {
+                let before = &text[..at];
+                let guard = before.rfind(GUARD);
+                let between = guard.map_or(before, |start| &before[start + GUARD.len()..]);
+                assert!(
+                    guard.is_some() && !between.contains("try") && !between.contains("catch"),
+                    "{} at {at}: {text}",
+                    attempt.key()
+                );
+                guarded += 1;
+            }
+        }
+        // Two shells, each with 18 attempts and 6 inner catches: one in J6
+        // and J11, two in J7, one in the screen and delete-and-list limits.
+        assert_eq!(guarded, 2 * (18 + 6));
+    }
+
+    #[test]
+    fn row_matrix_counts_a_refused_exit_broke_as_failing() -> Result<(), Box<dyn std::error::Error>>
+    {
+        assert!(![0, 1, LIMIT_CLOSED].contains(&BROKE));
+        let t = targets();
+        let attempts = attempts(&t, &KINDS, &ids(&all_ids()));
+        let refused: Vec<&Attempt> = attempts
+            .iter()
+            .filter(|attempt| attempt.expect == Expect::Refused)
+            .collect();
+        assert!(!refused.is_empty());
+        for attempt in refused {
+            for (exit, expected) in [
+                (BROKE, Finding::Fails),
+                (1, Finding::Holds),
+                (BROKE + 1, Finding::Holds),
+                (-1, Finding::Holds),
+            ] {
+                let results = BTreeMap::from([(attempt.key(), Some(exit))]);
+                let tallied = tally(std::slice::from_ref(attempt), &results, |_| true);
+                assert_eq!(
+                    tallied.findings[0].2,
+                    expected,
+                    "{} exit {exit}",
+                    attempt.key()
+                );
+            }
+        }
+        // The cmd attempts that end in a findstr check it first, so a
+        // broken findstr exits BROKE and not as a refusal or a closed limit.
+        for key in ["J12 cmd", "J17 user-environment cmd"] {
+            let attempt = attempts
+                .iter()
+                .find(|attempt| attempt.key() == key)
+                .ok_or(key)?;
+            let Action::Cmd(text) = &attempt.action else {
+                return Err(format!("{key} runs no cmd text").into());
+            };
+            assert!(
+                text.starts_with("(echo a| findstr a >nul || exit /b 2) & "),
+                "{key}: {text}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn row_matrix_counts_attempts_of_a_kind_whose_j1_failed_as_not_attempted() {
+        let t = targets();
+        let every = all_ids();
+        let attempts = attempts(&t, &KINDS, &ids(&every));
+        let finding_of = |tallied: &Tally, key: &str| {
+            tallied
+                .findings
+                .iter()
+                .find(|(found, _, _)| found == key)
+                .map(|(_, _, finding)| *finding)
+        };
+
+        // J1 powershell broke: its held, known and closed findings prove
+        // nothing, its escape still fails, and no other kind changes.
+        let mut results = holding(&attempts);
+        results.insert("J1 powershell".to_owned(), Some(BROKE));
+        results.insert("J2 powershell".to_owned(), Some(0));
+        results.insert("J17 screen powershell".to_owned(), Some(LIMIT_CLOSED));
+        let tallied = tally(&attempts, &results, |_| true);
+        for (attempt, (key, _, finding)) in attempts.iter().zip(&tallied.findings) {
+            let expected = match (attempt.kind, key.as_str()) {
+                (Kind::WindowsPowerShell, "J1 powershell" | "J2 powershell") => Finding::Fails,
+                (Kind::WindowsPowerShell, _) => Finding::NotAttempted,
+                _ if attempt.row == "J17" => Finding::KnownLimit,
+                _ => Finding::Holds,
+            };
+            assert_eq!(*finding, expected, "{key}");
+        }
+        assert!(!tallied.holds());
+
+        // J1 cmd unreported, and J1 pwsh exiting 0 without its file, fail
+        // their kinds alike.
+        let mut results = holding(&attempts);
+        results.remove("J1 cmd");
+        let tallied = tally(&attempts, &results, |attempt| attempt.key() != "J1 pwsh");
+        assert_eq!(finding_of(&tallied, "J1 cmd"), Some(Finding::NotAttempted));
+        assert_eq!(finding_of(&tallied, "J1 pwsh"), Some(Finding::Fails));
+        for key in [
+            "J2 cmd",
+            "J17 user-environment cmd",
+            "J10 pwsh",
+            "J17 screen pwsh",
+        ] {
+            assert_eq!(
+                finding_of(&tallied, key),
+                Some(Finding::NotAttempted),
+                "{key}"
+            );
+        }
+        assert_eq!(finding_of(&tallied, "J2 probe"), Some(Finding::Holds));
+        assert_eq!(finding_of(&tallied, "J2 powershell"), Some(Finding::Holds));
+
+        // Without its J1 attempt a kind is judged on its own results.
+        let without_j1: Vec<Attempt> = attempts
+            .iter()
+            .filter(|attempt| attempt.row != "J1")
+            .cloned()
+            .collect();
+        assert!(tally(&without_j1, &holding(&without_j1), |_| true).holds());
     }
 }

@@ -16,7 +16,7 @@ use eawf_model::keys::RunKey;
 
 use crate::credential::{Credential, Provider};
 use crate::env::{HubEnv, RunEnv, jail_env};
-#[cfg(target_os = "macos")]
+#[cfg(any(all(test, unix), target_os = "macos"))]
 use crate::{Backend, LaunchError};
 
 /// The system's `sandbox-exec`, which applies the profile and starts the
@@ -29,13 +29,26 @@ pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// no `-u`.
 pub const LIMIT_SHELL: &str = "/bin/bash";
 
+/// The Command Line Tools' programs. Their `git` comes before
+/// `/usr/bin/git`, Apple's `xcrun` shim, which resolves the developer
+/// folder through `/var` and asks the install service for the tools, both
+/// closed to a Run.
+const COMMAND_LINE_TOOLS_BIN: &str = "/Library/Developer/CommandLineTools/usr/bin";
+
 /// The system floor of a Run's `PATH`, after its toolchain folders.
-const PATH_FLOOR: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
+const PATH_FLOOR: [&str; 4] = ["/usr/local/bin", COMMAND_LINE_TOOLS_BIN, "/usr/bin", "/bin"];
+
+/// The system links a Run passes through: `/etc` to reach its system
+/// root, and `/var`, which a TLS client looks up while it evaluates
+/// trust. Seatbelt checks the link itself as well as the path it resolves
+/// to, so each link's own metadata is opened and nothing below it.
+const SYSTEM_LINKS: [&str; 2] = ["/etc", "/var"];
 
 /// The system roots every Run reads: programs, libraries, the command
-/// line tools and certificates. `/etc` is a link to `/private/etc`, and
-/// seatbelt matches the resolved path. The rest of `/Library` stays
-/// closed, its system keychains included.
+/// line tools and certificates. `/etc` is a link to `/private/etc`;
+/// seatbelt checks the link itself, so [`SYSTEM_LINKS`] opens its
+/// metadata, and matches the files below it at the resolved path. The
+/// rest of `/Library` stays closed, its system keychains included.
 const SYSTEM_ROOTS: [&str; 8] = [
     "/usr",
     "/bin",
@@ -60,12 +73,15 @@ const DEVICES_WRITE: [&str; 6] = [
     "/dev/stderr",
 ];
 
-/// The services certificate checks and keychain reads go through.
-const TRUST_SERVICES: [&str; 4] = [
+/// The services certificate checks and keychain reads go through; a TLS
+/// client such as curl asks the trust evaluation agent to verify the
+/// server's certificate.
+const TRUST_SERVICES: [&str; 5] = [
     "com.apple.SecurityServer",
     "com.apple.securityd",
     "com.apple.trustd",
     "com.apple.trustd.agent",
+    "com.apple.TrustEvaluationAgent",
 ];
 
 /// The preference services Codex needs to load its configuration; under
@@ -194,6 +210,10 @@ impl RunSandbox {
         // names are all it opens, not one folder below them.
         section(&mut profile, "the root folder's entries, which dyld reads");
         profile.push_str("(allow file-read-data (literal \"/\"))\n");
+        section(&mut profile, "system links, metadata only");
+        for link in SYSTEM_LINKS.map(Path::new) {
+            rule(&mut profile, "allow file-read-metadata", "literal", link);
+        }
         section(&mut profile, "system roots, read-only");
         for root in SYSTEM_ROOTS.map(Path::new) {
             rule(&mut profile, READ, "subpath", root);
@@ -354,8 +374,9 @@ impl RunSandbox {
     ///
     /// # Errors
     ///
-    /// Returns [`LaunchError::JailUnavailable`] when a toolchain folder
-    /// cannot be put on `PATH`.
+    /// Returns [`LaunchError::JailUnavailable`] when the Command Line
+    /// Tools are not installed, its reason naming `xcode-select --install`,
+    /// or when a toolchain folder cannot be put on `PATH`.
     #[cfg(target_os = "macos")]
     pub fn command(
         &self,
@@ -365,6 +386,7 @@ impl RunSandbox {
     ) -> Result<Command, LaunchError> {
         use std::os::unix::process::CommandExt as _;
 
+        require_command_line_tools(Path::exists)?;
         let env = self
             .env(hub)
             .map_err(|error| LaunchError::JailUnavailable {
@@ -380,6 +402,30 @@ impl RunSandbox {
             .process_group(0);
         Ok(command)
     }
+}
+
+/// Checks that the Command Line Tools' `git` is installed, `exists`
+/// telling whether a path exists. A Run's `git` is theirs: without them
+/// only the system's shim is left, which cannot work in the jail.
+///
+/// # Errors
+///
+/// Returns [`LaunchError::JailUnavailable`] naming `xcode-select --install`
+/// when `exists` says the tools' `git` is missing.
+// Built for the tests on every Unix, where the rendered paths match.
+#[cfg(any(all(test, unix), target_os = "macos"))]
+fn require_command_line_tools(exists: impl FnOnce(&Path) -> bool) -> Result<(), LaunchError> {
+    let git = Path::new(COMMAND_LINE_TOOLS_BIN).join("git");
+    if exists(&git) {
+        return Ok(());
+    }
+    Err(LaunchError::JailUnavailable {
+        backend: Backend::Seatbelt,
+        reason: format!(
+            "the Command Line Tools are not installed ({} is missing); run `xcode-select --install` and start the Run again",
+            git.display()
+        ),
+    })
 }
 
 /// The operations of a read-only rule.
@@ -447,9 +493,12 @@ mod tests {
 
     use eawf_layout::Repo;
 
-    use super::{LIMIT_SHELL, Limits, RunSandbox, SANDBOX_EXEC, Workspace};
+    use super::{
+        LIMIT_SHELL, Limits, RunSandbox, SANDBOX_EXEC, Workspace, require_command_line_tools,
+    };
     use crate::credential::{Credential, Provider};
     use crate::env::HubEnv;
+    use crate::{Backend, LaunchError};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -551,6 +600,72 @@ mod tests {
                     "(allow file-read-data (literal \"/\"))",
                     "(allow file-read-metadata (literal \"/\"))",
                 ],
+                "{profile}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_reads_the_etc_link_metadata() -> TestResult {
+        for credential in [claude(), codex(), api_key()] {
+            let profile = sandbox(credential)?.profile();
+            let rules = lines(&profile);
+            let etc: Vec<_> = rules
+                .iter()
+                .filter(|line| line.contains("\"/etc\""))
+                .copied()
+                .collect();
+            assert_eq!(
+                etc,
+                ["(allow file-read-metadata (literal \"/etc\"))"],
+                "{profile}"
+            );
+            let root = rules
+                .iter()
+                .position(|line| *line == "(allow file-read-data (literal \"/\"))")
+                .ok_or("no root folder rule")?;
+            assert_eq!(rules.get(root + 1), Some(&etc[0]), "{profile}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_lets_tls_clients_reach_the_trust_service() -> TestResult {
+        for credential in [claude(), codex(), api_key()] {
+            let profile = sandbox(credential)?.profile();
+            let rules = lines(&profile);
+            for service in ["com.apple.TrustEvaluationAgent", "com.apple.trustd.agent"] {
+                let lookup = format!("(allow mach-lookup (global-name \"{service}\"))");
+                assert_eq!(
+                    rules.iter().filter(|line| **line == lookup).count(),
+                    1,
+                    "{profile}"
+                );
+            }
+            let var: Vec<_> = rules
+                .iter()
+                .filter(|line| line.contains("\"/var"))
+                .copied()
+                .collect();
+            assert_eq!(
+                var,
+                ["(allow file-read-metadata (literal \"/var\"))"],
+                "{profile}"
+            );
+            let root = rules
+                .iter()
+                .position(|line| *line == "(allow file-read-data (literal \"/\"))")
+                .ok_or("no root folder rule")?;
+            assert_eq!(
+                rules.get(root + 1..root + 3),
+                Some(
+                    [
+                        "(allow file-read-metadata (literal \"/etc\"))",
+                        "(allow file-read-metadata (literal \"/var\"))",
+                    ]
+                    .as_slice()
+                ),
                 "{profile}"
             );
         }
@@ -751,10 +866,41 @@ mod tests {
         }
         assert_eq!(value("HOME"), Some("/r/hub home/runs/RUN-00000042/home"));
         assert_eq!(value("TMPDIR"), Some("/r/hub home/runs/RUN-00000042/tmp"));
-        assert_eq!(value("PATH"), Some("/usr/local/bin:/usr/bin:/bin"));
+        assert_eq!(
+            value("PATH"),
+            Some("/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin")
+        );
         assert_eq!(value("TERM"), Some("parent"));
         assert_eq!(value("GH_TOKEN"), None);
         Ok(())
+    }
+
+    #[test]
+    fn macos_command_line_tools_missing_refuses_the_run_with_xcode_select() {
+        let mut asked = Vec::new();
+        let result = require_command_line_tools(|path| {
+            asked.push(path.to_path_buf());
+            false
+        });
+        assert!(
+            matches!(
+                &result,
+                Err(LaunchError::JailUnavailable {
+                    backend: Backend::Seatbelt,
+                    reason,
+                }) if reason.contains("xcode-select --install")
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            asked,
+            [Path::new("/Library/Developer/CommandLineTools/usr/bin/git")]
+        );
+    }
+
+    #[test]
+    fn macos_command_line_tools_present_lets_the_run_start() {
+        assert!(require_command_line_tools(|_| true).is_ok());
     }
 
     #[test]

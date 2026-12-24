@@ -32,9 +32,12 @@ const CREDENTIAL_DENIED: [&str; 8] = [
     ".gnupg",
 ];
 
+/// The Windows PowerShell 5.1 folder, `$PSHOME`, relative to `SYSTEMROOT`.
+const WINDOWS_POWERSHELL: &str = r"System32\WindowsPowerShell\v1.0";
+
 /// The Windows folders after the tool folders on every Run's `PATH`,
 /// relative to `SYSTEMROOT`; `cmd.exe` and Windows PowerShell live there.
-const PATH_FLOOR: [&str; 3] = ["System32", "", r"System32\WindowsPowerShell\v1.0"];
+const PATH_FLOOR: [&str; 3] = ["System32", "", WINDOWS_POWERSHELL];
 
 /// Node resolves a main script by inspecting every folder up from the
 /// drive root, which the container denies; with both flags and a
@@ -334,8 +337,8 @@ pub struct Process {
 pub struct Filesystem {
     /// The workspace, the Run folders and the toolchain cache.
     pub readwrite_paths: Vec<String>,
-    /// The tool list, the main checkout, the worktree's git pointer files
-    /// and the Run's credential store.
+    /// The tool list, the Windows PowerShell folder, the main checkout, the
+    /// worktree's git pointer files and the Run's credential store.
     pub readonly_paths: Vec<String>,
     /// The credential stores, the user configuration and the hub's
     /// storage, each apart from the paths granted above.
@@ -438,7 +441,8 @@ impl RunContainer {
     /// `hub` is the hub's own environment, read through the jail's
     /// allow-list; the Windows rows are set on top of it: the per-Run
     /// profile (`USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA`,
-    /// `GIT_CONFIG_GLOBAL`), `TEMP` and `TMP`, `SYSTEMROOT`, the Node flags,
+    /// `GIT_CONFIG_GLOBAL`), `TEMP` and `TMP`, `SYSTEMROOT`, `PSModulePath`
+    /// naming the Windows PowerShell module folder, the Node flags,
     /// the proxy variables naming the Run's endpoint and, for a Claude Run,
     /// `CLAUDE_CODE_USE_POWERSHELL_TOOL=1`. `CLAUDE_CODE_GIT_BASH_PATH` is
     /// never set.
@@ -464,7 +468,11 @@ impl RunContainer {
             self.toolchain_cache.clone(),
         ]);
         let mut readonly = tool_folders;
-        readonly.extend([self.tools.worker_sdk.clone(), self.main_checkout.clone()]);
+        readonly.extend([
+            self.system_root.join(WINDOWS_POWERSHELL),
+            self.tools.worker_sdk.clone(),
+            self.main_checkout.clone(),
+        ]);
         if let Workspace::Worktree { path, git_admin } = &self.workspace {
             // The files that point git at its directories stay read-only,
             // so the Run cannot steer the git the hub runs on the worktree.
@@ -567,7 +575,7 @@ impl RunContainer {
         // The allow-list joins its folder values with the build host's
         // separator and names the Linux relay's proxy address; both are
         // set again here in Windows form.
-        let windows: [(&str, String); 14] = [
+        let windows: [(&str, String); 15] = [
             ("HTTPS_PROXY", proxy.clone()),
             ("HTTP_PROXY", proxy.clone()),
             ("ALL_PROXY", proxy),
@@ -581,6 +589,13 @@ impl RunContainer {
             ("TEMP", tmp.0.clone()),
             ("TMP", tmp.0.clone()),
             ("SYSTEMROOT", self.system_root.0.clone()),
+            // Without it Windows PowerShell builds its module path from
+            // the registry, whose entries name variables the Run does not
+            // set; PowerShell 7 puts its own module folders before it.
+            (
+                "PSModulePath",
+                self.system_root.join(WINDOWS_POWERSHELL).join("Modules").0,
+            ),
             ("NODE_OPTIONS", NODE_OPTIONS.to_owned()),
         ];
         env.extend(windows.map(|(name, value)| (name.to_owned(), value)));
@@ -752,7 +767,7 @@ mod tests {
     }
 
     /// The environment variables whose values are folders or files.
-    const PATH_VARIABLES: [&str; 14] = [
+    const PATH_VARIABLES: [&str; 15] = [
         "HOME",
         "USERPROFILE",
         "APPDATA",
@@ -767,6 +782,7 @@ mod tests {
         "UV_CACHE_DIR",
         "npm_config_cache",
         "SYSTEMROOT",
+        "PSModulePath",
     ];
 
     #[test]
@@ -824,6 +840,7 @@ mod tests {
                 r"C:\Program Files\Git\mingw64\bin",
                 r"C:\Profiles\ABC\AppData\Local\eawf\sdk\claude\1.0.0\node_modules\claude",
                 r"C:\Program Files\PowerShell\7",
+                r"C:\Windows\System32\WindowsPowerShell\v1.0",
                 r"C:\Profiles\ABC\AppData\Local\eawf\sdk\claude\1.0.0",
                 MAIN,
                 format!(r"{WORKTREE}\.git").as_str(),
@@ -846,6 +863,38 @@ mod tests {
             assert!(!lower.contains(r"\usr\bin"), "{entry}");
             assert!(!lower.ends_with(r"\git\bin"), "{entry}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_points_psmodulepath_at_the_windows_powershell_modules() -> TestResult
+    {
+        let request = render(claude_login())?;
+        assert_eq!(
+            env(&request, "PSModulePath").as_deref(),
+            Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules")
+        );
+        let mut container = container(Credential::ApiKey(Provider::Codex))?;
+        container.system_root = path(r"D:\OS")?;
+        let request = container.request(&HubEnv::new())?;
+        assert_eq!(
+            env(&request, "PSModulePath").as_deref(),
+            Some(r"D:\OS\System32\WindowsPowerShell\v1.0\Modules")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_grants_the_windows_powershell_folder_read_only() -> TestResult {
+        let mut container = container(claude_login())?;
+        container.system_root = path(r"D:\OS")?;
+        let filesystem = container.request(&HubEnv::new())?.filesystem;
+        let folder = r"D:\OS\System32\WindowsPowerShell\v1.0".to_owned();
+        assert!(
+            filesystem.readonly_paths.contains(&folder),
+            "{filesystem:?}"
+        );
+        assert!(!filesystem.readwrite_paths.contains(&folder));
         Ok(())
     }
 

@@ -10,6 +10,11 @@
 
 use std::process::ExitCode;
 
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows probe runs the discovery check")
+)]
+mod discovery;
 #[allow(
     dead_code,
     reason = "the Windows probe makes the attempts and the Windows row test tallies them"
