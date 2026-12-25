@@ -36,7 +36,7 @@ $Package = '@elementarno/eawf-win32-x64'
 $JailArtefact = "jail-test-x86_64-$Sha"
 $DistArtefact = "dist-$Sha"
 $TestBinaries = @('windows_jail_escape', 'eawf-jail-probe', 'eawfd')
-$JailRow = 'rows_hold_inside_the_mxc_container_of_the_run'
+$JailRow = 'rows_hold_inside_the_mxc_container_of_the_hub_run_launch'
 $JailOffRow = 'jail_off_fails_exactly_rows_j2_to_j12_j15_and_j16'
 
 # Writes a progress line to stderr, so stdout carries the row alone.

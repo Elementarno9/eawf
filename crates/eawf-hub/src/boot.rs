@@ -214,13 +214,17 @@ pub enum BootError {
 /// when it served until idle or another hub of the instance runs, 1 for a
 /// command line it does not accept, 5 when it could not start.
 ///
-/// With [`PATH_CHECK`] as its only argument it starts no hub: it exits 0
-/// when its own folder resolves, else [`PATH_HIDDEN`]. The Windows jail's
+/// With [`PATH_CHECK`] and at most one folder as its arguments it starts no
+/// hub: it exits 0 when the folder resolves, else [`PATH_HIDDEN`]. The Windows jail's
 /// backend probe runs that form inside a container.
 pub fn main(args: impl IntoIterator<Item = OsString>) -> std::process::ExitCode {
     let args: Vec<OsString> = args.into_iter().collect();
-    if matches!(args.as_slice(), [_, word] if word == PATH_CHECK) {
-        return std::process::ExitCode::from(path_check(env::current_exe()));
+    if let [_, word, folder @ ..] = args.as_slice()
+        && word == PATH_CHECK
+        && folder.len() <= 1
+    {
+        let folder = folder.first().map(Path::new);
+        return std::process::ExitCode::from(path_check(folder));
     }
     let code = match Args::parse(args) {
         Ok(args) => match run(&args) {
@@ -238,15 +242,14 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> std::process::ExitCode 
     std::process::ExitCode::from(code.code())
 }
 
-/// Returns the exit status of [`PATH_CHECK`] for the program `exe`: 0 when
-/// its folder canonicalizes, which on Windows maps the folder back to its
-/// drive letter, else [`PATH_HIDDEN`].
-fn path_check(exe: io::Result<PathBuf>) -> u8 {
-    let resolved = exe.and_then(|exe| fs::canonicalize(exe.parent().unwrap_or(&exe)));
-    match resolved {
-        Ok(_) => 0,
-        Err(error) => {
-            eprintln!("eawfd: cannot resolve its own folder: {error}");
+/// Returns the exit status of [`PATH_CHECK`] for `folder`: 0 when it
+/// canonicalizes, which on Windows maps it back to its drive letter, else
+/// [`PATH_HIDDEN`] with the error printed; 0 with no folder.
+fn path_check(folder: Option<&Path>) -> u8 {
+    match folder.map(fs::canonicalize) {
+        None | Some(Ok(_)) => 0,
+        Some(Err(error)) => {
+            eprintln!("eawfd: {error}");
             PATH_HIDDEN
         }
     }
@@ -555,12 +558,19 @@ mod tests {
     use super::{Args, USAGE, path_check};
 
     #[test]
-    fn path_check_exits_zero_only_when_the_programs_folder_resolves() -> io::Result<()> {
-        assert_eq!(path_check(env::current_exe()), 0);
-        let absent = env::current_exe()?.with_file_name("no-such-folder");
-        assert_eq!(path_check(Ok(absent.join("eawfd"))), PATH_HIDDEN);
-        let unknown = io::Error::from(io::ErrorKind::PermissionDenied);
-        assert_eq!(path_check(Err(unknown)), PATH_HIDDEN);
+    fn path_check_exits_zero_only_when_the_folder_resolves() -> io::Result<()> {
+        let present = env::current_dir()?;
+        assert_eq!(path_check(None), 0);
+        assert_eq!(path_check(Some(&present)), 0);
+        let absent = present.join("no-such-folder");
+        assert_eq!(path_check(Some(&absent)), PATH_HIDDEN);
+        for (folder, status) in [(present, 0), (absent, PATH_HIDDEN)] {
+            let args = ["eawfd".into(), PATH_CHECK.into(), folder.into_os_string()];
+            assert_eq!(
+                format!("{:?}", super::main(args)),
+                format!("{:?}", std::process::ExitCode::from(status))
+            );
+        }
         Ok(())
     }
 

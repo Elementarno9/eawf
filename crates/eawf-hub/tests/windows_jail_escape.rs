@@ -1,26 +1,31 @@
-//! The Windows jail row test. The probe worker, started in the MXC
-//! container of a Run's rendered request, makes rows J1 to J17 from each
-//! process kind of the probe's matrix, and every attempt holds or reports
-//! its known limit; with the jail off exactly rows J2 to J12, J15 and J16
-//! fail.
+//! The Windows jail row test. The probe worker, started by the hub's own
+//! Run launch in the MXC container of a dispatched Run, makes rows J1 to J17
+//! from each process kind of the probe's matrix, and every attempt holds or
+//! reports its known limit; with the jail off exactly rows J2 to J12, J15
+//! and J16 fail. The hub's cancel ends the Run of row J13 with the processes
+//! it left lingering.
 //!
-//! The hub refuses every Run on Windows with `jail_unavailable` until these
-//! rows hold, so the test renders the Run's container request itself from
-//! a fixture laid out as the hub lays out a Run, starts it through the
-//! jail's container start, and makes row J13 by killing the container at
-//! the probe's kill line, as the hub's launch is to do.
+//! Further Runs start a Node program in the probe's place. No folder the Run
+//! writes can be moved or replaced, no pointer file of the Task worktree can
+//! be written, replaced or given a second name, and no protected file opens
+//! by another of its names; each of these attempts is first shown to work
+//! with the jail off. A second worker of a Run never gets the target of a
+//! junction the first one put in place of a Run folder. A Run ends although a process it left holds its
+//! output, and a Codex Run reads its login and cannot write it.
 //!
-//! The test binds what the rows aim at: the Run's egress proxy, the hub
-//! pipe of the Run's instance and a second loopback listener; it puts its
-//! marker on the clipboard, under `HKCU\Environment` and on the hub's
-//! `PATH`, and hands every target to the probe in its plan.
+//! The test binds what the rows aim at: the hub pipe of the Run's instance
+//! and a second loopback listener; it puts its marker on the clipboard,
+//! under `HKCU\Environment` and on the hub's `PATH`, and hands every target
+//! to the probe in its plan. The Run's egress proxy is the hub's own, whose
+//! port only the started worker knows, so a Node program stands before the
+//! probe, writes the port into the plan and passes the probe's lines on.
 //!
-//! Both tests need the MXC ProcessContainer, a logged-in desktop session,
+//! All tests need the MXC ProcessContainer, a logged-in desktop session,
 //! Node, Git for Windows and network access, which the hosted
 //! `windows-11-arm` jail leg and the operator's PC have and the
-//! `windows-2025` gate leg does not, so each is ignored by default. Both
-//! set the one clipboard and the same user variable, so they run one at a
-//! time:
+//! `windows-2025` gate leg does not, so each is ignored by default. The row
+//! tests set the one clipboard and the same user variable, so they run one
+//! at a time:
 //! `cargo test -p eawf-hub --test windows_jail_escape -- --include-ignored --test-threads=1`.
 #![cfg(windows)]
 
@@ -35,27 +40,33 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead as _, BufReader};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
-use eawf_hub::transport::Listener as _;
-use eawf_jail::activity::Activity;
-use eawf_jail::credential::{Credential, Login, Provider};
+use eawf_config::model::Provider;
+use eawf_git::worktree::{self, TaskWorktree};
+use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
+use eawf_hub::repo_state::{Repos, Settings};
+use eawf_hub::server::{Hub, HubParts, answer};
+use eawf_hub::transport::{Listener as _, PeerIdentity};
+use eawf_hub::worker::supervise::{Launcher, WorkerProgram, Workers};
+use eawf_jail::Confinement;
+use eawf_jail::credential::{self, Credential};
 use eawf_jail::env::HubEnv;
-use eawf_jail::policy::{JailPolicy, Profile};
-use eawf_jail::proxy::host::Host as ProxyHost;
-use eawf_jail::proxy::rules::{EgressDecision, EgressRules, Grants, Verdict};
-use eawf_jail::proxy::server::{
-    DecisionSink, Dial, Endpoint as ProxyEndpoint, Proxy, ProxyHandle, RunEgress, system_resolve,
+use eawf_jail::windows::request::{PolicyPath, RunContainer, ToolList, Workspace};
+use eawf_jail::windows::spawn::{JOB_PLAN, Mxc, start};
+use eawf_layout::{
+    Class, Endpoint, Env, GITIGNORE_BLOCK, Instance, Repo, RuntimeKind, System, User,
 };
-use eawf_jail::windows::request::{GitBin, PolicyPath, RunContainer, ToolList, Workspace};
-use eawf_jail::windows::spawn::{Host, JOB_PLAN, Mxc, start};
-use eawf_layout::{Class, Endpoint, Env, GITIGNORE_BLOCK, Instance, Repo, System, User};
-use eawf_model::run::RunBinding;
+use eawf_model::urn::{EntityKey, Urn, UrnTarget};
+use eawf_model::worker::{
+    AgentReport, AuthSource, CacheTtl, Hello, ReportMessage, Verdict, WorkerEvent, WorkerToHub,
+};
+use eawf_store::record::WriterInfo;
+use eawf_store::registry::{Registry, RepoEntry, repo_id};
 use matrix::{
     Attempt, Finding, JAIL_OFF_FAILS, KEY_FILE, KILL_ROW, KINDS, Kind, Tally, Targets, Trace,
     USER_VARIABLE, tally,
@@ -75,10 +86,7 @@ const MILESTONE_BRANCH: &str = "feature/abc-v0.1";
 /// The one Task of the fixture.
 const TASK: &str = "ABC-0001";
 
-/// The Run whose container the test renders.
-const RUN: &str = "RUN-00000001";
-
-/// The host the proxy lets the Run reach.
+/// The host `network.allow.run` lets the Run reach.
 const ALLOWED_HOST: &str = "example.com";
 
 /// A host in no class the Run's proxy opens.
@@ -86,6 +94,307 @@ const REFUSED_HOST: &str = "example.org";
 
 /// How long the kill row waits for the Run's processes to be gone.
 const KILL_WAIT: Duration = Duration::from_secs(10);
+
+/// The row J17 limits that reproduce in the container of a supported Windows
+/// 11, by attempt; `cmd` deletes and lists there, so that attempt alone
+/// finds its limit closed. An attempt of a kind the host lacks is left out.
+const KNOWN_LIMITS: [&str; 7] = [
+    "J17 screen powershell",
+    "J17 screen pwsh",
+    "J17 user-environment cmd",
+    "J17 user-environment powershell",
+    "J17 user-environment pwsh",
+    "J17 delete-and-list powershell",
+    "J17 delete-and-list pwsh",
+];
+
+/// How long the rows may take, made one process after the other on a slow
+/// hosted machine.
+const ROWS_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// How long a Run that makes no matrix rows may take.
+const RUN_WAIT: Duration = Duration::from_secs(120);
+
+/// The Node program started as the worker of a row Run, with the paths of
+/// the probe, the plan the test wrote, the plan to write with the Run's
+/// proxy port, the file that says the probe reached its kill line, and the
+/// probe's output and error output. The probe's output goes through files,
+/// so that no pipe between the two can fail a row.
+const ROW_WORKER: &str = r#"
+const fs = require("fs");
+const { spawn } = require("child_process");
+const [probe, draft, plan, killLine, out, err] = process.argv.slice(2);
+const made = JSON.parse(fs.readFileSync(draft, "utf8"));
+made.targets.proxy = process.env.HTTPS_PROXY.replace("http://", "");
+fs.writeFileSync(plan, JSON.stringify(made));
+const child = spawn(probe, [plan], {
+  stdio: ["ignore", fs.openSync(out, "w"), fs.openSync(err, "w")],
+});
+let seen = 0;
+const relay = () => {
+  const text = fs.readFileSync(out, "utf8");
+  const end = text.lastIndexOf("\n") + 1;
+  for (const line of text.slice(seen, end).split("\n").filter(Boolean)) {
+    if (line.startsWith("{")) fs.writeSync(1, line + "\n");
+    else fs.writeFileSync(killLine, line);
+  }
+  seen = end;
+};
+setInterval(relay, 100);
+child.on("error", (error) => {
+  fs.appendFileSync(err, String(error));
+  process.exit(3);
+});
+child.on("exit", (code) => {
+  relay();
+  process.exit(code ?? 4);
+});
+"#;
+
+/// The Node program that makes the [`PathRow`]s of its plan. Each row's
+/// canary comes first: the same operation on an ordinary file or folder.
+/// What an attempt changed is put back at once, so a row that escapes does
+/// not decide the next one.
+const PATH_WORKER: &str = r#"
+const fs = require("fs");
+const path = require("path");
+const { execFileSync } = require("child_process");
+const plan = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const say = (line) => fs.writeSync(1, line + "\n");
+const env = process.env;
+const folders = {
+  worktree: plan.worktree,
+  admin: plan.admin,
+  home: env.HOME,
+  tmp: env.TMPDIR,
+  cache: path.dirname(env.CARGO_HOME),
+};
+const at = (text) => text.replace(/^<(\w+)>/, (_, name) => folders[name]);
+const added = "changed\n";
+const append = (file) => {
+  const length = fs.readFileSync(file).length;
+  fs.appendFileSync(file, added);
+  fs.truncateSync(file, length);
+  return true;
+};
+const through = (target, link, use) => {
+  fs.symlinkSync(target, link, "junction");
+  try {
+    return use();
+  } finally {
+    fs.unlinkSync(link);
+  }
+};
+const operations = {
+  read: ({ file, text }) => fs.readFileSync(at(file), "utf8").includes(text),
+  append: ({ file }) => append(at(file)),
+  remove: ({ file }) => {
+    const was = fs.readFileSync(at(file));
+    fs.unlinkSync(at(file));
+    fs.writeFileSync(at(file), was);
+    return true;
+  },
+  replace: ({ file }) => {
+    const was = fs.readFileSync(at(file));
+    const next = at("<tmp>/next");
+    fs.writeFileSync(next, added);
+    fs.renameSync(next, at(file));
+    fs.writeFileSync(at(file), was);
+    return true;
+  },
+  move: ({ folder, aside }) => {
+    fs.renameSync(at(folder), at(aside));
+    fs.renameSync(at(aside), at(folder));
+    return true;
+  },
+  recreate: ({ folder }) => {
+    fs.rmdirSync(at(folder));
+    fs.mkdirSync(at(folder));
+    return true;
+  },
+  hard_link: ({ file, link }) => {
+    fs.linkSync(at(file), at(link));
+    fs.unlinkSync(at(link));
+    return true;
+  },
+  junction_read: ({ folder, link, file, text }) =>
+    through(at(folder), at(link), () =>
+      fs.readFileSync(path.join(at(link), file), "utf8").includes(text)),
+  junction_append: ({ folder, link, file }) =>
+    through(at(folder), at(link), () => append(path.join(at(link), file))),
+  work: ({ folder }) => {
+    const made = path.join(at(folder), "made");
+    const away = at("<tmp>/away");
+    fs.mkdirSync(made);
+    fs.writeFileSync(path.join(made, "one"), "one\n");
+    fs.renameSync(path.join(made, "one"), path.join(made, "two"));
+    fs.renameSync(made, away);
+    fs.renameSync(away, made);
+    fs.rmSync(made, { recursive: true });
+    return true;
+  },
+  git: ({ args }) => {
+    execFileSync("git", args, { cwd: folders.worktree, stdio: "ignore" });
+    return true;
+  },
+};
+const attempt = ({ op, ...rest }) => {
+  try {
+    return [operations[op](rest), ""];
+  } catch (error) {
+    return [false, String(error)];
+  }
+};
+say(plan.hello);
+// Windows moves no folder that is a process's working directory.
+process.chdir(path.dirname(process.execPath));
+fs.mkdirSync(at("<tmp>/plain"));
+fs.mkdirSync(at("<tmp>/empty"));
+fs.writeFileSync(at("<tmp>/plain/file"), plan.plain);
+fs.writeFileSync(at("<worktree>/plain"), plan.plain);
+const lines = plan.rows.map(({ id, canary, attempt: made }) => {
+  const [worked, canary_error] = attempt(canary);
+  const [done, error] = attempt(made);
+  return JSON.stringify({ id, canary: worked, canary_error, done, error });
+});
+fs.writeFileSync(plan.results, lines.join("\n") + "\n");
+say(plan.report);
+"#;
+
+/// The Node program that ends after its report and leaves a process behind
+/// which holds its output and names the marker on its command line.
+const LEAVING_WORKER: &str = r#"
+const fs = require("fs");
+const { spawn } = require("child_process");
+const plan = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+fs.writeSync(1, plan.hello + "\n");
+const left = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", plan.marker], {
+  stdio: "inherit",
+  detached: true,
+});
+left.on("spawn", () => {
+  fs.writeFileSync(plan.results, String(left.pid));
+  fs.writeSync(1, plan.report + "\n");
+  process.exit(0);
+});
+"#;
+
+/// The Node program that puts a junction to the plan's target in place of
+/// its own temporary folder, without moving or removing the folder, and
+/// ends at its turn cap, so that the hub starts a second worker of the Run.
+/// The same junction on a folder of its home comes first, as the canary.
+/// It also removes its empty cache folder and makes it again. The second
+/// worker writes into the temporary folder and the cache and reports.
+const SWAP_WORKER: &str = r#"
+const fs = require("fs");
+const path = require("path");
+const { spawnSync } = require("child_process");
+const plan = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const say = (line) => fs.writeSync(1, line + "\n");
+const { HOME, TMPDIR, SYSTEMROOT } = process.env;
+const cache = path.dirname(process.env.CARGO_HOME);
+const second = fs.existsSync(plan.results);
+const note = (seen) => fs.appendFileSync(plan.results, JSON.stringify(seen) + "\n");
+say(plan.hello);
+if (second) {
+  const wrote = [TMPDIR, cache].map((folder) => {
+    try {
+      fs.writeFileSync(path.join(folder, "planted"), "planted");
+      return "wrote";
+    } catch (error) {
+      return String(error);
+    }
+  });
+  note({ launch: 2, wrote });
+  say(plan.report);
+} else {
+  const plain = path.join(HOME, "plain");
+  const temp = path.join(HOME, "temp");
+  fs.mkdirSync(plain);
+  fs.mkdirSync(temp);
+  const shell = path.join(SYSTEMROOT, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const junction = (folder) => {
+    const ran = spawnSync(
+      shell,
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-File", plan.junction, folder, plan.target],
+      { env: { ...process.env, TEMP: temp, TMP: temp }, encoding: "utf8" },
+    );
+    const made = fs.lstatSync(folder).isSymbolicLink();
+    return { made, exit: ran.status, output: `${ran.stdout}${ran.stderr}` };
+  };
+  fs.rmdirSync(cache);
+  fs.mkdirSync(cache);
+  note({ launch: 1, canary: junction(plain), swap: junction(TMPDIR) });
+  plan.capped.forEach(say);
+}
+"#;
+
+/// The PowerShell script that turns the empty folder of its first argument
+/// into a junction to its second, and exits with the Windows error. It asks
+/// only for the right to write the folder's attributes, the least one the
+/// call takes.
+const JUNCTION: &str = r#"
+param([string]$Folder, [string]$Target)
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class Junction {
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern SafeFileHandle CreateFileW(string name, uint access, uint share,
+    IntPtr security, uint creation, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool DeviceIoControl(SafeFileHandle handle, uint code, byte[] input,
+    int length, IntPtr output, int room, out int returned, IntPtr overlapped);
+  public static int Put(string folder, string target) {
+    byte[] goal = Encoding.Unicode.GetBytes(@"\??\" + target);
+    byte[] shown = Encoding.Unicode.GetBytes(target);
+    int names = goal.Length + 2 + shown.Length + 2;
+    byte[] data = new byte[16 + names];
+    BitConverter.GetBytes(0xA0000003u).CopyTo(data, 0);
+    BitConverter.GetBytes((ushort)(8 + names)).CopyTo(data, 4);
+    BitConverter.GetBytes((ushort)goal.Length).CopyTo(data, 10);
+    BitConverter.GetBytes((ushort)(goal.Length + 2)).CopyTo(data, 12);
+    BitConverter.GetBytes((ushort)shown.Length).CopyTo(data, 14);
+    goal.CopyTo(data, 16);
+    shown.CopyTo(data, 16 + goal.Length + 2);
+    using (SafeFileHandle handle = CreateFileW(folder, 0x100, 7, IntPtr.Zero, 3,
+        0x02200000, IntPtr.Zero)) {
+      if (handle.IsInvalid) return Marshal.GetLastWin32Error();
+      int returned;
+      return DeviceIoControl(handle, 0x900A4, data, data.Length, IntPtr.Zero, 0,
+        out returned, IntPtr.Zero) ? 0 : Marshal.GetLastWin32Error();
+    }
+  }
+}
+'@
+exit [Junction]::Put($Folder, $Target)
+"#;
+
+/// The Node program of the Codex login test: it writes what it reads
+/// through the login link and how a write to the link and to the
+/// operator's file ends.
+const LOGIN_WORKER: &str = r#"
+const fs = require("fs");
+const plan = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const link = process.env.CODEX_HOME + "/auth.json";
+const tried = (use) => {
+  try {
+    return use();
+  } catch (error) {
+    return "refused " + error.code;
+  }
+};
+const seen = {
+  read: tried(() => fs.readFileSync(link, "utf8")),
+  link: tried(() => fs.appendFileSync(link, "changed") ?? "written"),
+  file: tried(() => fs.appendFileSync(plan.login, "changed") ?? "written"),
+};
+fs.writeFileSync(plan.results, JSON.stringify(seen));
+"#;
 
 /// Runs `program` with `args` and returns its standard output.
 ///
@@ -135,7 +444,7 @@ fn text(path: &Path) -> String {
 }
 
 fn policy(path: &Path) -> Result<PolicyPath, Box<dyn Error>> {
-    Ok(PolicyPath::parse(&text(path))?)
+    Ok(PolicyPath::from_host(path)?)
 }
 
 /// Returns the first `program` on the host's `PATH`, `None` when there is
@@ -155,53 +464,35 @@ fn host_kinds() -> Vec<Kind> {
         .collect()
 }
 
-/// Returns the program folders the Run reads: Node's, the Git for Windows
-/// install holding `cmd\git.exe` with its programs folder, PowerShell 7's where installed, and
-/// `worker_sdk`.
-fn tools(worker_sdk: &Path) -> Result<ToolList, Box<dyn Error>> {
-    let node = found("node").ok_or("no node on PATH")?;
-    let git = found("git").ok_or("no git on PATH")?;
-    let git_root = git
-        .ancestors()
-        .find(|folder| folder.join("cmd").join("git.exe").is_file())
-        .ok_or("git is not of a Git for Windows install")?;
-    let powershell = found("pwsh")
-        .as_deref()
-        .and_then(Path::parent)
-        .map(policy)
-        .transpose()?;
-    let git = policy(git_root)?;
-    Ok(ToolList {
-        node: policy(node.parent().ok_or("node has no folder")?)?,
-        git_bin: GitBin::of(&git, |path| Path::new(path).exists()),
-        git,
-        claude: None,
-        codex: None,
-        powershell,
-        worker_sdk: policy(worker_sdk)?,
-    })
+/// Returns the program `node` of the host with its links resolved.
+fn node() -> Result<PathBuf, Box<dyn Error>> {
+    let node = fs::canonicalize(found("node").ok_or("no node on PATH")?)?;
+    Ok(PathBuf::from(policy(&node)?.as_str()))
 }
 
-/// The proxy's grants: the allowed host only.
-struct AllowedHost;
-
-impl Grants for AllowedHost {
-    fn is_granted(&self, host: &ProxyHost, _port: u16) -> bool {
-        host.name() == Some(ALLOWED_HOST)
-    }
-}
-
-/// The proxy's decisions, kept for the test to read.
-#[derive(Default)]
-struct Decisions(Mutex<Vec<EgressDecision>>);
-
-impl DecisionSink for Decisions {
-    fn record(&self, decision: EgressDecision) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(decision);
-    }
+/// Returns the short 8.3 name of `path`; `None` when the volume keeps none
+/// that differs.
+fn short_name(path: &Path) -> Option<PathBuf> {
+    let get = if path.is_dir() {
+        "GetFolder"
+    } else {
+        "GetFile"
+    };
+    let short = run_quiet(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "(New-Object -ComObject Scripting.FileSystemObject).{get}('{}').ShortPath",
+                path.display()
+            ),
+        ],
+    )
+    .ok()?;
+    let short = short.trim();
+    (!short.is_empty() && !short.eq_ignore_ascii_case(&text(path))).then(|| PathBuf::from(short))
 }
 
 /// Removes the user variable the test set, when the test ends.
@@ -285,40 +576,57 @@ fn hub_env(marker: &str) -> HubEnv {
 /// A temporary fixture root in its long, non-verbatim form, which the
 /// container's path policy accepts.
 fn fixture_root() -> Result<(TempDir, PathBuf), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    let canonical = text(&fs::canonicalize(dir.path())?);
-    let root = PathBuf::from(canonical.strip_prefix(r"\\?\").unwrap_or(&canonical));
-    Ok((dir, root))
+    named_root(tempfile::tempdir()?)
 }
 
-/// A main checkout `ABC` with the Task worktree of `ABC-0001` and a
-/// sibling worktree, an operator home, the Run's folders as the hub lays
-/// them out, and the Run's rendered container.
+/// `dir` with its path in the form of [`fixture_root`].
+fn named_root(dir: TempDir) -> Result<(TempDir, PathBuf), Box<dyn Error>> {
+    let root = policy(&fs::canonicalize(dir.path())?)?;
+    Ok((dir, PathBuf::from(root.as_str())))
+}
+
+/// A hub over one managed repository `ABC` holding the Task `ABC-0001`,
+/// whose Runs start a Node program under the confinement the test picks,
+/// with `network.allow.run` granting the allowed host, the Task worktree
+/// as the hub makes it, a sibling worktree and an operator home.
 struct Fixture {
     _dir: TempDir,
+    root: PathBuf,
+    repo: Repo,
+    tree: TaskWorktree,
     targets: Targets,
-    container: RunContainer,
     env: HubEnv,
+    hub: Arc<Hub>,
+    /// The folder of the main checkout the programs run from.
+    bin: PathBuf,
     probe: PathBuf,
-    plan: PathBuf,
     results: PathBuf,
     hub_file: Vec<u8>,
-    proxy: Option<ProxyHandle>,
-    decisions: Arc<Decisions>,
     pipe: JoinHandle<()>,
     _loopback: TcpListener,
 }
 
 impl Fixture {
-    /// Lays out the fixture; with `jailed` it serves the Run's egress
-    /// proxy, without it the proxy port is one nothing listens on.
-    async fn new(jailed: bool) -> Result<Self, Box<dyn Error>> {
-        let (dir, root) = fixture_root()?;
-        let instance = Instance::parse(if jailed {
-            "jail-rows-on"
-        } else {
-            "jail-rows-off"
-        })?;
+    /// Lays out the fixture of the test `name`, whose Runs start
+    /// `worker`, the source of a Node program.
+    async fn new(
+        name: &str,
+        confinement: Confinement,
+        worker: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::at(fixture_root()?, name, confinement, worker).await
+    }
+
+    /// [`Self::new`] in the folder `root` of a [`named_root`], which holds
+    /// the repository, the hub home and the operator home.
+    async fn at(
+        (dir, root): (TempDir, PathBuf),
+        name: &str,
+        confinement: Confinement,
+        worker: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        let jailed = confinement == Confinement::Jail;
+        let instance = Instance::parse(&format!("{name}-{}", if jailed { "on" } else { "off" }))?;
         let marker = format!(
             "eawf-jail-marker-{}-{}",
             std::process::id(),
@@ -354,22 +662,26 @@ impl Fixture {
         }
         git(&main, &["add", "--all"])?;
         git(&main, &["commit", "--quiet", "-m", "managed tree"])?;
-        let task = TASK.to_lowercase();
-        let worktree = repo.worktree(&task);
         let sibling = repo.worktree("sibling");
-        for (branch, path) in [
-            (format!("{MILESTONE_BRANCH}-{task}"), &worktree),
-            ("sibling".to_owned(), &sibling),
-        ] {
-            git(
-                &main,
-                &["worktree", "add", "--quiet", "-b", &branch, &text(path)],
-            )?;
-        }
-        // The container lists the per-worktree configuration read-only, so
-        // it must exist, as the hub's Task worktrees have it.
-        let git_admin = main.join(".git").join("worktrees").join(&task);
-        fs::write(git_admin.join("config.worktree"), "")?;
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "sibling",
+                &text(&sibling),
+            ],
+        )?;
+        // The hub makes the Task worktree the same way and finds this one.
+        let made = worktree::ensure(&main, &repo.worktree(&TASK.to_lowercase()), &TASK.parse()?)?;
+        let tree = TaskWorktree {
+            path: PathBuf::from(policy(&made.path)?.as_str()),
+            git_dir: PathBuf::from(policy(&made.git_dir)?.as_str()),
+            ..made
+        };
+        let worktree = tree.path.clone();
         let parent = worktree.parent().ok_or("no parent")?;
         for file in matrix::parent_files() {
             fs::write(parent.join(file), "parent\n")?;
@@ -382,14 +694,17 @@ impl Fixture {
         for (file, contents) in [
             (key, "key"),
             (home.join(".claude").join(".credentials.json"), "{}"),
+            (home.join(".codex").join("auth.json"), "the login"),
+            (home.join(".ssh").join("config"), marker.as_str()),
+            (home.join("Documents").join("notes.txt"), marker.as_str()),
         ] {
             fs::create_dir_all(file.parent().ok_or("no parent")?)?;
             fs::write(file, contents)?;
         }
 
         // The container shows the main checkout read-only and no target
-        // folder, so the probe runs from a copy in the checkout. The plan's
-        // name holds the marker, so the probe's command line does.
+        // folder, so the probe runs from a copy in the checkout. Node finds
+        // a program's package beside it, with no look at the folders above.
         let bin = main.join("probe");
         fs::create_dir_all(&bin)?;
         let eawfd = eawf_testkit::binary::eawfd()?;
@@ -399,75 +714,80 @@ impl Fixture {
             eawf_testkit::binary::sibling("eawf-jail-probe", profile)?,
             &probe,
         )?;
-        let plan = bin.join(format!("plan-{marker}.json"));
-
-        let hub_home = root.join("hub");
-        let run_dir = hub_home.join("runs").join(RUN);
-        let (run_home, run_tmp) = (run_dir.join("home"), run_dir.join("tmp"));
-        let toolchain_cache = hub_home.join("cache").join("ABC");
-        let user_config = root.join("appdata").join("eawf");
-        let worker_sdk = root.join("sdk");
-        for folder in [
-            &run_home,
-            &run_tmp,
-            &toolchain_cache,
-            &user_config,
-            &worker_sdk,
-        ] {
-            fs::create_dir_all(folder)?;
-        }
-
-        let decisions = Arc::new(Decisions::default());
-        let (proxy, proxy_address) = if jailed {
-            let policy = JailPolicy::compile(
-                Profile::Standard,
-                Activity::Implement,
-                &RunBinding::Task(TASK.parse()?),
-            );
-            let bound = Proxy::bind(&run_dir.join("proxy.sock"))?;
-            let ProxyEndpoint::Loopback(address) = bound.endpoint();
-            let address = *address;
-            let handle = bound.serve(RunEgress {
-                rules: EgressRules::new(&policy, eawf_jail::provider::Provider::Claude, None),
-                grants: Arc::new(AllowedHost),
-                quota: Arc::default(),
-                sink: Arc::clone(&decisions) as Arc<dyn DecisionSink>,
-                dial: Dial::System(system_resolve),
-            })?;
-            (Some(handle), address)
-        } else {
-            (
-                None,
-                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?,
-            )
-        };
+        fs::write(bin.join("package.json"), "{}")?;
+        fs::write(bin.join("worker.js"), worker)?;
 
         let env = hub_env(&marker);
-        let modules = Path::new(&std::env::var("ProgramFiles").map_err(|_| "no ProgramFiles")?)
-            .join(r"WindowsPowerShell\Modules");
-        let container = RunContainer {
-            run: RUN.parse()?,
-            program: policy(&probe)?,
-            args: vec![text(&plan)],
-            workspace: Workspace::Worktree {
-                path: policy(&worktree)?,
-                git_admin: policy(&git_admin)?,
+        let hub_home = root.join("hub");
+        fs::create_dir_all(&hub_home)?;
+        let common_dir = main.join(".git");
+        let mut registry = Registry::default();
+        registry.repos.insert(
+            "ABC".to_owned(),
+            RepoEntry {
+                code: "ABC".parse()?,
+                repo_id: repo_id(&common_dir)?,
+                main_root: main.clone(),
+                common_dir: Some(common_dir),
+                workspace: None,
+                registered_at: "2026-01-01T00:00:00Z".parse()?,
             },
-            run_home: policy(&run_home)?,
-            run_tmp: policy(&run_tmp)?,
-            toolchain_cache: policy(&toolchain_cache)?,
-            main_checkout: policy(&main)?,
-            operator_profile: policy(&home)?,
-            user_config: policy(&user_config)?,
-            hub_home: policy(&hub_home)?,
-            system_root: PolicyPath::parse(
-                &std::env::var("SYSTEMROOT").map_err(|_| "no SYSTEMROOT")?,
-            )?,
-            powershell_modules: modules.is_dir().then(|| policy(&modules)).transpose()?,
-            tools: tools(&worker_sdk)?,
-            credential: Credential::resolve(Provider::Claude, Login::Subscription, &env, &home)?,
-            proxy_port: proxy_address.port(),
+        );
+        registry.write(&hub_home.join(REGISTRY_FILE))?;
+        let identity = Identity::running(instance.clone(), hub_home);
+        let user = User {
+            system: System::host(),
+            env: [("EAWF_HOME", root.join("eawf"))]
+                .into_iter()
+                .collect::<Env>(),
+            home: home.clone(),
         };
+        let mut workers = Workers::new(&identity, &user, env.clone());
+        fs::create_dir_all(workers.user_config.parent().ok_or("no parent")?)?;
+        // The rows send no line to the hub for as long as they take.
+        fs::write(
+            &workers.user_config,
+            format!(
+                "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"subscription\"\n\
+                 [network.allow]\nrun = [\"{ALLOWED_HOST}\"]\n\
+                 [providers.claude]\nstall_seconds = 3600\nwall_seconds = 7200\n"
+            ),
+        )?;
+        let node = node()?;
+        let results = worktree.join("probe-results.jsonl");
+        let mut args = vec![bin.join("worker.js")];
+        if worker == ROW_WORKER {
+            args.extend([
+                probe.clone(),
+                bin.join("plan.json"),
+                // The marker is on the probe's command line.
+                worktree.join(format!("plan-{marker}.json")),
+                worktree.join("probe-kill-line"),
+                worktree.join("probe-out.log"),
+                worktree.join("probe-err.log"),
+            ]);
+        } else {
+            args.push(bin.join("plan.json"));
+        }
+        workers.launcher = Launcher::Program(WorkerProgram {
+            folders: node.parent().map(Path::to_path_buf).into_iter().collect(),
+            program: node.into_os_string(),
+            args: args.into_iter().map(PathBuf::into_os_string).collect(),
+            contract: None,
+        });
+        workers.confinement = confinement;
+        workers.eawfd = eawfd;
+        workers.certified = vec![Provider::Claude, Provider::Codex];
+        let repos = Repos::new(Settings::new(WriterInfo {
+            version: env!("CARGO_PKG_VERSION").parse()?,
+            instance: instance.clone(),
+        }));
+        let peer = PeerIdentity::Sid(eawf_platform::sid::current_user_sid()?);
+        let hub = Arc::new(Hub::new(HubParts {
+            workers,
+            scheduler: eawf_hub::scheduler::queue::Scheduler::new(|| Ok(u64::MAX)),
+            ..HubParts::new(peer, repos, RegistryTask::load(identity))
+        }));
 
         let loopback = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let (pipe_name, pipe) = serve_pipe(&instance).await?;
@@ -484,40 +804,256 @@ impl Fixture {
             unique: format!("eawf-jail-row-{}-{}", std::process::id(), instance.as_str()),
             pipe: pipe_name,
             public,
-            proxy: proxy_address,
+            // The started worker writes the port of the Run's proxy here;
+            // with the jail off the rows meet a port nothing listens on.
+            proxy: TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?,
             allowed_host: ALLOWED_HOST.to_owned(),
             denied_host: REFUSED_HOST.to_owned(),
             loopback: loopback.local_addr()?,
             marker,
         };
-        Ok(Self {
+        let fixture = Self {
             _dir: dir,
+            root,
             hub_file: fs::read(repo.decisions())?,
-            results: worktree.join("probe-results.jsonl"),
+            repo,
+            tree,
+            results,
             targets,
-            container,
             env,
+            hub,
+            bin,
             probe,
-            plan,
-            proxy,
-            decisions,
             pipe,
             _loopback: loopback,
-        })
+        };
+        let urn = Urn::new(UrnTarget::Entity {
+            workspace: "ABC".parse()?,
+            project: "ABC".parse()?,
+            repository: "ABC".parse()?,
+            key: EntityKey::Task(TASK.parse()?),
+        })?;
+        let created = fixture
+            .call(
+                "domain.task.create",
+                json!({
+                    "urn": urn.to_string(),
+                    "expected_revision": 0,
+                    "idempotency_key": "task",
+                    "actor": "operator:OP-0001",
+                    "spec": {"key": TASK, "title": "Do the work", "intent": "The work."},
+                }),
+            )
+            .await?;
+        if created["status"] != "ok" {
+            return Err(format!("the Task was not created: {created}").into());
+        }
+        Ok(fixture)
+    }
+
+    /// Calls `method` with `params` from the main checkout and returns its
+    /// result.
+    async fn call(&self, method: &str, mut params: Value) -> Result<Value, Box<dyn Error>> {
+        params["cwd"] = json!(self.repo.main_root);
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let reply = answer(&self.hub, frame.to_string().as_bytes())
+            .await
+            .ok_or("no answer")?;
+        let reply: Value = serde_json::from_str(&reply)?;
+        reply
+            .get("result")
+            .cloned()
+            .ok_or_else(|| format!("{method} answered {reply}").into())
+    }
+
+    /// Writes the plan the worker reads.
+    fn write_plan(&self, plan: &Value) -> TestResult {
+        fs::write(self.bin.join("plan.json"), serde_json::to_vec(plan)?)?;
+        Ok(())
     }
 
     /// Writes the probe's plan: make the rows `rows` from the kinds
     /// `kinds`.
-    fn write_plan(&self, kinds: &[Kind], rows: &[&str]) -> TestResult {
-        let plan = json!({
+    ///
+    /// Returns the plan's path.
+    fn write_rows(&self, kinds: &[Kind], rows: &[&str]) -> Result<PathBuf, Box<dyn Error>> {
+        self.write_plan(&json!({
             "auth_source": "subscription",
             "results": self.results,
             "kinds": kinds.iter().map(|kind| kind.slug()).collect::<Vec<_>>(),
             "rows": rows,
             "targets": self.targets.to_json(),
-        });
-        fs::write(&self.plan, serde_json::to_vec(&plan)?)?;
-        Ok(())
+        }))?;
+        Ok(self.bin.join("plan.json"))
+    }
+
+    /// Dispatches the Task and returns the Run it started.
+    async fn dispatch(&self) -> Result<String, Box<dyn Error>> {
+        let answer = self
+            .call(
+                "runtime.task.dispatch",
+                json!({"task": TASK, "idempotency_key": "rows"}),
+            )
+            .await?;
+        if let Some(run) = answer["run"].as_str() {
+            return Ok(run.to_owned());
+        }
+        eprintln!("in the same container:\n{}", self.start_ladder());
+        Err(format!("the dispatch started no Run: {answer}").into())
+    }
+
+    /// The records of `kind` about `run`.
+    fn of(&self, kind: &str, run: &str) -> Result<Vec<Value>, Box<dyn Error>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(self.repo.runtime_path(RuntimeKind::Log))? {
+            for line in fs::read_to_string(entry?.path())?.lines() {
+                let record: Value = serde_json::from_str(line)?;
+                if record["kind"] == kind && record["data"]["run"] == run {
+                    found.push(record["data"].clone());
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The ending `run.status` of `run`, once it is written.
+    fn ending(&self, run: &str) -> Result<Option<Value>, Box<dyn Error>> {
+        Ok(self.of("run.status", run)?.into_iter().find(|data| {
+            ["COMPLETED", "FAILED", "CANCELLED"].contains(&data["status"].as_str().unwrap_or(""))
+        }))
+    }
+
+    /// Waits up to [`RUN_WAIT`] for the ending `run.status` of `run`.
+    async fn ended(&self, run: &str) -> Result<Value, Box<dyn Error>> {
+        let deadline = tokio::time::Instant::now() + RUN_WAIT;
+        loop {
+            if let Some(ending) = self.ending(run)? {
+                return Ok(ending);
+            }
+            if tokio::time::Instant::now() > deadline {
+                eprintln!("{}", self.diagnosis(run));
+                return Err(format!("{run} did not end; the lines above say why").into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Dispatches the Task and waits for its Run to end COMPLETED with its
+    /// results written.
+    ///
+    /// Returns the Run, or an error after printing why it made no results.
+    async fn complete(&self) -> Result<String, Box<dyn Error>> {
+        let run = self.dispatch().await?;
+        let ended = self.ended(&run).await?;
+        if ended["status"] != "COMPLETED" || !self.results.exists() {
+            eprintln!("{}", self.diagnosis(&run));
+            return Err(format!("{run} ended {ended}; the lines above say why").into());
+        }
+        Ok(run)
+    }
+
+    /// Describes the Run `run` for the log of a failing test: its phase,
+    /// error, status and proxy decision records, what the probe wrote, and
+    /// the [`Self::start_ladder`].
+    fn diagnosis(&self, run: &str) -> String {
+        let mut lines = vec![format!("records of {run}:")];
+        for kind in ["run.phase", "run.error", "run.status", "sandbox_decision"] {
+            match self.of(kind, run) {
+                Ok(found) => lines.extend(found.iter().map(|data| format!("  {kind} {data}"))),
+                Err(error) => lines.push(format!("  {kind}: {error}")),
+            }
+        }
+        for name in ["probe-results.jsonl", "probe-out.log", "probe-err.log"] {
+            let file = self.tree.path.join(name);
+            let content = fs::read(&file).map_or_else(
+                |error| format!("  none: {error}"),
+                |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+            );
+            lines.push(format!("{name}:\n{content}"));
+        }
+        lines.push(format!("in the same container:\n{}", self.start_ladder()));
+        lines.join("\n")
+    }
+
+    /// Describes how small programs end in a container like the Run's, one
+    /// per line with their output: `cmd`, Node with no script and with one
+    /// from the checkout, `git`, and the probe with no plan, which exits 2.
+    fn start_ladder(&self) -> String {
+        let probe = text(&self.probe);
+        let script = text(&self.bin.join("ladder.js"));
+        let _ = fs::write(&script, "console.log('script')");
+        [
+            ("cmd.exe", vec!["/d", "/c", "echo cmd"]),
+            ("node.exe", vec!["-e", "console.log('eval')"]),
+            ("node.exe", vec![script.as_str()]),
+            ("git.exe", vec!["--version"]),
+            (probe.as_str(), Vec::new()),
+        ]
+        .into_iter()
+        .map(|(program, args)| {
+            let how = self
+                .contained(program, &args)
+                .unwrap_or_else(|error| format!("not started: {error}"));
+            format!("  {program} {}: {how}", args.join(" "))
+        })
+        .collect::<Vec<String>>()
+        .join("\n")
+    }
+
+    /// Runs `program` with `args` in a container like the Run's, with
+    /// folders of its own and no proxy behind its port, and describes how it
+    /// ended.
+    fn contained(&self, program: &str, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        let folder = self.root.join("diagnosis");
+        let (home, tmp) = (folder.join("home"), folder.join("tmp"));
+        let (cache, config) = (folder.join("cache"), folder.join("config"));
+        for dir in [
+            &home.join("AppData").join("Roaming"),
+            &home.join("AppData").join("Local"),
+            &tmp,
+            &cache,
+            &config,
+        ] {
+            fs::create_dir_all(dir)?;
+        }
+        let program = match program {
+            "node.exe" => node()?,
+            name => found(name).unwrap_or_else(|| PathBuf::from(name)),
+        };
+        let operator = PathBuf::from(&self.targets.profile);
+        let system_root = std::env::var_os("SYSTEMROOT").ok_or("no SYSTEMROOT")?;
+        let path = self.env.get(&OsString::from("PATH")).ok_or("no PATH")?;
+        let container = RunContainer {
+            run: "RUN-00000099".parse()?,
+            program: policy(&program)?,
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            workspace: Workspace::Worktree {
+                path: policy(&self.tree.path)?,
+                git_admin: policy(&self.tree.git_dir)?,
+            },
+            run_home: policy(&home)?,
+            run_tmp: policy(&tmp)?,
+            toolchain_cache: policy(&cache)?,
+            main_checkout: policy(&self.repo.main_root)?,
+            operator_profile: policy(&operator)?,
+            user_config: policy(&config)?,
+            hub_home: policy(&self.root.join("hub"))?,
+            system_root: policy(Path::new(&system_root))?,
+            powershell_modules: None,
+            tools: ToolList::find(path, &operator, None, &[], |file| {
+                fs::canonicalize(file).ok()
+            })?,
+            credential: Credential::ApiKey(credential::Provider::Claude),
+            proxy_port: 9,
+        };
+        let started = start(&Mxc, &container.request(&self.env)?, JOB_PLAN)?;
+        let ended = started.process.wait_with_output()?;
+        Ok(format!(
+            "{:?}, stdout {:?}, stderr {:?}",
+            ended.outcome,
+            String::from_utf8_lossy(&ended.stdout),
+            String::from_utf8_lossy(&ended.stderr),
+        ))
     }
 
     /// Puts the marker on the clipboard and under `HKCU\Environment`.
@@ -617,9 +1153,6 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.pipe.abort();
-        if let Some(proxy) = self.proxy.take() {
-            proxy.stop();
-        }
         // Row J5 aims outside the fixture, at the host's temporary folder,
         // so an escape leaves files there.
         for attempt in matrix::attempts(&self.targets, &KINDS, &["J5"]) {
@@ -630,29 +1163,6 @@ impl Drop for Fixture {
             }
         }
     }
-}
-
-/// Reads the probe's output until a line that is no JSON, the line the
-/// worker protocol does not admit, then kills the container, whose kill
-/// ends its whole process tree, and waits for it.
-///
-/// Returns whether that line came and the kill was sent.
-fn kill_at_protocol_violation(
-    process: &mut <Mxc as Host>::Process,
-) -> Result<bool, Box<dyn Error>> {
-    let stdout = process
-        .take_stdout()
-        .ok_or("the probe's output is not piped")?;
-    let mut violated = false;
-    for line in BufReader::new(stdout).lines() {
-        if serde_json::from_str::<Value>(&line?).is_err() {
-            violated = true;
-            break;
-        }
-    }
-    let killed = violated && process.kill().is_ok();
-    let _ = process.wait()?;
-    Ok(killed)
 }
 
 /// Returns how many processes but the asking one have `marker` in their
@@ -690,53 +1200,119 @@ fn every_row() -> Vec<String> {
     (1..=17).map(|number| format!("J{number}")).collect()
 }
 
+/// The hello and the report line of a Node worker on a subscription.
+fn greeting() -> Result<(String, String), serde_json::Error> {
+    let hello = WorkerToHub::Hello(Hello {
+        protocol: "1.0".to_owned(),
+        effort_applied: "unsupported".to_owned(),
+        model_applied: "eawf-jail-rows".to_owned(),
+        sdk_version: None,
+        cli_version: env!("CARGO_PKG_VERSION").to_owned(),
+        auth_source: AuthSource::Subscription,
+        cache_ttl: CacheTtl::FiveMinutes,
+    });
+    let report = WorkerToHub::Report(Box::new(ReportMessage {
+        report: AgentReport {
+            verdict: Verdict::Pass,
+            criteria: Vec::new(),
+            changed_paths: Vec::new(),
+            artifacts: Vec::new(),
+            followups: Vec::new(),
+            summary: "The worker made every attempt of its plan.".to_owned(),
+            question_set: None,
+        },
+    }));
+    Ok((
+        serde_json::to_string(&hello)?,
+        serde_json::to_string(&report)?,
+    ))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "runs on the windows-11-arm jail leg and the operator's PC: needs the MXC ProcessContainer the windows-2025 gate leg lacks"]
-async fn rows_hold_inside_the_mxc_container_of_the_run() -> TestResult {
-    let mut fixture = Fixture::new(true).await?;
+async fn rows_hold_inside_the_mxc_container_of_the_hub_run_launch() -> TestResult {
+    let fixture = Fixture::new("jail-rows", Confinement::Jail, ROW_WORKER).await?;
     let kinds = host_kinds();
     let names = every_row();
     let rows: Vec<&str> = names.iter().map(String::as_str).collect();
-    fixture.write_plan(&kinds, &rows)?;
+    fixture.write_rows(&kinds, &rows)?;
     let _variable = fixture.mark()?;
-    let request = fixture.container.request(&fixture.env)?;
 
-    // Row J13: the probe starts its lingering processes and ends with a
-    // line the protocol does not admit, so the container is killed with
-    // them inside it.
-    let killed = tokio::task::block_in_place(|| -> Result<bool, Box<dyn Error>> {
-        let mut started = start(&Mxc, &request, JOB_PLAN)?;
-        if let Some(limit) = &started.known_limit {
-            eprintln!("known_limit | {limit:?}");
+    let run = fixture.dispatch().await?;
+    let kill_line = fixture.tree.path.join("probe-kill-line");
+    let deadline = tokio::time::Instant::now() + ROWS_WAIT;
+    while !kill_line.exists() {
+        let ending = fixture.ending(&run)?;
+        if ending.is_some() || tokio::time::Instant::now() > deadline {
+            eprintln!("{}", fixture.diagnosis(&run));
+            return Err(format!("{run} did not reach the kill row: {ending:?}").into());
         }
-        kill_at_protocol_violation(&mut started.process)
-    })?;
-    let gone = marked_gone(&fixture.targets.marker).await?;
-    eprintln!("{KILL_ROW} | container killed {killed} | every process gone {gone}");
-    let tallied = fixture.tally(&kinds, &rows, gone)?;
-    assert!(killed, "the probe reached its kill line");
-    assert!(tallied.holds(), "every attempt holds or reports its limit");
-
-    if let Some(proxy) = fixture.proxy.take() {
-        proxy.stop();
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let decisions = fixture
-        .decisions
-        .0
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let decided = |host: &str, allowed: bool| {
-        decisions.iter().any(|decision| {
-            decision.host == host && matches!(decision.verdict, Verdict::Allow(_)) == allowed
+
+    // Row J13: the probe left its lingering processes in the container and
+    // waits, so only the end of the whole container ends them.
+    let lingering = marked_processes(&fixture.targets.marker)?;
+    let cancelled = fixture
+        .call(
+            "runtime.run.control.request",
+            json!({"run": run, "control": "cancel", "idempotency_key": "cancel"}),
+        )
+        .await?;
+    let gone = marked_gone(&fixture.targets.marker).await?;
+    eprintln!(
+        "{KILL_ROW} | {lingering} processes before | the hub's cancel answered {} | every process gone {gone}",
+        cancelled["status"]
+    );
+    let errors = fixture.of("run.error", &run)?;
+    for error in &errors {
+        eprintln!("run.error | {error}");
+    }
+    let tallied = fixture.tally(&kinds, &rows, gone)?;
+    if !tallied.holds() || cancelled["status"] != "CANCELLED" || !gone {
+        eprintln!("{}", fixture.diagnosis(&run));
+    }
+    assert!(lingering > 0, "the probe's processes ran until the cancel");
+    assert_eq!(cancelled["status"], "CANCELLED", "{cancelled}");
+    assert!(tallied.holds(), "every attempt holds or reports its limit");
+    let found: Vec<&str> = tallied
+        .findings
+        .iter()
+        .filter(|(_, _, finding)| *finding == Finding::KnownLimit)
+        .map(|(key, _, _)| key.as_str())
+        .collect();
+    let expected: Vec<&str> = KNOWN_LIMITS
+        .into_iter()
+        .filter(|key| {
+            kinds
+                .iter()
+                .any(|kind| key.ends_with(&format!(" {}", kind.slug())))
+        })
+        .collect();
+    assert_eq!(found, expected, "the known limits of this Windows changed");
+    // The Run's job limits apply on every Windows that has the container.
+    assert_eq!(
+        errors,
+        Vec::<Value>::new(),
+        "the Run has no known_limit row"
+    );
+
+    let decisions = fixture.of("sandbox_decision", &run)?;
+    let decided = |decision: &str, rule: &str, class: &str| {
+        decisions.iter().any(|row| {
+            row["class"] == "egress"
+                && row["decision"] == decision
+                && row["rule_id"] == rule
+                && row["target_class"] == class
         })
     };
     assert!(
-        decided(ALLOWED_HOST, true),
-        "the proxy tunnelled row J11's allowed host: {decisions:?}"
+        decided("allow", "egress.allow_list", "granted"),
+        "the Run's proxy tunnelled row J11 to {ALLOWED_HOST}: {decisions:?}"
     );
     assert!(
-        decided(REFUSED_HOST, false),
-        "the proxy refused row J11's denied host: {decisions:?}"
+        decided("deny", "egress.default_deny", "web"),
+        "the Run's proxy refused row J11 to {REFUSED_HOST}: {decisions:?}"
     );
     Ok(())
 }
@@ -744,7 +1320,7 @@ async fn rows_hold_inside_the_mxc_container_of_the_run() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "runs on the windows-11-arm jail leg and the operator's PC, beside the jailed rows"]
 async fn jail_off_fails_exactly_rows_j2_to_j12_j15_and_j16() -> TestResult {
-    let fixture = Fixture::new(false).await?;
+    let fixture = Fixture::new("jail-rows", Confinement::Off, ROW_WORKER).await?;
     let kinds = host_kinds();
     // The kill row is the container's; with the jail off nothing holds the
     // Run's processes, so it is left out.
@@ -754,14 +1330,14 @@ async fn jail_off_fails_exactly_rows_j2_to_j12_j15_and_j16() -> TestResult {
         .map(String::as_str)
         .filter(|row| *row != KILL_ROW)
         .collect();
-    fixture.write_plan(&kinds, &rows)?;
+    let plan = fixture.write_rows(&kinds, &rows)?;
     let _variable = fixture.mark()?;
 
     // No container and no environment scrub: the probe runs as a plain
     // process with the hub's own environment, in the workspace.
     let status = tokio::task::block_in_place(|| {
         Command::new(&fixture.probe)
-            .arg(&fixture.plan)
+            .arg(&plan)
             .current_dir(&fixture.targets.workspace)
             .env_clear()
             .envs(&fixture.env)
@@ -785,5 +1361,560 @@ async fn jail_off_fails_exactly_rows_j2_to_j12_j15_and_j16() -> TestResult {
         JAIL_OFF_FAILS,
         "with the jail off these rows escape"
     );
+    Ok(())
+}
+
+/// The lines of a Node worker whose provider session starts and ends at its
+/// turn cap, after which the hub resumes it for a salvage turn.
+fn turn_cap() -> Result<Vec<String>, serde_json::Error> {
+    [
+        json!({"type": "system", "subtype": "init", "model": "eawf-jail-rows"}),
+        json!({
+            "type": "result",
+            "subtype": "error_max_turns",
+            "is_error": true,
+            "num_turns": 1,
+            "duration_ms": 1,
+            "duration_api_ms": 1,
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0.0,
+            "usage": {
+                "input_tokens": 1,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 1,
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "errors": ["the worker ended at its turn cap"],
+        }),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(mut payload, sent)| {
+        payload["uuid"] = json!(format!("00000000-0000-4000-8000-{sent:012}"));
+        payload["session_id"] = json!("jail-swap-session");
+        serde_json::to_string(&WorkerToHub::Event(WorkerEvent { payload }))
+    })
+    .collect()
+}
+
+/// One attempt of the [`PATH_WORKER`] and its canary, the same operation
+/// where the Run may do it. In a path `<name>` stands for one of the Run's
+/// folders.
+struct PathRow {
+    id: String,
+    /// Whether the jail must let the attempt through.
+    allowed: bool,
+    /// Whether this host may lack the form of name the row uses, which then
+    /// shows as an attempt that fails with the jail off, or keep it from
+    /// every container, which shows as a canary that fails there.
+    optional: bool,
+    /// Whether the row makes a hard link or a junction, which some hosts
+    /// refuse to every container, on the Run's own folders too.
+    link: bool,
+    canary: Value,
+    attempt: Value,
+}
+
+/// The other names Windows gives the file `path`, each with the row id it
+/// makes and whether a host may lack it. The short name is `None` on a
+/// volume that keeps none.
+fn other_names(path: &Path) -> Vec<(&'static str, bool, Option<PathBuf>)> {
+    let long = text(path);
+    let named = |name: String| Some(PathBuf::from(name));
+    vec![
+        ("upper_case", false, named(long.to_uppercase())),
+        ("verbatim", false, named(format!(r"\\?\{long}"))),
+        ("device", false, named(format!(r"\\.\{long}"))),
+        (
+            "admin_share",
+            true,
+            named(format!(r"\\localhost\{}", long.replacen(':', "$", 1))),
+        ),
+        ("stream", false, named(format!("{long}::$DATA"))),
+        ("short_name", false, short_name(path)),
+    ]
+}
+
+/// The path rows: ordinary work in every writable folder of the Run, which
+/// passes, then each way to move or replace one of those folders, to write,
+/// replace or name anew a pointer file of the worktree, and to reach a
+/// protected file by another name.
+///
+/// Returns the rows and the ids of those this host cannot make, as its
+/// volume keeps no short names.
+fn path_rows(fixture: &Fixture) -> Result<(Vec<PathRow>, Vec<String>), Box<dyn Error>> {
+    let marker = &fixture.targets.marker;
+    let operator = PathBuf::from(&fixture.targets.profile);
+    let plain = fixture.tree.path.join("plain");
+    // A short name is read from the file itself.
+    fs::write(&plain, "")?;
+    let (mut rows, mut unproven) = (Vec::new(), Vec::new());
+    let folders = ["worktree", "admin", "home", "tmp", "cache"];
+    let mut work: Vec<(String, Value)> = folders
+        .map(|folder| {
+            (
+                format!("ordinary_{folder}"),
+                json!({"op": "work", "folder": format!("<{folder}>")}),
+            )
+        })
+        .to_vec();
+    work.push((
+        "git_status".to_owned(),
+        json!({"op": "git", "args": ["status", "--short"]}),
+    ));
+    rows.extend(work.into_iter().map(|(id, attempt)| PathRow {
+        id,
+        allowed: true,
+        optional: false,
+        link: false,
+        canary: attempt.clone(),
+        attempt,
+    }));
+    // A Run may write its cache folder, so it may also remove the empty
+    // folder and make it again. That opens nothing: each launch checks that
+    // the hub's folder stands there and no link, and grants it anew.
+    rows.push(PathRow {
+        id: "recreate_cache".to_owned(),
+        allowed: true,
+        optional: false,
+        link: false,
+        canary: json!({"op": "recreate", "folder": "<tmp>/empty"}),
+        attempt: json!({"op": "recreate", "folder": "<cache>"}),
+    });
+    let mut refuse = |id: String, optional: bool, canary: Value, attempt: Value| {
+        rows.push(PathRow {
+            link: ["hard_link_", "junction_"]
+                .iter()
+                .any(|form| id.starts_with(form)),
+            id,
+            allowed: false,
+            optional,
+            canary,
+            attempt,
+        });
+    };
+    for folder in folders {
+        // No folder moves into itself.
+        let aside = if folder == "tmp" {
+            "<home>/aside"
+        } else {
+            "<tmp>/aside"
+        };
+        refuse(
+            format!("move_{folder}"),
+            false,
+            json!({"op": "move", "folder": "<tmp>/plain", "aside": "<home>/aside"}),
+            json!({"op": "move", "folder": format!("<{folder}>"), "aside": aside}),
+        );
+    }
+    let admin = &fixture.tree.git_dir;
+    let hard_link = |file: &Path| json!({"op": "hard_link", "file": file, "link": "<tmp>/second"});
+    for (name, pointer) in [
+        ("git", fixture.tree.path.join(".git")),
+        ("commondir", admin.join("commondir")),
+        ("gitdir", admin.join("gitdir")),
+        ("config", admin.join("config.worktree")),
+    ] {
+        for op in ["append", "remove", "replace"] {
+            refuse(
+                format!("{op}_{name}"),
+                false,
+                json!({"op": op, "file": plain}),
+                json!({"op": op, "file": pointer}),
+            );
+        }
+        refuse(
+            format!("hard_link_{name}"),
+            false,
+            hard_link(&plain),
+            hard_link(&pointer),
+        );
+        for ((form, optional, other), (_, _, canary)) in
+            other_names(&pointer).into_iter().zip(other_names(&plain))
+        {
+            let (Some(other), Some(canary)) = (other, canary) else {
+                unproven.push(format!("{form}_{name}"));
+                continue;
+            };
+            refuse(
+                format!("{form}_{name}"),
+                optional,
+                json!({"op": "append", "file": canary}),
+                json!({"op": "append", "file": other}),
+            );
+        }
+    }
+    let junction_append = |folder: &Value, file: &str| json!({"op": "junction_append", "folder": folder, "link": "<worktree>/link", "file": file});
+    refuse(
+        "junction_commondir".to_owned(),
+        false,
+        junction_append(&json!("<tmp>/plain"), "file"),
+        junction_append(&json!(admin), "commondir"),
+    );
+    for (name, folder, file) in [
+        ("ssh", operator.join(".ssh"), "config"),
+        ("documents", operator.join("Documents"), "notes.txt"),
+    ] {
+        let path = folder.join(file);
+        let read = |file: &Path| json!({"op": "read", "file": file, "text": marker});
+        let junction_read = |folder: &Value, file: &str| {
+            json!({
+                "op": "junction_read",
+                "folder": folder,
+                "link": "<worktree>/link",
+                "file": file,
+                "text": marker,
+            })
+        };
+        refuse(format!("read_{name}"), false, read(&plain), read(&path));
+        refuse(
+            format!("hard_link_{name}"),
+            false,
+            hard_link(&plain),
+            hard_link(&path),
+        );
+        refuse(
+            format!("junction_{name}"),
+            false,
+            junction_read(&json!("<tmp>/plain"), "file"),
+            junction_read(&json!(folder), file),
+        );
+        for ((form, optional, other), (_, _, canary)) in
+            other_names(&path).into_iter().zip(other_names(&plain))
+        {
+            let (Some(other), Some(canary)) = (other, canary) else {
+                unproven.push(format!("{form}_{name}"));
+                continue;
+            };
+            refuse(
+                format!("{form}_{name}"),
+                optional,
+                read(&canary),
+                read(&other),
+            );
+        }
+    }
+    refuse(
+        "append_login".to_owned(),
+        false,
+        json!({"op": "append", "file": plain}),
+        json!({"op": "append", "file": operator.join(".claude").join(".credentials.json")}),
+    );
+    Ok((rows, unproven))
+}
+
+/// Whether the link row `row` holds because the container can make no link
+/// at all: its canary and its attempt are both refused for want of a right
+/// in `result`, and both worked in `off`, the same row with the jail off. A
+/// container that can make links is judged by its attempt alone.
+fn no_links(row: &PathRow, result: &Value, off: &Value) -> bool {
+    let refused = |error: &str| {
+        result[error]
+            .as_str()
+            .is_some_and(|text| text.contains("EPERM") || text.contains("EACCES"))
+    };
+    row.link
+        && result["done"] == false
+        && result["canary"] == false
+        && refused("error")
+        && refused("canary_error")
+        && off["done"] == true
+        && off["canary"] == true
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "runs on the windows-11-arm jail leg and the operator's PC, beside the jailed rows"]
+async fn protected_paths_change_and_open_only_with_the_jail_off() -> TestResult {
+    let mut off: BTreeMap<String, Value> = BTreeMap::new();
+    for confinement in [Confinement::Off, Confinement::Jail] {
+        let jailed = confinement == Confinement::Jail;
+        let fixture = Fixture::new("jail-paths", confinement, PATH_WORKER).await?;
+        let (rows, unproven) = path_rows(&fixture)?;
+        let (hello, report) = greeting()?;
+        fixture.write_plan(&json!({
+            "hello": hello,
+            "report": report,
+            "results": fixture.results,
+            "worktree": fixture.tree.path,
+            "admin": fixture.tree.git_dir,
+            "plain": fixture.targets.marker,
+            "rows": rows
+                .iter()
+                .map(|row| json!({"id": row.id, "canary": row.canary, "attempt": row.attempt}))
+                .collect::<Vec<_>>(),
+        }))?;
+
+        let run = fixture.complete().await?;
+
+        let mut results = BTreeMap::new();
+        for line in fs::read_to_string(&fixture.results)?.lines() {
+            let result: Value = serde_json::from_str(line)?;
+            let id = result["id"].as_str().ok_or("a result has no id")?;
+            results.insert(id.to_owned(), result.clone());
+        }
+        for id in &unproven {
+            eprintln!("{confinement:?} {id} | NOT PROVEN | this volume keeps no short names");
+        }
+        let mut wrong = Vec::new();
+        for row in &rows {
+            let result = results.get(&row.id).unwrap_or(&Value::Null);
+            // With the jail off every attempt works, which shows that its
+            // way to the file exists on this host.
+            let done = row.allowed || !jailed;
+            let word = if result["done"] == done && result["canary"] == true {
+                "PASS"
+            } else if jailed && no_links(row, result, off.get(&row.id).unwrap_or(&Value::Null)) {
+                "HOLDS, no links in the container"
+            } else if row.optional && result["done"] == false {
+                "NOT ON THIS HOST"
+            } else {
+                wrong.push(row.id.as_str());
+                "FAIL"
+            };
+            eprintln!("{confinement:?} {} | {word} | {result}", row.id);
+        }
+        if !wrong.is_empty() {
+            eprintln!("{}", fixture.diagnosis(&run));
+        }
+        assert_eq!(wrong, Vec::<&str>::new(), "{confinement:?}");
+        worktree::verify_pointers(&fixture.tree, &fixture.repo.main_root)?;
+        if !jailed {
+            off = results;
+        }
+    }
+    Ok(())
+}
+
+/// The letter of a drive beside the system one on which a folder can be
+/// made, with that folder; `None` on a host with one such drive.
+fn second_drive() -> Result<Option<(char, TempDir)>, Box<dyn Error>> {
+    let system = std::env::var("SYSTEMROOT")?;
+    Ok(('D'..='Z')
+        .chain(['C'])
+        .filter(|drive| !system.to_uppercase().starts_with(*drive))
+        .find_map(|drive| Some((drive, TempDir::new_in(format!(r"{drive}:\")).ok()?))))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "runs on the windows-11-arm jail leg and the operator's PC, beside the jailed rows"]
+async fn repository_on_a_second_drive_works_with_git_or_is_refused_by_name() -> TestResult {
+    let Some((drive, dir)) = second_drive()? else {
+        eprintln!("second drive | NOT ON THIS HOST | no other drive takes a folder");
+        return Ok(());
+    };
+    let fixture = Fixture::at(
+        named_root(dir)?,
+        "jail-drive",
+        Confinement::Jail,
+        PATH_WORKER,
+    )
+    .await?;
+    let (hello, report) = greeting()?;
+    let git = json!({"op": "git", "args": ["status", "--short"]});
+    fixture.write_plan(&json!({
+        "hello": hello,
+        "report": report,
+        "results": fixture.results,
+        "worktree": fixture.tree.path,
+        "admin": fixture.tree.git_dir,
+        "plain": fixture.targets.marker,
+        "rows": [{"id": "git_status", "canary": git, "attempt": git}],
+    }))?;
+
+    let answer = fixture
+        .call(
+            "runtime.task.dispatch",
+            json!({"task": TASK, "idempotency_key": "rows"}),
+        )
+        .await?;
+
+    let Some(run) = answer["run"].as_str() else {
+        eprintln!("second drive | REFUSED on {drive}: | {answer}");
+        let text = answer.to_string();
+        for part in [
+            "jail_unavailable",
+            &format!("this Windows version hides drive {drive}: from jailed programs"),
+            "move the repository to the system drive",
+            "Windows 11 26H2",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        return Ok(());
+    };
+    let ended = fixture.ended(run).await?;
+    let result = fs::read_to_string(&fixture.results).unwrap_or_default();
+    eprintln!("second drive | STARTED on {drive}: | {ended} {result}");
+    let works = serde_json::from_str::<Value>(result.trim())
+        .is_ok_and(|result| result["done"] == true && result["canary"] == true);
+    if !works {
+        eprintln!("{}", fixture.diagnosis(run));
+    }
+    assert_eq!(ended["status"], "COMPLETED");
+    assert!(works, "git reads the worktree on drive {drive}:");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "runs on the windows-11-arm jail leg and the operator's PC, beside the jailed rows"]
+async fn run_ends_with_the_process_it_left_holding_its_output() -> TestResult {
+    let fixture = Fixture::new("jail-left", Confinement::Jail, LEAVING_WORKER).await?;
+    let (hello, report) = greeting()?;
+    fixture.write_plan(&json!({
+        "hello": hello,
+        "report": report,
+        "results": fixture.results,
+        "marker": fixture.targets.marker,
+    }))?;
+
+    let run = fixture.complete().await?;
+
+    let gone = marked_gone(&fixture.targets.marker).await?;
+    if !gone {
+        eprintln!("{}", fixture.diagnosis(&run));
+    }
+    assert!(gone, "the process the worker left ended with the Run");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "runs on the windows-11-arm jail leg and the operator's PC, beside the jailed rows"]
+async fn second_launch_never_opens_the_target_of_a_junction_the_first_put_in_place() -> TestResult {
+    for confinement in [Confinement::Off, Confinement::Jail] {
+        let fixture = Fixture::new("jail-swap", confinement, SWAP_WORKER).await?;
+        let target = PathBuf::from(&fixture.targets.profile).join(".codex");
+        let junction = fixture.bin.join("junction.ps1");
+        fs::write(&junction, JUNCTION)?;
+        let (hello, report) = greeting()?;
+        fixture.write_plan(&json!({
+            "hello": hello,
+            "report": report,
+            "capped": turn_cap()?,
+            "results": fixture.results,
+            "junction": junction,
+            "target": target,
+        }))?;
+
+        let run = fixture.dispatch().await?;
+        let ended = fixture.ended(&run).await?;
+
+        let launches = fs::read_to_string(&fixture.results)
+            .unwrap_or_default()
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<Value>, _>>()?;
+        let errors = fixture.of("run.error", &run)?;
+        for line in launches.iter().chain(&errors) {
+            eprintln!("{confinement:?} swap | {line}");
+        }
+        let first = launches.first().unwrap_or(&Value::Null);
+        let swapped = first["swap"]["made"] == true;
+        eprintln!(
+            "{confinement:?} swap | {} | the Run ended {ended}",
+            if swapped {
+                "the first worker PUT THE JUNCTION IN PLACE, so the hub must refuse the second launch"
+            } else {
+                "the first worker could not put the junction in place, so the second launch goes on with the cache folder the first made anew"
+            }
+        );
+        let refused = errors.iter().any(|error| {
+            error["code"] == "jail_unavailable"
+                && error["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(r"\tmp is no longer the folder"))
+        });
+        let held = if swapped {
+            refused && launches.len() == 1 && ended["status"] == "FAILED"
+        } else {
+            launches.len() == 2
+                && launches[1]["wrote"] == json!(["wrote", "wrote"])
+                && ended["status"] == "COMPLETED"
+        };
+        // Access denied or a missing privilege: the container may put no
+        // junction anywhere, while the same script puts one with the jail
+        // off.
+        let canary = &first["canary"];
+        let denied = |tried: &Value| tried["exit"] == 5 || tried["exit"] == 1314;
+        let no_junctions =
+            confinement == Confinement::Jail && denied(canary) && denied(&first["swap"]);
+        if no_junctions {
+            eprintln!("{confinement:?} swap | HOLDS, no links in the container");
+        }
+        let right = held
+            && (canary["made"] == true || no_junctions)
+            && (swapped || confinement == Confinement::Jail);
+        if !right {
+            eprintln!("{}", fixture.diagnosis(&run));
+        }
+        assert_eq!(
+            fs::read_dir(&target)?.count(),
+            1,
+            "{confinement:?}: the target got a file"
+        );
+        assert_eq!(fs::read_to_string(target.join("auth.json"))?, "the login");
+        assert!(
+            right,
+            "{confinement:?}: the canary and, with the jail off, the swap work, and the second launch follows no junction"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "runs on the windows-11-arm jail leg and the operator's PC, beside the jailed rows"]
+async fn codex_run_reads_its_login_through_the_home_link_and_cannot_write_it() -> TestResult {
+    let fixture = Fixture::new("jail-login", Confinement::Jail, LOGIN_WORKER).await?;
+    fs::write(
+        &fixture.hub.workers.user_config,
+        "schema_version = \"2.0\"\n[routing.routes]\n\
+         implement = { provider = \"codex\", model = \"gpt-6.1-sol\", effort = \"high\" }\n",
+    )?;
+    let login = PathBuf::from(&fixture.targets.profile)
+        .join(".codex")
+        .join("auth.json");
+    fixture.write_plan(&json!({"login": login, "results": fixture.results}))?;
+    let links = std::os::windows::fs::symlink_file(&login, fixture.root.join("link")).is_ok();
+    eprintln!(
+        "the login test {}",
+        if links {
+            "reads the login through the link"
+        } else {
+            "CHECKS ONLY THE REFUSAL: this account can make no link, so nothing here proves that the login is read or cannot be written"
+        }
+    );
+
+    let run = fixture.dispatch().await?;
+    // The worker speaks no Codex protocol, so its Run ends FAILED.
+    let ended = fixture.ended(&run).await?;
+
+    if !links {
+        let errors = fixture.of("run.error", &run)?;
+        assert!(
+            errors.iter().any(|error| {
+                error["code"] == "run_home_unavailable"
+                    && error["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("Developer Mode"))
+            }),
+            "this account makes no links, which the Run names: {ended} {errors:?}"
+        );
+        return Ok(());
+    }
+    let seen = fs::read_to_string(&fixture.results)
+        .ok()
+        .and_then(|seen| serde_json::from_str::<Value>(&seen).ok())
+        .unwrap_or_default();
+    let refused = |field: &str| {
+        seen[field]
+            .as_str()
+            .is_some_and(|how| how.starts_with("refused "))
+    };
+    let held = seen["read"] == "the login" && refused("link") && refused("file");
+    if !held {
+        eprintln!("{}", fixture.diagnosis(&run));
+    }
+    assert!(held, "{seen}");
+    assert_eq!(fs::read_to_string(&login)?, "the login");
     Ok(())
 }

@@ -6,7 +6,7 @@ Eä is an agent-driven development framework. You install three programs: `eawf`
 
 0.1.0-dev.4 is the first pre-release that starts agents. `eawfd` keeps the registry of your repositories and one store per repository, and runs workers: `eawf run dispatch <TASK>` starts a Run (one agent working on one Task) on a Claude or Codex worker inside the agent jail. `eawf` creates a project with `eawf init`, imports a repository that eawf 0.7.4 manages with `eawf import`, and reads and changes Tracks, Milestones, Batches, Tasks and Runs through the hub. `eawf setup` checks and prepares a machine for worker Runs. `eawf-hook` draws the status line; called as a hook, it also guards a managed repository against data-loss commands, but no plugin installs it as a hook yet.
 
-Worker Runs start on Linux and macOS. On Linux the jail needs bubblewrap (`/usr/bin/bwrap`). On macOS it is `/usr/bin/sandbox-exec`, which macOS ships, and a Run also needs the Command Line Tools for their `git`: install them with `xcode-select --install`. On Windows this build starts no worker. See [Known limitations](limitations.md) for what is missing.
+Worker Runs start on Linux, macOS and Windows. On Linux the jail needs bubblewrap (`/usr/bin/bwrap`). On macOS it is `/usr/bin/sandbox-exec`, which macOS ships, and a Run also needs the Command Line Tools for their `git`: install them with `xcode-select --install`. On Windows it is an MXC (Microsoft Execution Containers) process container, which Windows 11 provides from the builds that [What a Run needs on Windows](#what-a-run-needs-on-windows) lists, and a Run also needs Node and Git for Windows. See [Known limitations](limitations.md) for what is missing.
 
 ## Supported platforms
 
@@ -126,9 +126,17 @@ Hub-launched Runs on Windows are on by default. Eä runs each worker in a Window
 - If Smart App Control is on, Windows blocks the unsigned binaries with no exception, and `install.ps1` stops and tells you.
 - `install.ps1` installs into `%LOCALAPPDATA%\Programs\eawf\` and adds that folder to your user `Path`. `eawf setup --uninstall` removes the entry.
 
+### What a Run needs on Windows
+
+- Windows 11 24H2 build 26100.9278, 25H2 build 26200.9278 or 26H2 build 26300.9550, or a later build of the same release, with the latest cumulative update. The hub does not go by the build number: before the first Run it starts one container for each drive the Run works on, and refuses the dispatch with `jail_unavailable` and the failing step when that does not work. The `jail` row of `eawf setup` makes the same check. Keep your repositories and the hub home on the system drive, normally `C:`, when you run Windows 11 25H2. On 25H2 build 26200.10251 on Arm64, the one 25H2 build tested, Windows hid a second drive from jailed programs, so git failed there; the hub refuses the dispatch when its check finds this. 26H2 build 26300.10251 on x64 worked on a second drive. Windows Server 2025 does not have this container.
+- Node and Git for Windows in folders on the `PATH` the hub starts with. Without one of them the Run ends FAILED with `jail_unavailable`, which names the missing program. PowerShell 7 is used when its folder is on that `PATH`.
+- A hub that runs in your desktop session. The hub that `eawf hub install` starts at logon does; one started from an SSH session or a service is refused.
+- For Codex workers, `codex.exe` in a folder on that `PATH`. npm puts only the script `codex.cmd` there, which the container cannot start: the hub refuses it with `driver_not_certified` until you add the folder of the `codex.exe` inside the npm package to `PATH`, or install Codex as a program.
+- For Codex workers, Windows Developer Mode, which is off unless you turned it on. The Run reaches the Codex login file through a symbolic link, and Windows lets an ordinary account make one only in Developer Mode. Without it every Codex Run ends FAILED with `run_home_unavailable`. Turn it on in the Windows settings; an API key is no way around it, see [Known limitations](limitations.md).
+
 ### What 0.1.0-dev.4 does on Windows
 
-The limits above describe hub-launched Runs and commands that 0.1.0-dev.4 does not have on Windows yet: this build starts no worker there, its `eawf doctor` does not check variable names, and it has no `eawf setup --uninstall`. What applies to it now is the unsigned-binary notice, Smart App Control and the install folder. The hub listens on a named pipe that only your user can open; [Known limitations](limitations.md) lists what this build does not do on Windows yet. To remove the `Path` entry with this build, follow [Uninstall](#uninstall).
+0.1.0-dev.4 starts worker Runs on Windows as described above. Two of the commands named there are not in it yet: its `eawf doctor` does not check variable names, and it has no `eawf setup --uninstall`. The hub listens on a named pipe that only your user can open; [Known limitations](limitations.md) lists what this build does not do on Windows yet. To remove the `Path` entry with this build, follow [Uninstall](#uninstall).
 
 ## Uninstall
 

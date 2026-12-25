@@ -22,7 +22,6 @@ use eawf_config::model::{
 use eawf_jail::activity::Activity;
 use eawf_jail::credential::{self, Credential, CredentialError, Login};
 use eawf_jail::policy::Profile;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use eawf_jail::proxy::host::Host;
 use eawf_layout::Repo;
 use eawf_model::error::ErrorCode;
@@ -44,7 +43,6 @@ use super::domain::{refusal, refused, stamped};
 use super::{Call, Method, Reply, result};
 use crate::idempotency::prior;
 use crate::index::{CurrentStatus, EntityKind, Index, RunsLoaded};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::jail::egress::Egress;
 use crate::registry::Refusal;
 use crate::repo_state::RepoState;
@@ -129,37 +127,28 @@ async fn dispatched(
 ) -> Result<TaskDispatchAnswer, Refusal> {
     let task = request.task;
     let state = repo_for(hub, &request.cwd).await?;
+    // The first check of a drive takes seconds, so the guard is not held for
+    // it, and a request that starts no Run is answered before it.
+    #[cfg(any(windows, test))]
+    {
+        let alone = state.mutating().await;
+        let runs = state
+            .load_runs_locked(&alone)
+            .await
+            .map_err(|error| store_refusal(&state, &error))?;
+        if let Some(answer) = replayed(&state, &task, &stamp, runs)? {
+            return Ok(answer);
+        }
+        drop(alone);
+        supervise::check_jail(&hub.workers, state.repo()).await;
+    }
     let alone = state.mutating().await;
     let runs = state
         .load_runs_locked(&alone)
         .await
         .map_err(|error| store_refusal(&state, &error))?;
-    let replay = state.read(|index| -> Result<_, Refusal> {
-        let replay = prior(index, &stamp, runs)?;
-        if replay.is_none()
-            && index
-                .revision(EntityKind::Task, task.as_str(), runs)
-                .is_none()
-        {
-            return Err(refusal(
-                ErrorCode::IdentityNotFound,
-                task.as_str(),
-                format!("no Task has the key {task}"),
-                "run eawf task list to see the Tasks",
-            ));
-        }
-        Ok(replay)
-    })?;
-    if let Some(receipt) = replay {
-        let run: RunKey = receipt
-            .entity_ref
-            .parse()
-            .map_err(|error| Refusal::Internal(format!("the dispatch receipt: {error}")))?;
-        return Ok(TaskDispatchAnswer {
-            task,
-            dispatch: Dispatch::Run(run),
-            replayed: true,
-        });
+    if let Some(answer) = replayed(&state, &task, &stamp, runs)? {
+        return Ok(answer);
     }
     let run = state.read(|index| next_run(index, runs))?;
     let start = match start_for(hub, &state, &task, run.clone()) {
@@ -224,6 +213,50 @@ async fn dispatched(
         dispatch: Dispatch::Run(run),
         replayed: false,
     })
+}
+
+/// Returns the answer of the earlier dispatch of `task` under the request
+/// `stamp`; `None` when the request is new.
+///
+/// # Errors
+///
+/// Refuses a Task that does not exist with `identity_not_found`, and a key
+/// used for another request as [`prior`] does.
+fn replayed(
+    state: &RepoState,
+    task: &TaskKey,
+    stamp: &RequestStamp,
+    runs: RunsLoaded,
+) -> Result<Option<TaskDispatchAnswer>, Refusal> {
+    let receipt = state.read(|index| -> Result<_, Refusal> {
+        let receipt = prior(index, stamp, runs)?;
+        if receipt.is_none()
+            && index
+                .revision(EntityKind::Task, task.as_str(), runs)
+                .is_none()
+        {
+            return Err(refusal(
+                ErrorCode::IdentityNotFound,
+                task.as_str(),
+                format!("no Task has the key {task}"),
+                "run eawf task list to see the Tasks",
+            ));
+        }
+        Ok(receipt)
+    })?;
+    receipt
+        .map(|receipt| {
+            let run = receipt
+                .entity_ref
+                .parse()
+                .map_err(|error| Refusal::Internal(format!("the dispatch receipt: {error}")))?;
+            Ok(TaskDispatchAnswer {
+                task: task.clone(),
+                dispatch: Dispatch::Run(run),
+                replayed: true,
+            })
+        })
+        .transpose()
 }
 
 /// Why no Run of a Task can be launched now.
@@ -295,6 +328,8 @@ pub(crate) fn start_for(
             })?;
         match outcome {
             Outcome::Launch(launch) => {
+                #[cfg(any(windows, test))]
+                supervise::jail_checked(&hub.workers, state.repo()).map_err(Refusal::Domain)?;
                 let prepared = supervise::prepare(
                     &hub.workers,
                     &launch,
@@ -366,6 +401,12 @@ pub(crate) fn start_for(
                         exposed.to_string(),
                         "move the program into a folder of its own, then dispatch again",
                     ),
+                    Some(script @ NotLaunchable::CodexScript { .. }) => refusal(
+                        ErrorCode::DriverNotCertified,
+                        task.as_str(),
+                        script.to_string(),
+                        "put the folder of codex.exe on the PATH the hub starts with, then restart the hub",
+                    ),
                     None => held(task, cause),
                 }
                 .into());
@@ -393,12 +434,12 @@ pub(crate) fn start_for(
             JailProfile::Trusting => Profile::Trusting,
         },
         credential,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         egress: egress(&effective, state.repo(), task)?,
         program,
         prompt,
         token_cap: logins.max_tokens,
         resume: None,
+        limited: false,
         retry_of: None,
     })
 }
@@ -696,7 +737,6 @@ pub(crate) fn logins(effective: &Effective) -> Result<Logins, String> {
 /// Refuses a `network.allow.run` that is not a list of host patterns with
 /// `schema_validation_failed`, and answers [`Refusal::Internal`] when git
 /// cannot be started.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn egress(effective: &Effective, repo: &Repo, task: &TaskKey) -> Result<Egress, Refusal> {
     let granted = setting(effective, "network.allow.run")
         .map_err(|message| {

@@ -237,8 +237,8 @@ pub fn argv(invocation: &Invocation<'_>) -> Result<WorkerProgram, CommandLineToo
 /// `CLAUDE_CONFIG_DIR` names, readable by the hub's user only, with
 /// Claude Code's sandbox as the jail on `backend` sets it.
 ///
-/// A later turn of the same Run, such as its salvage turn, writes the
-/// file again with the same content.
+/// A later turn of the same Run, such as its salvage turn, replaces the
+/// file with one of the same content.
 ///
 /// Returns the file's path as the hub sees it; the program finds the file
 /// under [`SETTINGS_FILE`] in the home folder it sees.
@@ -253,14 +253,9 @@ pub fn write_settings(home: &Path, backend: Backend) -> io::Result<PathBuf> {
         disable_claude_ai_connectors: true,
         sandbox: claude_settings(backend).options.sandbox,
     };
-    let path = home.join(SETTINGS_FILE);
-    let mut file = eawf_layout::private_file_options()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)?;
+    let mut file = crate::worker::supervise::fresh_file(home, SETTINGS_FILE)?;
     file.write_all(&serde_json::to_vec(&settings)?)?;
-    Ok(path)
+    Ok(home.join(SETTINGS_FILE))
 }
 
 /// Returns the length of the command line Windows builds from `program`

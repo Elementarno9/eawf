@@ -4,11 +4,11 @@
 //! the build host, so the request a Windows hub sends is rendered and
 //! tested on every platform.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::iter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eawf_layout::Repo;
 use eawf_model::keys::RunKey;
@@ -43,6 +43,10 @@ const PATH_FLOOR: [&str; 3] = ["System32", "", WINDOWS_POWERSHELL];
 /// drive root, which the container denies; with both flags and a
 /// `package.json` beside the script it stops at the script's folder.
 const NODE_OPTIONS: &str = "--preserve-symlinks --preserve-symlinks-main";
+
+/// What Windows puts before a drive letter in a path whose links it
+/// resolved, which no filesystem policy path may hold.
+const VERBATIM: &str = r"\\?\";
 
 /// The UI policy of every Run's container and of the backend probe's.
 ///
@@ -114,13 +118,59 @@ impl PolicyPath {
         Self(format!("{}\\{rel}", self.0))
     }
 
-    /// Returns a credential store path the hub resolved as a policy path.
-    fn from_store(path: &Path) -> Result<Self, RequestError> {
+    /// Returns `path`, as the hub or the operating system names it, as a
+    /// policy path: with the `\\?\` that resolving links puts before a
+    /// drive letter left off, each `/` written as `\` and no `\` at the
+    /// end.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RequestError::NotUnicode`] when `path` is not Unicode, and
+    /// the errors of [`PolicyPath::parse`], as for a network path.
+    pub fn from_host(path: &Path) -> Result<Self, RequestError> {
         let text = path.to_str().ok_or_else(|| RequestError::NotUnicode {
             what: path.display().to_string(),
         })?;
-        Self::parse(text)
+        let mut native = text.replace('/', "\\");
+        if let Some(drive) = native
+            .strip_prefix(VERBATIM)
+            .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        {
+            native = drive.to_owned();
+        }
+        let trimmed = native.trim_end_matches('\\');
+        if trimmed.len() > "C:".len() {
+            native.truncate(trimmed.len());
+        }
+        Self::parse(&native)
     }
+
+    /// Returns the folder this path lies in; `None` for one directly on a
+    /// drive.
+    #[must_use]
+    pub fn parent(&self) -> Option<Self> {
+        let (folder, _) = self.0.rsplit_once('\\')?;
+        Self::parse(folder).ok()
+    }
+}
+
+/// Returns whether the Windows path `path` is `folder` or lies in it. Both
+/// are compared as Windows compares names, by whole components in any
+/// case, whether or not either is in the `\\?\` form; links are the
+/// caller's to resolve. An empty `folder` holds nothing.
+#[must_use]
+pub fn holds(folder: &Path, path: &Path) -> bool {
+    let components = |path: &Path| -> Vec<String> {
+        let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        text.strip_prefix(VERBATIM)
+            .unwrap_or(&text)
+            .split('\\')
+            .filter(|component| !component.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let folder = components(folder);
+    !folder.is_empty() && components(path).starts_with(&folder)
 }
 
 impl fmt::Display for PolicyPath {
@@ -157,6 +207,23 @@ pub enum RequestError {
     Missing {
         /// The granted path.
         path: String,
+    },
+    /// A path the request denies lies in one it lets the Run write, where
+    /// the Run could move or create it.
+    #[error("jail path {denied} is denied, but lies in {writable}, which the Run may write")]
+    DeniedInsideWritable {
+        /// The denied path.
+        denied: String,
+        /// The writable path that holds it.
+        writable: String,
+    },
+    /// A program every Run needs is in no folder the Run may read.
+    #[error(
+        "no {program} was found through the hub's PATH in a folder of its own; install it, or put its folder on the PATH the hub starts with"
+    )]
+    ToolMissing {
+        /// The program's file name.
+        program: &'static str,
     },
     /// A credential store path, or the value of a variable the Run
     /// receives, is not valid Unicode, which the request's JSON needs.
@@ -233,19 +300,77 @@ pub struct ToolList {
     pub git: PolicyPath,
     /// The install's folder of git's programs.
     pub git_bin: GitBin,
-    /// The folder of the `claude.exe` the Agent SDK bundles, when the Run
-    /// can use Claude.
+    /// The folder of the `claude.exe` the Run starts by itself; `None`
+    /// when it starts none, or the one inside the worker SDK.
     pub claude: Option<PolicyPath>,
     /// The Codex package folder, when Codex is installed.
     pub codex: Option<PolicyPath>,
     /// The PowerShell 7 folder, when PowerShell 7 is installed.
     pub powershell: Option<PolicyPath>,
-    /// The worker SDK install every instance shares; read-only and not on
-    /// `PATH`.
-    pub worker_sdk: PolicyPath,
+    /// The folders the worker program starts from, the worker SDK install
+    /// every instance shares among them; read-only and not on `PATH`.
+    pub worker: Vec<PolicyPath>,
 }
 
 impl ToolList {
+    /// Finds the tools on `path`, the `PATH` the hub started with, for a
+    /// Run that starts the `claude` of the folder `claude`, when it starts
+    /// one, and reads the folders `worker`.
+    ///
+    /// `resolve` returns the path of an existing file or folder with its
+    /// links resolved, else `None`; the folder a tool's links lead to is
+    /// the one listed. An entry of `path` that is not a fully qualified
+    /// path on a drive is skipped, and so is a tool whose folder is a drive
+    /// root or holds `profile`, the operator's profile folder, as a tool
+    /// folder is readable whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RequestError::ToolMissing`] naming `node.exe` or `git.exe`
+    /// when `path` leads to none, or to a git outside an install of Git for
+    /// Windows.
+    pub fn find(
+        path: &OsStr,
+        profile: &Path,
+        claude: Option<PolicyPath>,
+        worker: &[PolicyPath],
+        resolve: impl Fn(&str) -> Option<PathBuf>,
+    ) -> Result<Self, RequestError> {
+        let path = path.to_string_lossy();
+        let entries: Vec<PolicyPath> = path
+            .split(';')
+            .filter_map(|entry| PolicyPath::from_host(Path::new(entry.trim_matches('"'))).ok())
+            .collect();
+        let grantable = |folder: &PolicyPath| !holds(Path::new(folder.as_str()), profile);
+        let folders = |program: &str| -> Vec<PolicyPath> {
+            entries
+                .iter()
+                .filter_map(|entry| resolve(entry.join(program).as_str()))
+                .filter_map(|file| PolicyPath::from_host(&file).ok()?.parent())
+                .collect()
+        };
+        let tool = |program: &str| folders(program).into_iter().find(grantable);
+        // The folder of git.exe on PATH may be any of an install's three.
+        let git = folders("git.exe").into_iter().find_map(|folder| {
+            iter::successors(Some(folder), PolicyPath::parent).find(|install| {
+                grantable(install) && resolve(install.join(r"cmd\git.exe").as_str()).is_some()
+            })
+        });
+        let node = tool("node.exe").ok_or(RequestError::ToolMissing {
+            program: "node.exe",
+        })?;
+        let git = git.ok_or(RequestError::ToolMissing { program: "git.exe" })?;
+        Ok(Self {
+            git_bin: GitBin::of(&git, |folder| resolve(folder).is_some()),
+            node,
+            git,
+            claude,
+            codex: tool("codex.exe"),
+            powershell: tool("pwsh.exe"),
+            worker: worker.to_vec(),
+        })
+    }
+
     /// Returns the folders put on the Run's `PATH`, in search order.
     fn path_folders(&self) -> Vec<PolicyPath> {
         let mut folders = vec![
@@ -420,14 +545,29 @@ impl ContainerRequest {
     /// Returns the request as this host can start it: ProcessContainer
     /// refuses a request naming a path that does not exist, so a denied
     /// path the host lacks is left out. Nothing is lost by that: the Run
-    /// can create no denied path, since none lies inside a writable path.
+    /// can create no denied path, since one inside a writable path is
+    /// refused.
     ///
     /// # Errors
     ///
-    /// Returns [`RequestError::Missing`] naming the first read-write or
+    /// Returns [`RequestError::DeniedInsideWritable`] naming the first
+    /// denied path that is a read-write path or lies in one, on this host
+    /// or not, and [`RequestError::Missing`] naming the first read-write or
     /// read-only path for which `exists` is `false`.
     pub fn on_host(mut self, exists: impl Fn(&str) -> bool) -> Result<Self, RequestError> {
         let filesystem = &mut self.filesystem;
+        for denied in &filesystem.denied_paths {
+            if let Some(writable) = filesystem
+                .readwrite_paths
+                .iter()
+                .find(|writable| holds(Path::new(writable), Path::new(denied)))
+            {
+                return Err(RequestError::DeniedInsideWritable {
+                    denied: denied.clone(),
+                    writable: writable.clone(),
+                });
+            }
+        }
         if let Some(path) = filesystem
             .readwrite_paths
             .iter()
@@ -457,7 +597,7 @@ impl RunContainer {
     ///
     /// Returns [`RequestError::PathSeparator`] when a tool folder holds
     /// `;`, and [`RequestError::NotUnicode`] or the errors of
-    /// [`PolicyPath::parse`] when the credential store path or a passed
+    /// [`PolicyPath::from_host`] when the credential store path or a passed
     /// variable cannot be written into the request.
     pub fn request(&self, hub: &HubEnv) -> Result<ContainerRequest, RequestError> {
         let tool_folders = self.tools.path_folders();
@@ -474,11 +614,9 @@ impl RunContainer {
             self.toolchain_cache.clone(),
         ]);
         let mut readonly = tool_folders;
-        readonly.extend([
-            self.system_root.join(WINDOWS_POWERSHELL),
-            self.tools.worker_sdk.clone(),
-            self.main_checkout.clone(),
-        ]);
+        readonly.push(self.system_root.join(WINDOWS_POWERSHELL));
+        readonly.extend(self.tools.worker.iter().cloned());
+        readonly.push(self.main_checkout.clone());
         readonly.extend(self.powershell_modules.clone());
         if let Workspace::Worktree { path, git_admin } = &self.workspace {
             // The files that point git at its directories stay read-only,
@@ -492,10 +630,13 @@ impl RunContainer {
         }
         match &self.credential {
             Credential::Claude { file, .. } | Credential::Codex { file } => {
-                readonly.push(PolicyPath::from_store(file)?);
+                readonly.push(PolicyPath::from_host(file)?);
             }
             Credential::ApiKey(_) => {}
         }
+        // A worker program's folder may be a tool's folder too.
+        let mut named = BTreeSet::new();
+        readonly.retain(|path| named.insert(path.0.to_lowercase()));
         let mut denied: Vec<PolicyPath> = CREDENTIAL_DENIED
             .iter()
             .map(|rel| self.operator_profile.join(rel))
@@ -631,7 +772,7 @@ fn strings(paths: Vec<PolicyPath>) -> Vec<String> {
 
 /// Joins `program` and `args` into one command line that
 /// `CommandLineToArgvW` splits back into the same arguments.
-fn command_line(program: &PolicyPath, args: &[String]) -> String {
+pub(super) fn command_line(program: &PolicyPath, args: &[String]) -> String {
     let mut line = String::new();
     for arg in iter::once(program.as_str()).chain(args.iter().map(String::as_str)) {
         if !line.is_empty() {
@@ -674,14 +815,14 @@ fn push_quoted(line: &mut String, arg: &str) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
 
     use serde_json::{Value, json};
 
     use super::{
         ContainerRequest, GitBin, PolicyPath, RequestError, RunContainer, ToolList, UI_POLICY,
-        Workspace, command_line,
+        Workspace, command_line, holds,
     };
     use crate::credential::{Credential, Provider};
     use crate::env::HubEnv;
@@ -708,7 +849,9 @@ mod tests {
             )?),
             codex: None,
             powershell: Some(path(r"C:\Program Files\PowerShell\7")?),
-            worker_sdk: path(r"C:\Profiles\ABC\AppData\Local\eawf\sdk\claude\1.0.0")?,
+            worker: vec![path(
+                r"C:\Profiles\ABC\AppData\Local\eawf\sdk\claude\1.0.0",
+            )?],
         })
     }
 
@@ -795,6 +938,266 @@ mod tests {
         "SYSTEMROOT",
         "PSModulePath",
     ];
+
+    const PROFILE: &str = r"C:\Profiles\ABC";
+    const NODE_EXE: &str = r"C:\Program Files\nodejs\node.exe";
+    const GIT_EXE: &str = r"C:\Program Files\Git\cmd\git.exe";
+    const PWSH_EXE: &str = r"C:\Program Files\PowerShell\7\pwsh.exe";
+    const CODEX_EXE: &str = r"D:\codex\codex.exe";
+    const CLAUDE_DIR: &str = r"C:\Profiles\ABC\.local\bin";
+
+    /// The tool list of `path` on a host that has the files `present`,
+    /// none of them reached through a link.
+    fn find(path: &str, present: &[&str]) -> Result<ToolList, RequestError> {
+        let claude = PolicyPath::parse(CLAUDE_DIR)?;
+        let worker = [PolicyPath::parse(r"C:\app\worker")?];
+        ToolList::find(
+            OsStr::new(path),
+            Path::new(PROFILE),
+            Some(claude),
+            &worker,
+            |file| {
+                present
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(file))
+                    .then(|| PathBuf::from(file))
+            },
+        )
+    }
+
+    fn missing(program: &'static str) -> Result<ToolList, RequestError> {
+        Err(RequestError::ToolMissing { program })
+    }
+
+    #[test]
+    fn windows_tool_list_finds_the_tools_on_the_hub_path() -> TestResult {
+        let path = [
+            r"C:\Windows\System32",
+            r"C:\Program Files\nodejs",
+            r"C:\Program Files\Git\cmd",
+            r"C:\Program Files\PowerShell\7",
+            r"D:\codex",
+        ]
+        .join(";");
+        let present = [NODE_EXE, GIT_EXE, PWSH_EXE, CODEX_EXE];
+        assert_eq!(
+            find(&path, &present)?,
+            ToolList {
+                node: PolicyPath::parse(r"C:\Program Files\nodejs")?,
+                git: PolicyPath::parse(r"C:\Program Files\Git")?,
+                git_bin: GitBin::Mingw64,
+                claude: Some(PolicyPath::parse(CLAUDE_DIR)?),
+                codex: Some(PolicyPath::parse(r"D:\codex")?),
+                powershell: Some(PolicyPath::parse(r"C:\Program Files\PowerShell\7")?),
+                worker: vec![PolicyPath::parse(r"C:\app\worker")?],
+            }
+        );
+        let error = find(&path, &present[1..]);
+        assert_eq!(error, missing("node.exe"));
+        assert!(error.is_err_and(|error| error.to_string().contains("node.exe")));
+        let error = find(&path, &[NODE_EXE, PWSH_EXE, CODEX_EXE]);
+        assert_eq!(error, missing("git.exe"));
+        assert!(error.is_err_and(|error| error.to_string().contains("git.exe")));
+        assert_eq!(find("", &present), missing("node.exe"));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_tool_list_leaves_out_the_optional_tools_the_path_lacks() -> TestResult {
+        let path = r"C:\Program Files\nodejs;C:\Program Files\Git\cmd";
+        let tools = find(path, &[NODE_EXE, GIT_EXE, PWSH_EXE, CODEX_EXE])?;
+        assert_eq!((tools.codex, tools.powershell), (None, None));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_tool_list_finds_the_git_install_from_any_folder_inside_it() -> TestResult {
+        let git = r"C:\Program Files\Git";
+        for (folder, exe) in [
+            (
+                r"C:\Program Files\Git\bin",
+                r"C:\Program Files\Git\bin\git.exe",
+            ),
+            (
+                r"C:\Program Files\Git\clangarm64\bin",
+                r"C:\Program Files\Git\clangarm64\bin\git.exe",
+            ),
+        ] {
+            let path = format!(r"C:\shims;{folder};C:\Program Files\nodejs");
+            let arm64 = r"C:\Program Files\Git\clangarm64\bin";
+            let tools = find(&path, &[r"C:\shims\git.exe", exe, GIT_EXE, NODE_EXE, arm64])?;
+            assert_eq!(tools.git.as_str(), git, "{folder}");
+            assert_eq!(tools.git_bin, GitBin::ClangArm64);
+        }
+        let only_a_shim = find(
+            r"C:\shims;C:\Program Files\nodejs",
+            &[r"C:\shims\git.exe", NODE_EXE],
+        );
+        assert_eq!(only_a_shim, missing("git.exe"));
+        Ok(())
+    }
+
+    #[test]
+    fn windows_tool_list_reads_quoted_entries_and_skips_the_ones_it_cannot_grant() -> TestResult {
+        let path = concat!(
+            r#";.;tools;\\server\tools;C:\;C:\Profiles;c:\profiles\abc\;"#,
+            r#""C:\Program Files\nodejs\";C:/Program Files/Git/cmd/"#,
+        );
+        let tools = find(
+            path,
+            &[
+                r"node.exe",
+                r"tools\node.exe",
+                r"\\server\tools\node.exe",
+                r"C:\node.exe",
+                r"C:\Profiles\node.exe",
+                r"C:\Profiles\ABC\node.exe",
+                NODE_EXE,
+                GIT_EXE,
+            ],
+        )?;
+        assert_eq!(tools.node.as_str(), r"C:\Program Files\nodejs");
+        assert_eq!(tools.git.as_str(), r"C:\Program Files\Git");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_tool_list_names_the_folder_a_link_leads_to() -> TestResult {
+        let tools = ToolList::find(
+            OsStr::new(r"C:\Program Files\nodejs;C:\Program Files\Git\cmd"),
+            Path::new(PROFILE),
+            None,
+            &[],
+            |file| match file {
+                NODE_EXE => Some(PathBuf::from(r"\\?\D:\nvm\v24.1.0\node.exe")),
+                GIT_EXE => Some(PathBuf::from(GIT_EXE)),
+                _ => None,
+            },
+        )?;
+        assert_eq!(tools.node.as_str(), r"D:\nvm\v24.1.0");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_path_from_the_host_loses_its_verbatim_prefix_and_slashes() -> TestResult {
+        for text in [
+            r"C:\Profiles\ABC",
+            r"\\?\C:\Profiles\ABC",
+            "C:/Profiles/ABC",
+            r"C:\Profiles/ABC\",
+        ] {
+            assert_eq!(
+                PolicyPath::from_host(Path::new(text))?.as_str(),
+                r"C:\Profiles\ABC",
+                "{text}"
+            );
+        }
+        for text in [r"\\?\C:\", r"C:\", "C:/"] {
+            let refused = PolicyPath::from_host(Path::new(text));
+            assert!(
+                matches!(refused, Err(RequestError::DriveRoot { .. })),
+                "{text}: {refused:?}"
+            );
+        }
+        for text in [
+            "",
+            r"\\?\UNC\server\share\work",
+            r"\\localhost\c$\work",
+            r"\\.\C:\work",
+            r"work\ABC",
+            r"C:\Profiles\..\ABC",
+        ] {
+            let refused = PolicyPath::from_host(Path::new(text));
+            assert!(
+                matches!(refused, Err(RequestError::NotFullyQualified { .. })),
+                "{text}: {refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_holds_compares_whole_folder_names_in_any_case_and_form() {
+        for (folder, path) in [
+            (r"C:\Profiles\ABC", r"C:\Profiles\ABC"),
+            (r"c:\profiles\abc", r"C:\Profiles\ABC\work"),
+            (r"C:\", r"c:\Profiles"),
+            (r"\\?\C:\Profiles", r"C:\Profiles\ABC"),
+            (r"C:/Profiles/", r"\\?\C:\PROFILES\ABC"),
+            (r"C:\Pröfiles", r"C:\PRÖFILES\ABC"),
+        ] {
+            assert!(holds(Path::new(folder), Path::new(path)), "{folder} {path}");
+        }
+        for (folder, path) in [
+            (r"C:\Profiles\ABC", r"C:\Profiles"),
+            (r"C:\Profiles\AB", r"C:\Profiles\ABC"),
+            (r"D:\", r"C:\Profiles"),
+            ("", r"C:\Profiles"),
+        ] {
+            assert!(
+                !holds(Path::new(folder), Path::new(path)),
+                "{folder} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_request_refuses_a_denied_path_inside_a_writable_one() -> TestResult {
+        let denied = format!(r"{MAIN}\.ea");
+        for writable in [MAIN.to_ascii_lowercase(), denied.clone()] {
+            let mut container = container(claude_login())?;
+            container.workspace = Workspace::Output(path(&writable)?);
+            let request = container.request(&hub())?;
+            // A denied path the host lacks is refused too: the Run could
+            // create it.
+            for exists in [true, false] {
+                let refused = request.clone().on_host(|path| {
+                    exists || !path.eq_ignore_ascii_case(&denied) || path == writable
+                });
+                assert_eq!(
+                    refused,
+                    Err(RequestError::DeniedInsideWritable {
+                        denied: denied.clone(),
+                        writable: writable.clone(),
+                    })
+                );
+            }
+        }
+        assert!(render(claude_login())?.on_host(|_| true).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_names_each_read_only_folder_once() -> TestResult {
+        let mut container = container(claude_login())?;
+        container.tools.worker = vec![
+            path(r"c:\program files\nodejs")?,
+            path(r"C:\app\worker")?,
+            path(r"C:\app\worker")?,
+        ];
+        let readonly = container.request(&hub())?.filesystem.readonly_paths;
+        let named = |folder: &str| {
+            readonly
+                .iter()
+                .filter(|path| path.eq_ignore_ascii_case(folder))
+                .count()
+        };
+        assert_eq!(named(r"C:\Program Files\nodejs"), 1, "{readonly:?}");
+        assert_eq!(named(r"C:\app\worker"), 1, "{readonly:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_render_grants_a_login_file_the_hub_joined_with_a_slash() -> TestResult {
+        let request = render(Credential::Codex {
+            file: PathBuf::from(r"C:\Profiles\ABC\.codex/auth.json"),
+        })?;
+        assert_eq!(
+            request.filesystem.readonly_paths.last().map(String::as_str),
+            Some(r"C:\Profiles\ABC\.codex\auth.json")
+        );
+        Ok(())
+    }
 
     #[test]
     fn windows_request_render_holds_only_fully_qualified_paths() -> TestResult {

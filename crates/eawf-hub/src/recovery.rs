@@ -11,7 +11,7 @@
 //! INTERRUPTED with cause `drain` and a checkpoint, so they resume and no
 //! notice is filed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -127,6 +127,8 @@ struct Facts {
     checkpoints: BTreeMap<String, String>,
     /// The provider each Run opened on.
     providers: BTreeMap<String, eawf_store::record::Provider>,
+    /// The Runs that have their `known_limit` row.
+    limited: BTreeSet<String>,
     /// Every journalled Batch step, in log order.
     steps: Vec<BatchStep>,
 }
@@ -253,6 +255,10 @@ pub async fn recover(hub: &Arc<Hub>, state: &Arc<RepoState>) -> Result<Recovered
     .await
     {
         tracing::warn!(%error, "the reap did not finish");
+    }
+    #[cfg(any(windows, test))]
+    if !interrupted.is_empty() {
+        crate::worker::supervise::check_jail(&hub.workers, state.repo()).await;
     }
     let mut starts = Vec::new();
     for (run, binding) in interrupted {
@@ -443,6 +449,7 @@ fn resume(
         return None;
     }
     start.resume = Some(session.to_owned());
+    start.limited = facts.limited.contains(run.as_str());
     Some(start)
 }
 
@@ -564,6 +571,11 @@ async fn read_facts(state: &RepoState) -> Result<Facts, RecoveryError> {
                 Body::RunOpen(open) => {
                     facts.providers.insert(open.run.to_string(), open.provider);
                 }
+                Body::RunError(error) => {
+                    if error.code == "known_limit" {
+                        facts.limited.insert(error.run.to_string());
+                    }
+                }
                 Body::BatchStep(step) => facts.steps.push(step),
                 Body::SegmentOpen(_)
                 | Body::MilestoneSealed(_)
@@ -588,7 +600,6 @@ async fn read_facts(state: &RepoState) -> Result<Facts, RecoveryError> {
                 | Body::RateLimit(_)
                 | Body::RunStall(_)
                 | Body::BudgetCrossing(_)
-                | Body::RunError(_)
                 | Body::CommitIntent(_)
                 | Body::CommitDone(_)
                 | Body::SandboxDecision(_)
@@ -778,8 +789,8 @@ mod tests {
     use eawf_store::log::NewRecord;
     use eawf_store::record::{
         Activity, BatchStepDone, BatchStepName, Body, CommittedRef, DispatchedRef, EntityCreated,
-        EntityRow, ObjectId, Provider, ReportedRef, RequestStamp, RunCheckpoint, RunKind, RunOpen,
-        RunSession, RunStatusCause, RunStatusSet, Verdict,
+        EntityRow, ErrorSide, ObjectId, Provider, ReportedRef, RequestStamp, RunCheckpoint,
+        RunError, RunKind, RunOpen, RunSession, RunStatusCause, RunStatusSet, Verdict,
     };
     use serde_json::{Value, json};
 
@@ -952,6 +963,87 @@ mod tests {
         if created["status"] != "ok" {
             return Err(format!("the Task was not created: {created}").into());
         }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resumed_run_gets_no_second_known_limit_row() -> TestResult {
+        use eawf_jail::windows::spawn::{JOB_PLAN, KnownLimit};
+
+        let limit = KnownLimit::JobLimits {
+            plan: JOB_PLAN,
+            reason: "denied".to_owned(),
+        };
+        for written in [false, true] {
+            let forced = limit.clone();
+            let fixture = Fixture::with(scenario("report")?, SUBSCRIPTION, move |workers| {
+                workers.forced_limit = Some(forced);
+            })
+            .await?;
+            let state = state(&fixture).await?;
+            let run = launched(&state, "RUN-00000001", TASK).await?;
+            session(&state, &run).await?;
+            if written {
+                write(
+                    &state,
+                    Body::RunError(RunError {
+                        run: run.clone(),
+                        code: "known_limit".to_owned(),
+                        class: ErrorSide::Hub,
+                        message: limit.message(),
+                        diagnostic_ref: None,
+                    }),
+                )
+                .await?;
+            }
+            kill(&fixture, state).await?;
+
+            at_boot(&fixture.hub).await;
+
+            let resumed = fixture.ended(run.as_str()).await?;
+            assert_eq!(resumed["status"], "COMPLETED", "{resumed}");
+            let rows = fixture.of("run.error", run.as_str())?;
+            let limits = rows.iter().filter(|row| row["code"] == "known_limit");
+            assert_eq!(
+                limits.count(),
+                1,
+                "row before the restart {written}: {rows:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_run_is_decided_after_the_jail_check() -> TestResult {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use eawf_jail::windows::probe::WorkFolder;
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&probes);
+        let present = std::env::current_exe()?;
+        let fixture = Fixture::with(scenario("report")?, SUBSCRIPTION, move |workers| {
+            workers.confinement = eawf_jail::Confinement::Jail;
+            workers.bwrap = present;
+            workers.containment = crate::worker::supervise::Containment::probing(Arc::new(
+                move |_: &Path, _: &WorkFolder| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            ));
+        })
+        .await?;
+        let state = state(&fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        session(&state, &run).await?;
+        kill(&fixture, state).await?;
+
+        at_boot(&fixture.hub).await;
+
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        // The program in place of bwrap is none: the Run started and failed.
+        let ended = fixture.ended(run.as_str()).await?;
+        assert_eq!(ended["status"], "FAILED", "{ended}");
         Ok(())
     }
 

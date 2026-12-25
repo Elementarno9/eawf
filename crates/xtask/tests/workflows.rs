@@ -1361,11 +1361,18 @@ fn workflow_gate_plan_makes_the_jail_due_only_for_a_jail_path() -> Result<()> {
 /// The test binary of the Windows jail rows.
 const JAIL_TEST: &str = "windows_jail_escape";
 
-/// The tests of the jail row binary: J-1, the rows inside the container,
-/// and J-2, the same rows with the jail off.
-const JAIL_ROW_TESTS: [&str; 2] = [
+/// The tests of the jail row binary: J-1, the rows inside the container of a
+/// dispatched Run, J-2, the same rows with the jail off, and the Runs that
+/// try the protected paths, a process left behind, a swapped folder, a
+/// second drive and the Codex login.
+const JAIL_ROW_TESTS: [&str; 7] = [
+    "codex_run_reads_its_login_through_the_home_link_and_cannot_write_it",
     "jail_off_fails_exactly_rows_j2_to_j12_j15_and_j16",
-    "rows_hold_inside_the_mxc_container_of_the_run",
+    "protected_paths_change_and_open_only_with_the_jail_off",
+    "repository_on_a_second_drive_works_with_git_or_is_refused_by_name",
+    "rows_hold_inside_the_mxc_container_of_the_hub_run_launch",
+    "run_ends_with_the_process_it_left_holding_its_output",
+    "second_launch_never_opens_the_target_of_a_junction_the_first_put_in_place",
 ];
 
 /// The names of the test functions in `source` and whether each is ignored.
@@ -1461,8 +1468,8 @@ fn workflow_gate_windows_jail_runs_j1_and_j2_on_windows_11_arm_when_due() -> Res
     );
 
     // The recipe runs every test of the row binary, the ignored ones
-    // included, one at a time, and the binary holds exactly J-1 and J-2,
-    // both ignored so that the other legs never run them.
+    // included, one at a time, and the binary holds exactly these, all
+    // ignored so that the other legs never run them.
     let recipes = recipes()?;
     let rows = recipes.get("jail-rows").context("the jail-rows recipe")?;
     assert_eq!(
@@ -1624,7 +1631,7 @@ fn workflow_gate_windows_jail_reports_backend_unavailable_apart_from_a_failing_r
         None,
         None,
         None,
-        "thread 'rows_hold_inside_the_mxc_container_of_the_run' panicked:\n\
+        "thread 'rows_hold_inside_the_mxc_container_of_the_hub_run_launch' panicked:\n\
          every attempt holds or reports its limit\ntest result: FAILED. 1 passed; 1 failed",
         "101",
     )?;

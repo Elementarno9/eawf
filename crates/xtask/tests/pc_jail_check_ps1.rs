@@ -113,16 +113,17 @@ fn record_fields(record_source: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The ignored tests of the Windows jail row test, the jailed run then the
-/// jail-off run, read from its source.
+/// The two row tests of the Windows jail row test, the jailed run then the
+/// jail-off run, read from its source: its first two ignored tests. The
+/// script runs these alone, so any further ignored test may follow them.
 fn jail_tests(test_source: &str) -> Result<(String, String)> {
     let ignored = Regex::new(r"#\[ignore[^\n]*\n\s*async fn (\w+)\(")?;
     let names: Vec<String> = ignored
         .captures_iter(test_source)
         .map(|caps| caps[1].to_owned())
         .collect();
-    let [jail, jail_off] = names.as_slice() else {
-        bail!("the jail row test has not exactly two ignored tests: {names:?}");
+    let [jail, jail_off, ..] = names.as_slice() else {
+        bail!("the jail row test has fewer than two ignored tests: {names:?}");
     };
     ensure!(
         jail_off.starts_with("jail_off_"),
@@ -651,17 +652,29 @@ fn pc_jail_check_ps1_check_refuses_rows_out_of_order() -> Result<()> {
 #[test]
 fn pc_jail_check_ps1_check_refuses_a_renamed_jail_test() -> Result<()> {
     let sources = read_sources()?;
-    let (jail, _) = jail_tests(&sources.jail_test)?;
-    let renamed = Sources {
-        jail_test: sources
-            .jail_test
-            .replacen(&jail, "rows_hold_in_the_container", 1),
-        ..read_sources()?
-    };
-    ensure!(
-        check_rows(&script()?, &renamed).is_err(),
-        "a script naming a test the binary no longer has passed"
-    );
+    let (jail, jail_off) = jail_tests(&sources.jail_test)?;
+    // A test that lost its `#[ignore]` is missing from the ignored ones.
+    let jail_off_fn = format!("async fn {jail_off}(");
+    let run = format!("#[cfg(any())]\n{jail_off_fn}");
+    for (from, to) in [
+        (jail.as_str(), "rows_hold_in_the_container"),
+        (jail_off.as_str(), "jail_off_fails_other_rows"),
+        (jail_off.as_str(), "rows_fail_with_no_jail"),
+        (jail_off_fn.as_str(), run.as_str()),
+    ] {
+        let changed = Sources {
+            jail_test: sources.jail_test.replace(from, to),
+            ..read_sources()?
+        };
+        ensure!(
+            changed.jail_test != sources.jail_test,
+            "{to}: the defect changed nothing"
+        );
+        ensure!(
+            check_rows(&script()?, &changed).is_err(),
+            "{to}: a script naming a test the binary no longer has passed"
+        );
+    }
     Ok(())
 }
 

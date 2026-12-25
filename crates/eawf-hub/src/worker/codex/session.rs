@@ -205,7 +205,8 @@ where
 ///
 /// Returns the I/O error of writing `<home>/config.toml`.
 pub fn write_home(home: &Path) -> io::Result<()> {
-    std::fs::write(home.join(CONFIG_FILE), CONFIG)
+    let mut file = crate::worker::supervise::fresh_file(home, CONFIG_FILE)?;
+    io::Write::write_all(&mut file, CONFIG.as_bytes())
 }
 
 /// What a Codex session takes from its Run.

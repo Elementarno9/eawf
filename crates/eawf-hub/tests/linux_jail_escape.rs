@@ -573,6 +573,36 @@ async fn rows_hold_inside_the_jail_of_the_hub_run_launch() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs /usr/bin/bwrap and the user's systemd"]
+async fn run_works_at_the_path_it_is_told_when_the_worktrees_folder_is_a_link() -> TestResult {
+    let (_dir, root) = fixture_root()?;
+    write_operator_home(&root, true)?;
+    let fixture = Fixture::new(&root, Confinement::Jail, Login::Subscription).await?;
+    let worktree = &fixture.targets.worktree;
+    let trees = worktree.parent().ok_or("no parent")?;
+    fs::rename(trees, root.join("disk"))?;
+    std::os::unix::fs::symlink(root.join("disk"), trees)?;
+    let rows = [Row {
+        id: "linked-worktrees",
+        allowed: true,
+        script: format!(
+            "[ \"$(pwd)\" = '{0}' ] && cd '{0}' && echo work > made && git status --short",
+            worktree.display()
+        ),
+    }];
+    fixture.write_plan(&rows, Login::Subscription, None)?;
+
+    let run = fixture.run().await?;
+    let ended = fixture.ended(&run).await?;
+
+    assert_eq!(ended["status"], "COMPLETED", "{ended}");
+    assert_eq!(fixture.failing(&rows)?, Vec::<&str>::new());
+    let made = root.join("disk").join(TASK.to_lowercase()).join("made");
+    assert_eq!(fs::read_to_string(made)?, "work\n");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs /usr/bin/bwrap, the user's systemd and network access"]
 async fn jail_off_fails_exactly_the_negative_control_rows() -> TestResult {
     let (_dir, root) = fixture_root()?;

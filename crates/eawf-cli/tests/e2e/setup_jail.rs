@@ -165,16 +165,60 @@ mod macos {
 }
 
 #[cfg(windows)]
-#[test]
-fn setup_jail_row_missing_where_this_build_starts_no_jail() -> TestResult {
-    let jail = row(&setup(None)?, "jail")?;
-    assert_eq!(jail.status, SetupStatus::Missing, "{jail:?}");
-    assert!(!jail.detail.is_empty(), "{jail:?}");
-    assert_eq!(
-        jail.fix.as_deref(),
-        Some("none in this build: jailed worker Runs need Linux or macOS")
-    );
-    Ok(())
+mod windows {
+    use std::fs;
+    use std::path::Path;
+
+    use eawf_model::setup::SetupStatus;
+
+    use super::{TestResult, row, setup};
+
+    /// A Windows without ProcessContainer, such as Windows Server 2025, has
+    /// no backend, and its row names that step of the probe instead. A host
+    /// that has the interface must start the container.
+    #[test]
+    fn setup_jail_row_ok_when_the_mxc_probe_starts_a_container() -> TestResult {
+        // The probe's container runs the eawfd beside the eawf under test.
+        let eawfd = eawf_testkit::binary::eawfd()?;
+        let jail = row(&setup(None)?, "jail")?;
+        eprintln!("the jail row: {jail:?}");
+        assert_eq!(jail.question, None);
+        if jail
+            .detail
+            .starts_with("the MXC probe step baseContainerApiPresent is false on Windows build ")
+        {
+            assert_eq!(jail.status, SetupStatus::Missing, "{jail:?}");
+            let fix = jail.fix.ok_or("no fix")?;
+            assert!(fix.contains("MXC ProcessContainer"), "{fix}");
+            return Ok(());
+        }
+        // The hub home of the fixture is in the temporary folder; where the
+        // eawfd under test lies decides nothing.
+        let drive = |path: &Path| -> TestResult<char> {
+            let path = fs::canonicalize(path)?;
+            let path = path.to_string_lossy();
+            let plain = path.trim_start_matches(r"\\?\");
+            Ok(plain.chars().next().ok_or("no drive")?.to_ascii_uppercase())
+        };
+        let home = drive(&std::env::temp_dir())?;
+        eprintln!(
+            "the fixture is on {home}:, eawfd on {}:",
+            drive(eawfd.parent().ok_or("eawfd has no folder")?)?
+        );
+        let system = std::env::var("SYSTEMROOT")?.to_uppercase();
+        if !system.starts_with(home) && jail.status == SetupStatus::Missing {
+            let hidden = format!("this Windows version hides drive {home}: from jailed programs");
+            assert!(jail.detail.contains(&hidden), "{jail:?}");
+            return Ok(());
+        }
+        assert_eq!(jail.status, SetupStatus::Ok, "{jail:?}");
+        assert_eq!(
+            jail.detail,
+            format!("an MXC container runs eawfd and resolves folders on {home}:")
+        );
+        assert_eq!(jail.fix, None);
+        Ok(())
+    }
 }
 
 #[test]
