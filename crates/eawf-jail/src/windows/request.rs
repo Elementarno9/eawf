@@ -400,10 +400,11 @@ pub struct RunContainer {
     pub args: Vec<String>,
     /// The folder the Run writes and starts in.
     pub workspace: Workspace,
-    /// The Run's private home `<hub home>\runs\<RUN>\home`, which holds
-    /// its profile, application data and git configuration.
+    /// The Run's private home `<hub home>\runs\<PROJECT>-<RUN>\home`,
+    /// which holds its profile, application data and git configuration.
     pub run_home: PolicyPath,
-    /// The Run's private temporary folder `<hub home>\runs\<RUN>\tmp`.
+    /// The Run's private temporary folder
+    /// `<hub home>\runs\<PROJECT>-<RUN>\tmp`.
     pub run_tmp: PolicyPath,
     /// The per-repository toolchain cache holding `cargo\`, `npm\` and
     /// `uv\`, writable.
@@ -632,7 +633,7 @@ impl RunContainer {
             Credential::Claude { file, .. } | Credential::Codex { file } => {
                 readonly.push(PolicyPath::from_host(file)?);
             }
-            Credential::ApiKey(_) => {}
+            Credential::ApiKey(_) | Credential::None => {}
         }
         // A worker program's folder may be a tool's folder too.
         let mut named = BTreeSet::new();
@@ -750,7 +751,7 @@ impl RunContainer {
             ("NODE_OPTIONS", NODE_OPTIONS.to_owned()),
         ];
         env.extend(windows.map(|(name, value)| (name.to_owned(), value)));
-        if self.credential.provider() == Provider::Claude {
+        if self.credential.provider() == Some(Provider::Claude) {
             // Claude Code's Bash and Monitor tools need Git Bash, which
             // cannot start in the container; the PowerShell tool is the
             // shell instead.
@@ -1196,6 +1197,60 @@ mod tests {
             request.filesystem.readonly_paths.last().map(String::as_str),
             Some(r"C:\Profiles\ABC\.codex\auth.json")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn no_credential_request_lists_no_store_and_passes_no_provider_variable() -> TestResult {
+        let mut hub = hub();
+        for name in ["CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"] {
+            hub.insert(OsString::from(name), OsString::from("parent"));
+        }
+        let request = container(Credential::None)?.request(&hub)?;
+        let filesystem = &request.filesystem;
+        for path in filesystem
+            .readonly_paths
+            .iter()
+            .chain(&filesystem.readwrite_paths)
+        {
+            assert!(
+                !path.ends_with(".credentials.json") && !path.ends_with("auth.json"),
+                "{path}"
+            );
+        }
+        for name in request.process.env.keys() {
+            for family in ["CLAUDE_", "ANTHROPIC_", "OPENAI_", "CODEX_"] {
+                assert!(!name.starts_with(family), "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_opens_neither_the_gate_home_nor_its_socket() -> TestResult {
+        let filesystem = render(claude_login())?.filesystem;
+        let lies_in = |path: &str, folder: &str| {
+            path.strip_prefix(folder)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+        };
+        for gate in ["gate-home", "gate-proxy.sock"] {
+            let gate = format!(r"{RUN_DIR}\{gate}");
+            assert!(
+                !filesystem
+                    .readwrite_paths
+                    .iter()
+                    .chain(&filesystem.readonly_paths)
+                    .any(|folder| lies_in(&gate, folder)),
+                "{gate}"
+            );
+            assert!(
+                filesystem
+                    .denied_paths
+                    .iter()
+                    .any(|folder| lies_in(&gate, folder)),
+                "{gate}"
+            );
+        }
         Ok(())
     }
 

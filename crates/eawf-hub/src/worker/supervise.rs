@@ -8,7 +8,7 @@
 //! writes the Run's ending once the worker is gone. The worker's output is
 //! untrusted: every line is read by the protocol's closed model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::fs::DirBuilder;
@@ -45,6 +45,7 @@ use eawf_model::worker::{
     AgentReport, AuthSource, CacheTtl, Denied, GuardJudge, Hello, HubAnswer, HubControl,
     HubToWorker, Judgement, Refusal, RefusalTier, Reply, SteerPriority, WorkerToHub,
 };
+use eawf_store::error::StoreError;
 use eawf_store::log::NewRecord;
 use eawf_store::record::{
     self, Body, Driver, ErrorSide, LoginAuth, RequestStamp, RunError, RunKind, RunLaunch, RunOpen,
@@ -60,18 +61,19 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::index::is_terminal;
-use crate::jail::commit::{GateJail, Reported};
+use crate::jail::commit::{CommitError, GateJail, HOOK_LIMIT, Reported};
 use crate::jail::egress::{self, Egress};
 use crate::jail::judge;
 use crate::jail::record::{Decisions, REFUSAL_FILE};
 use crate::jail::review::{NoReviewerRun, Reviewer, Reviews};
+use crate::ops::dispatch::run_status;
 use crate::ops::stalls::{Fired, StallWatch};
 use crate::registry::Identity;
 use crate::repo_state::RepoState;
 use crate::route::{Availability, Cause, Launch};
 use crate::scheduler::queue::Scheduler;
 use crate::server::Hub;
-use crate::worker::exit::{self, After, Exit, Observed, OomWatch, Stop};
+use crate::worker::exit::{self, After, Ended, Exit, Observed, OomWatch, Stop};
 use crate::worker::sdk_folder::SdkMissing;
 use crate::worker::{claude_sdk, cli, codex, login};
 
@@ -96,8 +98,8 @@ const EMPTY_DIGEST: &str =
 /// The message a steer without text sends.
 const NUDGE: &str = "Continue with the Task, then end with your report.";
 
-/// How long a worker has to exit after its input closes, by a cancel or
-/// after its report, before the hub kills it.
+/// How long a worker has to exit after its input closes, by a cancel, after
+/// its report or because it broke, before the hub kills it.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
 
 /// How long the hub reads on after it killed a worker whose output another
@@ -115,16 +117,32 @@ const EXIT_POLL: Duration = Duration::from_millis(20);
 /// status the Run has then.
 const CANCEL_WAIT: Duration = Duration::from_secs(30);
 
-/// The socket the Run's egress proxy listens on, in the Run home; on macOS
-/// and Windows the proxy listens on a loopback port and makes no file.
+/// The name of the socket the Run's egress proxy listens on, which
+/// [`proxy_socket`] places; on macOS and Windows the proxy listens on a
+/// loopback port and makes no file.
 const PROXY_SOCKET: &str = "proxy.sock";
+
+/// The name of the socket the egress proxy of the Run's gate jail listens
+/// on, which [`proxy_socket`] places beside the Run's. The Run's own jail
+/// does not show it.
+const GATE_PROXY_SOCKET: &str = "gate-proxy.sock";
+
+/// The home folder of the gate jail, in the Run home beside the worker's
+/// private home. The Run's own jail does not show it.
+#[cfg(target_os = "linux")]
+const GATE_HOME: &str = "gate-home";
+
+/// The gate jail's temporary folder and tool cache, in its home, so a hook
+/// neither sees nor changes what a worker left in its own.
+#[cfg(target_os = "linux")]
+const GATE_FOLDERS: [&str; 2] = ["tmp", "cache"];
 
 /// The relay program's name, shipped beside the hub.
 #[cfg(target_os = "linux")]
 const RELAY: &str = "eawf-jail-relay";
 
 /// The memory a worker Run's process tree may use: 4 GiB.
-const MEMORY_MAX_BYTES: u64 = 4 << 30;
+pub(crate) const MEMORY_MAX_BYTES: u64 = 4 << 30;
 
 /// The most processes a worker Run may hold.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -270,17 +288,40 @@ pub struct Workers {
     /// Held while the login question is looked for and opened, so two
     /// repositories that raise it together open one.
     pub(crate) raising_login: tokio::sync::Mutex<()>,
-    /// The live Runs by key.
-    live: Mutex<BTreeMap<String, LiveRun>>,
-    /// The size of `live`, published at each change under its lock.
-    live_count: watch::Sender<usize>,
+    /// Held through each probe of a Claude Code version, as the probes share
+    /// one scratch folder and the file at [`Workers::certifications`].
+    pub(crate) certifying: tokio::sync::Mutex<()>,
+    /// The live Runs, which each Run's [`LiveEntry`] shares.
+    live: Arc<LiveRuns>,
+}
+
+/// What names a Run in a map of the whole hub: the project code of its
+/// repository and its key, as each repository counts its own Run keys.
+pub(crate) type HubRun = (String, String);
+
+/// Returns what names the Run `run` of the repository `project` in a map of
+/// the whole hub.
+pub(crate) fn hub_run(project: &ProjectCode, run: &RunKey) -> HubRun {
+    (project.as_str().to_owned(), run.as_str().to_owned())
+}
+
+/// The live Runs of one hub.
+#[derive(Debug)]
+struct LiveRuns {
+    runs: Mutex<BTreeMap<HubRun, LiveRun>>,
+    /// The size of `runs`, published at each change under its lock.
+    count: watch::Sender<usize>,
+}
+
+impl LiveRuns {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<HubRun, LiveRun>> {
+        self.runs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The hub's side of one live Run.
 #[derive(Debug)]
 struct LiveRun {
-    /// The repository the Run belongs to.
-    project: ProjectCode,
     /// Where the controls of the Run go.
     controls: mpsc::UnboundedSender<Control>,
     /// The Run's status as the supervisor last wrote it.
@@ -298,11 +339,98 @@ pub(crate) enum Control {
     Cancel(RequestStamp),
 }
 
-/// The channels a registered Run's supervisor is started with.
+/// The channels a registered Run's supervisor is started with. The Run is
+/// live as long as they are held.
 #[derive(Debug)]
 pub(crate) struct Channels {
-    controls: mpsc::UnboundedReceiver<Control>,
-    status: watch::Sender<RunStatus>,
+    /// The controls sent to the Run and not acted on yet.
+    pub controls: Controls,
+    /// Where each move of the Run is published.
+    pub status: watch::Sender<RunStatus>,
+    /// The Run's entry among the live ones, which goes once the Run left
+    /// everything else of the hub.
+    pub entry: LiveEntry,
+}
+
+/// The entry of one Run among the live ones, which its drop removes,
+/// however the Run's supervisor ends: a panic would leave an entry only an
+/// explicit call removes, and the hub would never be idle again.
+#[derive(Debug)]
+pub(crate) struct LiveEntry {
+    run: HubRun,
+    live: Arc<LiveRuns>,
+}
+
+impl Drop for LiveEntry {
+    fn drop(&mut self) {
+        let mut runs = self.live.lock();
+        runs.remove(&self.run);
+        self.live.count.send_replace(runs.len());
+    }
+}
+
+/// The controls sent to one Run, in the order sent. A cancel can be taken
+/// before the others, so it acts while an earlier one still waits.
+#[derive(Debug)]
+pub(crate) struct Controls {
+    sent: mpsc::UnboundedReceiver<Control>,
+    /// The controls received while a cancel was looked for.
+    held: VecDeque<Control>,
+}
+
+impl Controls {
+    /// Waits for the next control; `None` once no more can come. Dropping
+    /// the wait loses none.
+    async fn next(&mut self) -> Option<Control> {
+        match self.held.pop_front() {
+            Some(control) => Some(control),
+            None => self.sent.recv().await,
+        }
+    }
+
+    /// Waits for a cancel and takes it; the other controls stay for
+    /// [`Controls::next`]. Dropping the wait loses none.
+    async fn cancelled(&mut self) -> RequestStamp {
+        loop {
+            if let Some(stamp) = self.take_cancel() {
+                return stamp;
+            }
+            match self.sent.recv().await {
+                Some(control) => self.held.push_back(control),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Returns whether a cancel waits to be acted on.
+    pub(crate) fn is_cancelled(&mut self) -> bool {
+        self.cancel_at().is_some()
+    }
+
+    /// Takes the request of the first cancel that waits, if any.
+    pub(crate) fn take_cancel(&mut self) -> Option<RequestStamp> {
+        let at = self.cancel_at()?;
+        match self.held.remove(at) {
+            Some(Control::Cancel(stamp)) => Some(stamp),
+            Some(Control::Send(_)) | None => None,
+        }
+    }
+
+    /// Puts back the cancel `stamp`, which could not be acted on.
+    pub(crate) fn hold_cancel(&mut self, stamp: RequestStamp) {
+        self.held.push_front(Control::Cancel(stamp));
+    }
+
+    /// The place in `held` of the first cancel, once every control that
+    /// arrived is held.
+    fn cancel_at(&mut self) -> Option<usize> {
+        while let Ok(control) = self.sent.try_recv() {
+            self.held.push_back(control);
+        }
+        self.held
+            .iter()
+            .position(|control| matches!(control, Control::Cancel(_)))
+    }
 }
 
 /// What a control request reached.
@@ -313,6 +441,32 @@ pub(crate) struct Sent {
     pub status: RunStatus,
     /// Whether an earlier request with the same key sent it.
     pub replayed: bool,
+}
+
+/// A control that reached a live Run and may still act.
+#[derive(Debug)]
+pub(crate) struct Sending {
+    /// Whether it is a cancel, whose answer waits for the Run's end.
+    cancel: bool,
+    replayed: bool,
+    status: watch::Receiver<RunStatus>,
+}
+
+impl Sending {
+    /// Returns what the control reached: at once, or for a cancel once the
+    /// Run has ended or [`CANCEL_WAIT`] ran out.
+    pub(crate) async fn settled(mut self) -> Sent {
+        if self.cancel {
+            // A timeout answers the status the Run has then.
+            let ended = self.status.wait_for(|now| is_terminal(*now));
+            let _ = tokio::time::timeout(CANCEL_WAIT, ended).await;
+        }
+        let status = *self.status.borrow();
+        Sent {
+            status,
+            replayed: self.replayed,
+        }
+    }
 }
 
 /// Why a control did not reach a Run.
@@ -366,8 +520,11 @@ impl Workers {
                 .unwrap_or_default(),
             reviewer: Arc::new(NoReviewerRun),
             raising_login: tokio::sync::Mutex::new(()),
-            live: Mutex::new(BTreeMap::new()),
-            live_count: watch::Sender::new(0),
+            certifying: tokio::sync::Mutex::new(()),
+            live: Arc::new(LiveRuns {
+                runs: Mutex::new(BTreeMap::new()),
+                count: watch::Sender::new(0),
+            }),
         }
     }
 
@@ -393,48 +550,130 @@ impl Workers {
     }
 
     /// Registers the QUEUED Run `run` of the repository `project`, so its
-    /// controls queue until its supervisor reads them.
+    /// controls queue until its supervisor reads them. The caller holds the
+    /// repository's mutation guard since it wrote the Run or read that it
+    /// did not end, so no cancel ends the Run in between.
     ///
-    /// Returns the channels [`supervise`] takes.
-    pub(crate) fn register(&self, run: RunKey, project: ProjectCode) -> Channels {
-        let (send, controls) = mpsc::unbounded_channel();
+    /// Returns the channels [`supervise`] takes; the Run is live until they
+    /// drop.
+    pub(crate) fn register(&self, run: &RunKey, project: &ProjectCode) -> Channels {
+        let run = hub_run(project, run);
+        let (send, sent) = mpsc::unbounded_channel();
         let (status, watched) = watch::channel(RunStatus::Queued);
-        let mut live = self.lock();
+        let mut live = self.live.lock();
         live.insert(
-            run.as_str().to_owned(),
+            run.clone(),
             LiveRun {
-                project,
                 controls: send,
                 status: watched,
                 sent: BTreeMap::new(),
             },
         );
-        self.live_count.send_replace(live.len());
-        Channels { controls, status }
+        self.live.count.send_replace(live.len());
+        drop(live);
+        Channels {
+            controls: Controls {
+                sent,
+                held: VecDeque::new(),
+            },
+            status,
+            entry: LiveEntry {
+                run,
+                live: Arc::clone(&self.live),
+            },
+        }
     }
 
-    /// Drops the entry of the Run `run`, whose ending is written.
-    fn end(&self, run: &RunKey) {
-        let mut live = self.lock();
-        live.remove(run.as_str());
-        self.live_count.send_replace(live.len());
+    /// Registers the Run `run` of `state`, which waits to start or to
+    /// resume, as [`Workers::register`] does.
+    ///
+    /// Returns its channels; `None` when a cancel ended it meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's refusal of the `run` stream.
+    pub(crate) async fn register_waiting(
+        &self,
+        state: &RepoState,
+        run: &RunKey,
+    ) -> Result<Option<Channels>, StoreError> {
+        let alone = state.mutating().await;
+        let runs = state.load_runs_locked(&alone).await?;
+        let ended = state
+            .read(|index| run_status(index, run, runs))
+            .is_some_and(is_terminal);
+        Ok((!ended).then(|| self.register(run, state.project())))
     }
 
     /// Returns the number of live Runs, which changes as Runs register and
     /// end; the idle exit waits for it to be zero.
     pub(crate) fn live_runs(&self) -> watch::Receiver<usize> {
-        self.live_count.subscribe()
+        self.live.count.subscribe()
+    }
+
+    /// Returns whether the Run `run` of the repository `project` is live,
+    /// which it stays past its ending record until its retry is written.
+    pub(crate) fn is_live(&self, project: &ProjectCode, run: &RunKey) -> bool {
+        self.live.lock().contains_key(&hub_run(project, run))
     }
 
     /// Sends `control`, requested as `stamp`, to the live Run `run` of the
-    /// repository `project`. A cancel answers once the Run has ended, or
-    /// after [`CANCEL_WAIT`] with the status it has then.
+    /// repository `project`.
+    ///
+    /// Returns what the answer waits for.
     ///
     /// # Errors
     ///
     /// Returns [`NotSent::NotLive`] when no live Run of `project` has the
     /// key and [`NotSent::Conflict`] when the request's key sent another
     /// control to the Run.
+    pub(crate) fn send(
+        &self,
+        run: &RunKey,
+        project: &ProjectCode,
+        stamp: &RequestStamp,
+        control: RunControl,
+    ) -> Result<Sending, NotSent> {
+        let cancel = control.kind() == RunControlKind::Cancel;
+        let mut live = self.live.lock();
+        let entry = live
+            .get_mut(&hub_run(project, run))
+            .ok_or(NotSent::NotLive)?;
+        let replayed = match entry.sent.get(&stamp.idempotency_key) {
+            Some(digest) if *digest == stamp.digest => true,
+            Some(_) => return Err(NotSent::Conflict),
+            None => false,
+        };
+        if !replayed {
+            let message = match control {
+                RunControl::Steer { text } => Control::Send(HubControl::Steer {
+                    priority: SteerPriority::Next,
+                    text: text.unwrap_or_else(|| NUDGE.to_owned()),
+                }),
+                RunControl::Interrupt => Control::Send(HubControl::Interrupt {}),
+                RunControl::Cancel => Control::Cancel(stamp.clone()),
+            };
+            // The receiver is gone once the Run ended, and this entry goes
+            // next.
+            entry.controls.send(message).map_err(|_| NotSent::NotLive)?;
+            entry
+                .sent
+                .insert(stamp.idempotency_key.clone(), stamp.digest.clone());
+        }
+        Ok(Sending {
+            cancel,
+            replayed,
+            status: entry.status.clone(),
+        })
+    }
+
+    /// Sends `control` as [`Workers::send`] does and waits for its answer:
+    /// a cancel answers once the Run has ended, or after [`CANCEL_WAIT`]
+    /// with the status it has then.
+    ///
+    /// # Errors
+    ///
+    /// As [`Workers::send`].
     pub(crate) async fn control(
         &self,
         run: &RunKey,
@@ -442,51 +681,150 @@ impl Workers {
         stamp: &RequestStamp,
         control: RunControl,
     ) -> Result<Sent, NotSent> {
-        let cancel = control.kind() == RunControlKind::Cancel;
-        let (mut status, replayed) = {
-            let mut live = self.lock();
-            let entry = live
-                .get_mut(run.as_str())
-                .filter(|entry| entry.project == *project)
-                .ok_or(NotSent::NotLive)?;
-            let replayed = match entry.sent.get(&stamp.idempotency_key) {
-                Some(digest) if *digest == stamp.digest => true,
-                Some(_) => return Err(NotSent::Conflict),
-                None => false,
-            };
-            if !replayed {
-                let message = match control {
-                    RunControl::Steer { text } => Control::Send(HubControl::Steer {
-                        priority: SteerPriority::Next,
-                        text: text.unwrap_or_else(|| NUDGE.to_owned()),
-                    }),
-                    RunControl::Interrupt => Control::Send(HubControl::Interrupt {}),
-                    RunControl::Cancel => Control::Cancel(stamp.clone()),
-                };
-                // The receiver lives until the supervisor removes this
-                // entry, which it does under this lock.
-                entry.controls.send(message).map_err(|_| NotSent::NotLive)?;
-                entry
-                    .sent
-                    .insert(stamp.idempotency_key.clone(), stamp.digest.clone());
-            }
-            (entry.status.clone(), replayed)
-        };
-        if cancel {
-            // A timeout answers the status the Run has then.
-            let _ =
-                tokio::time::timeout(CANCEL_WAIT, status.wait_for(|now| is_terminal(*now))).await;
-        }
-        let now = *status.borrow();
-        Ok(Sent {
-            status: now,
-            replayed,
-        })
+        Ok(self.send(run, project, stamp, control)?.settled().await)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, LiveRun>> {
-        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The Run home of the Run `run` of the repository `project`.
+    pub(crate) fn run_home(&self, project: &ProjectCode, run: &RunKey) -> PathBuf {
+        self.runs.join(home_name(project, run))
     }
+
+    /// Removes the Run home of the Run `run` of the repository `project`,
+    /// whose worker is gone, and the folder of its proxy sockets when that
+    /// is another one. A folder that was never made needs nothing, and one
+    /// that cannot be removed is logged.
+    pub(crate) async fn remove_run_home(&self, project: &ProjectCode, run: &RunKey) {
+        let home = self.run_home(project, run);
+        // The gate's name is the longer one, so its socket leaves the home
+        // first.
+        let short = proxy_socket(&home, GATE_PROXY_SOCKET)
+            .parent()
+            .filter(|folder| *folder != home)
+            .map(Path::to_path_buf);
+        for folder in std::iter::once(home).chain(short) {
+            match removed(folder.clone()).await {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(
+                        project = project.as_str(),
+                        run = run.as_str(),
+                        folder = %folder.display(),
+                        %error,
+                        "a folder of the ended Run was not removed"
+                    );
+                }
+                Ok(()) | Err(_) => {}
+            }
+        }
+    }
+
+    /// Removes the Run homes named by a Run key with no project, which an
+    /// earlier build left: no Run reads one now. One that cannot be removed
+    /// is logged.
+    pub(crate) async fn remove_unnamed_homes(&self) {
+        // Without the folder there is no home to remove.
+        let Ok(mut homes) = tokio::fs::read_dir(&self.runs).await else {
+            return;
+        };
+        while let Ok(Some(home)) = homes.next_entry().await {
+            let name = home.file_name();
+            if name
+                .to_str()
+                .is_some_and(|name| name.parse::<RunKey>().is_ok())
+                && let Err(error) = removed(home.path()).await
+            {
+                tracing::warn!(home = ?name, %error, "an old Run home was not removed");
+            }
+        }
+    }
+
+    /// Moves the private home of the ended Run `from` of the repository
+    /// `project`, which holds its provider session, to its retry Run `to`,
+    /// and removes the rest of `from`'s Run home.
+    ///
+    /// Returns whether `to` has the home now; one that is gone, or that
+    /// cannot be moved, leaves `to` no session to resume.
+    async fn hand_over_home(&self, project: &ProjectCode, from: &RunKey, to: &RunKey) -> bool {
+        let home = self.run_home(project, from).join(HOME_DIR);
+        let taken = self.run_home(project, to);
+        let moved = tokio::task::spawn_blocking(move || {
+            // The worker had the folder to itself, so what stands there may
+            // be a link now.
+            if !std::fs::symlink_metadata(&home)?.is_dir() {
+                return Err(std::io::ErrorKind::NotADirectory.into());
+            }
+            private_folders().create(&taken)?;
+            std::fs::rename(&home, taken.join(HOME_DIR))
+        })
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+        self.remove_run_home(project, from).await;
+        if let Err(error) = &moved {
+            tracing::info!(run = to.as_str(), %error, "the retry Run starts a new session");
+        }
+        moved.is_ok()
+    }
+}
+
+/// The name of the Run home of the Run `run` of the repository `project`:
+/// `<PROJECT>-<RUN>`, as each repository counts its own Run keys.
+fn home_name(project: &ProjectCode, run: &RunKey) -> String {
+    format!("{project}-{run}")
+}
+
+/// The socket `name` an egress proxy of the Run with the Run home `home`
+/// listens on: in the home, or in a short folder of the Run's own when its
+/// path there is too long for a socket. No other system than Linux makes the
+/// file.
+fn proxy_socket(home: &Path, name: &str) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        eawf_layout::run_socket(home, name)
+    } else {
+        home.join(name)
+    }
+}
+
+/// The name of the private home folder in a Run home.
+const HOME_DIR: &str = "home";
+
+/// Removes `folder` with all it holds. A program of the Run or a hook can
+/// have made a folder in it read-only, which keeps its files from being
+/// removed, so each such folder is opened to its owner first. No link is
+/// followed, also none that takes the place of a folder meanwhile, as a
+/// process that outlived its Run may do; the folders above `folder` are the
+/// hub's own.
+///
+/// # Errors
+///
+/// Returns the file system's first refusal.
+fn remove_folder(folder: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let (Some(parent), Some(name)) = (folder.parent(), folder.file_name()) {
+        // The folders above are the hub's own, and the operator may have
+        // moved them and left a link.
+        let parent = parent.canonicalize()?;
+        return eawf_platform::folder::Folder::open(&parent)?.remove_all(name);
+    }
+    std::fs::remove_dir_all(folder)
+}
+
+/// [`remove_folder`] off the runtime.
+///
+/// # Errors
+///
+/// As [`remove_folder`].
+async fn removed(folder: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || remove_folder(&folder))
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+}
+
+/// Creates folders with their parents, readable by the hub's user only.
+fn private_folders() -> DirBuilder {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
 }
 
 /// Returns `env` with its search path under the name `PATH`, by which every
@@ -505,7 +843,7 @@ fn with_path(mut env: HubEnv) -> HubEnv {
 
 /// Returns the value of `name` in `env`, whatever the case of its name.
 #[cfg(any(windows, all(test, target_os = "linux")))]
-fn variable<'a>(env: &'a HubEnv, name: &str) -> Option<&'a std::ffi::OsStr> {
+pub(crate) fn variable<'a>(env: &'a HubEnv, name: &str) -> Option<&'a std::ffi::OsStr> {
     env.iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_os_str())
@@ -1045,9 +1383,25 @@ pub(crate) struct Start {
     pub resume: Option<String>,
     /// Whether the interrupted Run it resumes has its `known_limit` row.
     pub limited: bool,
-    /// The Run this one dispatches once more, with how it ended, when
-    /// recovery dispatches a Task again; `None` for a first dispatch.
-    pub retry_of: Option<(RunKey, RunExitClass)>,
+    /// The provider session id of the `run.open` a hub wrote before it
+    /// stopped, for a Run it had not started; `None` for a Run that writes
+    /// its own.
+    pub opened: Option<String>,
+    /// The Run this one retries; `None` for a first dispatch.
+    pub retry_of: Option<Retry>,
+}
+
+impl Start {
+    /// Returns whether the Run goes on with a provider session, or named
+    /// one in its opening, which only the provider that holds it can take.
+    pub(crate) fn holds_session(&self) -> bool {
+        self.resume.is_some()
+            || self.opened.is_some()
+            || self
+                .retry_of
+                .as_ref()
+                .is_some_and(|retry| retry.left.session.is_some())
+    }
 }
 
 /// How a Run ended.
@@ -1077,22 +1431,36 @@ impl Ending {
             report: None,
         }
     }
+
+    /// A Run the cancel `request` ended before its worker started.
+    fn cancelled(request: RequestStamp) -> Self {
+        let settled = exit::settle(Some(RunExitClass::Cancelled));
+        Self {
+            status: settled.status,
+            exit_class: settled.exit_class,
+            salvaged: settled.salvaged,
+            request: Some(request),
+            error: None,
+            report: None,
+        }
+    }
 }
 
 /// What a retry Run takes over from the Run it retries.
 #[derive(Debug)]
-struct Retry {
+pub(crate) struct Retry {
     /// The Run it retries.
-    of: RunKey,
+    pub of: RunKey,
     /// How that Run ended.
-    class: RunExitClass,
-    /// The provider session it resumes; `None` starts a fresh one.
-    session: Option<String>,
+    pub class: RunExitClass,
+    /// What its last worker left; with no session the retry starts a fresh
+    /// one.
+    pub left: Left,
 }
 
 /// What a Run's last worker left for the Run that may follow.
 #[derive(Debug, Clone, Default)]
-struct Left {
+pub(crate) struct Left {
     /// The provider session it recorded.
     session: Option<String>,
     /// The login its `hello` named.
@@ -1131,7 +1499,7 @@ struct Turn {
     session: Option<String>,
 }
 
-/// The folders of one Run home, `<hub home>/runs/<RUN>/`.
+/// The folders of one Run home, `<hub home>/runs/<PROJECT>-<RUN>/`.
 #[derive(Debug, Clone)]
 struct RunFolders {
     /// The Run home.
@@ -1147,28 +1515,25 @@ struct RunFolders {
 }
 
 impl RunFolders {
-    /// Creates the Run home of `run` under `runs`, readable by the hub's
-    /// user only. On macOS and Windows the folders are named with links
+    /// Creates the Run home of the Run `run` of the repository `project`
+    /// under `runs`, readable by the hub's user only. On macOS and Windows the folders are named with links
     /// resolved, as the jail matches resolved paths and the Run's
     /// environment and settings name the same folders.
-    fn create(runs: &Path, run: &RunKey) -> std::io::Result<Self> {
+    fn create(runs: &Path, project: &ProjectCode, run: &RunKey) -> std::io::Result<Self> {
         #[cfg(not(target_os = "linux"))]
         let runs = {
             std::fs::create_dir_all(runs)?;
             &resolved(runs)
         };
-        let dir = runs.join(run.as_str());
+        let dir = runs.join(home_name(project, run));
         let folders = Self {
-            home: dir.join("home"),
+            home: dir.join(HOME_DIR),
             tmp: dir.join("tmp"),
             out: dir.join("out"),
             cache: dir.join("cache"),
             dir,
         };
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        let builder = private_folders();
         for folder in [&folders.home, &folders.tmp, &folders.out, &folders.cache] {
             builder.create(folder)?;
         }
@@ -1262,89 +1627,139 @@ impl Recorder<'_> {
 
 /// Supervises the Run `start` describes, of the repository `state`, from
 /// its opening records until its worker is gone, then removes its Run
-/// home, writes its ending and drops its entry in `hub`'s workers.
-/// `channels` are those [`Workers::register`] gave for the Run.
+/// home, gives back its slot in `hub`'s scheduler and writes its ending. A
+/// retry Run that resumes the session of the Run it retries takes over the
+/// private home the session lives in, and starts a new one when that home
+/// is gone.
+/// `controls` and `status` are those [`Workers::register`] gave for the Run,
+/// whose entry among the live ones the caller holds until this returns.
 ///
-/// An infrastructure ending is retried once as a new Run, supervised
-/// here in turn; a retry that ends on infrastructure too files one notice
-/// in place of a second retry.
+/// Returns the start of the retry Run an infrastructure ending gets, once,
+/// with its channels, for the admission queue; the Run is QUEUED, and
+/// admission on its login is paused when that ended it. A retry that ends
+/// on infrastructure too files one notice in place of a second retry.
 pub(crate) async fn supervise(
-    hub: Arc<Hub>,
-    state: Arc<RepoState>,
+    hub: &Arc<Hub>,
+    state: &Arc<RepoState>,
     mut start: Start,
-    mut channels: Channels,
-) {
-    let mut retry: Option<Retry> = start.retry_of.take().map(|(of, class)| Retry {
-        of,
-        class,
-        session: None,
-    });
-    loop {
-        let (class, left) = supervise_run(&hub, &state, &start, retry.as_ref(), channels).await;
-        let ended = start.run.clone();
-        match exit::after(class, retry.as_ref().map(|retry| (&retry.of, retry.class))) {
-            After::Done => return,
-            After::GiveUp { first, second } => {
-                if let Err(error) = exit::give_up(
-                    &state,
-                    &start.task,
-                    &first,
-                    (&ended, second),
-                    MEMORY_MAX_BYTES,
-                )
+    controls: Controls,
+    status: &watch::Sender<RunStatus>,
+) -> Option<(Start, Channels)> {
+    if let Some(retry) = &mut start.retry_of {
+        // The login may have changed while the retry waited for admission.
+        let provider = start.route.provider;
+        retry.left.session = retry.left.resumable(&hub.workers, state, provider);
+        // A session that is not resumed does not stay in the home of the new
+        // one, which may take its id.
+        if retry.left.session.is_none() && start.resume.is_none() {
+            hub.workers
+                .remove_run_home(state.project(), &start.run)
+                .await;
+        }
+    }
+    let (class, mut left) = supervise_run(hub, state, &start, controls, status).await;
+    let ended = start.run.clone();
+    let retried = start.retry_of.as_ref();
+    match exit::after(class, retried.map(|retry| (&retry.of, retry.class))) {
+        After::Done => None,
+        After::GiveUp { first, second } => {
+            if let Err(error) = exit::give_up(
+                state,
+                &start.task,
+                &first,
+                (&ended, second),
+                MEMORY_MAX_BYTES,
+            )
+            .await
+            {
+                tracing::error!(run = ended.as_str(), %error, "the dispatch failure notice was not filed");
+            }
+            None
+        }
+        After::Retry(class) => {
+            // What was decided about the Task since the Run began stands. An
+            // unread status leaves the retry to the next start of the hub.
+            let goes_on = crate::recovery::in_work(state, &start.task)
                 .await
-                {
-                    tracing::error!(run = ended.as_str(), %error, "the dispatch failure notice was not filed");
-                }
-                return;
-            }
-            After::Retry(class) => {
-                crate::scheduler::login::before_retry(&hub, &state, &start, class).await;
-                let run = match exit::open_retry(&state, &start.task, &ended).await {
-                    Ok(run) => run,
-                    Err(error) => {
-                        tracing::error!(run = ended.as_str(), %error, "the retry Run was not written");
-                        return;
-                    }
-                };
-                channels = hub.workers.register(run.clone(), state.project().clone());
-                retry = Some(Retry {
-                    of: ended,
-                    class,
-                    session: left.resumable(&hub.workers, &state, start.route.provider),
+                .unwrap_or_else(|error| {
+                    tracing::error!(run = ended.as_str(), %error, "the status of the Run's Task was not read");
+                    false
                 });
-                start.run = run;
-                start.limited = false;
+            if !goes_on {
+                hub.workers.remove_run_home(state.project(), &ended).await;
+                return None;
             }
+            // The retry is written before the pause, which may take a
+            // while: a hub that stops meanwhile finds it at the next start.
+            let opened = {
+                let alone = state.mutating().await;
+                exit::open_retry(state, &alone, &start.task, &ended).await
+            };
+            let run = match opened {
+                Ok(run) => run,
+                Err(error) => {
+                    tracing::error!(run = ended.as_str(), %error, "the retry Run was not written");
+                    hub.workers.remove_run_home(state.project(), &ended).await;
+                    return None;
+                }
+            };
+            let channels = match hub.workers.register_waiting(state, &run).await {
+                Ok(channels) => channels,
+                Err(error) => {
+                    tracing::error!(run = run.as_str(), %error, "the retry Run stays queued until the hub restarts");
+                    None
+                }
+            };
+            let Some(channels) = channels else {
+                hub.workers.remove_run_home(state.project(), &ended).await;
+                return None;
+            };
+            let project = state.project();
+            if !hub.workers.hand_over_home(project, &ended, &run).await {
+                left.session = None;
+            }
+            crate::scheduler::login::before_retry(hub, state, &start, class).await;
+            let retry = Retry {
+                of: ended,
+                class,
+                left,
+            };
+            let start = Start {
+                run,
+                resume: None,
+                limited: false,
+                opened: None,
+                retry_of: Some(retry),
+                ..start
+            };
+            Some((start, channels))
         }
     }
 }
 
-/// Supervises one Run of `start`, the retry `retry` describes when it is
-/// one, with the `channels` of its registration.
+/// Supervises one Run of `start` with the `controls` and the `status` of its
+/// registration.
 ///
 /// Returns the Run's exit class and what its last worker left.
 async fn supervise_run(
     hub: &Arc<Hub>,
     state: &Arc<RepoState>,
     start: &Start,
-    retry: Option<&Retry>,
-    channels: Channels,
+    mut controls: Controls,
+    status: &watch::Sender<RunStatus>,
 ) -> (Option<RunExitClass>, Left) {
-    let Channels {
-        mut controls,
-        status,
-    } = channels;
+    let retry = start.retry_of.as_ref();
     let recorder = Recorder {
         state,
         run: &start.run,
         limited: AtomicBool::new(start.limited),
     };
-    let folders = RunFolders::create(&hub.workers.runs, &start.run);
+    let folders = RunFolders::create(&hub.workers.runs, state.project(), &start.run);
     let session = start
         .resume
         .clone()
-        .or_else(|| retry.and_then(|retry| retry.session.clone()))
+        .or_else(|| start.opened.clone())
+        .or_else(|| retry.and_then(|retry| retry.left.session.clone()))
         .unwrap_or_else(session_id);
     let (ending, left) = match open(&recorder, start, retry, &session).await {
         Err(reason) => (Ending::refused("jail_unavailable", reason), Left::default()),
@@ -1392,10 +1807,10 @@ async fn supervise_run(
                                 proxy_port: loopback_port(&proxy),
                             };
                             let worked = work(&run, launch, retry, &session, &mut controls).await;
-                            // The Run's worker is gone; its folder goes
-                            // next. On macOS a process that left the
-                            // worker's group may live on, and its jail
-                            // still opens this proxy's port, which the
+                            // The Run's worker and its gate are gone; its
+                            // folder goes next. On macOS a process that
+                            // left the worker's group may live on, and its
+                            // jail still opens this proxy's port, which the
                             // system may give to another Run's proxy or
                             // to a local service.
                             proxy.stop();
@@ -1407,26 +1822,33 @@ async fn supervise_run(
         }
     };
     // The worker is gone, so its home goes before the ending is written: a
-    // reader that sees the ending sees no Run home.
-    if let Ok(folders) = folders
-        && let Err(error) = tokio::fs::remove_dir_all(&folders.dir).await
-    {
-        tracing::warn!(run = start.run.as_str(), %error, "the Run home was not removed");
+    // reader that sees the ending sees no Run home, unless a retry Run
+    // takes over the session in it.
+    let retried = retry.map(|retry| (&retry.of, retry.class));
+    let kept = matches!(exit::after(ending.exit_class, retried), After::Retry(_))
+        && left
+            .resumable(&hub.workers, state, start.route.provider)
+            .is_some();
+    if !kept {
+        hub.workers
+            .remove_run_home(state.project(), &start.run)
+            .await;
     }
+    // So does its slot: the queue lists no Run whose ending is written.
+    hub.scheduler.end(state.project(), &start.run);
     if let Some((code, message)) = ending.error.clone() {
         recorder.error(code, message).await;
     }
     recorder.status(ending.status, Some(&ending)).await;
     status.send_replace(ending.status);
-    hub.workers.end(&start.run);
     (ending.exit_class, left)
 }
 
 /// Writes `run.open` with the provider session id `session`, `run.launch`
 /// and the move to RUNNING with phase `admitted`. A retry Run names the
-/// Run it retries; a resumed Run opened before, so it writes no
-/// `run.open`, and its move to RUNNING names the resume and keeps the
-/// worktree.
+/// Run it retries; a Run an earlier hub opened writes no second
+/// `run.open`, and the move to RUNNING of a resumed one names the resume
+/// and keeps the worktree.
 ///
 /// Returns the `run.launch` record written.
 ///
@@ -1446,7 +1868,7 @@ async fn open(
         .map_err(|error| error.to_string())?;
     let empty = Digest::try_from(EMPTY_DIGEST.to_owned()).map_err(|error| error.to_string())?;
     let provider = store_provider(start.route.provider);
-    if start.resume.is_none() {
+    if start.resume.is_none() && start.opened.is_none() {
         recorder
             .write(Body::RunOpen(Box::new(RunOpen {
                 run: start.run.clone(),
@@ -1529,7 +1951,7 @@ fn serve_proxy(
     folders: &RunFolders,
     decisions: Arc<Decisions>,
 ) -> Result<ProxyHandle, String> {
-    let socket = folders.dir.join(PROXY_SOCKET);
+    let socket = proxy_socket(&folders.dir, PROXY_SOCKET);
     let policy = JailPolicy::compile(
         start.profile,
         start.activity,
@@ -1539,6 +1961,9 @@ fn serve_proxy(
         Provider::Claude => eawf_jail::provider::Provider::Claude,
         Provider::Codex => eawf_jail::provider::Provider::Codex,
     };
+    #[cfg(target_os = "linux")]
+    eawf_layout::private_socket_folder(&socket, eawf_layout::SocketAccess::Bind)
+        .map_err(|error| format!("jail_unavailable: the egress proxy cannot listen: {error}"))?;
     egress::serve(&socket, &policy, provider, &start.egress, decisions).map_err(|error| {
         let listens = if cfg!(target_os = "linux") {
             socket.display().to_string()
@@ -1568,7 +1993,7 @@ async fn work(
     launch: RunLaunch,
     retry: Option<&Retry>,
     session_id: &str,
-    controls: &mut mpsc::UnboundedReceiver<Control>,
+    controls: &mut Controls,
 ) -> (Ending, Left) {
     let main = run.state.repo().main_root.clone();
     let path = run
@@ -1610,24 +2035,26 @@ async fn work(
             Some(_) => Some(crate::recovery::RESUME_STEER.to_owned()),
             None => retry.and_then(|retry| {
                 retry
+                    .left
                     .session
                     .as_ref()
                     .map(|_| exit::resume_steer(retry.class))
             }),
         },
         salvage: false,
-        resume: retry.is_some_and(|retry| retry.session.is_some()),
+        resume: run.start.resume.is_some()
+            || retry.is_some_and(|retry| retry.left.session.is_some()),
         session_id: session_id.to_owned(),
         session: run.start.resume.clone(),
     };
-    let (ending, left) = attempt(run, &main, &tree, first, controls).await;
+    let (mut ending, left) = attempt(run, &main, &tree, first, controls).await;
     let session = left.resumable(run.workers, run.state, run.start.route.provider);
     let Some((cap, session)) = ending
         .exit_class
         .zip(session)
         .filter(|&(class, _)| exit::salvages(Some(class), true))
     else {
-        commit(run, &main, &tree, &ending).await;
+        commit(run, &main, &tree, &mut ending, controls).await;
         return (ending, left);
     };
     // The Run's ending carries the salvage turn's error, so the capped
@@ -1654,13 +2081,13 @@ async fn work(
         (RunStatus::Failed, None) => exit::settle(Some(cap)),
         (_, class) => exit::settle_salvage(cap, class),
     };
-    let ending = Ending {
+    let mut ending = Ending {
         status: settled.status,
         exit_class: settled.exit_class,
         salvaged: settled.salvaged,
         ..turn
     };
-    commit(run, &main, &tree, &ending).await;
+    commit(run, &main, &tree, &mut ending, controls).await;
     (ending, left)
 }
 
@@ -1669,8 +2096,15 @@ async fn work(
 /// repository's pre-commit hook passed in the Run's gate jail. A Run whose
 /// report lists no path gets no commit. A refused commit, or one of a Run
 /// whose Batch is not known, is recorded on the Run as a `run.error` with
-/// its code, and the Run stays COMPLETED.
-async fn commit(run: &RunContext<'_>, main: &Path, tree: &TaskWorktree, ending: &Ending) {
+/// its code, and the Run stays COMPLETED. A cancel that comes before the
+/// hook passed stops the hook and makes `ending` CANCELLED, with no commit.
+async fn commit(
+    run: &RunContext<'_>,
+    main: &Path,
+    tree: &TaskWorktree,
+    ending: &mut Ending,
+    controls: &mut Controls,
+) {
     let Some(report) = ending
         .report
         .as_ref()
@@ -1700,8 +2134,18 @@ async fn commit(run: &RunContext<'_>, main: &Path, tree: &TaskWorktree, ending: 
         paths: report.changed_paths.clone(),
         message: format!("{}\n\n{}", start.title, report.summary),
     };
-    let writable = match Writable::of(run.folders, tree) {
-        Ok(writable) => writable,
+    let gate = Writable::of(run.folders, tree).and_then(|writable| {
+        gate_jail(
+            run.workers,
+            main,
+            run.folders,
+            &writable,
+            (run.state.project(), start),
+            run.decisions,
+        )
+    });
+    let (gate, proxy) = match gate {
+        Ok(gate) => gate,
         Err(error) => {
             run.recorder
                 .error("jail_unavailable".to_owned(), error.to_string())
@@ -1709,11 +2153,24 @@ async fn commit(run: &RunContext<'_>, main: &Path, tree: &TaskWorktree, ending: 
             return;
         }
     };
-    let gate = gate_jail(run.workers, main, run.folders, &writable, start);
-    if let Err(error) = crate::jail::commit::commit_reported(run.state, reported, gate).await {
-        run.recorder
-            .error(error.code().to_owned(), error.to_string())
-            .await;
+    let committed =
+        crate::jail::commit::commit_reported(run.state, reported, gate, controls.cancelled()).await;
+    // The hook is gone, so its proxy goes too.
+    drop(proxy);
+    match committed {
+        Ok(_) => {}
+        Err(CommitError::Cancelled { request }) => {
+            let settled = exit::settle(Some(RunExitClass::Cancelled));
+            ending.status = settled.status;
+            ending.exit_class = settled.exit_class;
+            ending.salvaged = settled.salvaged;
+            ending.request = Some(request);
+        }
+        Err(error) => {
+            run.recorder
+                .error(error.code().to_owned(), error.to_string())
+                .await;
+        }
     }
 }
 
@@ -1726,7 +2183,7 @@ async fn attempt(
     main: &Path,
     tree: &TaskWorktree,
     turn: Turn,
-    controls: &mut mpsc::UnboundedReceiver<Control>,
+    controls: &mut Controls,
 ) -> (Ending, Left) {
     let start = run.start;
     let contract = match &start.program.contract {
@@ -1754,7 +2211,11 @@ async fn attempt(
         }
     };
     if start.route.provider == Provider::Codex {
-        let written = codex::session::write_home(&run.folders.home);
+        if let Err(refused) = login::codex_gate(start.auth, &run.workers.env) {
+            let code = refused.code.as_str();
+            return (Ending::refused(code, refused.message), Left::default());
+        }
+        let written = codex::session::write_home(&run.folders.home, start.auth);
         #[cfg(not(target_os = "linux"))]
         let written = written.and_then(|()| link_codex_login(&run.folders.home, &start.credential));
         if let Err(error) = written {
@@ -1770,31 +2231,13 @@ async fn attempt(
     // claude -p names the Run settings file and the provider session on
     // its command line, so its command is built once the Run home exists.
     let cli = match start.driver {
-        Some(Driver::Cli) => {
-            let (program, home) = (&start.program.program, &run.folders.home);
-            let session_id = &turn.session_id;
-            let env = &run.workers.env;
-            let (seen, _) = cli_run_paths(run.workers, run.folders);
-            let kind = match (turn.salvage, turn.resume) {
-                (true, _) => cli::argv::TurnKind::Salvage,
-                (false, true) => cli::argv::TurnKind::Resumed,
-                (false, false) => cli::argv::TurnKind::Fresh,
-            };
-            match cli::adapter::command(program, &start.route, home, seen, session_id, kind, env)
-                .await
-            {
-                Ok(launch) => Some(launch),
-                Err(error) => {
-                    let refused = Ending::refused(error.code(), error.to_string());
-                    return (refused, Left::default());
-                }
-            }
-        }
+        Some(Driver::Cli) => match cli_launch(run, main, &writable, &turn, controls).await {
+            Ok(launch) => Some(launch),
+            Err(ending) => return (*ending, Left::default()),
+        },
         Some(Driver::Sdk) | None => None,
     };
-    let program = cli
-        .as_ref()
-        .map_or(&start.program, |launch| &launch.program);
+    let program = cli.as_ref().map_or(&start.program, |(program, _)| program);
     let Started {
         process: mut worker,
         known_limit,
@@ -1833,13 +2276,14 @@ async fn attempt(
             None => (Box::new(stdin), Box::new(stdout)),
             // claude -p speaks stream-json, so its session speaks the
             // worker protocol in its place.
-            Some(launch) => {
+            Some((_, login)) => {
                 let (home, tmp) = cli_run_paths(run.workers, run.folders);
                 let cli_run = cli::adapter::CliRun {
-                    login: launch.login,
+                    login,
                     effort: start.route.effort.clone(),
                     prompt: start.prompt.clone(),
                     pid: worker.process.id(),
+                    jailed: worker.jailed,
                     run: start.run.clone(),
                     cwd: tree.path.clone(),
                     home: home.to_path_buf(),
@@ -1852,6 +2296,7 @@ async fn attempt(
         Provider::Codex => {
             let codex_run = codex::session::CodexRun {
                 run: start.run.clone(),
+                auth: start.auth,
                 model: start.route.model.clone(),
                 effort: start.route.effort.clone(),
                 cwd: tree.path.clone(),
@@ -1879,6 +2324,8 @@ async fn attempt(
         error: None,
         observed: Observed::default(),
         token_cap: start.token_cap.filter(|_| !turn.salvage),
+        controls,
+        kill_at: None,
         salvage: turn.salvage,
         steer: turn.steer,
         oom: None,
@@ -1894,13 +2341,60 @@ async fn attempt(
     if let Some(line) = contract {
         session.write_line(&line).await;
     }
-    session
-        .read(stdout, controls, &mut worker, &mut pipes)
-        .await;
-    let exited = worker.wait().await;
+    session.read(stdout, &mut worker, &mut pipes).await;
+    let ended = worker.wait().await;
     // A process the worker left may hold the pipes; the hub does not.
     drop(pipes);
-    session.ending(exited)
+    session.ending(ended).await
+}
+
+/// Builds the `claude -p` program of the `cli` Run `run`, playing `turn` in
+/// the main checkout `main` with the folders `writable`, once `claude auth
+/// status`, started in the Run's own jail as the worker will be, named the
+/// login it runs on. A cancel from `controls` ends that wait.
+///
+/// Returns the program and that login.
+///
+/// # Errors
+///
+/// Returns the Run's ending when the jail does not start, no login is
+/// named, the program cannot be built, or the Run was cancelled meanwhile.
+async fn cli_launch(
+    run: &RunContext<'_>,
+    main: &Path,
+    writable: &Writable,
+    turn: &Turn,
+    controls: &mut Controls,
+) -> Result<(WorkerProgram, AuthSource), Box<Ending>> {
+    let claude = &run.start.program.program;
+    let refused = |error: cli::adapter::CommandError| {
+        Box::new(Ending::refused(error.code(), error.to_string()))
+    };
+    let unjailed = |reason: String| Box::new(Ending::refused("jail_unavailable", reason));
+    let mut status = start_process(run, main, writable, &cli::adapter::status(claude))
+        .map_err(|error| unjailed(error.to_string()))?
+        .process;
+    let login = match status.streams() {
+        // The program reads no input, so its input closes at once.
+        Ok((_, printed)) => tokio::select! {
+            login = cli::adapter::login(printed) => login.map_err(refused),
+            stamp = controls.cancelled() => Err(Box::new(Ending::cancelled(stamp))),
+        },
+        Err(message) => Err(unjailed(message)),
+    };
+    status.kill().await;
+    let login = login?;
+    let (home, _) = cli_run_paths(run.workers, run.folders);
+    let kind = match (turn.salvage, turn.resume) {
+        (true, _) => cli::argv::TurnKind::Salvage,
+        (false, true) => cli::argv::TurnKind::Resumed,
+        (false, false) => cli::argv::TurnKind::Fresh,
+    };
+    let route = &run.start.route;
+    let own = &run.folders.home;
+    cli::adapter::command(claude, route, own, home, &turn.session_id, kind)
+        .map(|program| (program, login))
+        .map_err(refused)
 }
 
 /// Links `auth.json` in the private Codex home `home` to the operator's
@@ -1989,21 +2483,37 @@ fn start_process(
     program: &WorkerProgram,
 ) -> Result<Started<WorkerProcess>, eawf_jail::LaunchError> {
     let (workers, folders, start) = (run.workers, run.folders, run.start);
-    let relay = if workers.confinement == Confinement::Jail {
-        crate::jail::relay_ready(&workers.relay)?;
-        Some(workers.relay.clone())
-    } else {
-        None
-    };
-    let jail = run_jail(workers, main, folders, writable, start, program, relay);
+    let confinement = workers.confinement;
+    let relay = jail_relay(workers)?;
+    let bound = (run.state.project(), start);
+    let jail = run_jail(workers, main, folders, writable, bound, program, relay);
     eawf_jail::launch(
         &jail,
         &workers.env,
         &program.program,
         &program.args,
-        workers.confinement,
+        confinement,
     )
-    .map(WorkerProcess::program)
+    .map(|child| {
+        let mut started = WorkerProcess::program(child);
+        started.process.jailed = confinement == Confinement::Jail;
+        started
+    })
+}
+
+/// Returns the relay a jail of `workers` starts its program through;
+/// `None` when they run without a jail.
+///
+/// # Errors
+///
+/// Returns `jail_unavailable` naming the relay when it is not installed.
+#[cfg(target_os = "linux")]
+fn jail_relay(workers: &Workers) -> Result<Option<PathBuf>, eawf_jail::LaunchError> {
+    if workers.confinement != Confinement::Jail {
+        return Ok(None);
+    }
+    crate::jail::relay_ready(&workers.relay)?;
+    Ok(Some(workers.relay.clone()))
 }
 
 /// Returns the jail of one process of the Run `start`, working in the
@@ -2016,7 +2526,7 @@ fn run_jail(
     main: &Path,
     folders: &RunFolders,
     writable: &Writable,
-    start: &Start,
+    (project, start): (&ProjectCode, &Start),
     program: &WorkerProgram,
     relay: Option<PathBuf>,
 ) -> eawf_jail::RunJail {
@@ -2025,7 +2535,7 @@ fn run_jail(
         operator_home: workers.operator_home.clone(),
         run_home: writable.home.clone(),
         run_tmp: writable.tmp.clone(),
-        proxy_socket: folders.dir.join(PROXY_SOCKET),
+        proxy_socket: proxy_socket(&folders.dir, PROXY_SOCKET),
         relay,
         main_checkout: main.to_path_buf(),
         workspace: eawf_jail::Workspace::Worktree {
@@ -2036,47 +2546,116 @@ fn run_jail(
         toolchain_cache: writable.cache.clone(),
         credential: start.credential.clone(),
         limits: LIMITS,
-        scope: eawf_jail::scope_unit(&workers.instance, &start.run, launch_stamp()),
+        scope: eawf_jail::scope_unit(&workers.instance, project, &start.run, launch_stamp()),
     }
 }
 
-/// Returns the gate jail the pre-commit hook of the Run `start` runs in:
-/// the Run's own jail over its Task worktree `tree`, in a scope of its own,
-/// with no relay, as a gate's own egress is not served.
+/// Returns the gate jail the pre-commit hook of the Run `start` runs in and
+/// its egress proxy, which records what it decides in `decisions` and
+/// serves until the handle is dropped. The jail shows the folders of the
+/// Run's own jail over the Task worktree, in a scope of its own, but holds
+/// no provider credential, and an empty home, temporary folder and tool
+/// cache and the gate's proxy take the place of the Run's.
+///
+/// # Errors
+///
+/// Returns `jail_unavailable` when the relay is not installed, the gate's
+/// home is not a fresh folder or the proxy cannot listen.
 #[cfg(target_os = "linux")]
 fn gate_jail(
     workers: &Workers,
     main: &Path,
     folders: &RunFolders,
     writable: &Writable,
-    start: &Start,
-) -> GateJail {
-    GateJail {
-        jail: run_jail(
-            workers,
-            main,
-            folders,
-            writable,
-            start,
-            &start.program,
-            None,
+    (project, start): (&ProjectCode, &Start),
+    decisions: &Arc<Decisions>,
+) -> Result<(GateJail, Option<ProxyHandle>), eawf_jail::LaunchError> {
+    let relay = jail_relay(workers)?;
+    let home = fresh_gate_home(&folders.dir)?;
+    let socket = proxy_socket(&folders.dir, GATE_PROXY_SOCKET);
+    let refused = |error: &dyn std::fmt::Display| eawf_jail::LaunchError::JailUnavailable {
+        backend: eawf_jail::Backend::for_host(),
+        reason: format!(
+            "the gate's egress proxy cannot listen on {}: {error}",
+            socket.display()
         ),
+    };
+    eawf_layout::private_socket_folder(&socket, eawf_layout::SocketAccess::Bind)
+        .map_err(|error| refused(&error))?;
+    let sink = Arc::clone(decisions);
+    let proxy = egress::serve_gate(&socket, start.profile, &start.egress, sink)
+        .map_err(|error| refused(&error))?;
+    let program = &start.program;
+    let [run_tmp, toolchain_cache] = GATE_FOLDERS.map(|name| home.join(name));
+    let gate = GateJail {
+        jail: eawf_jail::RunJail {
+            run_home: home,
+            run_tmp,
+            toolchain_cache,
+            proxy_socket: socket,
+            credential: Credential::None,
+            ..run_jail(
+                workers,
+                main,
+                folders,
+                writable,
+                (project, start),
+                program,
+                relay,
+            )
+        },
         hub: workers.env.clone(),
         confinement: workers.confinement,
+        limit: HOOK_LIMIT,
+    };
+    Ok((gate, Some(proxy)))
+}
+
+/// Makes the gate jail's home in the Run home `dir`, with its
+/// [`GATE_FOLDERS`]. A folder already there is one a hub that stopped
+/// during a hook left behind, as no worker can write in `dir`, and goes
+/// first.
+///
+/// # Errors
+///
+/// Returns `jail_unavailable` when anything but a folder stands there, a
+/// link included, which is not followed, or a folder cannot be removed or
+/// made.
+#[cfg(target_os = "linux")]
+fn fresh_gate_home(dir: &Path) -> Result<PathBuf, eawf_jail::LaunchError> {
+    let home = dir.join(GATE_HOME);
+    let refused = |reason: String| eawf_jail::LaunchError::JailUnavailable {
+        backend: eawf_jail::Backend::for_host(),
+        reason: format!("the gate's home {}: {reason}", home.display()),
+    };
+    let failed = |error: std::io::Error| refused(error.to_string());
+    match std::fs::symlink_metadata(&home) {
+        Ok(found) if found.is_dir() => remove_folder(&home).map_err(failed)?,
+        Ok(_) => return Err(refused("it is not a folder".to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed(error)),
     }
+    let mut builder = DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&home).map_err(failed)?;
+    for name in GATE_FOLDERS {
+        builder.create(home.join(name)).map_err(failed)?;
+    }
+    Ok(home)
 }
 
 /// Returns the gate jail off Linux, where the jail launcher starts no
-/// hook, as it starts nothing outside a worker Run.
+/// hook, as it starts nothing outside a worker Run; so no proxy is served.
 #[cfg(not(target_os = "linux"))]
 fn gate_jail(
     _workers: &Workers,
     _main: &Path,
     _folders: &RunFolders,
     _writable: &Writable,
-    _start: &Start,
-) -> GateJail {
-    GateJail {}
+    _bound: (&ProjectCode, &Start),
+    _decisions: &Arc<Decisions>,
+) -> Result<(GateJail, Option<ProxyHandle>), eawf_jail::LaunchError> {
+    Ok((GateJail { limit: HOOK_LIMIT }, None))
 }
 
 /// The nanoseconds since 1970, which tell one Run's scopes apart.
@@ -2149,7 +2728,9 @@ fn run_sandbox(
             },
             // The Claude login is read from the keychain, and its folder
             // is only named to the program.
-            Credential::Claude { .. } | Credential::ApiKey(_) => start.credential.clone(),
+            Credential::Claude { .. } | Credential::ApiKey(_) | Credential::None => {
+                start.credential.clone()
+            }
         },
         limits: eawf_jail::macos::Limits {
             tasks_max: TASKS_MAX,
@@ -2187,6 +2768,7 @@ fn start_process(
                 id: process.id(),
                 container: Some(process),
             },
+            jailed: false,
             exited: None,
         },
         known_limit,
@@ -2363,8 +2945,12 @@ struct Session<'a, 'r> {
     first_event_seen: bool,
     /// The report, once one arrived.
     report: Option<AgentReport>,
+    /// The controls of the Run.
+    controls: &'a mut Controls,
     /// The cancel request sent, once one is.
     cancel: Option<RequestStamp>,
+    /// When the hub kills the worker, once its input is closed for good.
+    kill_at: Option<Instant>,
     /// Why the hub stopped the worker, which kills it.
     stop: Option<Stop>,
     /// The error recorded before the ending, as its code and message.
@@ -2388,7 +2974,7 @@ struct Session<'a, 'r> {
 }
 
 impl Session<'_, '_> {
-    /// Reads `stdout` and passes `controls` on until the worker's output
+    /// Reads `stdout` and passes the Run's controls on until the worker's output
     /// ends or the hub stops the worker, killing `worker` when it outlives
     /// a closed input by [`EXIT_GRACE`]. A process that left the worker's
     /// tree can hold the output open after that kill, so the hub reads on
@@ -2397,17 +2983,16 @@ impl Session<'_, '_> {
     async fn read(
         &mut self,
         stdout: impl AsyncRead + Unpin,
-        controls: &mut mpsc::UnboundedReceiver<Control>,
         worker: &mut WorkerProcess,
         pipes: &mut Option<Pipes>,
     ) {
         let mut lines = BufReader::new(stdout).lines();
-        let mut kill_at: Option<Instant> = None;
         let mut drain_until: Option<Instant> = None;
         let mut controls_open = true;
         loop {
-            // A worker whose input broke is still cancelled and watched.
-            let working = kill_at.is_none() && drain_until.is_none();
+            // A worker whose input broke is still cancelled and watched
+            // until it is killed.
+            let working = self.cancel.is_none() && self.report.is_none() && drain_until.is_none();
             tokio::select! {
                 line = lines.next_line() => {
                     let Ok(Some(line)) = line else { break };
@@ -2422,28 +3007,30 @@ impl Session<'_, '_> {
                         worker.kill().await;
                         break;
                     }
-                    if self.report.is_some() && working {
-                        self.stdin = None;
-                        kill_at = Some(Instant::now() + EXIT_GRACE);
+                    // A cancel the line met has set its own deadline.
+                    if self.report.is_some() && working && self.kill_at.is_none() {
+                        self.close_input();
                     }
                 }
-                control = controls.recv(), if controls_open && working => {
+                control = self.controls.next(), if controls_open && working => {
                     match control {
                         Some(Control::Send(message)) => {
                             self.send(&HubToWorker::Control(message)).await;
                         }
                         Some(Control::Cancel(stamp)) => {
+                            self.cancel = Some(stamp);
+                            // The deadline bounds the line that tells the
+                            // worker too, which it may leave unread.
+                            self.kill_within_grace();
                             self.send(&HubToWorker::Control(HubControl::Cancel {})).await;
                             self.stdin = None;
-                            self.cancel = Some(stamp);
-                            kill_at = Some(Instant::now() + EXIT_GRACE);
                         }
                         None => controls_open = false,
                     }
                 }
-                () = sleep_until(kill_at), if kill_at.is_some() => {
+                () = sleep_until(self.kill_at), if self.kill_at.is_some() => {
                     worker.kill().await;
-                    kill_at = None;
+                    self.kill_at = None;
                     drain_until = Some(Instant::now() + OUTPUT_DRAIN);
                 }
                 () = sleep_until(drain_until), if drain_until.is_some() => {
@@ -2459,6 +3046,19 @@ impl Session<'_, '_> {
                 }
             }
         }
+    }
+
+    /// Closes the worker's input and gives it [`EXIT_GRACE`] to exit.
+    fn close_input(&mut self) {
+        self.stdin = None;
+        self.kill_within_grace();
+    }
+
+    /// Has the worker killed after [`EXIT_GRACE`], or when it was to be
+    /// killed already.
+    fn kill_within_grace(&mut self) {
+        self.kill_at
+            .get_or_insert_with(|| Instant::now() + EXIT_GRACE);
     }
 
     /// Acts on the worker's stall: sends its one steer, or kills it at its
@@ -2490,12 +3090,32 @@ impl Session<'_, '_> {
         }
     }
 
-    /// Handles one line of the worker's output.
+    /// Handles one line of the worker's output. After the report only a
+    /// second one is a violation: the work is done and its report valid, so
+    /// what the worker still prints as it exits does not undo it.
     async fn line(&mut self, line: &str) {
         let message = match WorkerToHub::parse(line) {
             Ok(message) => message,
+            Err(violation) if self.report.is_some() => {
+                tracing::warn!(run = self.recorder.run.as_str(), %violation, "a line after the report was dropped");
+                return;
+            }
             Err(violation) => return self.violation(violation.detail),
         };
+        if self.report.is_some() {
+            return match message {
+                WorkerToHub::Report(_) => {
+                    self.violation("the report must come only once".to_owned());
+                }
+                WorkerToHub::Event(event) => self.event(&event.payload).await,
+                WorkerToHub::Hello(_) | WorkerToHub::GuardJudge(_) | WorkerToHub::ToolCall(_) => {
+                    tracing::warn!(
+                        run = self.recorder.run.as_str(),
+                        "a request after the report was dropped"
+                    );
+                }
+            };
+        }
         let hello_first = matches!(message, WorkerToHub::Hello(_)) == self.hello.is_none();
         if !hello_first {
             return self.violation("hello must come first and only once".to_owned());
@@ -2643,13 +3263,13 @@ impl Session<'_, '_> {
     /// event, the provider session and the usage of a result. A Claude
     /// message names the session in `session_id`; Codex names it in the
     /// `thread/start` answer its session forwards. A worker whose tokens
-    /// pass its cap is stopped.
+    /// pass its cap before its report is stopped.
     async fn event(&mut self, payload: &Value) {
         self.observed.event(payload);
         let logins = &self.scheduler.logins;
         crate::scheduler::login::observe(logins, self.state, self.provider, self.auth, payload)
             .await;
-        if self.stop.is_none() && self.observed.past(self.token_cap) {
+        if self.stop.is_none() && self.report.is_none() && self.observed.past(self.token_cap) {
             let message = format!(
                 "token_cap_reached: the Run passed its cap of {} tokens",
                 self.token_cap.unwrap_or_default()
@@ -2724,39 +3344,67 @@ impl Session<'_, '_> {
         self.write_line(&line).await;
     }
 
-    /// Writes `line`, newline included, to the worker; a worker whose
-    /// input is gone, or that left it unread for [`WRITE_GRACE`], gets
-    /// nothing more.
+    /// Writes `line`, newline included, to the worker. A worker whose input
+    /// broke cannot be told anything more, so it has [`EXIT_GRACE`] to exit.
+    /// One that left the line unread for [`WRITE_GRACE`], which a
+    /// `run.error` then names, gets nothing more and works on. A cancel
+    /// that comes while the line waits closes the input at once: the line
+    /// may be written in part, so no other can follow it.
     async fn write_line(&mut self, line: &[u8]) {
-        let Some(stdin) = self.stdin.as_mut() else {
+        let Some(mut stdin) = self.stdin.take() else {
             return;
         };
-        let sent = tokio::time::timeout(WRITE_GRACE, async {
-            stdin.write_all(line).await?;
-            stdin.flush().await
-        });
-        if !matches!(sent.await, Ok(Ok(()))) {
-            self.stdin = None;
+        let given_up = Instant::now() + WRITE_GRACE;
+        let deadline = self.kill_at.map_or(given_up, |kill| kill.min(given_up));
+        let cancelled = self.cancel.is_some();
+        let written = tokio::select! {
+            biased;
+            written = async {
+                stdin.write_all(line).await?;
+                stdin.flush().await
+            } => written,
+            stamp = self.controls.cancelled(), if !cancelled => {
+                self.cancel = Some(stamp);
+                self.close_input();
+                return;
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                if deadline == given_up {
+                    let message = format!(
+                        "write_timeout: the worker left a line of the hub unread for {} s, so the hub closed its input",
+                        WRITE_GRACE.as_secs()
+                    );
+                    self.recorder.error("write_timeout".to_owned(), message).await;
+                }
+                return;
+            }
+        };
+        match written {
+            Ok(()) => self.stdin = Some(stdin),
+            Err(error) => {
+                tracing::warn!(run = self.recorder.run.as_str(), %error, "the worker's input broke");
+                self.close_input();
+            }
         }
     }
 
-    /// Decides how the worker's attempt ended, given whether its process
-    /// exited with success. A report seals only when every refusal of the
+    /// Decides how the worker's attempt ended, given its process's
+    /// exit status `ended`. A report seals only when every refusal of the
     /// Run was recorded; otherwise the attempt ends `no_report` with the
     /// error `denial_unrecorded`.
     ///
     /// Returns the ending and what the worker left for a later turn.
-    fn ending(self, exited_ok: bool) -> (Ending, Left) {
-        let exit = if exited_ok {
-            Exit::Success
-        } else if self.oom.as_ref().is_some_and(OomWatch::fired) {
-            Exit::OutOfMemory
-        } else {
-            Exit::Failure
-        };
+    async fn ending(self, ended: Ended) -> (Ending, Left) {
         let stop = self
             .stop
             .or_else(|| self.cancel.as_ref().map(|_| Stop::Cancelled));
+        // The ending of a worker the hub stopped does not depend on its exit,
+        // so its scope is not asked for out-of-memory kills.
+        let oom_killed = match &self.oom {
+            Some(watch) if ended == Ended::Signal && stop.is_none() => watch.fired().await,
+            Some(_) | None => false,
+        };
+        let exit = Exit::of(ended, oom_killed);
         let class = exit::classify(stop, self.report.is_some(), &self.observed, exit);
         let (class, error) = match (class, self.decisions.seal()) {
             (None, Err(unrecorded)) => (
@@ -2793,8 +3441,37 @@ async fn sleep_until(deadline: Option<Instant>) {
 /// The process of one worker and, once the hub reaped it, how it exited.
 struct WorkerProcess {
     process: Process,
-    /// Whether it exited with success; `None` until it is reaped.
-    exited: Option<bool>,
+    /// Whether that process is the Linux jail around the worker, as it was
+    /// launched, and so not the worker itself.
+    jailed: bool,
+    /// Its exit status; `None` until it is reaped.
+    exited: Option<Ended>,
+}
+
+impl Drop for WorkerProcess {
+    /// Kills a worker nobody waited for, as when its supervisor panicked:
+    /// no other owner would ever end it.
+    fn drop(&mut self) {
+        if self.exited.is_some() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Err(error) = group_kill(self.process.id()).status() {
+            tracing::warn!(%error, "SIGKILL was not sent to the Run's process group");
+        }
+        match &mut self.process {
+            Process::Program(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(windows)]
+            Process::Container { container, .. } => {
+                if let Some(container) = container {
+                    let _ = container.kill();
+                }
+            }
+        }
+    }
 }
 
 /// What the launcher started for a worker.
@@ -2826,15 +3503,17 @@ impl Process {
         }
     }
 
-    /// Returns whether the worker exited with success, `None` while it
-    /// runs.
-    fn exit(&mut self) -> std::io::Result<Option<bool>> {
+    /// Returns the worker's exit status, `None` while it runs.
+    fn exit(&mut self) -> std::io::Result<Option<Ended>> {
         match self {
-            Self::Program(child) => Ok(child.try_wait()?.map(|status| status.success())),
+            Self::Program(child) => Ok(child.try_wait()?.map(Ended::from)),
             #[cfg(windows)]
             Self::Container { container, .. } => match container {
-                Some(container) => Ok(container.try_wait()?.map(|code| code == 0)),
-                None => Ok(Some(false)),
+                Some(container) => Ok(container.try_wait()?.map(|code| match code {
+                    0 => Ended::Success,
+                    _ => Ended::Failure,
+                })),
+                None => Ok(Some(Ended::Failure)),
             },
         }
     }
@@ -2871,6 +3550,7 @@ impl WorkerProcess {
         Started {
             process: Self {
                 process: Process::Program(child),
+                jailed: false,
                 exited: None,
             },
             known_limit: None,
@@ -2927,7 +3607,7 @@ impl WorkerProcess {
         if matches!(self.process, Process::Container { .. }) {
             // A worker that exited by itself keeps how it did.
             let exited = self.process.exit().ok().flatten();
-            return self.reaped(exited.unwrap_or(false)).await;
+            return self.reaped(exited.unwrap_or(Ended::Failure)).await;
         }
         // The worker is not reaped, so its id still names its own group.
         #[cfg(target_os = "macos")]
@@ -2942,14 +3622,14 @@ impl WorkerProcess {
         }
         while self.exited.is_none() {
             match self.process.exit() {
-                Ok(Some(success)) => self.reaped(success).await,
+                Ok(Some(ended)) => self.reaped(ended).await,
                 Ok(None) => tokio::time::sleep(EXIT_POLL).await,
-                Err(_) => self.exited = Some(false),
+                Err(_) => self.exited = Some(Ended::Failure),
             }
         }
     }
 
-    /// Records that the worker, reaped this moment, exited with `success`,
+    /// Records that the worker, reaped this moment, exited with `ended`,
     /// and on macOS kills what is left of its group: what it left behind
     /// when it ended by itself, or a process forked while a kill was
     /// signalling the group. On Windows it ends the worker's container with
@@ -2958,8 +3638,8 @@ impl WorkerProcess {
         target_os = "linux",
         expect(clippy::unused_async, reason = "the Linux jail left nothing to end")
     )]
-    async fn reaped(&mut self, success: bool) {
-        self.exited = Some(success);
+    async fn reaped(&mut self, ended: Ended) {
+        self.exited = Some(ended);
         #[cfg(target_os = "macos")]
         kill_group(self.process.id()).await;
         #[cfg(windows)]
@@ -2971,15 +3651,15 @@ impl WorkerProcess {
     /// group end with it, and on Windows those in its container, as they do
     /// in the Linux jail.
     ///
-    /// Returns whether it exited with success.
-    async fn wait(&mut self) -> bool {
+    /// Returns its exit status.
+    async fn wait(&mut self) -> Ended {
         let deadline = Instant::now() + EXIT_GRACE;
         loop {
-            if let Some(success) = self.exited {
-                return success;
+            if let Some(ended) = self.exited {
+                return ended;
             }
             match self.process.exit() {
-                Ok(Some(success)) => self.reaped(success).await,
+                Ok(Some(ended)) => self.reaped(ended).await,
                 Ok(None) if Instant::now() < deadline => tokio::time::sleep(EXIT_POLL).await,
                 Ok(None) | Err(_) => self.kill().await,
             }
@@ -3056,17 +3736,25 @@ fn bridge_input(
 /// calls could be hit, which a later call would make likelier.
 #[cfg(target_os = "macos")]
 async fn kill_group(leader: u32) {
+    let mut kill = tokio::process::Command::from(group_kill(leader));
+    if let Err(error) = kill.status().await {
+        tracing::warn!(leader, %error, "SIGKILL was not sent to the Run's process group");
+    }
+}
+
+/// Returns the command that sends SIGKILL to the process group `leader`
+/// leads.
+#[cfg(target_os = "macos")]
+fn group_kill(leader: u32) -> std::process::Command {
     use std::process::Stdio;
 
-    let mut kill = tokio::process::Command::from(eawf_layout::process::command("/bin/kill"));
+    let mut kill = eawf_layout::process::command("/bin/kill");
     kill.args(["-KILL", "--"])
         .arg(format!("-{leader}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Err(error) = kill.status().await {
-        tracing::warn!(leader, %error, "SIGKILL was not sent to the Run's process group");
-    }
+    kill
 }
 
 /// The hub's end of a worker's pipe, which the hub can close while another
@@ -3233,16 +3921,16 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
-    use eawf_model::keys::RunKey;
+    use eawf_model::keys::{ProjectCode, RunKey};
     use eawf_model::run::{RunBinding, RunRecord};
     use eawf_model::status::RunStatus;
     use eawf_store::log::NewRecord;
-    use eawf_store::record::{Body, EntityCreated, EntityRow, RequestStamp};
+    use eawf_store::record::{Body, EntityCreated, EntityRow, LoginAuth, RequestStamp};
 
     use super::{
-        Containment, Launcher, NotLaunchable, Recorder, RunFolders, WorkerProgram, Workers,
+        Containment, Ended, Launcher, NotLaunchable, Recorder, RunFolders, WorkerProgram, Workers,
         Writable, bridge_input, bridge_output, cli_run_paths, codex_script, cuttable,
-        link_codex_login, run_sandbox, with_path,
+        fresh_gate_home, gate_jail, link_codex_login, run_jail, run_sandbox, with_path,
     };
     use crate::ops::Call;
     use crate::registry::{Identity, REGISTRY_FILE, RegistryTask};
@@ -3257,6 +3945,9 @@ pub(crate) mod tests {
 
     /// The one Task of the fixture.
     pub(crate) const TASK: &str = "ABC-0001";
+
+    /// The project of the fixture's repository.
+    const PROJECT: &str = "ABC";
 
     /// A user layer that sets the Claude login.
     pub(crate) const SUBSCRIPTION: &str =
@@ -3317,6 +4008,53 @@ pub(crate) mod tests {
         }))
     }
 
+    /// Makes the managed repository of the project `code` in `base`.
+    ///
+    /// Returns its main checkout and its registry entry.
+    fn managed(base: &Path, code: &str) -> Result<(PathBuf, RepoEntry), Box<dyn Error>> {
+        let main = base.join(code);
+        fs::create_dir_all(&main)?;
+        git(
+            &main,
+            &[
+                "init",
+                "--quiet",
+                &format!("--initial-branch={MILESTONE_BRANCH}"),
+            ],
+        )?;
+        git(&main, &["config", "user.name", "eawf fixture"])?;
+        git(&main, &["config", "user.email", ""])?;
+        // The hub's git reads the configuration of whoever runs the tests;
+        // a hook folder set there must not reach the fixture.
+        let hooks = main.join(".git").join("hooks");
+        git(
+            &main,
+            &["config", "core.hooksPath", &hooks.to_string_lossy()],
+        )?;
+        let repo = repo_at(&main);
+        if let Some(folder) = repo.decisions().parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(repo.decisions(), "")?;
+        fs::write(
+            repo.config(),
+            format!("schema_version = \"2.0\"\n\n[project]\ncode = \"{code}\"\n"),
+        )?;
+        fs::write(main.join(".gitignore"), GITIGNORE_BLOCK)?;
+        git(&main, &["add", "--all"])?;
+        git(&main, &["commit", "--quiet", "-m", "managed tree"])?;
+        let common_dir = main.join(".git");
+        let entry = RepoEntry {
+            code: code.parse()?,
+            repo_id: repo_id(&common_dir)?,
+            main_root: main.clone(),
+            common_dir: Some(common_dir),
+            workspace: None,
+            registered_at: "2026-01-01T00:00:00Z".parse()?,
+        };
+        Ok((main, entry))
+    }
+
     /// A hub over one managed repository `ABC` holding the Task
     /// `ABC-0001`, whose Runs launch `launcher` with the jail off, on the
     /// production provider list, with the `claude` on the workers' `PATH`
@@ -3325,6 +4063,8 @@ pub(crate) mod tests {
         _root: TempDir,
         pub(crate) main: PathBuf,
         pub(crate) hub: Arc<Hub>,
+        /// The project of the repository.
+        project: ProjectCode,
     }
 
     impl Fixture {
@@ -3344,44 +4084,9 @@ pub(crate) mod tests {
         ) -> Result<Self, Box<dyn Error>> {
             let root = tempfile::tempdir()?;
             let base = fs::canonicalize(root.path())?;
-            let main = base.join("ABC");
-            fs::create_dir_all(&main)?;
-            git(
-                &main,
-                &[
-                    "init",
-                    "--quiet",
-                    &format!("--initial-branch={MILESTONE_BRANCH}"),
-                ],
-            )?;
-            git(&main, &["config", "user.name", "eawf fixture"])?;
-            git(&main, &["config", "user.email", ""])?;
-            let repo = repo_at(&main);
-            if let Some(folder) = repo.decisions().parent() {
-                fs::create_dir_all(folder)?;
-            }
-            fs::write(repo.decisions(), "")?;
-            fs::write(
-                repo.config(),
-                "schema_version = \"2.0\"\n\n[project]\ncode = \"ABC\"\n",
-            )?;
-            fs::write(main.join(".gitignore"), GITIGNORE_BLOCK)?;
-            git(&main, &["add", "--all"])?;
-            git(&main, &["commit", "--quiet", "-m", "managed tree"])?;
-
-            let common_dir = main.join(".git");
+            let (main, entry) = managed(&base, PROJECT)?;
             let mut registry = Registry::default();
-            registry.repos.insert(
-                "ABC".to_owned(),
-                RepoEntry {
-                    code: "ABC".parse()?,
-                    repo_id: repo_id(&common_dir)?,
-                    main_root: main.clone(),
-                    common_dir: Some(common_dir),
-                    workspace: None,
-                    registered_at: "2026-01-01T00:00:00Z".parse()?,
-                },
-            );
+            registry.repos.insert(PROJECT.to_owned(), entry);
             let home = base.join("hub");
             fs::create_dir_all(&home)?;
             registry.write(&home.join(REGISTRY_FILE))?;
@@ -3390,7 +4095,9 @@ pub(crate) mod tests {
             let credentials = operator.join(".claude").join(".credentials.json");
             fs::create_dir_all(credentials.parent().ok_or("no parent")?)?;
             fs::write(&credentials, "{}")?;
-            let instance = Instance::parse("test-workers")?;
+            // Every process of the user shares its systemd scopes, which
+            // recovery stops by instance and Run.
+            let instance = Instance::parse(&format!("wrk-{}", std::process::id()))?;
             let identity = Identity::running(instance.clone(), home);
             let user = User {
                 system: System::host(),
@@ -3432,14 +4139,51 @@ pub(crate) mod tests {
                 _root: root,
                 main,
                 hub,
+                project: PROJECT.parse()?,
             };
+            fixture.create_task().await?;
+            Ok(fixture)
+        }
+
+        /// Registers another managed repository, of the project `code`, with
+        /// this fixture's hub.
+        ///
+        /// Returns its fixture, holding its Task number 1.
+        pub(crate) async fn beside(&self, code: &str) -> Result<Self, Box<dyn Error>> {
+            let root = tempfile::tempdir()?;
+            let (main, entry) = managed(&fs::canonicalize(root.path())?, code)?;
+            self.hub
+                .registry
+                .update(|registry| {
+                    registry.repos.insert(code.to_owned(), entry);
+                    Ok(())
+                })
+                .map_err(|refusal| format!("{refusal:?}"))?;
+            let fixture = Self {
+                _root: root,
+                main,
+                hub: Arc::clone(&self.hub),
+                project: code.parse()?,
+            };
+            fixture.create_task().await?;
+            Ok(fixture)
+        }
+
+        /// The Task the fixture holds: number 1 of its project.
+        pub(crate) fn task(&self) -> String {
+            format!("{}-0001", self.project)
+        }
+
+        /// Creates the Task the fixture holds.
+        async fn create_task(&self) -> TestResult {
+            let task = self.task();
             let urn = Urn::new(UrnTarget::Entity {
-                workspace: "ABC".parse()?,
-                project: "ABC".parse()?,
-                repository: "ABC".parse()?,
-                key: EntityKey::Task(TASK.parse()?),
+                workspace: self.project.as_str().parse()?,
+                project: self.project.clone(),
+                repository: self.project.as_str().parse()?,
+                key: EntityKey::Task(task.parse()?),
             })?;
-            let created = fixture
+            let created = self
                 .call(
                     "domain.task.create",
                     json!({
@@ -3447,14 +4191,14 @@ pub(crate) mod tests {
                         "expected_revision": 0,
                         "idempotency_key": "task",
                         "actor": "operator:OP-0001",
-                        "spec": {"key": TASK, "title": "Do the work", "intent": "The work."},
+                        "spec": {"key": task, "title": "Do the work", "intent": "The work."},
                     }),
                 )
                 .await?;
             if created["status"] != "ok" {
                 return Err(format!("the Task was not created: {created}").into());
             }
-            Ok(fixture)
+            Ok(())
         }
 
         /// Calls `method` with `params` from the main checkout.
@@ -3477,7 +4221,7 @@ pub(crate) mod tests {
         pub(crate) async fn dispatch(&self, key: &str) -> Result<Value, Box<dyn Error>> {
             self.call(
                 "runtime.task.dispatch",
-                json!({"task": TASK, "idempotency_key": key}),
+                json!({"task": self.task(), "idempotency_key": key}),
             )
             .await
         }
@@ -3509,7 +4253,10 @@ pub(crate) mod tests {
             let log = repo_at(&self.main).runtime_path(RuntimeKind::Log);
             let mut records = Vec::new();
             for entry in fs::read_dir(log)? {
-                for line in fs::read_to_string(entry?.path())?.lines() {
+                let text = fs::read_to_string(entry?.path())?;
+                // The writer may be in the middle of the last line.
+                let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+                for line in whole.lines() {
                     records.push(serde_json::from_str(line)?);
                 }
             }
@@ -3555,9 +4302,17 @@ pub(crate) mod tests {
             .await
         }
 
+        /// Reads the admission queue of the repository.
+        pub(crate) async fn queue(&self) -> Result<Value, Box<dyn Error>> {
+            self.call("runtime.dispatch.queue.read", json!({})).await
+        }
+
         /// The Run home of `run`.
-        fn run_home(&self, run: &str) -> PathBuf {
-            self.hub.workers.runs.join(run)
+        pub(crate) fn run_home(&self, run: &str) -> PathBuf {
+            self.hub
+                .workers
+                .runs
+                .join(format!("{}-{run}", self.project))
         }
     }
 
@@ -3581,6 +4336,165 @@ pub(crate) mod tests {
             fs::read_link(dir.join("exe")).is_ok_and(|exe| exe == program)
                 && fs::read_link(dir.join("cwd")).is_ok_and(|dir| dir == cwd)
         })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runs_of_two_repositories_with_one_key_both_complete() -> TestResult {
+        // The worker shows the other one its home, then works on once both
+        // are there, so the two Runs live at the same time.
+        let root = tempfile::tempdir()?;
+        let meet = fs::canonicalize(root.path())?;
+        let script = format!(
+            r#"echo "$HOME" > '{0}/'$$
+i=0; while [ "$(ls '{0}' | wc -l)" -lt 2 ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+exec "$0" report"#,
+            meet.display()
+        );
+        let one = Fixture::new(shell_worker(&script)?, SUBSCRIPTION).await?;
+        let two = one.beside("DEF").await?;
+
+        let (first, second) = (one.run().await?, two.run().await?);
+        assert_eq!(first, second, "Run keys count per repository");
+        assert_eq!(*one.hub.workers.live_runs().borrow(), 2, "both are live");
+        for (fixture, run) in [(&one, &first), (&two, &second)] {
+            let ended = fixture.ended(run).await?;
+            assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        }
+        let mut homes = Vec::new();
+        for home in fs::read_dir(&meet)? {
+            homes.push(fs::read_to_string(home?.path())?);
+        }
+        assert_eq!(homes.len(), 2, "{homes:?}");
+        assert_ne!(homes[0], homes[1], "each Run has a home of its own");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_in_a_deep_hub_home_is_served_on_a_short_socket_until_it_ends() -> TestResult {
+        let fixture = Fixture::with(scenario("sleep")?, SUBSCRIPTION, |workers| {
+            workers.runs = workers.runs.join("h".repeat(120));
+        })
+        .await?;
+
+        let run = fixture.run().await?;
+        fixture
+            .wait_for("run.phase", &run, |phase| phase["phase"] == "hello")
+            .await?;
+
+        let home = fixture.run_home(&run);
+        let socket = super::proxy_socket(&home, super::PROXY_SOCKET);
+        assert!(!socket.starts_with(&home), "{}", socket.display());
+        std::os::unix::net::UnixStream::connect(&socket)?;
+        let folder = socket.parent().ok_or("no folder")?;
+        assert_eq!(folder.parent(), Some(Path::new("/var/tmp")));
+        let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(folder)?.permissions());
+        assert_eq!(mode & 0o777, 0o700);
+
+        // A hub that is killed leaves the socket for the Run's end to remove.
+        fs::write(folder.join("left"), "")?;
+        fixture
+            .control(&run, json!({"control": "cancel"}), "cancel")
+            .await?;
+        assert_eq!(fixture.ended(&run).await?["status"], "CANCELLED");
+        assert!(!folder.exists(), "{} stays", folder.display());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proxy_socket_leaves_its_run_home_only_when_its_path_is_too_long() -> TestResult {
+        let name = super::home_name(&"ABCDEFGHIJKLMNOP".parse()?, &"RUN-00000001".parse()?);
+        // With `proxy.sock` the first path is 103 bytes long, the longest
+        // that fits, and the second 104.
+        let fits = Path::new(&("/".to_owned() + &"h".repeat(61))).join(&name);
+        let long = Path::new(&("/".to_owned() + &"h".repeat(62))).join(&name);
+        assert_eq!(fits.join(super::PROXY_SOCKET).as_os_str().len(), 103);
+        let socket = |home| super::proxy_socket(home, super::PROXY_SOCKET);
+        assert_eq!(socket(&fits), fits.join(super::PROXY_SOCKET));
+        let short = socket(&long);
+        assert!(short.starts_with("/var/tmp"), "{}", short.display());
+        std::os::unix::net::SocketAddr::from_pathname(&short)?;
+        let next = long.with_file_name(name.replace("00000001", "00000002"));
+        assert_ne!(socket(&next), short, "each Run has its own");
+        // The gate's longer name leaves a home the Run's socket still fits
+        // in, and never meets the Run's socket.
+        let gate = |home| super::proxy_socket(home, super::GATE_PROXY_SOCKET);
+        assert!(gate(&fits).starts_with("/var/tmp"));
+        assert_eq!(gate(&long).parent(), short.parent());
+        assert_ne!(gate(&long), short);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_whose_short_socket_folder_is_open_to_others_is_refused() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fixture = Fixture::with(scenario("report")?, SUBSCRIPTION, |workers| {
+            workers.runs = workers.runs.join("h".repeat(120));
+        })
+        .await?;
+        let socket = super::proxy_socket(&fixture.run_home("RUN-00000001"), super::PROXY_SOCKET);
+        let folder = socket.parent().ok_or("no folder")?;
+        fs::create_dir(folder)?;
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o777))?;
+
+        let run = fixture.run().await?;
+        let ended = fixture.ended(&run).await?;
+
+        assert_eq!(run, "RUN-00000001");
+        assert_eq!(ended["status"], "FAILED", "{ended}");
+        let errors = fixture.of("run.error", &run)?;
+        assert_eq!(errors[0]["code"], "jail_unavailable", "{errors:?}");
+        assert!(fixture.of("run.session", &run)?.is_empty(), "a worker ran");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_home_that_became_a_link_is_not_handed_to_the_retry() -> TestResult {
+        let fixture = Fixture::new(scenario("report")?, SUBSCRIPTION).await?;
+        let workers = &fixture.hub.workers;
+        let (from, to): (RunKey, RunKey) = ("RUN-00000001".parse()?, "RUN-00000002".parse()?);
+        let operator = fixture.main.with_file_name("elsewhere");
+        fs::create_dir(&operator)?;
+        fs::create_dir_all(fixture.run_home(from.as_str()))?;
+        std::os::unix::fs::symlink(&operator, fixture.run_home(from.as_str()).join("home"))?;
+
+        assert!(!workers.hand_over_home(&fixture.project, &from, &to).await);
+
+        assert!(!fixture.run_home(from.as_str()).exists());
+        assert!(!fixture.run_home(to.as_str()).join("home").exists());
+        assert!(operator.is_dir(), "the folder the link names stays");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_reaches_the_run_of_its_own_repository() -> TestResult {
+        let one = Fixture::new(scenario("sleep")?, SUBSCRIPTION).await?;
+        let two = one.beside("DEF").await?;
+        let (first, second) = (one.run().await?, two.run().await?);
+        assert_eq!(first, second, "Run keys count per repository");
+        for (fixture, run) in [(&one, &first), (&two, &second)] {
+            fixture
+                .wait_for("run.phase", run, |phase| phase["phase"] == "hello")
+                .await?;
+        }
+
+        let cancel = json!({"control": "cancel"});
+        let answer = one.control(&first, cancel.clone(), "cancel").await?;
+        assert_eq!(answer["status"], "CANCELLED", "{answer}");
+        assert!(!one.run_home(&first).exists(), "its home goes with it");
+        assert!(two.run_home(&second).exists(), "the other home stays");
+        let queue = two.queue().await?;
+        assert_eq!(queue["runs"][0]["status"], "RUNNING", "{queue}");
+        let mut live = one.hub.workers.live_runs();
+        tokio::time::timeout(RECORD_WAIT, live.wait_for(|count| *count == 1)).await??;
+
+        let answer = two.control(&second, cancel, "cancel").await?;
+        assert_eq!(answer["status"], "CANCELLED", "{answer}");
+        assert!(!two.run_home(&second).exists(), "its home goes with it");
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3873,9 +4787,10 @@ pub(crate) mod tests {
         let run: RunKey = "RUN-00000001".parse()?;
         let mut start =
             crate::ops::dispatch::start_for(&fixture.hub, &state, &TASK.parse()?, run.clone())
+                .await
                 .map_err(|no_start| format!("{no_start:?}"))?;
         let workers = &fixture.hub.workers;
-        let folders = RunFolders::create(&workers.runs, &run)?;
+        let folders = RunFolders::create(&workers.runs, &"ABC".parse()?, &run)?;
         let tree = eawf_git::worktree::ensure(
             &fixture.main,
             &repo_at(&fixture.main).worktree("abc-0001"),
@@ -3903,7 +4818,7 @@ pub(crate) mod tests {
             49_152,
         );
 
-        let run_dir = workers.runs.join(run.as_str());
+        let run_dir = fixture.run_home(run.as_str());
         assert_eq!(sandbox.run, run);
         assert_eq!(sandbox.operator_home, workers.operator_home);
         assert_eq!(sandbox.run_home, run_dir.join("home"));
@@ -4124,7 +5039,7 @@ pub(crate) mod tests {
             fs::create_dir_all(&target)?;
             fs::write(target.join("login"), "the login")?;
             let swap = format!(
-                "f=\"{folder}\" && case \"$f\" in */RUN-*|*/abc-0001) ;; *) false;; esac && cd / && mv \"$f\" \"$f.aside\" && ln -s '{}' \"$f\"",
+                "f=\"{folder}\" && case \"$f\" in */ABC-RUN-*|*/abc-0001) ;; *) false;; esac && cd / && mv \"$f\" \"$f.aside\" && ln -s '{}' \"$f\"",
                 target.display()
             );
             let fixture = Fixture::new(capped_first(&launches, &swap)?, SUBSCRIPTION).await?;
@@ -4191,10 +5106,10 @@ pub(crate) mod tests {
             };
             fs::create_dir_all(&tree.path)?;
             fs::create_dir_all(&tree.git_dir)?;
-            let folders = RunFolders::create(&runs, &run)?;
+            let folders = RunFolders::create(&runs, &"ABC".parse()?, &run)?;
             let writable = Writable::of(&folders, &tree)?;
             let real = base.join("real").join(name);
-            assert_eq!(writable.tmp, real.join("RUN-00000001/tmp"));
+            assert_eq!(writable.tmp, real.join("ABC-RUN-00000001/tmp"));
             assert_eq!(writable.worktree, tree.path, "the path the worker is told");
 
             let folder = match name {
@@ -4205,7 +5120,7 @@ pub(crate) mod tests {
             fs::remove_dir(&folder)?;
             symlink(&target, &folder)?;
             // A hub that restarted creates the folders again.
-            let folders = RunFolders::create(&runs, &run)?;
+            let folders = RunFolders::create(&runs, &"ABC".parse()?, &run)?;
             let refused = Writable::of(&folders, &tree);
             assert!(
                 matches!(
@@ -4230,7 +5145,9 @@ pub(crate) mod tests {
 
         type Write = fn(&Path) -> std::io::Result<()>;
         let writes: [(&str, Write); 2] = [
-            ("config.toml", crate::worker::codex::session::write_home),
+            ("config.toml", |home| {
+                crate::worker::codex::session::write_home(home, LoginAuth::ApiKey)
+            }),
             ("claude-settings.json", |home| {
                 crate::worker::cli::argv::write_settings(home, eawf_jail::Backend::Bwrap).map(drop)
             }),
@@ -4258,49 +5175,40 @@ pub(crate) mod tests {
     async fn a_link_put_in_place_during_claude_auth_status_is_not_followed() -> TestResult {
         use std::os::unix::fs::PermissionsExt as _;
 
-        use crate::worker::cli::{adapter, argv};
-
-        let fixture = Fixture::new(scenario("report")?, SUBSCRIPTION).await?;
-        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
-            .await
-            .map_err(|refusal| format!("{refusal:?}"))?;
-        let run = "RUN-00000001".parse()?;
-        let start = crate::ops::dispatch::start_for(&fixture.hub, &state, &TASK.parse()?, run)
-            .map_err(|no_start| format!("{no_start:?}"))?;
         let root = tempfile::tempdir()?;
-        let (home, target) = (root.path().join("home"), root.path().join("target"));
-        fs::create_dir_all(&home)?;
+        let bin = fs::canonicalize(root.path())?;
+        let target = bin.join("target");
         fs::write(&target, "the operator's")?;
-        let settings = home.join(argv::SETTINGS_FILE);
+        let claude = bin.join("claude");
         // Stands for a process an earlier worker left, which acts while the
         // hub waits for claude.
-        let claude = root.path().join("claude");
         fs::write(
             &claude,
             format!(
-                "#!/bin/sh\nln -s '{}' '{}'\necho '{{\"authMethod\":\"claude.ai\"}}'\n",
-                target.display(),
-                settings.display()
+                "#!/bin/sh\n\
+                 settings=\"$CLAUDE_CONFIG_DIR/claude-settings.json\"\n\
+                 if [ \"$1\" = auth ]; then\n\
+                   /bin/ln -s '{target}' \"$settings\"\n\
+                   echo '{{\"authMethod\":\"claude.ai\"}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ -L \"$settings\" ]; then kind=link; else kind=file; fi\n\
+                 echo $kind > '{seen}'\n",
+                target = target.display(),
+                seen = bin.join("seen").display()
             ),
         )?;
         fs::set_permissions(&claude, fs::Permissions::from_mode(0o755))?;
-        let env: HubEnv = [("PATH".into(), "/usr/bin:/bin".into())]
-            .into_iter()
-            .collect();
-
-        adapter::command(
-            claude.as_os_str(),
-            &start.route,
-            &home,
-            &home,
-            "session",
-            argv::TurnKind::Salvage,
-            &env,
-        )
+        let layer = format!("{SUBSCRIPTION}[providers.claude]\ndriver = \"cli\"\n");
+        let fixture = Fixture::with(Launcher::Drivers, &layer, |workers| {
+            workers.env.insert("PATH".into(), bin.clone().into());
+        })
         .await?;
+        let run = fixture.run().await?;
+        fixture.ended(&run).await?;
 
         assert_eq!(fs::read_to_string(&target)?, "the operator's");
-        assert!(!fs::symlink_metadata(&settings)?.is_symlink());
+        assert_eq!(fs::read_to_string(bin.join("seen"))?, "file\n");
         Ok(())
     }
 
@@ -4690,6 +5598,7 @@ pub(crate) mod tests {
         let ((output, output_cut), (input, input_cut)) = (cuttable(output), cuttable(input));
         let run = crate::worker::codex::session::CodexRun {
             run: "RUN-00000001".parse()?,
+            auth: LoginAuth::Subscription,
             model: "gpt-6.1-sol".to_owned(),
             effort: "high".to_owned(),
             cwd: PathBuf::from("tree"),
@@ -4781,10 +5690,781 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The shell lines of a worker that greets, asks for so many eawf
+    /// tools that the hub's answers fill its input, and reads none. It
+    /// makes the file `full` in the folder `$1` once its input takes no
+    /// byte more.
+    const DEAF: &str = r#"
+exec 3<&0
+"$0" no_report < /dev/null | head -n 1
+i=0
+while [ $i -lt 1000 ]; do
+  i=$((i + 1))
+  printf '{"kind":"tool.call","id":%s,"operation":"question.read","params":{}}\n' "$i"
+done
+while printf x | dd of=/dev/fd/3 oflag=nonblock conv=nocreat,notrunc bs=1 count=1 2> /dev/null; do :; done
+: > "$1/full"
+"#;
+
+    /// The shell lines of a worker that greets, reads its input to its end
+    /// and then makes the file `closed` in the folder `$1`: by then the hub
+    /// has set when it kills the worker.
+    const TOLD: &str = r#"
+"$0" no_report < /dev/null | head -n 1
+cat > /dev/null
+: > "$1/closed"
+"#;
+
+    /// A Run of a shell worker on a clock that stands still from before its
+    /// dispatch, so the supervisor's waits pass only when the test moves the
+    /// clock, however long the worker, a real process, takes. Needs a
+    /// current-thread runtime.
+    struct Stopped {
+        fixture: Fixture,
+        run: String,
+        /// The folder the worker makes its marks in, its `$1`.
+        marks: TempDir,
+        _still: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Stopped {
+        /// Dispatches a Run whose worker is `sh` with `script`, under the
+        /// user layer `layer`.
+        async fn run(script: &str, layer: &str) -> Result<Self, Box<dyn Error>> {
+            let marks = tempfile::tempdir()?;
+            let launcher = Launcher::Program(WorkerProgram {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("echo $$ > \"$1/pid\"\n{script}").into(),
+                    fake_worker()?.into_os_string(),
+                    marks.path().as_os_str().to_owned(),
+                ],
+                folders: Vec::new(),
+                contract: None,
+            });
+            let fixture = Fixture::new(launcher, layer).await?;
+            let still = crate::scheduler::queue::testing::stop_clock();
+            let run = fixture.run().await?;
+            Ok(Self {
+                fixture,
+                run,
+                marks,
+                _still: still,
+            })
+        }
+
+        /// Waits until the worker made the mark `name`.
+        async fn marked(&self, name: &str) {
+            standing(|| self.marks.path().join(name).exists()).await;
+        }
+
+        /// Waits until a record of `kind` is written that `select` accepts.
+        async fn recorded(&self, kind: &str, select: impl Fn(&Value) -> bool) {
+            let written = || self.fixture.of(kind, &self.run).unwrap_or_default();
+            standing(|| written().iter().any(&select)).await;
+        }
+
+        /// The entry of the worker in `/proc`.
+        fn worker(&self) -> Result<PathBuf, Box<dyn Error>> {
+            let pid = fs::read_to_string(self.marks.path().join("pid"))?;
+            Ok(PathBuf::from("/proc").join(pid.trim()))
+        }
+
+        /// Sends the Run a cancel, whose answer is still to come.
+        fn cancel(&self) -> Result<super::Sending, Box<dyn Error>> {
+            cancelling(&self.fixture, &self.run)
+        }
+    }
+
+    /// Sends `run` a cancel under the key `late-cancel`, whose answer is
+    /// still to come.
+    fn cancelling(fixture: &Fixture, run: &str) -> Result<super::Sending, Box<dyn Error>> {
+        let stamp = RequestStamp {
+            operation: "runtime.run.control.request".to_owned(),
+            idempotency_key: "late-cancel".to_owned(),
+            digest: format!("sha256:{}", "0".repeat(64)).try_into()?,
+        };
+        fixture
+            .hub
+            .workers
+            .send(
+                &run.parse()?,
+                &"ABC".parse()?,
+                &stamp,
+                eawf_model::runtime_ops::RunControl::Cancel,
+            )
+            .map_err(|not_sent| format!("the cancel was not sent: {not_sent:?}").into())
+    }
+
+    /// Lets the hub's tasks act on what they wait for, records of the
+    /// store's own thread among them, on a clock that stands still.
+    async fn acts() {
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(2));
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Moves the stopped clock by `time` and lets the hub's tasks act on it.
+    async fn passes(time: Duration) {
+        tokio::time::advance(time).await;
+        acts().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_of_a_worker_that_reads_nothing_takes_the_normal_time() -> TestResult {
+        let deaf = Stopped::run(&format!("{DEAF}exec sleep 600"), SUBSCRIPTION).await?;
+        deaf.marked("full").await;
+        // The hub now waits for the worker to read an answer.
+        acts().await;
+        let worker = deaf.worker()?;
+
+        let sending = deaf.cancel()?;
+
+        acts().await;
+        let last = Duration::from_millis(100);
+        passes(super::EXIT_GRACE - last).await;
+        assert!(!is_dead(&worker), "killed before the grace ended");
+        passes(last + TICK).await;
+        standing(|| is_dead(&worker)).await;
+        tokio::time::resume();
+        assert_eq!(sending.settled().await.status, RunStatus::Cancelled);
+        assert!(deaf.fixture.of("run.error", &deaf.run)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_line_left_unread_is_named_in_a_run_error_and_the_run_goes_on() -> TestResult {
+        let script = format!(
+            r#"{DEAF}while [ ! -e "$1/go" ]; do sleep 0.02; done
+"$0" report < /dev/null | tail -n +2"#
+        );
+        let deaf = Stopped::run(&script, SUBSCRIPTION).await?;
+        deaf.marked("full").await;
+        acts().await;
+
+        let last = Duration::from_millis(100);
+        passes(super::WRITE_GRACE - last).await;
+        assert!(deaf.fixture.of("run.error", &deaf.run)?.is_empty());
+        passes(last + TICK).await;
+        deaf.recorded("run.error", |_| true).await;
+
+        tokio::time::resume();
+        fs::write(deaf.marks.path().join("go"), "")?;
+        let ended = deaf.fixture.ended(&deaf.run).await?;
+        assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        let errors = deaf.fixture.of("run.error", &deaf.run)?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], "write_timeout");
+        let message = errors[0]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("60 s"), "{message}");
+        Ok(())
+    }
+
+    /// A Run whose worker closed its input after its hello and runs on, once
+    /// the hub's answer to its tool call met the closed input.
+    struct BrokenInput {
+        fixture: Fixture,
+        run: String,
+        /// The entry of the worker in `/proc`.
+        worker: PathBuf,
+        _marks: TempDir,
+    }
+
+    /// Lets the hub's tasks run, on a clock that stands still, until `ready`
+    /// holds. Only the test runner's limit ends the wait, as a loaded machine
+    /// takes any time.
+    async fn standing(mut ready: impl FnMut() -> bool) {
+        while !ready() {
+            std::thread::sleep(Duration::from_millis(2));
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Runs `work` on the [`BrokenInput`] with the clock standing still
+    /// since before its input broke. Needs a current-thread runtime.
+    async fn with_broken_input<T>(
+        work: impl AsyncFnOnce(BrokenInput) -> Result<T, Box<dyn Error>>,
+    ) -> Result<T, Box<dyn Error>> {
+        let marks = tempfile::tempdir()?;
+        let pid = marks.path().join("pid");
+        let script = format!(
+            r#"echo $$ > '{}'
+"$0" no_report < /dev/null | head -n 1
+exec < /dev/null
+printf '{{"kind":"tool.call","id":1,"operation":"question.read","params":{{}}}}\n'
+exec sleep 600"#,
+            pid.display()
+        );
+        let fixture = Fixture::new(shell_worker(&script)?, SUBSCRIPTION).await?;
+        let (log, _guard) = Log::start();
+        let _still = crate::scheduler::queue::testing::stop_clock();
+        let run = fixture.run().await?;
+        standing(|| log.text().contains("the worker's input broke")).await;
+        let worker = PathBuf::from("/proc").join(fs::read_to_string(pid)?.trim());
+        work(BrokenInput {
+            fixture,
+            run,
+            worker,
+            _marks: marks,
+        })
+        .await
+    }
+
+    /// A timer fires at the first whole millisecond after its deadline.
+    const TICK: Duration = Duration::from_millis(1);
+
+    /// Whether the process with the `/proc` entry `worker` is gone, or ended
+    /// and is not reaped yet.
+    fn is_dead(worker: &Path) -> bool {
+        fs::read_to_string(worker.join("stat")).map_or(true, |stat| stat.contains(") Z "))
+    }
+
+    #[tokio::test]
+    async fn broken_input_worker_is_killed_after_the_exit_grace() -> TestResult {
+        with_broken_input(async |broken| {
+            let last = Duration::from_millis(100);
+            tokio::time::advance(super::EXIT_GRACE - last).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!is_dead(&broken.worker), "killed before the grace ended");
+
+            // The clock moves no further, so only the kill at the end of the
+            // grace ends the worker.
+            tokio::time::advance(last + TICK).await;
+            standing(|| is_dead(&broken.worker)).await;
+
+            tokio::time::resume();
+            let ended = broken.fixture.ended(&broken.run).await?;
+            assert_eq!(ended["status"], "FAILED", "{ended}");
+            assert_eq!(ended["exit_class"], "crash", "{ended}");
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn broken_input_leaves_the_run_open_to_a_cancel() -> TestResult {
+        with_broken_input(async |broken| {
+            let half = super::EXIT_GRACE / 2;
+            tokio::time::advance(half).await;
+            let sending = cancelling(&broken.fixture, &broken.run)?;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+
+            // The cancel gives the worker no more time than it had.
+            tokio::time::advance(half + TICK).await;
+            standing(|| is_dead(&broken.worker)).await;
+
+            tokio::time::resume();
+            assert_eq!(sending.settled().await.status, RunStatus::Cancelled);
+            let ended = broken.fixture.ended(&broken.run).await?;
+            assert_eq!(ended["exit_class"], "cancelled", "{ended}");
+            assert_eq!(ended["request"]["idempotency_key"], "late-cancel");
+            Ok(())
+        })
+        .await
+    }
+
+    /// `SUBSCRIPTION` with the shortest stall mark the settings take.
+    const STALLS_SOON: &str = "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"subscription\"\n[providers.claude]\nstall_seconds = 60\n";
+
+    #[tokio::test]
+    async fn a_cancelled_worker_that_stays_silent_is_not_stalled() -> TestResult {
+        let silent = Stopped::run(&format!("{TOLD}exec sleep 600"), STALLS_SOON).await?;
+        silent
+            .recorded("run.phase", |data| data["phase"] == "hello")
+            .await;
+        acts().await;
+        // The stall mark at 60 s falls between the cancel and the kill.
+        passes(Duration::from_secs(54)).await;
+
+        let sending = silent.cancel()?;
+
+        silent.marked("closed").await;
+        let past_the_mark = Duration::from_secs(7);
+        passes(past_the_mark).await;
+        let worker = silent.worker()?;
+        assert!(!is_dead(&worker), "killed before the grace ended");
+        passes(super::EXIT_GRACE - past_the_mark + TICK).await;
+        standing(|| is_dead(&worker)).await;
+        tokio::time::resume();
+        assert_eq!(sending.settled().await.status, RunStatus::Cancelled);
+        assert!(silent.fixture.of("run.stall", &silent.run)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lines_after_the_report_give_the_worker_no_more_time_to_exit() -> TestResult {
+        let script = r#"
+exec 3<&0
+"$0" report
+{ cat <&3 > /dev/null; : > "$1/closed"; } &
+while echo noise; do sleep 0.02; done"#;
+        let (log, _guard) = Log::start();
+        let noisy = Stopped::run(script, SUBSCRIPTION).await?;
+        // The hub closes the input as it sets when it kills the worker.
+        noisy.marked("closed").await;
+        let worker = noisy.worker()?;
+        let dropped = || log.text().matches("a line after the report").count();
+
+        let half = super::EXIT_GRACE / 2;
+        passes(half).await;
+        let before = dropped();
+        standing(|| dropped() > before + 2).await;
+        assert!(!is_dead(&worker), "killed before the grace ended");
+        passes(half + TICK).await;
+        standing(|| is_dead(&worker)).await;
+
+        tokio::time::resume();
+        let ended = noisy.fixture.ended(&noisy.run).await?;
+        assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_killed_worker_whose_output_stays_open_ends_after_the_output_drain() -> TestResult {
+        // The process left behind holds the output until the test ends.
+        let script = format!(
+            r#"setsid sh -c 'while [ -e "$0/pid" ]; do sleep 0.05; done' "$1" &
+{TOLD}exec sleep 600"#
+        );
+        let left = Stopped::run(&script, SUBSCRIPTION).await?;
+        left.recorded("run.phase", |data| data["phase"] == "hello")
+            .await;
+        acts().await;
+        let worker = left.worker()?;
+
+        let sending = left.cancel()?;
+
+        left.marked("closed").await;
+        passes(super::EXIT_GRACE + TICK).await;
+        // The hub asks on its clock whether the killed worker is gone.
+        standing(|| is_dead(&worker)).await;
+        while worker.exists() {
+            passes(super::EXIT_POLL).await;
+        }
+        let last = Duration::from_millis(100);
+        passes(super::OUTPUT_DRAIN - last).await;
+        let still = *sending.status.borrow();
+        assert_eq!(still, RunStatus::Running, "the output was cut too early");
+        passes(last + TICK).await;
+        tokio::time::resume();
+        assert_eq!(sending.settled().await.status, RunStatus::Cancelled);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tokens_past_the_cap_after_the_report_change_nothing() -> TestResult {
+        let script = r#""$0" report
+printf '{"kind":"event","payload":{"type":"assistant","message":{"usage":{"input_tokens":5000,"output_tokens":1}}}}\n'"#;
+        let layer = format!("{SUBSCRIPTION}[dispatch]\nhelper_max_tokens = 4000\n");
+        let late = Stopped::run(script, &layer).await?;
+        late.marked("pid").await;
+        late.recorded("run.report", |_| true).await;
+        let worker = late.worker()?;
+        // The worker exits by itself, as its grace does not pass.
+        standing(|| is_dead(&worker)).await;
+        tokio::time::resume();
+
+        let ended = late.fixture.ended(&late.run).await?;
+
+        assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        assert_eq!(ended.get("exit_class"), None, "{ended}");
+        assert_eq!(late.fixture.of("run.launch", &late.run)?.len(), 1);
+        assert!(late.fixture.of("run.error", &late.run)?.is_empty());
+        Ok(())
+    }
+
+    /// The Run that retries the first one of a fixture.
+    const RETRY: &str = "RUN-00000002";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_takes_over_the_home_its_session_lives_in() -> TestResult {
+        let script = r#"if [ -e "$HOME/session" ]; then exec "$0" report; fi
+: > "$HOME/session"
+exec "$0" crash"#;
+        let fixture = Fixture::new(shell_worker(script)?, SUBSCRIPTION).await?;
+        let run = fixture.run().await?;
+
+        let retried = fixture.ended(RETRY).await?;
+
+        assert_eq!(fixture.ended(&run).await?["exit_class"], "crash");
+        assert_eq!(retried["status"], "COMPLETED", "{retried}");
+        let open = fixture.of("run.open", RETRY)?;
+        assert_eq!(open[0]["session_ref"], "fake-session", "{open:?}");
+        for run in [&run, RETRY] {
+            assert!(!fixture.run_home(run).exists(), "{run}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_crash_of_a_task_that_moved_on_is_not_retried() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let go = root.path().join("go");
+        let script = format!(
+            r#"while [ ! -e '{}' ]; do sleep 0.02; done; exec "$0" crash"#,
+            go.display()
+        );
+        let fixture = Fixture::new(shell_worker(&script)?, SUBSCRIPTION).await?;
+        let run = fixture.run().await?;
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        state
+            .submit(eawf_store::log::NewRecord {
+                actor: "hub".to_owned(),
+                body: eawf_store::record::Body::TaskStatus(eawf_store::record::TaskStatusSet {
+                    task: fixture.task().parse()?,
+                    status: eawf_model::status::TaskStatus::Cancelled,
+                    request: None,
+                }),
+            })?
+            .await?;
+        fs::write(&go, "")?;
+
+        assert_eq!(fixture.ended(&run).await?["exit_class"], "crash");
+        let mut live = fixture.hub.workers.live_runs();
+        live.wait_for(|live| *live == 0).await?;
+
+        assert!(fixture.of("run.open", RETRY)?.is_empty());
+        assert!(!fixture.run_home(&run).exists(), "its home goes");
+        Ok(())
+    }
+
+    /// Asserts that `answer` refuses a dispatch for the Run `run`.
+    fn refused_for(answer: &Value, run: &str) {
+        assert_eq!(codes(answer), ["child_scope_active"], "{answer}");
+        let error = &answer["errors"][0];
+        assert_eq!(error["entity_ref"], run, "{answer}");
+        let remedy = error["remediation"].as_str().unwrap_or_default();
+        assert!(
+            remedy.contains(&format!("eawf run cancel {run}")),
+            "{remedy}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_with_a_live_run_takes_no_second_dispatch() -> TestResult {
+        let fixture = Fixture::new(scenario("sleep")?, SUBSCRIPTION).await?;
+
+        let (one, two) = tokio::join!(fixture.dispatch("one"), fixture.dispatch("two"));
+
+        let (one, two) = (one?, two?);
+        let run = "RUN-00000001";
+        let (won, lost, key) = if one["run"] == run {
+            (one, two, "one")
+        } else {
+            (two, one, "two")
+        };
+        assert_eq!(won["run"], run, "{won}");
+        refused_for(&lost, run);
+        refused_for(&fixture.dispatch("three").await?, run);
+        assert_eq!(fixture.dispatch(key).await?["replayed"], true);
+
+        fixture
+            .control(run, json!({"control": "cancel"}), "cancel")
+            .await?;
+        assert_eq!(fixture.dispatch("four").await?["run"], RETRY);
+        Ok(())
+    }
+
+    /// The Run has ended while its retry is not written yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dispatch_right_after_a_crash_does_not_come_before_the_retry() -> TestResult {
+        let marks = tempfile::tempdir()?;
+        let script = format!(
+            r#"if [ -e '{0}' ]; then exec "$0" sleep; fi
+: > '{0}'
+exec "$0" crash"#,
+            marks.path().join("first").display()
+        );
+        let fixture = Fixture::new(shell_worker(&script)?, SUBSCRIPTION).await?;
+        let run = fixture.run().await?;
+        let mut again = 0;
+
+        // Dispatches in a row, so one of them meets the time between the
+        // end of the Run and the record of its retry.
+        let answer = loop {
+            again += 1;
+            let answer = fixture.dispatch(&format!("again-{again}")).await?;
+            let refused = &answer["errors"][0]["entity_ref"];
+            if *refused != run.as_str() {
+                break answer;
+            }
+        };
+
+        refused_for(&answer, RETRY);
+        assert_eq!(fixture.of("run.status", &run)?.len(), 2);
+        fixture
+            .control(RETRY, json!({"control": "cancel"}), "cancel")
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_without_the_home_of_its_session_starts_a_new_one() -> TestResult {
+        let marks = tempfile::tempdir()?;
+        let script = format!(
+            r#"if [ -e '{0}' ]; then exec "$0" report; fi
+: > '{0}'
+rm -rf "$HOME"
+exec "$0" crash"#,
+            marks.path().join("first").display()
+        );
+        let fixture = Fixture::new(shell_worker(&script)?, SUBSCRIPTION).await?;
+        fixture.run().await?;
+
+        let retried = fixture.ended(RETRY).await?;
+
+        assert_eq!(retried["status"], "COMPLETED", "{retried}");
+        let open = fixture.of("run.open", RETRY)?;
+        assert_ne!(open[0]["session_ref"], "fake-session", "{open:?}");
+        Ok(())
+    }
+
+    fn worker_process(script: &str) -> Result<super::WorkerProcess, Box<dyn Error>> {
+        let child = eawf_layout::process::command("sh")
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .spawn()?;
+        Ok(super::WorkerProcess::program(child).process)
+    }
+
+    #[tokio::test]
+    async fn a_killed_worker_did_not_exit_with_success() -> TestResult {
+        let mut worker = worker_process("exec sleep 45")?;
+        worker.kill().await;
+        assert_eq!(worker.wait().await, Ended::Signal);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_exited_before_its_kill_keeps_how_it_exited() -> TestResult {
+        for (script, ended) in [("exit 0", Ended::Success), ("exit 3", Ended::Failure)] {
+            let mut worker = worker_process(script)?;
+            // A process that ended stays a zombie, state Z, until the hub
+            // reaps it.
+            let stat = format!("/proc/{}/stat", worker.process.id());
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !fs::read_to_string(&stat)?.contains(") Z ") {
+                assert!(std::time::Instant::now() < deadline, "{script} runs on");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            worker.kill().await;
+            assert_eq!(worker.wait().await, ended, "{script}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dropped_worker_is_killed_and_reaped() -> TestResult {
+        let worker = worker_process("exec sleep 45")?;
+        let entry = PathBuf::from(format!("/proc/{}", worker.process.id()));
+        assert!(entry.exists());
+        drop(worker);
+        assert!(!entry.exists());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stray_line_after_the_report_leaves_the_run_completed() -> TestResult {
+        for stray in [
+            r#"echo 'npm notice'"#,
+            r#"printf '{"kind":"tool.call","id":9,"operation":"question.read","params":{}}\n'"#,
+            r#""$0" report < /dev/null | head -n 1"#,
+        ] {
+            let launcher = shell_worker(&format!(r#""$0" report; {stray}"#))?;
+            let fixture = Fixture::new(launcher, SUBSCRIPTION).await?;
+            let run = fixture.run().await?;
+
+            let ended = fixture.ended(&run).await?;
+
+            assert_eq!(ended["status"], "COMPLETED", "{stray}: {ended}");
+            assert!(fixture.of("run.error", &run)?.is_empty(), "{stray}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_report_is_a_protocol_violation() -> TestResult {
+        let launcher = shell_worker(r#""$0" report; "$0" report | tail -n 1"#)?;
+        let fixture = Fixture::new(launcher, SUBSCRIPTION).await?;
+        let run = fixture.run().await?;
+
+        let ended = fixture.ended(&run).await?;
+
+        assert_eq!(ended["status"], "FAILED", "{ended}");
+        assert_eq!(ended["exit_class"], "protocol_violation", "{ended}");
+        assert_eq!(fixture.of("run.report", &run)?.len(), 1);
+        Ok(())
+    }
+
+    /// A reviewer whose review panics in the supervisor that asked for it.
+    #[derive(Debug)]
+    struct Panicking;
+
+    impl crate::jail::review::Reviewer for Panicking {
+        fn review(
+            &self,
+            _run: crate::jail::review::ReviewerRun,
+        ) -> crate::jail::review::Reviewing<'_> {
+            Box::pin(async { std::panic::resume_unwind(Box::new("the review broke")) })
+        }
+    }
+
+    /// Never yields a connection.
+    struct Unreached;
+
+    impl crate::transport::Listener for Unreached {
+        type Stream = tokio::io::DuplexStream;
+
+        async fn accept(&mut self) -> std::io::Result<(Self::Stream, PeerIdentity)> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_run_entry_ends_when_the_supervisor_panics() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let pid = fs::canonicalize(root.path())?.join("pid");
+        let script = format!(
+            r#"echo $$ > '{}'
+"$0" no_report < /dev/null | head -n 1
+printf '{{"kind":"guard.judge","id":1,"run":"%s","tool":"Bash","class":"fs.read_path","target_class":"outside","input_digest":"sha256:%064d"}}\n' "$EAWF_RUN" 0
+exec sleep 45"#,
+            pid.display()
+        );
+        let fixture = Fixture::with(shell_worker(&script)?, SUBSCRIPTION, |workers| {
+            workers.reviewer = Arc::new(Panicking);
+        })
+        .await?;
+        let mut live = fixture.hub.workers.live_runs();
+        let run = fixture.run().await?;
+        assert_eq!(*live.borrow_and_update(), 1, "the Run is registered");
+        // What a cancel that came too late to act waits for.
+        let waiting = {
+            let live = fixture.hub.workers.live.lock();
+            let entry = live.values().next().ok_or("the Run is not live")?;
+            super::Sending {
+                cancel: true,
+                replayed: false,
+                status: entry.status.clone(),
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), live.wait_for(|count| *count == 0))
+            .await
+            .map_err(|_| "the panicked Run stays live")??;
+
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "FAILED", "{ended}");
+        assert_eq!(waiting.settled().await.status, RunStatus::Failed);
+        assert!(!fixture.run_home(&run).exists(), "the Run home is removed");
+        let errors = fixture.of("run.error", &run)?;
+        assert_eq!(errors[0]["code"], "supervisor_failed", "{errors:?}");
+        let late = fixture
+            .control(&run, json!({"control": "interrupt"}), "late")
+            .await?;
+        assert_eq!(codes(&late), ["illegal_transition"], "{late}");
+        let worker = PathBuf::from("/proc").join(fs::read_to_string(&pid)?.trim());
+        assert!(!worker.exists(), "the worker outlived its supervisor");
+        let queue = fixture.queue().await?;
+        assert_eq!(queue["runs"], json!([]), "{queue}");
+        let idle_exit = Duration::from_millis(200);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::server::serve_until_idle(Unreached, Arc::clone(&fixture.hub), idle_exit),
+        )
+        .await
+        .map_err(|_| "the hub does not exit while idle")?;
+        Ok(())
+    }
+
+    /// What the code under test logs on this thread.
+    #[derive(Clone, Default)]
+    pub(crate) struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        /// Starts a log, which ends when the returned guard drops.
+        pub(crate) fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+            let log = Self::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            (log, tracing::subscriber::set_default(subscriber))
+        }
+
+        /// The lines logged so far.
+        pub(crate) fn text(&self) -> String {
+            let bytes = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    }
+
+    /// Runs `work` and returns what it logged besides its output.
+    async fn logged<F: Future>(work: F) -> (F::Output, String) {
+        let (log, guard) = Log::start();
+        let done = work.await;
+        drop(guard);
+        (done, log.text())
+    }
+
+    #[tokio::test]
+    async fn a_fallback_that_is_signed_out_is_skipped_with_a_log_line() -> TestResult {
+        let codex = fake_codex()?;
+        let fixture = Fixture::with(Launcher::Drivers, "schema_version = \"2.0\"\n", |workers| {
+            with_codex(workers, &codex).unwrap();
+            fs::remove_file(workers.operator_home.join(".codex/auth.json")).unwrap();
+        })
+        .await?;
+
+        let (answer, log) = logged(fixture.dispatch("dispatch")).await;
+
+        assert_eq!(answer?["driver_fallback"]["driver"], "session");
+        let skipped: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("a fall-back is skipped"))
+            .collect();
+        assert_eq!(skipped.len(), 1, "{log}");
+        assert!(
+            skipped[0].contains(TASK) && skipped[0].contains("codex"),
+            "{log}"
+        );
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cli_run_paths_follow_seen_home() -> TestResult {
         let root = tempfile::tempdir()?;
-        let folders = RunFolders::create(&root.path().join("runs"), &"RUN-00000001".parse()?)?;
+        let folders = RunFolders::create(
+            &root.path().join("runs"),
+            &"ABC".parse()?,
+            &"RUN-00000001".parse()?,
+        )?;
         let mut confined = Vec::new();
         for confinement in [Confinement::Jail, Confinement::Off] {
             let mut operator = PathBuf::new();
@@ -4798,7 +6478,7 @@ pub(crate) mod tests {
         }
         assert!(confined[0].0, "the jail shows the operator's home");
         assert_eq!(confined[0].2, Path::new("/tmp"));
-        let run_dir = root.path().join("runs/RUN-00000001");
+        let run_dir = root.path().join("runs/ABC-RUN-00000001");
         assert_eq!(
             confined[1],
             (false, run_dir.join("home"), run_dir.join("tmp")),
@@ -4871,7 +6551,7 @@ wait
                     json!("git_local")
                 ),
                 (
-                    json!(2),
+                    json!(1),
                     json!("deny"),
                     json!("fs.read_path"),
                     json!("outside")
@@ -4902,6 +6582,152 @@ wait
             ],
             "a reviewed request gets review, then the review's decision"
         );
+        Ok(())
+    }
+
+    /// A reviewer that denies every call, each as a reviewer Run of its own.
+    #[derive(Debug, Default)]
+    struct Denying(std::sync::atomic::AtomicU32);
+
+    impl crate::jail::review::Reviewer for Denying {
+        fn review(
+            &self,
+            _run: crate::jail::review::ReviewerRun,
+        ) -> crate::jail::review::Reviewing<'_> {
+            use crate::jail::review::{Decision, ReviewFailed, Reviewed, Scope, Verdict};
+
+            let number = 901 + self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(Reviewed {
+                    run: format!("RUN-{number:08}")
+                        .parse()
+                        .map_err(|error| ReviewFailed {
+                            reason: format!("{error}"),
+                        })?,
+                    verdict: Verdict {
+                        verdict: Decision::Deny,
+                        scope: Scope::Once,
+                        reason: "the goal needs no such call".to_owned(),
+                    },
+                })
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reviewer_denial_limit_stops_the_run() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let pid = fs::canonicalize(root.path())?.join("pid");
+        // The worker would go on for ten minutes after its third request.
+        let script = format!(
+            r#"echo $$ > '{}'
+"$0" no_report < /dev/null | head -n 1
+for id in 1 2 3; do
+  printf '{{"kind":"guard.judge","id":%s,"run":"%s","tool":"Read","class":"fs.read_path","target_class":"folder_%s","input_digest":"sha256:%064d"}}\n' "$id" "$EAWF_RUN" "$id" 0
+done
+exec sleep 600"#,
+            pid.display()
+        );
+        let fixture = Fixture::with(shell_worker(&script)?, SUBSCRIPTION, |workers| {
+            workers.reviewer = Arc::new(Denying::default());
+        })
+        .await?;
+        let run = fixture.run().await?;
+
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "CANCELLED", "{ended}");
+        assert_eq!(ended["exit_class"], "cancelled", "{ended}");
+        let worker = PathBuf::from("/proc").join(fs::read_to_string(&pid)?.trim());
+        assert!(!worker.exists(), "the worker outlived the denial limit");
+        let errors = fixture.of("run.error", &run)?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], "reviewer_denial_limit", "{errors:?}");
+        let deciders: Vec<Value> = fixture
+            .of("sandbox_decision", &run)?
+            .iter()
+            .map(|row| row["decided_by"].clone())
+            .collect();
+        assert_eq!(
+            deciders,
+            [
+                "reviewer:RUN-00000901",
+                "reviewer:RUN-00000902",
+                "reviewer:RUN-00000903"
+            ]
+        );
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let waiting = state.read(|index| {
+            index
+                .question_sets()
+                .values()
+                .flat_map(|opened| &opened.questions)
+                .filter(|question| question.status == eawf_model::question::QuestionStatus::Waiting)
+                .count()
+        });
+        assert_eq!(waiting, 1, "one operator question is open");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn denial_unrecorded_ends_the_run_no_report() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = fs::canonicalize(root.path())?;
+        // The worker edits a file and reports it, as a Run whose work is
+        // committed does. Between the hub's answer to its first request and
+        // the one to its second, a folder stands in the place of the run
+        // log's file, so the row of that refusal cannot be written.
+        let script = format!(
+            r#"
+judge() {{
+  printf '{{"kind":"guard.judge","id":%s,"run":"%s","tool":"Bash","class":"%s","target_class":"hub","input_digest":"sha256:%064d"}}\n' "$1" "$EAWF_RUN" "$2" 0
+  IFS= read -r answer
+  printf '%s\n' "$answer" >> '{dir}/answers'
+}}
+printf 'listed\n' > listed.txt
+"$0" report < /dev/null | sed 's/"changed_paths":\[\]/"changed_paths":["listed.txt"]/' > '{dir}/lines'
+head -n 1 '{dir}/lines'
+judge 1 hub.read_tool
+file=$(echo "$(cat '{dir}/log')"/run-*.jsonl)
+mv "$file" '{dir}/kept'
+mkdir "$file"
+judge 2 git.write
+rmdir "$file"
+mv '{dir}/kept' "$file"
+echo done > '{dir}/restored'
+tail -n +2 '{dir}/lines'
+"#,
+            dir = dir.display()
+        );
+        let fixture = Fixture::new(shell_worker(&script)?, SUBSCRIPTION).await?;
+        let log = repo_at(&fixture.main).runtime_path(RuntimeKind::Log);
+        fs::write(dir.join("log"), log.to_str().ok_or("not UTF-8")?)?;
+        let base = git_out(&fixture.main, &["rev-parse", "HEAD"])?;
+        let run = run_in_batch(&fixture, "BAT-0001").await?;
+        let deadline = std::time::Instant::now() + RECORD_WAIT;
+        while !dir.join("restored").exists() {
+            assert!(std::time::Instant::now() < deadline, "no log came back");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "FAILED", "{ended}");
+        assert_eq!(ended["exit_class"], "no_report", "{ended}");
+        let answers = fs::read_to_string(dir.join("answers"))?;
+        let refused: Value = serde_json::from_str(answers.lines().nth(1).ok_or("one answer")?)?;
+        assert_eq!(refused["reply"]["judgement"]["decision"], "deny");
+        let rows = fixture.of("sandbox_decision", &run)?;
+        assert_eq!(rows.len(), 1, "the refusal has no row: {rows:?}");
+        assert_eq!(rows[0]["decision"], "allow", "{rows:?}");
+        let reports = fixture.of("run.report", &run)?;
+        assert_eq!(reports.len(), 1, "the report was valid: {reports:?}");
+        let errors = fixture.of("run.error", &run)?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], "denial_unrecorded", "{errors:?}");
+        let tree = repo_at(&fixture.main).worktree("abc-0001");
+        assert_eq!(git_out(&tree, &["rev-parse", "HEAD"])?, base);
+        assert!(fixture.of("batch.step", &run)?.is_empty());
         Ok(())
     }
 
@@ -5057,10 +6883,174 @@ wait
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dispatch_with_an_api_key_beside_the_plan_login_opens_no_run() -> TestResult {
+        let fixture = Fixture::with(scenario("report")?, SUBSCRIPTION, |workers| {
+            workers
+                .env
+                .insert("ANTHROPIC_API_KEY".into(), "value".into());
+        })
+        .await?;
+
+        let refused = fixture.dispatch("dispatch").await?;
+
+        assert_eq!(codes(&refused), ["auth_source_mismatch"], "{refused}");
+        assert!(
+            fixture
+                .records()?
+                .iter()
+                .all(|record| record["kind"] != "run.open"),
+            "no Run opened"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fallback_from_an_unavailable_provider_names_it_and_opens_no_login_question()
+    -> TestResult {
+        let codex = fake_codex()?;
+        let layer =
+            format!("{SUBSCRIPTION}[routing.fallback]\non = [\"unavailable\"]\nto = [\"codex\"]\n");
+        let fixture = Fixture::with(Launcher::Drivers, &layer, |workers| {
+            with_codex(workers, &codex).unwrap();
+            workers.certified = vec![Provider::Codex];
+        })
+        .await?;
+
+        let run = fixture.run().await?;
+
+        assert_eq!(fixture.ended(&run).await?["status"], "COMPLETED");
+        let launch = fixture.of("run.launch", &run)?;
+        assert_eq!(launch[0]["provider"], "codex", "{launch:?}");
+        assert_eq!(launch[0]["fallback"], "unavailable", "{launch:?}");
+        no_login_question(&fixture).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_login_set_to_none_answers_the_session_and_opens_no_login_question() -> TestResult {
+        let layer = "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"none\"\n";
+        let fixture = Fixture::new(Launcher::Drivers, layer).await?;
+
+        let answer = fixture.dispatch("dispatch").await?;
+
+        assert_eq!(
+            answer["driver_fallback"],
+            json!({"driver": "session", "cause": "login_none"}),
+            "{answer}"
+        );
+        no_login_question(&fixture).await
+    }
+
+    /// Checks that no login question opened and none is being raised.
+    async fn no_login_question(fixture: &Fixture) -> TestResult {
+        drop(fixture.hub.workers.raising_login.lock().await);
+        let records = fixture.records()?;
+        assert!(
+            records
+                .iter()
+                .all(|record| record["kind"] != "question.set"),
+            "a login question opened"
+        );
+        Ok(())
+    }
+
     /// A user layer whose Tasks run on Codex.
     const ON_CODEX: &str = "schema_version = \"2.0\"\n[routing.routes]\n\
          implement = { provider = \"codex\", model = \"gpt-6.1-sol\", effort = \"high\" }\n\
          [routing.fallback]\non = [\"unavailable\"]\nto = [\"codex\"]\n";
+
+    /// [`ON_CODEX`] on an API key.
+    fn on_codex_key() -> String {
+        format!("{ON_CODEX}[accounts.codex]\nauth = \"api_key\"\n")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_codex_run_on_an_api_key_the_hub_does_not_have_is_refused_before_launch() -> TestResult
+    {
+        let codex = fake_codex()?;
+        for key in [None, Some("")] {
+            let fixture = Fixture::with(Launcher::Drivers, &on_codex_key(), |workers| {
+                with_codex(workers, &codex).unwrap();
+                if let Some(key) = key {
+                    workers.env.insert("OPENAI_API_KEY".into(), key.into());
+                }
+            })
+            .await?;
+            let refused = fixture.dispatch("dispatch").await?;
+            assert_eq!(codes(&refused), ["login_missing"], "{key:?}: {refused}");
+            let error = &refused["errors"][0];
+            let message = error["message"].as_str().unwrap_or_default();
+            assert!(message.contains("sets no OPENAI_API_KEY"), "{message}");
+            assert!(message.contains("reads it at its start"), "{message}");
+            let fix = error["remediation"].as_str().unwrap_or_default();
+            assert!(fix.contains("set OPENAI_API_KEY"), "{fix}");
+            assert!(
+                fixture
+                    .records()?
+                    .iter()
+                    .all(|record| record["kind"] != "run.open"),
+                "no Run opened"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fallback_to_a_codex_api_key_the_hub_does_not_have_is_skipped() -> TestResult {
+        let codex = fake_codex()?;
+        let layer = "schema_version = \"2.0\"\n[accounts.codex]\nauth = \"api_key\"\n";
+        let fixture = Fixture::with(Launcher::Drivers, layer, |workers| {
+            with_codex(workers, &codex).unwrap();
+        })
+        .await?;
+        let answer = fixture.dispatch("dispatch").await?;
+        assert_eq!(
+            answer["driver_fallback"],
+            json!({"driver": "session", "cause": "login_unset"}),
+            "{answer}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_run_moved_to_a_codex_api_key_the_hub_does_not_have_starts_no_worker()
+    -> TestResult {
+        let codex = fake_codex()?;
+        let fixture = Fixture::with(Launcher::Drivers, ON_CODEX, |workers| {
+            with_codex(workers, &codex).unwrap();
+        })
+        .await?;
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let run: RunKey = "RUN-00000001".parse()?;
+        let mut start =
+            crate::ops::dispatch::start_for(&fixture.hub, &state, &TASK.parse()?, run.clone())
+                .await
+                .map_err(|no_start| format!("{no_start:?}"))?;
+        start.auth = LoginAuth::ApiKey;
+        start.credential = super::Credential::ApiKey(eawf_jail::credential::Provider::Codex);
+        let super::Channels {
+            controls,
+            status,
+            entry: _live,
+        } = fixture.hub.workers.register(&run, state.project());
+
+        let retry = super::supervise(&fixture.hub, &state, start, controls, &status).await;
+
+        assert!(retry.is_none(), "a missing key is not retried");
+        assert_eq!(fixture.ended(run.as_str()).await?["status"], "FAILED");
+        let errors = fixture.of("run.error", run.as_str())?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], "login_missing");
+        assert!(
+            fixture
+                .of("run.phase", run.as_str())?
+                .iter()
+                .all(|phase| phase["phase"] != "spawned")
+        );
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fallback_without_its_login_answers_the_session_and_opens_the_login_question()
@@ -5271,6 +7261,82 @@ printf 'unlisted\n' > unlisted.txt
         }))
     }
 
+    /// Installs `script` as the pre-commit hook of the checkout `main`.
+    fn install_hook(main: &Path, script: &str) -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let hook = main.join(".git").join("hooks").join("pre-commit");
+        fs::create_dir_all(hook.parent().ok_or("no parent")?)?;
+        fs::write(&hook, script)?;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    /// A user layer that sets the Claude login to an API key.
+    const API_KEY: &str = "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"api_key\"\n";
+
+    /// What the gate jail of the fixture's Task is made from, with no
+    /// worker started.
+    struct Gated {
+        start: super::Start,
+        folders: RunFolders,
+        writable: Writable,
+        decisions: Arc<super::Decisions>,
+    }
+
+    impl Gated {
+        async fn new(fixture: &Fixture) -> Result<Self, Box<dyn Error>> {
+            let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+                .await
+                .map_err(|refusal| format!("{refusal:?}"))?;
+            let run: RunKey = "RUN-00000001".parse()?;
+            let start =
+                crate::ops::dispatch::start_for(&fixture.hub, &state, &TASK.parse()?, run.clone())
+                    .await
+                    .map_err(|no_start| format!("{no_start:?}"))?;
+            let folders = RunFolders::create(&fixture.hub.workers.runs, state.project(), &run)?;
+            let tree = eawf_git::worktree::ensure(
+                &fixture.main,
+                &repo_at(&fixture.main).worktree("abc-0001"),
+                &start.task,
+            )?;
+            let decisions = super::Decisions::new(
+                run,
+                super::store_activity(start.activity),
+                super::EMPTY_DIGEST.to_owned().try_into()?,
+                state,
+                folders.tmp.join(super::REFUSAL_FILE),
+            );
+            Ok(Self {
+                writable: Writable::of(&folders, &tree)?,
+                start,
+                folders,
+                decisions: Arc::new(decisions),
+            })
+        }
+
+        /// [`gate_jail`] over these folders.
+        fn gate_jail(
+            &self,
+            fixture: &Fixture,
+        ) -> Result<
+            (
+                super::GateJail,
+                Option<eawf_jail::proxy::server::ProxyHandle>,
+            ),
+            eawf_jail::LaunchError,
+        > {
+            gate_jail(
+                &fixture.hub.workers,
+                &fixture.main,
+                &self.folders,
+                &self.writable,
+                (&fixture.project, &self.start),
+                &self.decisions,
+            )
+        }
+    }
+
     /// Dispatches the fixture's Task as a dispatch does, with the Run
     /// naming `batch` as the Task's Batch.
     ///
@@ -5282,6 +7348,7 @@ printf 'unlisted\n' > unlisted.txt
         let run: RunKey = "RUN-00000001".parse()?;
         let mut start =
             crate::ops::dispatch::start_for(&fixture.hub, &state, &TASK.parse()?, run.clone())
+                .await
                 .map_err(|no_start| format!("{no_start:?}"))?;
         start.batch = Some(batch.parse()?);
         state
@@ -5302,10 +7369,7 @@ printf 'unlisted\n' > unlisted.txt
                 }),
             })?
             .await?;
-        let channels = fixture
-            .hub
-            .workers
-            .register(run.clone(), state.project().clone());
+        let channels = fixture.hub.workers.register(&run, state.project());
         fixture
             .hub
             .scheduler
@@ -5363,6 +7427,494 @@ printf 'unlisted\n' > unlisted.txt
         let tree = repo_at(&fixture.main).worktree("abc-0001");
         assert_eq!(git_out(&tree, &["rev-parse", "HEAD"])?, base);
         assert!(fixture.of("batch.step", &run)?.is_empty());
+        Ok(())
+    }
+
+    /// The gate jail of a Run on an API key holds no credential and starts
+    /// through the relay, and its proxy's socket goes with the handle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gate_jail_holds_no_credential_and_starts_through_the_relay() -> TestResult {
+        let worker = fake_worker()?;
+        let fixture = Fixture::with(scenario("report")?, API_KEY, |workers| {
+            workers
+                .env
+                .insert("ANTHROPIC_API_KEY".into(), "dummy".into());
+            workers.confinement = Confinement::Jail;
+            // Any file stands in for the two programs: no jail starts.
+            workers.bwrap.clone_from(&worker);
+            workers.relay.clone_from(&worker);
+        })
+        .await?;
+        let gated = Gated::new(&fixture).await?;
+
+        let (gate, proxy) = gated.gate_jail(&fixture)?;
+
+        assert_eq!(gate.jail.credential, super::Credential::None);
+        assert_eq!(gate.jail.relay.as_ref(), Some(&worker));
+        let dir = &gated.folders.dir;
+        let home = dir.join("gate-home");
+        assert_eq!(gate.jail.run_home, home);
+        assert_eq!(gate.jail.run_tmp, home.join("tmp"));
+        assert_eq!(gate.jail.toolchain_cache, home.join("cache"));
+        assert!(gate.jail.run_tmp.is_dir() && gate.jail.toolchain_cache.is_dir());
+        let socket = dir.join("gate-proxy.sock");
+        assert_eq!(gate.jail.proxy_socket, socket);
+        let env = gate.jail.env(&gate.hub)?;
+        for name in ["ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"] {
+            assert!(!env.contains_key(std::ffi::OsStr::new(name)), "{name}");
+        }
+        assert!(
+            gate.hub
+                .contains_key(std::ffi::OsStr::new("ANTHROPIC_API_KEY"))
+        );
+        assert!(
+            !gate
+                .jail
+                .argv("sh".as_ref(), &[])
+                .contains(&dir.join("proxy.sock").into())
+        );
+        assert!(socket.exists());
+        drop(proxy);
+        assert!(!socket.exists(), "the socket is gone with the proxy");
+        Ok(())
+    }
+
+    /// The hook of a Run on an API key waits while the test talks to the
+    /// gate's proxy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gate_jail_holds_no_credential_and_serves_the_gate_proxy() -> TestResult {
+        let Launcher::Program(mut worker) = editing_worker()? else {
+            return Err("the worker is no program".into());
+        };
+        // The fake worker names a plan login; this Run is on an API key.
+        worker.args[1] = worker.args[1]
+            .to_string_lossy()
+            .replace("| sed '", r#"| sed 's/"subscription"/"api_key"/;"#)
+            .into();
+        let layer = format!(
+            "{API_KEY}[network.allow]\nrun = [\"run.example\"]\ngate = [\"gate.example\"]\n"
+        );
+        let fixture = Fixture::with(Launcher::Program(worker), &layer, |workers| {
+            workers
+                .env
+                .insert("ANTHROPIC_API_KEY".into(), "dummy".into());
+        })
+        .await?;
+        let base = fixture.main.parent().ok_or("no parent")?;
+        let (environment, finish) = (base.join("hook-env"), base.join("finish"));
+        install_hook(
+            &fixture.main,
+            &format!(
+                "#!/bin/sh\nenv > '{0}.part'\nmv '{0}.part' '{0}'\n\
+                 until [ -e '{1}' ]; do sleep 0.02; done\n",
+                environment.display(),
+                finish.display()
+            ),
+        )?;
+        let run = run_in_batch(&fixture, "BAT-0001").await?;
+        let deadline = tokio::time::Instant::now() + RECORD_WAIT;
+        while !environment.exists() {
+            if tokio::time::Instant::now() > deadline {
+                return Err(format!("no hook ran: {:?}", fixture.records()?).into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let home = fixture.run_home(&run);
+        let socket = home.join("gate-proxy.sock");
+        // The granted host is allowed, whether or not it resolves.
+        let granted = connect_reply(socket.clone(), "gate.example").await?;
+        // A second name of the socket, which the Run home's removal leaves.
+        let kept = base.join("gate-kept.sock");
+        fs::hard_link(&socket, &kept)?;
+        let refused = connect_reply(socket.clone(), "run.example").await?;
+        fs::write(&finish, "")?;
+
+        assert!(!granted.contains("X-Eawf-Denial"), "{granted}");
+        assert!(refused.starts_with("HTTP/1.1 403 "), "{refused}");
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        assert_eq!(fixture.of("run.error", &run)?, Vec::<Value>::new());
+        assert_eq!(
+            fixture.of("batch.step", &run)?.len(),
+            1,
+            "the commit is made"
+        );
+        let row =
+            |decision, rule, target| (json!(decision), json!(rule), json!("egress"), json!(target));
+        assert_eq!(
+            decision_rows(&fixture, &run)?,
+            [
+                row("allow", "egress.allow_list", "granted"),
+                row("deny", "egress.default_deny", "web"),
+            ]
+        );
+        assert!(!socket.exists() && !home.exists(), "gone with the Run home");
+        let gone = std::os::unix::net::UnixStream::connect(&kept);
+        assert!(
+            matches!(&gone, Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused),
+            "the gate's proxy still listens: {gone:?}"
+        );
+        let environment = fs::read_to_string(environment)?;
+        for name in ["ANTHROPIC_API_KEY=", "CLAUDE_CONFIG_DIR="] {
+            assert!(!environment.contains(name), "{environment}");
+        }
+        let home = format!("HOME={}\n", home.join("gate-home").display());
+        assert!(environment.contains(&home), "{environment}");
+        Ok(())
+    }
+
+    #[test]
+    fn gate_jail_home_is_made_anew_and_anything_but_a_folder_there_is_refused() -> TestResult {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("gate-home");
+        assert_eq!(fresh_gate_home(root.path())?, home);
+        assert_eq!(fs::metadata(&home)?.permissions().mode() & 0o777, 0o700);
+        for name in ["tmp", "cache"] {
+            assert_eq!(
+                fs::metadata(home.join(name))?.permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        // What a hub that crashed during a hook leaves, with a link out.
+        let target = root.path().join("target");
+        fs::create_dir(&target)?;
+        fs::write(target.join("kept"), "")?;
+        fs::write(home.join("left"), "")?;
+        symlink(&target, home.join("link"))?;
+        assert_eq!(fresh_gate_home(root.path())?, home);
+        assert!(!home.join("left").exists() && fs::symlink_metadata(home.join("link")).is_err());
+        assert!(target.join("kept").exists(), "a link is not followed");
+
+        let refused = || {
+            matches!(
+                fresh_gate_home(root.path()),
+                Err(eawf_jail::LaunchError::JailUnavailable { .. })
+            )
+        };
+        fs::remove_dir_all(&home)?;
+        symlink(&target, &home)?;
+        assert!(refused(), "a link to a folder");
+        assert!(target.join("kept").exists());
+        fs::remove_file(&home)?;
+        fs::write(&home, "")?;
+        assert!(refused(), "a file");
+        Ok(())
+    }
+
+    /// The gate's proxy listens beside the Run's, also where only one of
+    /// the two sockets still fits in the Run home, until the Run ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gate_jail_in_a_deep_hub_home_is_served_on_a_short_socket_until_the_run_ends()
+    -> TestResult {
+        // The Run home's length: far too long, then too long for the
+        // gate's socket alone.
+        for length in [200, 90] {
+            let fixture = Fixture::with(editing_worker()?, SUBSCRIPTION, |workers| {
+                let rest = workers.runs.join("ABC-RUN-00000001");
+                let missing = length - 1 - rest.as_os_str().len().min(length - 2);
+                workers.runs = workers.runs.join("h".repeat(missing));
+            })
+            .await?;
+            let base = fixture.main.parent().ok_or("no parent")?;
+            let (started, finish) = (base.join("hook-runs"), base.join("finish"));
+            install_hook(
+                &fixture.main,
+                &format!(
+                    "#!/bin/sh\n: > '{}'\nuntil [ -e '{}' ]; do sleep 0.02; done\n",
+                    started.display(),
+                    finish.display()
+                ),
+            )?;
+            let run = run_in_batch(&fixture, "BAT-0001").await?;
+            let deadline = tokio::time::Instant::now() + RECORD_WAIT;
+            while !started.exists() {
+                if tokio::time::Instant::now() > deadline {
+                    return Err(format!("no hook ran: {:?}", fixture.records()?).into());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let home = fixture.run_home(&run);
+            let gate = super::proxy_socket(&home, super::GATE_PROXY_SOCKET);
+            let own = super::proxy_socket(&home, super::PROXY_SOCKET);
+            assert!(gate.starts_with("/var/tmp"), "{}", gate.display());
+            for socket in [&gate, &own] {
+                std::os::unix::net::UnixStream::connect(socket)?;
+            }
+            fs::write(&finish, "")?;
+
+            let ended = fixture.ended(&run).await?;
+            assert_eq!(ended["status"], "COMPLETED", "{ended}");
+            assert_eq!(fixture.of("run.error", &run)?, Vec::<Value>::new());
+            assert_eq!(fixture.of("batch.step", &run)?.len(), 1, "it is committed");
+            let folder = gate.parent().ok_or("no folder")?;
+            assert!(!folder.exists(), "{} stays", folder.display());
+            assert!(!home.exists());
+        }
+        Ok(())
+    }
+
+    /// Dispatches the fixture's Task, whose hook waits until `marker` is
+    /// gone, and cancels the Run once the hook runs. The Run then ends
+    /// CANCELLED with no commit, while the marker is still there.
+    ///
+    /// Returns the Run's key.
+    async fn cancel_during_the_hook(
+        fixture: &Fixture,
+        marker: &Path,
+    ) -> Result<String, Box<dyn Error>> {
+        let base = git_out(&fixture.main, &["rev-parse", "HEAD"])?;
+        install_hook(
+            &fixture.main,
+            &format!(
+                "#!/bin/sh\n: > '{0}'\nwhile [ -e '{0}' ]; do sleep 0.02; done\n",
+                marker.display()
+            ),
+        )?;
+        let run = run_in_batch(fixture, "BAT-0001").await?;
+        let deadline = tokio::time::Instant::now() + RECORD_WAIT;
+        while !marker.exists() {
+            if tokio::time::Instant::now() > deadline {
+                return Err(format!("no hook ran: {:?}", fixture.records()?).into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let cancel = fixture
+            .control(&run, json!({"control": "cancel"}), "cancel")
+            .await?;
+
+        assert_eq!(cancel["status"], "CANCELLED", "{cancel}");
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "CANCELLED", "{ended}");
+        assert_eq!(ended["exit_class"], "cancelled", "{ended}");
+        assert!(marker.exists(), "the hook did not end by itself");
+        assert_eq!(fixture.of("run.error", &run)?, Vec::<Value>::new());
+        assert!(fixture.of("batch.step", &run)?.is_empty());
+        let tree = repo_at(&fixture.main).worktree("abc-0001");
+        assert_eq!(git_out(&tree, &["rev-parse", "HEAD"])?, base);
+        Ok(run)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancel_during_the_hook_ends_the_run_cancelled_without_a_commit() -> TestResult {
+        let fixture = Fixture::new(editing_worker()?, SUBSCRIPTION).await?;
+        let marker = fixture.main.with_file_name("hook-runs");
+        // With the jail off the hook's own processes end with the marker,
+        // which goes with the fixture.
+        cancel_during_the_hook(&fixture, &marker).await?;
+        Ok(())
+    }
+
+    /// The hook of a cancelled Run goes with its scope.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs /usr/bin/bwrap and the user's systemd"]
+    async fn gate_jail_under_bwrap_ends_with_its_scope_on_a_cancel() -> TestResult {
+        let Launcher::Program(mut worker) = editing_worker()? else {
+            return Err("the worker is no program".into());
+        };
+        let profile = fake_worker()?.parent().ok_or("no parent")?.to_path_buf();
+        worker.folders = vec![profile.clone()];
+        let relay = eawf_testkit::binary::sibling("eawf-jail-relay", &profile)?;
+        let instance = own_instance()?;
+        let own = instance.clone();
+        let fixture = Fixture::with(Launcher::Program(worker), SUBSCRIPTION, |workers| {
+            workers.confinement = Confinement::Jail;
+            workers.relay = relay;
+            use_systemd(workers, instance);
+        })
+        .await?;
+        let marker = repo_at(&fixture.main)
+            .worktree("abc-0001")
+            .join("hook-runs");
+
+        let run = cancel_during_the_hook(&fixture, &marker).await?;
+
+        let pattern = eawf_jail::scope_pattern(&own, &fixture.project, &run.parse()?);
+        let deadline = tokio::time::Instant::now() + RECORD_WAIT;
+        loop {
+            let listed = eawf_layout::process::command("systemctl")
+                .args(["--user", "list-units", "--no-legend", "--plain", &pattern])
+                .stdin(Stdio::null())
+                .output()?;
+            assert!(listed.status.success(), "{listed:?}");
+            if listed.stdout.is_empty() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() > deadline {
+                return Err(String::from_utf8_lossy(&listed.stdout).into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// An instance of this process's own: a recovery test of any run on this
+    /// host stops the scopes of the Runs of the fixture's instance.
+    fn own_instance() -> Result<Instance, Box<dyn Error>> {
+        Ok(Instance::parse(&format!("gate-{}", std::process::id()))?)
+    }
+
+    /// Lets `workers` start scopes of `instance` in the user's systemd
+    /// manager.
+    fn use_systemd(workers: &mut Workers, instance: Instance) {
+        workers.instance = instance;
+        workers.env.extend(
+            ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"]
+                .into_iter()
+                .filter_map(|name| Some((name.into(), std::env::var_os(name)?))),
+        );
+    }
+
+    /// The worker plants files in its home and at the gate's paths; then
+    /// the hook of its commit writes what it finds into the worktree.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs /usr/bin/bwrap and the user's systemd"]
+    async fn gate_jail_under_bwrap_hides_the_credential_and_the_run_proxy() -> TestResult {
+        let Launcher::Program(mut worker) = editing_worker()? else {
+            return Err("the worker is no program".into());
+        };
+        let fake = fake_worker()?;
+        let profile = fake.parent().ok_or("no parent")?;
+        worker.folders = vec![profile.to_path_buf()];
+        let plant = r#"
+echo planted > "$HOME/planted"
+echo planted > /tmp/planted-tmp
+mkdir -p "$CARGO_HOME" && echo planted > "$CARGO_HOME/planted-cache"
+[ -e "$CARGO_HOME/planted-cache" ] && echo yes > worker-planted-cache
+git config --file "$HOME/.gitconfig" planted.key value
+[ -r "$HOME/.claude/.credentials.json" ] && echo yes > worker-saw-credential
+"#;
+        let edit = worker.args[1].to_string_lossy().into_owned();
+        worker.args[1] = format!("{plant}{edit}").into();
+        let relay = eawf_testkit::binary::sibling("eawf-jail-relay", profile)?;
+        let layer = format!("{SUBSCRIPTION}[network.allow]\ngate = [\"gate.example\"]\n");
+        let instance = own_instance()?;
+        let fixture = Fixture::with(Launcher::Program(worker), &layer, |workers| {
+            workers.confinement = Confinement::Jail;
+            workers.relay = relay;
+            use_systemd(workers, instance);
+            workers
+                .env
+                .insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "dummy".into());
+        })
+        .await?;
+        let dir = fixture.run_home("RUN-00000001");
+        install_hook(
+            &fixture.main,
+            &format!(
+                r#"#!/bin/sh
+{{
+    ls -A "$HOME" /tmp "$CARGO_HOME" "$CARGO_HOME/.."
+    [ -e "$HOME/.claude/.credentials.json" ] && echo credential-file
+    env | sed 's/^/env /'
+    git config --global --list
+    curl -s -m 5 --unix-socket '{0}/proxy.sock' http://run.example/
+    echo "run-proxy $?"
+    curl -s -m 5 --unix-socket '{0}/gate-proxy.sock' http://run.example/ > /dev/null
+    echo "gate-proxy $?"
+    curl -s -m 20 -x "$HTTPS_PROXY" https://gate.example/
+}} > hook-saw 2>&1
+exit 0
+"#,
+                dir.display()
+            ),
+        )?;
+        let run = run_in_batch(&fixture, "BAT-0001").await?;
+
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        assert_eq!(fixture.of("run.error", &run)?, Vec::<Value>::new());
+        let tree = repo_at(&fixture.main).worktree("abc-0001");
+        assert!(
+            tree.join("worker-saw-credential").exists(),
+            "the worker's jail binds it"
+        );
+        assert!(tree.join("worker-planted-cache").exists());
+        let saw = fs::read_to_string(tree.join("hook-saw"))?;
+        for hidden in [
+            "planted",
+            "credential-file",
+            "env CLAUDE",
+            "env ANTHROPIC_",
+            "env OPENAI_",
+        ] {
+            assert!(!saw.contains(hidden), "{hidden}: {saw}");
+        }
+        assert!(saw.contains("user.name=eawf fixture"), "{saw}");
+        // curl exits 7 when it cannot connect.
+        assert!(saw.contains("run-proxy 7\n"), "{saw}");
+        assert!(
+            saw.contains("gate-proxy ") && !saw.contains("gate-proxy 7\n"),
+            "{saw}"
+        );
+        let rows = decision_rows(&fixture, &run)?;
+        let allowed: Vec<_> = rows.iter().filter(|row| row.0 == "allow").collect();
+        assert_eq!(
+            allowed,
+            [&(
+                json!("allow"),
+                json!("egress.allow_list"),
+                json!("egress"),
+                json!("granted")
+            )],
+            "{rows:?}"
+        );
+        Ok(())
+    }
+
+    /// The Run's own jail shows neither the gate's home nor its socket: a
+    /// worker reads, changes and creates nothing there, while the same
+    /// script with the jail off does all three.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs /usr/bin/bwrap and the user's systemd"]
+    async fn gate_jail_under_bwrap_keeps_its_home_and_socket_from_the_worker() -> TestResult {
+        let instance = own_instance()?;
+        let fixture = Fixture::with(scenario("report")?, SUBSCRIPTION, |workers| {
+            use_systemd(workers, instance);
+        })
+        .await?;
+        let gated = Gated::new(&fixture).await?;
+        let dir = &gated.folders.dir;
+        let home = fresh_gate_home(dir)?;
+        fs::write(home.join("kept"), "gate secret\n")?;
+        // The jail binds the Run's socket, so a file holds its place.
+        fs::write(dir.join("proxy.sock"), "")?;
+        let script = format!(
+            "cat '{0}/gate-home/kept'\nmkdir -p '{0}/gate-home'\n\
+             echo new > '{0}/gate-home/new'\necho new > '{0}/gate-proxy.sock'\ntrue\n",
+            dir.display()
+        );
+        let read = |confinement| -> Result<String, Box<dyn Error>> {
+            let jail = run_jail(
+                &fixture.hub.workers,
+                &fixture.main,
+                &gated.folders,
+                &gated.writable,
+                (&fixture.project, &gated.start),
+                &gated.start.program,
+                None,
+            );
+            let mut child = eawf_jail::launch(
+                &jail,
+                &fixture.hub.workers.env,
+                "sh".as_ref(),
+                &["-c".into(), script.clone().into()],
+                confinement,
+            )?;
+            drop(child.stdin.take());
+            let output = child.wait_with_output()?;
+            assert!(output.status.success(), "{:?}", output.status);
+            Ok(String::from_utf8(output.stdout)?)
+        };
+
+        assert_eq!(read(Confinement::Jail)?, "");
+        assert!(!home.join("new").exists() && !dir.join("gate-proxy.sock").exists());
+
+        assert_eq!(read(Confinement::Off)?, "gate secret\n");
+        assert!(home.join("new").exists() && dir.join("gate-proxy.sock").exists());
         Ok(())
     }
 
@@ -5514,6 +8066,232 @@ printf 'unlisted\n' > unlisted.txt
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn origin_hosts_name_the_url_and_every_pushurl_of_origin() -> TestResult {
+        let hosts = ["fetch.example", "push-a.example", "push-b.example"];
+        // The hosts of origin are refused even where a grant names them.
+        let layer = format!("{SUBSCRIPTION}[network.allow]\nrun = [\"*.example\"]\n");
+        let (fixture, run, socket) = sleeping_run(&layer, |main| {
+            let url = |host: &str| format!("https://{host}/a.git");
+            git(main, &["remote", "add", "origin", &url(hosts[0])])?;
+            for host in &hosts[1..] {
+                git(
+                    main,
+                    &["config", "--add", "remote.origin.pushurl", &url(host)],
+                )?;
+            }
+            git(main, &["remote", "add", "upstream", &url("up.example")])
+        })
+        .await?;
+
+        for host in hosts {
+            let reply = connect_reply(socket.clone(), host).await?;
+            assert!(reply.starts_with("HTTP/1.1 403 "), "{reply}");
+            let denial = format!("\r\nX-Eawf-Denial: egress.git_remote host={host}\r\n");
+            assert!(reply.contains(&denial), "{reply}");
+        }
+        let reply = connect_reply(socket, "up.example").await?;
+        assert!(!reply.contains("X-Eawf-Denial"), "{reply}");
+        fixture
+            .control(&run, json!({"control": "cancel"}), "cancel")
+            .await?;
+        fixture.ended(&run).await?;
+        Ok(())
+    }
+
+    /// Names the folder of the stub git to the copy of a test that runs with
+    /// it on its `PATH`.
+    const STUB_GIT: &str = "EAWF_TEST_STUB_GIT";
+
+    #[tokio::test]
+    async fn dispatch_reads_origin_off_the_runtime() -> TestResult {
+        let Some(stub) = std::env::var_os(STUB_GIT).map(PathBuf::from) else {
+            return with_waiting_git(
+                "worker::supervise::tests::dispatch_reads_origin_off_the_runtime",
+            );
+        };
+        let fixture = Fixture::new(scenario("report")?, SUBSCRIPTION).await?;
+
+        // git waits for the ping's answer, so a dispatch that reads origin on
+        // the runtime's one thread gets the answer only after git gave up.
+        let (dispatched, pinged) = tokio::join!(fixture.dispatch("dispatch"), async {
+            while !stub.join("waits").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let call = Call {
+                hub: Arc::clone(&fixture.hub),
+                params: json!({}),
+            };
+            let answer = fixture.hub.dispatch.call("daemon.ping", call).await;
+            let in_time = !stub.join("gave-up").exists();
+            fs::write(stub.join("go"), "")?;
+            Ok::<_, Box<dyn Error>>((answer?, in_time))
+        });
+
+        let (answer, in_time) = pinged?;
+        assert!(answer.is_object(), "{answer}");
+        assert!(in_time, "the ping waited for git");
+        let dispatched = dispatched?;
+        assert_eq!(dispatched["run"], "RUN-00000001", "{dispatched}");
+        Ok(())
+    }
+
+    /// As Go's module cache is, which a hook or a worker may fill.
+    #[test]
+    fn a_folder_with_read_only_folders_is_removed_and_no_link_is_followed() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = tempfile::tempdir()?;
+        let outside = base.path().join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("kept"), "")?;
+        let home = base.path().join("home");
+        let inner = home.join("a").join("b");
+        fs::create_dir_all(&inner)?;
+        fs::write(inner.join("file"), "")?;
+        std::os::unix::fs::symlink(&outside, inner.join("link"))?;
+        for folder in [&inner, &home.join("a"), &outside] {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o500))?;
+        }
+
+        let removed = super::remove_folder(&home);
+
+        let mode = fs::metadata(&outside)?.permissions().mode() & 0o777;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700))?;
+        removed?;
+        assert!(!home.exists());
+        assert_eq!(mode, 0o500, "the folder a link names was changed");
+        assert!(outside.join("kept").exists());
+        let link = base.path().join("moved");
+        std::os::unix::fs::symlink(base.path(), &link)?;
+        fs::create_dir(&home)?;
+        super::remove_folder(&link.join("home"))?;
+        assert!(!home.exists(), "kept behind a link of the operator's");
+        let missing = super::remove_folder(&home).map_err(|error| error.kind());
+        assert_eq!(missing, Err(std::io::ErrorKind::NotFound));
+        Ok(())
+    }
+
+    /// Were a folder changed by its path, one of the many swaps would lead
+    /// the change to the folder outside.
+    #[test]
+    fn a_folder_swapped_for_a_link_leads_no_change_of_mode_outside() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let base = tempfile::tempdir()?;
+        let outside = base.path().join("outside");
+        fs::create_dir(&outside)?;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o500))?;
+        let home = base.path().join("home");
+        let (inner, aside) = (home.join("inner"), base.path().join("aside"));
+        let done = Arc::new(AtomicBool::new(false));
+        let swapping = {
+            let (done, inner) = (Arc::clone(&done), inner.clone());
+            let (outside, aside) = (outside.clone(), aside.clone());
+            std::thread::spawn(move || {
+                // Each step may find that the removal was faster.
+                while !done.load(Ordering::Relaxed) {
+                    let _ = fs::rename(&inner, &aside);
+                    let _ = std::os::unix::fs::symlink(&outside, &inner);
+                    let _ = fs::remove_file(&inner);
+                    let _ = fs::rename(&aside, &inner);
+                }
+            })
+        };
+
+        let mut changed = false;
+        for _ in 0..20_000 {
+            // A folder that is not writable has its mode changed.
+            let shut = home.join("shut");
+            let _ = fs::create_dir_all(&shut);
+            let _ = fs::create_dir(&inner);
+            let _ = fs::write(shut.join("file"), "");
+            let _ = fs::set_permissions(&shut, fs::Permissions::from_mode(0o500));
+            let _ = super::remove_folder(&home);
+            changed |= fs::metadata(&outside)?.permissions().mode() & 0o777 != 0o500;
+        }
+        done.store(true, Ordering::Relaxed);
+        swapping.join().map_err(|_| "the swaps panicked")?;
+
+        assert!(!changed, "the folder outside was opened to its owner");
+        Ok(())
+    }
+
+    /// Runs the test `name` again in a process whose `PATH` leads to a git
+    /// that makes the file `waits` when it is asked for a remote's URL, then
+    /// waits for the file `go`, at most 10 s, after which it makes the file
+    /// `gave-up`. The folder of the files is named in [`STUB_GIT`].
+    fn with_waiting_git(name: &str) -> TestResult {
+        let stub = tempfile::tempdir()?;
+        let path = std::env::var_os("PATH").ok_or("no PATH")?;
+        let real = std::env::split_paths(&path)
+            .map(|folder| folder.join("git"))
+            .find(|git| git.is_file())
+            .ok_or("no git on PATH")?;
+        let git = stub.path().join("git");
+        fs::write(
+            &git,
+            format!(
+                r#"#!/bin/sh
+case "$*" in *"remote get-url"*)
+  stub='{stub}'
+  : > "$stub/waits"
+  i=0
+  while [ ! -e "$stub/go" ]; do
+    i=$((i + 1))
+    if [ $i -gt 200 ]; then : > "$stub/gave-up"; break; fi
+    sleep 0.05
+  done ;;
+esac
+exec '{real}' "$@"
+"#,
+                stub = stub.path().display(),
+                real = real.display(),
+            ),
+        )?;
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(&git, mode)?;
+        let folders =
+            std::iter::once(stub.path().to_path_buf()).chain(std::env::split_paths(&path));
+        let output = eawf_layout::process::command(std::env::current_exe()?)
+            .args([name, "--exact", "--nocapture", "--test-threads", "1"])
+            .env("PATH", std::env::join_paths(folders)?)
+            .env(STUB_GIT, stub.path())
+            .stdin(Stdio::null())
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dispatch_whose_origin_git_cannot_read_is_refused_with_gits_text() -> TestResult {
+        let fixture = Fixture::new(scenario("report")?, SUBSCRIPTION).await?;
+        let config = fixture.main.join(".git").join("config");
+        let sound = fs::read_to_string(&config)?;
+        // A `url` without a value fails the read of origin alone.
+        fs::write(&config, format!("{sound}[remote \"origin\"]\n\turl\n"))?;
+
+        let refused = fixture.dispatch("dispatch").await;
+
+        let error = refused.err().ok_or("the dispatch started a Run")?;
+        let error = error.to_string();
+        assert!(error.contains("the origin of the repository"), "{error}");
+        assert!(error.contains("remote.origin.url"), "{error}");
+        assert!(!fixture.records()?.iter().any(|record| {
+            record["kind"] == "run.open" || record["data"].to_string().contains("RUN-")
+        }));
+
+        fs::write(&config, sound)?;
+        assert_eq!(fixture.dispatch("again").await?["run"], "RUN-00000001");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn proxy_a_jailed_run_without_the_relay_binary_is_refused_jail_unavailable() -> TestResult
     {
         let worker = fake_worker()?;
@@ -5627,7 +8405,7 @@ mod windows_tests {
         let workers = Workers::new(&identity, &user, env);
         fs::create_dir_all(workers.user_config.parent().ok_or("no parent")?)?;
         let run: RunKey = "RUN-00000001".parse()?;
-        let folders = RunFolders::create(&workers.runs, &run)?;
+        let folders = RunFolders::create(&workers.runs, &"ABC".parse()?, &run)?;
         let program = WorkerProgram {
             program: node.join("node.exe").into_os_string(),
             args: vec![bundle.join("worker.mjs").into_os_string()],
@@ -5657,7 +8435,8 @@ mod windows_tests {
                 file: login.clone(),
             },
             egress: Egress {
-                git_remote: None,
+                gate_granted: Vec::new(),
+                git_remote: Vec::new(),
                 granted: Vec::new(),
             },
             program: program.clone(),
@@ -5665,6 +8444,7 @@ mod windows_tests {
             token_cap: None,
             resume: None,
             limited: false,
+            opened: None,
             retry_of: None,
         };
 
@@ -5673,7 +8453,7 @@ mod windows_tests {
             .request(&workers.env)?;
 
         assert_eq!(request.process.cwd, text(&tree.path));
-        let run_dir = base.join(r"hub\runs\RUN-00000001");
+        let run_dir = base.join(r"hub\runs\ABC-RUN-00000001");
         let filesystem = &request.filesystem;
         let state_folder = tree.path.ancestors().nth(2).ok_or("no state folder")?;
         assert_eq!(
@@ -5738,7 +8518,7 @@ mod windows_tests {
         fs::create_dir_all(&tree.git_dir)?;
         for name in ["home", "tmp", "cache", r"home\AppData"] {
             let runs = base.join(name.replace('\\', "-"));
-            let folders = RunFolders::create(&runs, &run)?;
+            let folders = RunFolders::create(&runs, &"ABC".parse()?, &run)?;
             Writable::of(&folders, &tree)?;
             let folder = folders.dir.join(name);
             fs::remove_dir_all(&folder)?;
@@ -5750,7 +8530,7 @@ mod windows_tests {
             assert!(made.status.success(), "{name}: {made:?}");
 
             // A hub that restarted creates the folders again.
-            let folders = RunFolders::create(&runs, &run)?;
+            let folders = RunFolders::create(&runs, &"ABC".parse()?, &run)?;
             let refused = Writable::of(&folders, &tree);
             assert!(
                 matches!(

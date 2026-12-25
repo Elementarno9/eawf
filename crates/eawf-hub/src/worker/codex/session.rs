@@ -21,6 +21,7 @@ use eawf_model::worker::{
     AgentReport, AuthSource, CacheTtl, Hello, HubControl, HubToWorker, ReportMessage, WorkerEvent,
     WorkerToHub,
 };
+use eawf_store::record::LoginAuth;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{
@@ -84,6 +85,44 @@ remote_plugin = false
 skill_mcp_dependency_install = false
 tool_suggest = false
 ";
+
+/// The variable that holds the API key of a Run on an API key, which the
+/// jail passes on from the hub's environment.
+pub(crate) const API_KEY: &str = "OPENAI_API_KEY";
+
+/// The model provider a Run on an API key names. Codex's own provider sends
+/// a key only once Codex stored it as a login, so the Run names one that
+/// reads the key from the environment. Codex takes neither the choice of a
+/// provider nor a provider's settings from a repository's own
+/// configuration, so a worktree cannot send the key elsewhere.
+const KEY_PROVIDER: &str = "eawf_api_key";
+
+/// The address of the OpenAI API, a host of the Codex provider class of the
+/// egress proxy.
+const API_URL: &str = "https://api.openai.com/v1";
+
+/// Returns the configuration of the private Codex home of a Run on the
+/// login `auth`: [`CONFIG`], and on an API key the provider that reads the
+/// key. It names the variable of the key and never holds the key. Codex
+/// passes that variable to no command it starts, nor to the snapshot of the
+/// shell it keeps in this home. Only a repository Codex trusts could undo
+/// that, and this home trusts none.
+fn config(auth: LoginAuth) -> String {
+    match auth {
+        LoginAuth::Subscription => CONFIG.to_owned(),
+        // A top-level key comes before the first table.
+        LoginAuth::ApiKey => format!(
+            "model_provider = \"{KEY_PROVIDER}\"\n{CONFIG}\n\
+             [model_providers.{KEY_PROVIDER}]\n\
+             name = \"OpenAI\"\n\
+             base_url = \"{API_URL}\"\n\
+             wire_api = \"responses\"\n\
+             env_key = \"{API_KEY}\"\n\n\
+             [shell_environment_policy]\n\
+             exclude = [\"{API_KEY}\"]\n"
+        ),
+    }
+}
 
 /// Returns the program that runs a Codex worker: the first `codex` on the
 /// `PATH` of the hub's environment `env`, its links resolved and the
@@ -197,16 +236,17 @@ where
     tokio::io::split(hub)
 }
 
-/// Writes the configuration of the private Codex home `home`, the Run's
-/// private home, which the jail names `CODEX_HOME`. The login the jail
+/// Writes the configuration of the private Codex home `home`, the private
+/// home of a Run on the login `auth`, which the jail names `CODEX_HOME`,
+/// again for each worker of the Run. The login the jail
 /// binds into the home is neither read nor written.
 ///
 /// # Errors
 ///
 /// Returns the I/O error of writing `<home>/config.toml`.
-pub fn write_home(home: &Path) -> io::Result<()> {
+pub fn write_home(home: &Path, auth: LoginAuth) -> io::Result<()> {
     let mut file = crate::worker::supervise::fresh_file(home, CONFIG_FILE)?;
-    io::Write::write_all(&mut file, CONFIG.as_bytes())
+    io::Write::write_all(&mut file, config(auth).as_bytes())
 }
 
 /// What a Codex session takes from its Run.
@@ -214,6 +254,8 @@ pub fn write_home(home: &Path) -> io::Result<()> {
 pub struct CodexRun {
     /// The Run, which the session's guard requests name.
     pub run: RunKey,
+    /// The login the Run is configured with.
+    pub auth: LoginAuth,
     /// The model the route resolved.
     pub model: String,
     /// The effort the route resolved, already one the model lists.
@@ -393,7 +435,7 @@ where
         let (_, answer) = self
             .request(method::ACCOUNT_READ, &GetAccountParams::default())
             .await?;
-        let auth_source = auth_source(&answer)?;
+        let auth_source = auth_source(&answer, run.auth)?;
         let thread = ThreadStartParams {
             approval_policy: Some(AskForApproval::OnRequest),
             cwd: Some(run.cwd.to_string_lossy().into_owned()),
@@ -598,10 +640,25 @@ impl FinalMessage {
     }
 }
 
-/// Maps the `account/read` answer onto the login source of the hello.
-fn auth_source(answer: &Value) -> Result<AuthSource, SessionError> {
+/// Maps the `account/read` answer of a Run on the login `auth` onto the
+/// login source of the hello. Codex names no account for a provider that
+/// reads its key from the environment, and says that the provider needs no
+/// OpenAI login: on an API key that pair is the key.
+///
+/// # Errors
+///
+/// Returns [`SessionError::NotSignedIn`] for any other answer without an
+/// account, and [`SessionError::Protocol`] for one that is no account
+/// answer.
+fn auth_source(answer: &Value, auth: LoginAuth) -> Result<AuthSource, SessionError> {
     let answer: GetAccountResponse = closed(answer)?;
-    let account = answer.account.ok_or(SessionError::NotSignedIn)?;
+    let Some(account) = answer.account else {
+        return if auth == LoginAuth::ApiKey && !answer.requires_openai_auth {
+            Ok(AuthSource::ApiKey)
+        } else {
+            Err(SessionError::NotSignedIn)
+        };
+    };
     Ok(match account {
         Account::ApiKey(_) => AuthSource::ApiKey,
         Account::Chatgpt(_) => AuthSource::Subscription,
@@ -649,6 +706,7 @@ pub(crate) mod tests {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 
     use eawf_jail::env::HubEnv;
+    use eawf_store::record::LoginAuth;
 
     use super::{
         CONFIG_FILE, CodexRun, PROGRAM, SessionError, auth_source, drive, launch, write_home,
@@ -664,12 +722,22 @@ pub(crate) mod tests {
     fn run() -> CodexRun {
         CodexRun {
             run: "RUN-00000001".parse().unwrap(),
+            auth: LoginAuth::Subscription,
             model: "gpt-5.5".to_owned(),
             effort: "high".to_owned(),
             cwd: PathBuf::from("worktree"),
             prompt: "Work on Task DEMO-0001.".to_owned(),
             developer_instructions: "Follow the rules.".to_owned(),
         }
+    }
+
+    /// The recorded turn as an app-server on the key provider plays it, one
+    /// line each.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn keyed_transcript() -> String {
+        let mut lines = fixture();
+        lines[2] = json!({"id": 2, "result": {"account": null, "userId": null, "requiresOpenaiAuth": false, "workspaceRouting": null}});
+        lines.iter().map(|line| format!("{line}\n")).collect()
     }
 
     fn fixture() -> Vec<Value> {
@@ -875,22 +943,42 @@ pub(crate) mod tests {
         ] {
             let answer =
                 json!({"account": account, "requiresOpenaiAuth": true, "workspaceRouting": null});
-            assert_eq!(auth_source(&answer).unwrap(), source, "{account}");
+            assert_eq!(
+                auth_source(&answer, LoginAuth::Subscription).unwrap(),
+                source,
+                "{account}"
+            );
         }
         let unknown = json!({"account": {"type": "azure"}, "requiresOpenaiAuth": true});
         assert!(matches!(
-            auth_source(&unknown),
+            auth_source(&unknown, LoginAuth::Subscription),
             Err(SessionError::Protocol(_))
         ));
         let undeclared =
             json!({"account": {"type": "apiKey"}, "requiresOpenaiAuth": true, "region": "eu"});
         assert!(matches!(
-            auth_source(&undeclared),
+            auth_source(&undeclared, LoginAuth::Subscription),
             Err(SessionError::Protocol(_))
         ));
+        let keyed = json!({"account": null, "requiresOpenaiAuth": false});
+        assert_eq!(
+            auth_source(&keyed, LoginAuth::ApiKey).unwrap(),
+            AuthSource::ApiKey
+        );
+        assert!(
+            matches!(
+                auth_source(&keyed, LoginAuth::Subscription),
+                Err(SessionError::NotSignedIn)
+            ),
+            "a plan Run never runs on a key"
+        );
         let signed_out = json!({"account": null, "requiresOpenaiAuth": true});
         assert!(matches!(
-            auth_source(&signed_out),
+            auth_source(&signed_out, LoginAuth::ApiKey),
+            Err(SessionError::NotSignedIn)
+        ));
+        assert!(matches!(
+            auth_source(&signed_out, LoginAuth::Subscription),
             Err(SessionError::NotSignedIn)
         ));
     }
@@ -1177,7 +1265,7 @@ pub(crate) mod tests {
     #[test]
     fn worker_codex_session_private_home_turns_project_docs_memories_hooks_and_plugins_off() {
         let home = tempfile::tempdir().unwrap();
-        write_home(home.path()).unwrap();
+        write_home(home.path(), LoginAuth::Subscription).unwrap();
         let config = fs::read_to_string(home.path().join(CONFIG_FILE)).unwrap();
         let mut table = String::new();
         let mut settings = Vec::new();
@@ -1212,6 +1300,65 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn worker_codex_session_private_home_names_the_key_provider_on_an_api_key_only() {
+        let written = |auth| {
+            let home = tempfile::tempdir().unwrap();
+            write_home(home.path(), auth).unwrap();
+            fs::read_to_string(home.path().join(CONFIG_FILE)).unwrap()
+        };
+        assert_eq!(written(LoginAuth::Subscription), super::CONFIG);
+        assert_eq!(
+            written(LoginAuth::ApiKey),
+            format!(
+                "model_provider = \"eawf_api_key\"\n{}\n[model_providers.eawf_api_key]\n\
+                 name = \"OpenAI\"\nbase_url = \"https://api.openai.com/v1\"\n\
+                 wire_api = \"responses\"\nenv_key = \"OPENAI_API_KEY\"\n\n\
+                 [shell_environment_policy]\nexclude = [\"OPENAI_API_KEY\"]\n",
+                super::CONFIG
+            )
+        );
+    }
+
+    #[test]
+    fn worker_codex_session_key_provider_is_a_host_a_codex_run_reaches() {
+        use eawf_jail::proxy::host::Host;
+        use eawf_jail::proxy::rules::{EgressRules, Grants, ResearchQuota, Verdict};
+
+        struct Nothing;
+        impl Grants for Nothing {
+            fn is_granted(&self, _: &Host, _: u16) -> bool {
+                false
+            }
+        }
+
+        let host = super::API_URL
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap();
+        let host = Host::parse(host).unwrap();
+        let binding = eawf_model::run::RunBinding::Task("ABC-0001".parse().unwrap());
+        for profile in [
+            eawf_jail::policy::Profile::Strict,
+            eawf_jail::policy::Profile::Standard,
+            eawf_jail::policy::Profile::Trusting,
+        ] {
+            let policy = eawf_jail::policy::JailPolicy::compile(
+                profile,
+                eawf_jail::activity::Activity::Implement,
+                &binding,
+            );
+            let rules = EgressRules::new(&policy, eawf_jail::provider::Provider::Codex, []);
+            let decision = rules
+                .decide(&host, 443, &Nothing, &ResearchQuota::default())
+                .unwrap();
+            assert!(
+                matches!(decision.verdict, Verdict::Allow(_)),
+                "{profile:?}: {decision:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn worker_codex_session_private_home_leaves_the_bound_login_unopened() {
@@ -1221,7 +1368,7 @@ pub(crate) mod tests {
         let login = home.path().join("auth.json");
         fs::write(&login, "{\"tokens\": \"held\"}").unwrap();
         fs::set_permissions(&login, fs::Permissions::from_mode(0o000)).unwrap();
-        write_home(home.path()).unwrap();
+        write_home(home.path(), LoginAuth::Subscription).unwrap();
         let mut names: Vec<String> = fs::read_dir(home.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -1430,6 +1577,67 @@ while read -r l; do :; done
         assert_eq!(hello["hello"]["auth_source"], "subscription", "{hello}");
         assert_eq!(hello["hello"]["model_applied"], "gpt-5.5", "{hello}");
         assert_eq!(hello["hello"]["cli_version"], "0.179.0", "{hello}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_codex_session_on_an_api_key_passes_the_key_by_environment_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::worker::supervise::tests::Fixture;
+        use crate::worker::supervise::{Launcher, WorkerProgram};
+
+        const KEY: &str = "a-dummy-key-for-this-test";
+
+        let root = tempfile::tempdir()?;
+        let marks = fs::canonicalize(root.path())?;
+        let transcript = marks.join("transcript.jsonl");
+        fs::write(&transcript, keyed_transcript())?;
+        // The program's own look at its login, then the recorded session.
+        let script = format!(
+            "cp \"$CODEX_HOME/config.toml\" '{marks}/config.toml'\n\
+             ls -a \"$CODEX_HOME\" > '{marks}/home.txt'\n\
+             [ \"$OPENAI_API_KEY\" = '{KEY}' ] || exit 4\n\
+             {FAKE_APP_SERVER}",
+            marks = marks.display()
+        );
+        let launcher = Launcher::Program(WorkerProgram {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                transcript.into_os_string(),
+            ],
+            folders: Vec::new(),
+            contract: None,
+        });
+        let user_layer = "schema_version = \"2.0\"\n[accounts.codex]\nauth = \"api_key\"\n";
+        let fixture = Fixture::with(launcher, user_layer, |workers| {
+            workers.certified = vec![eawf_config::model::Provider::Codex];
+            workers.env.insert("OPENAI_API_KEY".into(), KEY.into());
+        })
+        .await?;
+        let run = fixture.run().await?;
+
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        let phases = fixture.of("run.phase", &run)?;
+        let hello = phases.iter().find(|phase| phase["phase"] == "hello");
+        assert_eq!(
+            hello.map(|phase| &phase["hello"]["auth_source"]),
+            Some(&json!("api_key"))
+        );
+        let config = fs::read_to_string(marks.join("config.toml"))?;
+        assert!(
+            config.starts_with("model_provider = \"eawf_api_key\""),
+            "{config}"
+        );
+        assert!(!config.contains(KEY));
+        assert!(!fs::read_to_string(marks.join("home.txt"))?.contains("auth.json"));
+        for record in fixture.records()? {
+            assert!(!record.to_string().contains(KEY), "{}", record["kind"]);
+        }
         Ok(())
     }
 }

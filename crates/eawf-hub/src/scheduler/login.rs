@@ -8,7 +8,9 @@
 //! starts no Run on it: a waiting Run is rerouted by `routing.fallback`
 //! when another provider can take it, and waits otherwise. A rate-limit
 //! pause files one notice, filed again in place as Runs are rerouted. The
-//! pause ends at the provider's own reset, so it is no standing cap.
+//! pause ends at the provider's own reset, so it is no standing cap. A hub
+//! that starts takes up the last pause of each login again: until its
+//! reset, or while a login question waits for its answer.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,11 +18,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eawf_config::model::{ClaudeAuth, ClaudeDriver, FallbackCause, Provider};
 use eawf_jail::credential::Credential;
+use eawf_layout::{Class, Repo, RuntimeKind};
+use eawf_model::keys::ProjectCode;
+use eawf_model::question::Gate;
 use eawf_model::run::RunExitClass;
 use eawf_model::urn::{Urn, UrnTarget};
-use eawf_store::log::NewRecord;
+use eawf_store::log::{NewRecord, replay_state};
 use eawf_store::record::{
-    self, Body, Driver, LoginAuth, LoginPaused, Notice, PauseCause, UtcMillis,
+    self, Body, Driver, LoginAuth, LoginPaused, Notice, PauseCause, Payload, UtcMillis,
 };
 use serde::Deserialize as _;
 use serde_json::Value;
@@ -29,19 +34,16 @@ use tokio::sync::watch;
 use crate::notice::{self, Cause};
 use crate::ops::dispatch;
 use crate::repo_state::RepoState;
+use crate::resolve::repo_for;
 use crate::route::{self, Outcome, Role, RouteQuery, RouteSettings};
 use crate::server::Hub;
 use crate::worker::codex::types::{AccountRateLimitsUpdatedNotification, method};
-use crate::worker::login::{self, Asked};
+use crate::worker::login::{self, Asked, Look};
 use crate::worker::supervise::{self, Start};
 
 /// How long a rate limit pauses its login when the provider names no
 /// reset.
 const DEFAULT_PAUSE: Duration = Duration::from_secs(15 * 60);
-
-/// How often a waiter looks again whether a pause still stands, besides
-/// each change of the pauses.
-const RECHECK: Duration = Duration::from_secs(30);
 
 /// How often an expired login's pause looks whether its question still
 /// waits for an answer.
@@ -68,13 +70,17 @@ struct Pause {
     auth: LoginAuth,
     /// When admission resumes; `None` waits for the login question.
     until: Option<SystemTime>,
-    /// The repository of the Run that hit it, which holds its record and
-    /// its notice or question.
-    state: Arc<RepoState>,
+    /// The login question whose answer ends it; `None` for a rate limit.
+    asked: Option<Asked>,
+    /// The repository a rate-limit pause has its notice in; `None` for an
+    /// expired login, and once a drain, which waits for every holder of the
+    /// repository, began.
+    state: Option<Arc<RepoState>>,
     /// The Runs rerouted off the login during the pause.
     rerouted: usize,
     /// The notice text last filed; `None` for an expired login, whose
-    /// question is its inbox item.
+    /// question is its inbox item, and for a pause a restart took up,
+    /// whose notice stands from before.
     filed: Option<String>,
 }
 
@@ -158,22 +164,11 @@ impl Logins {
         self.shared.changed.subscribe()
     }
 
-    /// Waits until admission on the login of `provider` with `auth` is no
-    /// longer paused.
-    pub(crate) async fn resumed(&self, provider: Provider, auth: LoginAuth) {
-        let mut changed = self.subscribe();
-        while self.paused(provider, auth) {
-            tokio::select! {
-                _ = changed.changed() => {}
-                () = tokio::time::sleep(RECHECK) => {}
-            }
-        }
-    }
-
     /// Reroutes each of `waiting`, a waiting Run of its repository, whose
     /// login is paused, as its dispatch would route it with every paused
     /// login held; a Run no other provider can take keeps its route and
-    /// waits. Runs under the admission queue's lock, so it only reads
+    /// waits, and so does one that goes on with a session of its provider.
+    /// Runs under the admission queue's lock, so it only reads
     /// settings files and writes nothing.
     ///
     /// Returns the rate-limit notices whose counts changed, which
@@ -206,6 +201,9 @@ impl Logins {
             else {
                 continue;
             };
+            if start.holds_session() {
+                continue;
+            }
             if reroute_start(hub, state, start, &held) {
                 pauses[at].rerouted += 1;
             } else {
@@ -214,7 +212,8 @@ impl Logins {
         }
         let mut filings = Vec::new();
         for (pause, waiting) in pauses.iter_mut().zip(still_waiting) {
-            let (Some(filed), Some(until)) = (&pause.filed, pause.until) else {
+            let (Some(filed), Some(until), Some(state)) = (&pause.filed, pause.until, &pause.state)
+            else {
                 continue;
             };
             if !pause.holds(now) {
@@ -222,12 +221,12 @@ impl Logins {
             }
             let text = rate_limit_text(pause.provider, until, pause.rerouted, waiting);
             if *filed != text {
-                pause.filed = Some(text.clone());
                 filings.push(Filing {
-                    state: Arc::clone(&pause.state),
+                    state: Arc::clone(state),
                     provider: pause.provider,
-                    text,
+                    text: text.clone(),
                 });
+                pause.filed = Some(text);
             }
         }
         filings
@@ -263,7 +262,8 @@ impl Logins {
                     provider,
                     auth,
                     until: Some(until),
-                    state: Arc::clone(state),
+                    asked: None,
+                    state: Some(Arc::clone(state)),
                     rerouted: 0,
                     filed: Some(text.clone()),
                 });
@@ -302,57 +302,211 @@ pub(crate) async fn observe(
         tracing::error!(%error, "the rate_limited notice was not filed");
     }
     logins.shared.bump();
+    end_at_reset(logins, state, provider, auth);
+}
+
+/// Ends the rate-limit pause of the login of `provider` with `auth` at its
+/// reset, on its own task. Once the hub of `state` drains, the pause lets
+/// go of its repository and stays until the hub exits.
+fn end_at_reset(logins: &Logins, state: &RepoState, provider: Provider, auth: LoginAuth) {
     let shared = Arc::clone(&logins.shared);
-    tokio::spawn(async move { end_rate_limit(&shared, provider, auth).await });
+    let draining = state.draining();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = end_rate_limit(&shared, provider, auth) => {}
+            () = draining => {
+                for pause in shared.lock().iter_mut() {
+                    if pause.is(provider, auth) {
+                        pause.state = None;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Whether a login question of a repository `hub` registers was opened or
+/// answered at `since` or later, as the repositories' logs say. A log that
+/// cannot be read is logged and holds none. The logs share no sequence with
+/// the record `since` is the time of, so the times are compared.
+pub(crate) async fn asked_since(hub: &Hub, since: &UtcMillis) -> bool {
+    let entries = match hub.registry.list() {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(?error, "no login question is looked for");
+            return false;
+        }
+    };
+    let since = since.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let mut asked = false;
+        for entry in entries {
+            let repo = Repo {
+                main_root: entry.main_root,
+                class: Class::Managed,
+            };
+            let replayed = replay_state(&repo.runtime_path(RuntimeKind::Log), |record| {
+                if let Payload::Inline(Body::QuestionSet(opened)) = &record.payload {
+                    // The fixed-width UTC form sorts as the time it names.
+                    asked |= record.at.as_str() >= since.as_str()
+                        && opened
+                            .questions
+                            .iter()
+                            .any(|question| question.gate == Gate::Login);
+                }
+            });
+            if let Err(error) = replayed {
+                tracing::warn!(project = entry.code.as_str(), %error, "no login question is looked for in the repository");
+            }
+        }
+        asked
+    });
+    read.await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "the look for a login question did not finish");
+        false
+    })
 }
 
 /// Before the retry of a Run of `start` that ended with `class`: an
 /// expired Claude login pauses admission on its login with no end and
 /// raises the login question from `state`'s repository, unless a pause
-/// holds the login already. Then waits while the Run's login is paused,
-/// so no retry starts on a paused login.
+/// holds the login already. The retry then waits in the queue.
 pub(crate) async fn before_retry(
     hub: &Arc<Hub>,
     state: &Arc<RepoState>,
     start: &Start,
     class: RunExitClass,
 ) {
-    let logins = &hub.scheduler.logins;
     let (provider, auth) = (start.route.provider, start.auth);
-    if class == RunExitClass::LoginExpired
-        && provider == Provider::Claude
-        && !logins.paused(provider, auth)
+    if class != RunExitClass::LoginExpired
+        || provider != Provider::Claude
+        || hub.scheduler.logins.paused(provider, auth)
     {
-        paused(state, provider, auth, None, PauseCause::LoginExpired).await;
-        match login::raise(hub, &state.repo().main_root).await {
-            Ok(asked) => {
-                {
-                    let mut pauses = logins.shared.lock();
-                    pauses.retain(|pause| !pause.is(provider, auth));
-                    pauses.push(Pause {
-                        provider,
-                        auth,
-                        until: None,
-                        state: Arc::clone(state),
-                        rerouted: 0,
-                        filed: None,
-                    });
+        return;
+    }
+    paused(state, provider, auth, None, PauseCause::LoginExpired).await;
+    match login::raise(hub, &state.repo().main_root).await {
+        Ok(asked) => hold_for_answer(hub, provider, auth, asked, state.project().clone()),
+        // With no question to answer the pause would never end, so
+        // admission goes on.
+        Err(refusal) => {
+            tracing::error!(
+                ?refusal,
+                "the login question was not raised; admission is not paused"
+            );
+        }
+    }
+}
+
+/// Pauses admission on the login of `provider` with `auth` until the login
+/// question `asked` waits no longer, for a Run of the repository `project`.
+fn hold_for_answer(
+    hub: &Arc<Hub>,
+    provider: Provider,
+    auth: LoginAuth,
+    asked: Asked,
+    project: ProjectCode,
+) {
+    let shared = &hub.scheduler.logins.shared;
+    {
+        let mut pauses = shared.lock();
+        pauses.retain(|pause| !pause.is(provider, auth));
+        pauses.push(Pause {
+            provider,
+            auth,
+            until: None,
+            asked: Some(asked.clone()),
+            state: None,
+            rerouted: 0,
+            filed: None,
+        });
+    }
+    shared.bump();
+    let hub = Arc::clone(hub);
+    tokio::spawn(async move { end_on_answer(&hub, provider, auth, &asked, &project).await });
+}
+
+/// One `login.paused` record of a repository, read at the hub's start.
+pub(crate) struct Recorded {
+    /// The repository that holds it.
+    pub state: Arc<RepoState>,
+    /// When it was written, by the clock of then.
+    pub at: UtcMillis,
+    /// The pause.
+    pub pause: LoginPaused,
+}
+
+/// Takes up the pauses the last hub held, from the records `recorded` of
+/// every repository: the last record of each login pauses admission on it
+/// until its end, and one with no end while a login question waits for its
+/// answer. The last hub may have stopped before it raised that question,
+/// which is raised here then. Writes no pause and files no notice, as both
+/// stand from before.
+///
+/// `recorded` holds the records of each repository in the order of its log,
+/// which decides within one repository, as the clock may have been set
+/// back. Two repositories share no sequence, so between their last records
+/// the times decide.
+pub(crate) async fn restore(hub: &Arc<Hub>, recorded: Vec<Recorded>) {
+    let login = |record: &Recorded| (record.pause.provider, record.pause.auth);
+    let mut last: Vec<Recorded> = Vec::new();
+    for record in recorded {
+        last.retain(|other| {
+            login(other) != login(&record) || !Arc::ptr_eq(&other.state, &record.state)
+        });
+        last.push(record);
+    }
+    // The fixed-width UTC form sorts as the time it names.
+    last.sort_by(|a, b| a.at.as_str().cmp(b.at.as_str()));
+    let last = last.iter().enumerate().filter(|(at, record)| {
+        !last[at + 1..]
+            .iter()
+            .any(|later| login(later) == login(record))
+    });
+    let logins = &hub.scheduler.logins;
+    let now = SystemTime::now();
+    for (_, Recorded { state, at, pause }) in last {
+        let provider = match pause.provider {
+            record::Provider::Claude => Provider::Claude,
+            record::Provider::Codex => Provider::Codex,
+        };
+        let auth = pause.auth;
+        if let Some(until) = &pause.until {
+            let Some(until) = system_time(until).filter(|until| *until > now) else {
+                continue;
+            };
+            logins.shared.lock().push(Pause {
+                provider,
+                auth,
+                until: Some(until),
+                asked: None,
+                state: Some(Arc::clone(state)),
+                rerouted: 0,
+                filed: None,
+            });
+            end_at_reset(logins, state, provider, auth);
+        } else {
+            let asked = match login::waiting_anywhere(hub).await {
+                Ok(None) if !asked_since(hub, at).await => {
+                    login::raise(hub, &state.repo().main_root).await.map(Some)
                 }
-                logins.shared.bump();
-                let hub = Arc::clone(hub);
-                tokio::spawn(async move { end_on_answer(&hub, provider, auth, &asked).await });
-            }
-            // With no question to answer the pause would never end, so
-            // admission goes on.
-            Err(refusal) => {
-                tracing::error!(
-                    ?refusal,
-                    "the login question was not raised; admission is not paused"
-                );
+                asked => asked,
+            };
+            match asked {
+                Ok(Some(asked)) => {
+                    hold_for_answer(hub, provider, auth, asked, state.project().clone());
+                }
+                Ok(None) => {}
+                Err(refusal) => {
+                    tracing::error!(
+                        ?refusal,
+                        "the login question was not found or raised; admission is not paused"
+                    );
+                }
             }
         }
     }
-    logins.resumed(provider, auth).await;
+    logins.shared.bump();
 }
 
 /// Files each of `filings` in place of the notice before it.
@@ -453,7 +607,11 @@ async fn end_rate_limit(shared: &Shared, provider: Provider, auth: LoginAuth) {
         subject: about,
         cleared: true,
     };
-    let written = match pause.state.submit(NewRecord {
+    shared.bump();
+    let Some(state) = pause.state else {
+        return;
+    };
+    let written = match state.submit(NewRecord {
         actor: HUB_ACTOR.to_owned(),
         body: Body::Notice(cleared),
     }) {
@@ -463,24 +621,73 @@ async fn end_rate_limit(shared: &Shared, provider: Provider, auth: LoginAuth) {
     if let Err(error) = written {
         tracing::error!(%error, "the rate_limited notice was not cleared");
     }
-    shared.bump();
 }
 
 /// Ends the expired-login pause of `provider` with `auth` once the login
 /// question `asked`, which may be in another repository of `hub`, is known
-/// to wait no longer.
-async fn end_on_answer(hub: &Arc<Hub>, provider: Provider, auth: LoginAuth, asked: &Asked) {
-    loop {
+/// to wait no longer; a pause that waits on a newer question stays. When
+/// the folder of the question's repository is gone, nobody can answer it,
+/// so the end is logged and a notice tells the operator, in the repository
+/// `project`, whose Run hit the pause.
+async fn end_on_answer(
+    hub: &Arc<Hub>,
+    provider: Provider,
+    auth: LoginAuth,
+    asked: &Asked,
+    project: &ProjectCode,
+) {
+    let gone = loop {
         tokio::time::sleep(QUESTION_POLL).await;
-        if !login::still_waits(hub, asked).await {
-            break;
+        match login::look(hub, asked).await {
+            Look::Waits => {}
+            Look::Settled => break false,
+            Look::FolderGone => break true,
+        }
+    };
+    let shared = &hub.scheduler.logins.shared;
+    let ended = shared
+        .lock()
+        .extract_if(.., |pause| {
+            pause.is(provider, auth) && pause.asked.as_ref() == Some(asked)
+        })
+        .count()
+        > 0;
+    if ended && gone {
+        let text = format!(
+            "the folder of repository {} is gone with the open login question of {}; admission goes on; run eawf repo prune, and sign in again if Runs still fail",
+            asked.project(),
+            provider_name(provider)
+        );
+        tracing::warn!("{text}");
+        tell(hub, project, subject(provider), text).await;
+    }
+    shared.bump();
+}
+
+/// Files the `login_expired` notice `text` about `about` in the repository
+/// `project`, or in the first registered one that opens when that one does
+/// not. A notice no repository takes is logged, as the pause ended either
+/// way.
+async fn tell(hub: &Arc<Hub>, project: &ProjectCode, about: Option<Urn>, text: String) {
+    let mut entries = match hub.registry.list() {
+        Ok(entries) => entries,
+        Err(refusal) => {
+            tracing::error!(?refusal, "the login_expired notice was not filed");
+            return;
+        }
+    };
+    entries.sort_by_key(|entry| entry.code != *project);
+    for entry in entries {
+        let Ok(state) = repo_for(hub, &entry.main_root).await else {
+            continue;
+        };
+        match notice::file(&state, Cause::LoginExpired, about.clone(), text.clone()).await {
+            Ok(_) => return,
+            Err(error) => {
+                tracing::error!(project = entry.code.as_str(), %error, "the login_expired notice was not filed");
+            }
         }
     }
-    let shared = &hub.scheduler.logins.shared;
-    shared
-        .lock()
-        .retain(|pause| !(pause.is(provider, auth) && pause.until.is_none()));
-    shared.bump();
 }
 
 /// Routes `start`, a waiting Run of `state`, again with `held` held, as
@@ -528,6 +735,9 @@ fn reroute_start(
     };
     let provider = dispatch::jail_provider(launch.provider);
     let env = &hub.workers.env;
+    if launch.provider == Provider::Codex && login::codex_gate(auth, env).is_err() {
+        return false;
+    }
     let Ok(credential) = Credential::resolve(provider, login, env, &hub.workers.operator_home)
     else {
         return false;
@@ -618,6 +828,23 @@ fn utc_millis(time: SystemTime) -> Option<UtcMillis> {
     let since = time.duration_since(UNIX_EPOCH).ok()?;
     let text = eawf_layout::civil::rfc3339_millis(since.as_secs(), since.subsec_millis());
     UtcMillis::try_from(text).ok()
+}
+
+/// The time a record's `at` names; `None` before 1970.
+fn system_time(at: &UtcMillis) -> Option<SystemTime> {
+    let text = at.as_str();
+    let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<u32>().ok();
+    let days = eawf_layout::civil::days_from_civil(
+        number(0..4)?.into(),
+        number(5..7)?.into(),
+        number(8..10)?.into(),
+    );
+    let of_day = u64::from(number(11..13)?) * 3_600
+        + u64::from(number(14..16)?) * 60
+        + u64::from(number(17..19)?);
+    let millis = u64::from(number(20..23)?);
+    let seconds = u64::try_from(days).ok()? * 86_400 + of_day;
+    UNIX_EPOCH.checked_add(Duration::from_millis(seconds * 1_000 + millis))
 }
 
 #[cfg(test)]
@@ -717,8 +944,10 @@ mod admission_tests {
     use crate::repo_state::RepoState;
     use crate::resolve::repo_for;
     use crate::scheduler::queue::testing::{Fixture, SUBSCRIPTION, TestResult, WAIT, task};
+    use crate::worker::codex::session::tests as codex;
     use crate::worker::login::tests::managed;
     use crate::worker::login::{Asked, raise};
+    use crate::worker::supervise::Launcher;
 
     /// Claude on the plan login and Codex on an API key.
     const BOTH: &str = "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"subscription\"\n[accounts.codex]\nauth = \"api_key\"\n";
@@ -782,8 +1011,24 @@ mod admission_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rejected_rate_limit_pauses_the_login_reroutes_queued_tasks_and_files_one_notice()
     -> TestResult {
+        let marks = tempfile::tempdir()?;
+        let transcript = marks.path().join("transcript.jsonl");
+        fs::write(&transcript, codex::keyed_transcript())?;
         let fixture = Fixture::with("rate_limit", BOTH, 3, PLENTY_MB, |workers| {
             workers.certified = vec![Provider::Claude, Provider::Codex];
+            workers.env.insert("OPENAI_API_KEY".into(), "a-key".into());
+            // One program plays every Run: Codex's app-server on a Codex
+            // home, else the fake worker.
+            if let Launcher::Program(worker) = &mut workers.launcher {
+                let script = format!(
+                    "if [ -z \"$CODEX_HOME\" ]; then shift; exec \"$@\"; fi\n{}",
+                    codex::FAKE_APP_SERVER
+                );
+                let mut args = vec!["-c".into(), script.into(), "sh".into(), transcript.into()];
+                args.push(std::mem::replace(&mut worker.program, "/bin/sh".into()));
+                args.append(&mut worker.args);
+                worker.args = args;
+            }
         })
         .await?;
         let first = run_of(&fixture.dispatch(&task(1)).await?)?;
@@ -809,7 +1054,20 @@ mod admission_tests {
         })
         .await?;
         assert_eq!(launched_on(&fixture, &second)?, ["codex"]);
+        until("the end of the rerouted Run", || {
+            Ok(!endings(&fixture, &second)?.is_empty())
+        })
+        .await?;
+        assert_eq!(endings(&fixture, &second)?, ["COMPLETED"]);
         assert_eq!(launched_on(&fixture, &first)?, ["claude"]);
+        let causes: Vec<Value> = fixture
+            .of("run.launch")?
+            .into_iter()
+            .filter(|launch| launch["run"] == second.as_str())
+            .map(|launch| launch["fallback"].clone())
+            .collect();
+        assert_eq!(causes, ["rate_limited"]);
+        assert!(fixture.of("question.set")?.is_empty());
 
         // With no fall-back the Task waits on the paused login.
         fs::write(&fixture.hub.workers.user_config, NO_FALLBACK)?;
@@ -841,6 +1099,35 @@ mod admission_tests {
             "{last}"
         );
         assert!(last.ends_with("; 1 Tasks rerouted, 1 waiting"), "{last}");
+        Ok(())
+    }
+
+    /// The ending statuses of `run`.
+    fn endings(fixture: &Fixture, run: &str) -> Result<Vec<String>, Box<dyn Error>> {
+        Ok(fixture
+            .of("run.status")?
+            .into_iter()
+            .filter(|set| set["run"] == run)
+            .filter_map(|set| set["status"].as_str().map(str::to_owned))
+            .filter(|status| ["COMPLETED", "FAILED", "CANCELLED"].contains(&status.as_str()))
+            .collect())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_run_whose_fall_back_has_no_key_waits_on_its_own_login() -> TestResult {
+        let fixture = Fixture::with("rate_limit", BOTH, 2, PLENTY_MB, |workers| {
+            workers.certified = vec![Provider::Claude, Provider::Codex];
+            workers.env.remove(std::ffi::OsStr::new("OPENAI_API_KEY"));
+        })
+        .await?;
+        fixture.dispatch(&task(1)).await?;
+        until("the pause", || Ok(!fixture.of("login.paused")?.is_empty())).await?;
+
+        let second = run_of(&fixture.dispatch(&task(2)).await?)?;
+
+        assert_eq!(waiting(&fixture, &second).await?, "login_paused");
+        assert!(launched_on(&fixture, &second)?.is_empty());
+        assert!(endings(&fixture, &second)?.is_empty());
         Ok(())
     }
 
@@ -1023,7 +1310,7 @@ mod admission_tests {
     async fn ends(fixture: &Fixture, asked: &Asked) -> bool {
         tokio::time::pause();
         let (provider, auth) = (Provider::Claude, LoginAuth::Subscription);
-        let end = end_on_answer(&fixture.hub, provider, auth, asked);
+        let end = end_on_answer(&fixture.hub, provider, auth, asked, asked.project());
         let ended = tokio::time::timeout(4 * QUESTION_POLL, end).await.is_ok();
         tokio::time::resume();
         ended
@@ -1058,6 +1345,27 @@ mod admission_tests {
     }
 
     #[tokio::test]
+    async fn expired_login_pause_holds_while_the_registry_cannot_be_read() -> TestResult {
+        let fixture = Fixture::new("report", SUBSCRIPTION, 0, PLENTY_MB).await?;
+        let asked = asked(&fixture).await?;
+        // Answered, so only the unread registry holds the pause.
+        let state = repository(&fixture).await?;
+        answer(&state).await?;
+        let registry = fixture
+            .hub
+            .registry
+            .identity()
+            .hub_home
+            .join(crate::registry::REGISTRY_FILE);
+        let kept = fs::read(&registry)?;
+        fs::write(&registry, "{")?;
+        assert!(!ends(&fixture, &asked).await, "unread");
+        fs::write(&registry, kept)?;
+        assert!(ends(&fixture, &asked).await, "read again");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn expired_login_pause_ends_once_its_repository_is_removed() -> TestResult {
         let fixture = Fixture::new("report", SUBSCRIPTION, 0, PLENTY_MB).await?;
         let asked = asked(&fixture).await?;
@@ -1072,6 +1380,71 @@ mod admission_tests {
             .map_err(|refusal| format!("{refusal:?}"))?;
         drop(closed);
         assert!(ends(&fixture, &asked).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answered_question_ends_no_pause_of_a_newer_one() -> TestResult {
+        let fixture = Fixture::new("auth_failure", SUBSCRIPTION, 1, PLENTY_MB).await?;
+        let first = asked(&fixture).await?;
+        let state = repository(&fixture).await?;
+        answer(&state).await?;
+        run_of(&fixture.dispatch(&task(1)).await?)?;
+        let logins = &fixture.hub.scheduler.logins;
+        let paused = || logins.paused(Provider::Claude, LoginAuth::Subscription);
+        until("the pause of the second question", || Ok(paused())).await?;
+
+        // The watcher of the first question looks late.
+        assert!(ends(&fixture, &first).await);
+
+        assert!(paused(), "the first answer ended the second pause");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_login_pause_whose_repository_folder_is_gone_ends_with_a_notice() -> TestResult {
+        let fixture = Fixture::new("auth_failure", SUBSCRIPTION, 1, PLENTY_MB).await?;
+        let hub = &fixture.hub;
+        let folder = tempfile::tempdir()?;
+        let other = fs::canonicalize(folder.path())?.join("OTHER");
+        let writer = WriterInfo {
+            version: env!("CARGO_PKG_VERSION").parse()?,
+            instance: hub.workers.instance.clone(),
+        };
+        let entry = managed(&other, "OTHER", &writer)?;
+        hub.registry
+            .update(|registry| {
+                registry.repos.insert("OTHER".to_owned(), entry);
+                Ok(())
+            })
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        raise(hub, &other)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        run_of(&fixture.dispatch(&task(1)).await?)?;
+        let logins = &hub.scheduler.logins;
+        until("the expired pause", || {
+            Ok(logins.paused(Provider::Claude, LoginAuth::Subscription))
+        })
+        .await?;
+
+        folder.close()?;
+
+        let deadline = tokio::time::Instant::now() + 5 * QUESTION_POLL;
+        let notice = loop {
+            let filed = fixture
+                .of("notice")?
+                .into_iter()
+                .find(|notice| notice["code"] == "login_expired");
+            if let Some(notice) = filed {
+                break notice;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no notice came");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let text = notice["text"].as_str().unwrap_or_default();
+        assert!(text.contains("OTHER"), "{text}");
+        assert!(!logins.paused(Provider::Claude, LoginAuth::Subscription));
         Ok(())
     }
 

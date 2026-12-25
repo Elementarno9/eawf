@@ -339,6 +339,14 @@ mod tests {
                 Ok(Self { _dir: dir, bin })
             }
 
+            /// Puts a `codex` that exits at once beside the `npm`.
+            fn with_codex(self) -> Result<Self, Box<dyn Error>> {
+                let codex = self.bin.join("codex");
+                fs::write(&codex, "#!/bin/sh\nexit 1\n")?;
+                fs::set_permissions(&codex, fs::Permissions::from_mode(0o755))?;
+                Ok(self)
+            }
+
             fn ran(&self) -> bool {
                 self.bin.join("npm.ran").exists()
             }
@@ -351,8 +359,8 @@ mod tests {
             }
         }
 
-        /// A hub whose Claude worker is `fake`, with `npm` on its `PATH`
-        /// and the providers `certified`.
+        /// A hub whose Claude worker is `fake`, with `npm` on its `PATH`,
+        /// the providers `certified` and an operator signed in to Codex.
         async fn fixture(
             fake: &FakeInstall,
             npm: &FakeNpm,
@@ -360,12 +368,18 @@ mod tests {
         ) -> Result<Fixture, Box<dyn Error>> {
             let install = fake.install.clone();
             let env = npm.env();
-            Fixture::with(Launcher::Drivers, SUBSCRIPTION, move |workers| {
+            let mut signed_in = Ok(());
+            let fixture = Fixture::with(Launcher::Drivers, SUBSCRIPTION, |workers| {
                 workers.claude_sdk = install;
                 workers.env = env;
                 workers.certified = certified;
+                let store = workers.operator_home.join(".codex");
+                signed_in = fs::create_dir_all(&store)
+                    .and_then(|()| fs::write(store.join("auth.json"), "{}"));
             })
-            .await
+            .await?;
+            signed_in?;
+            Ok(fixture)
         }
 
         fn opened_runs(fixture: &Fixture) -> Result<Vec<Value>, Box<dyn Error>> {
@@ -407,23 +421,18 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn sdk_folder_missing_falls_back_past_the_claude_route() -> TestResult {
             let fake = FakeInstall::new(false)?;
-            let npm = FakeNpm::new()?;
+            let npm = FakeNpm::new()?.with_codex()?;
             let fixture = fixture(&fake, &npm, vec![Provider::Claude, Provider::Codex]).await?;
 
-            let answer = fixture.dispatch("dispatch").await?;
+            let run = fixture.run().await?;
+            fixture.ended(&run).await?;
 
-            // The Codex route is the fall-back: whatever its own driver
-            // answers, the dispatch no longer ends on the Claude refusal
-            // and no Claude Run opens.
+            let launch = fixture.of("run.launch", &run)?;
+            assert!(!launch.is_empty(), "{run} has no launch");
+            let opened = opened_runs(&fixture)?;
             assert!(
-                !codes(&answer).contains(&"worker_sdk_missing".to_owned()),
-                "{answer}"
-            );
-            assert!(
-                opened_runs(&fixture)?
-                    .iter()
-                    .all(|launch| launch["provider"] != "claude"),
-                "a Claude Run opened"
+                opened.iter().all(|launch| launch["provider"] == "codex"),
+                "{opened:?}"
             );
             assert!(!npm.ran(), "the hub ran npm");
             Ok(())

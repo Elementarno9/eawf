@@ -321,6 +321,7 @@ mod tests {
             prompt: "Work on Task DEMO-0001.".to_owned(),
             // No test of a pure stream cancels, so no process is signalled.
             pid: u32::MAX,
+            jailed: false,
             run: RUN.parse().unwrap(),
             cwd: CWD.into(),
             home: HOME.into(),

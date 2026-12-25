@@ -31,7 +31,7 @@ pub use slash::{NotRelative, slash};
 pub use token::{CommittedWriter, Verb};
 pub use user::{
     Endpoint, HomeNotFound, Pipe, SOCKET_PATH_LIMIT, SocketAccess, SocketConnectError,
-    SocketFolderError, SocketFolderFault, System, User, UserRoots,
+    SocketFolderError, SocketFolderFault, System, User, UserRoots, run_socket,
 };
 #[cfg(unix)]
 pub use user::{SocketFolderReading, connect_socket, connect_socket_with, private_socket_folder};

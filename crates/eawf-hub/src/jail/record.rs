@@ -9,12 +9,12 @@
 //! refusal whose row cannot be written keeps the Run's report from
 //! sealing.
 
-use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use eawf_hook::rules::RuleId;
 use eawf_jail::activity::EgressClass;
 use eawf_jail::proxy::rules::{EgressDecision, HostClass, Verdict};
 use eawf_jail::proxy::server::DecisionSink;
@@ -38,14 +38,14 @@ const HUB_ACTOR: &str = "hub";
 /// The class of an egress decision of the proxy.
 const EGRESS: &str = "egress";
 
-/// The class recorded for a class the worker named in a form no class
-/// takes, so the row never carries what it sent.
+/// The class recorded for a class the worker named that no class has, so
+/// the row never carries what it sent.
 const UNKNOWN: &str = "unknown";
 
 /// The target class of a proxy request whose host did not canonicalise.
 const NO_HOST_CLASS: &str = "none";
 
-/// The longest class name a row records.
+/// The longest target class name a row records.
 const CLASS_MAX: usize = 64;
 
 /// The refusals of a Run whose rows were not written: its report cannot
@@ -66,6 +66,7 @@ pub struct Decisions {
     activity: Activity,
     policy_digest: Digest,
     state: Arc<RepoState>,
+    /// The refusal file, in a folder the Run may write.
     refusal_file: PathBuf,
     /// The hub runtime, on which a proxy thread waits for its row.
     runtime: tokio::runtime::Handle,
@@ -74,7 +75,6 @@ pub struct Decisions {
 
 /// One decision, before it becomes a row.
 struct Decided<'a> {
-    tier: DecisionTier,
     verdict: SandboxVerdict,
     rule_id: &'a str,
     class: &'a str,
@@ -120,8 +120,8 @@ impl Decisions {
     }
 
     /// Records the reviewer Run `reviewer`'s `judgement` of the worker's
-    /// `request` as one row decided by that Run, an allow holding for
-    /// `scope`; `None` for a refusal.
+    /// `request`, given now or kept from an equal call, as one row decided
+    /// by that Run, an allow holding for `scope`; `None` for a refusal.
     pub async fn reviewed(
         &self,
         request: &GuardJudge,
@@ -147,25 +147,12 @@ impl Decisions {
         decided_by: DecidedBy,
         scope: Option<GrantScope>,
     ) {
-        let (tier, verdict, rule_id, refusal) = match judgement {
-            Judgement::Allow { rule_id } => {
-                let tier = match decided_by {
-                    DecidedBy::Rule => DecisionTier::Rule,
-                    DecidedBy::Reviewer(_) => DecisionTier::Reviewer,
-                    DecidedBy::Operator => DecisionTier::Operator,
-                };
-                (tier, SandboxVerdict::Allow, rule_id, None)
-            }
-            Judgement::Deny { refusal } => (
-                decision_tier(refusal.tier),
-                SandboxVerdict::Deny,
-                &refusal.rule_id,
-                Some(refusal),
-            ),
+        let (verdict, rule_id, refusal) = match judgement {
+            Judgement::Allow { rule_id } => (SandboxVerdict::Allow, rule_id, None),
+            Judgement::Deny { refusal } => (SandboxVerdict::Deny, &refusal.rule_id, Some(refusal)),
             Judgement::Review { .. } => return,
         };
         self.write(Decided {
-            tier,
             verdict,
             rule_id,
             class: &request.class,
@@ -195,7 +182,6 @@ impl Decisions {
         match &decision.verdict {
             Verdict::Allow(rule) => {
                 self.write(Decided {
-                    tier: DecisionTier::Rule,
                     verdict: SandboxVerdict::Allow,
                     rule_id: rule.row().id,
                     class: EGRESS,
@@ -207,9 +193,13 @@ impl Decisions {
                 .await;
             }
             Verdict::Deny(refusal) => {
-                let refusal = wire_refusal(refusal);
+                // The proxy decides alone: it asks no reviewer, also under
+                // a row that sends the host to one.
+                let refusal = Refusal {
+                    tier: RefusalTier::Rule,
+                    ..wire_refusal(refusal)
+                };
                 self.write(Decided {
-                    tier: decision_tier(refusal.tier),
                     verdict: SandboxVerdict::Deny,
                     rule_id: &refusal.rule_id,
                     class: EGRESS,
@@ -232,7 +222,7 @@ impl Decisions {
             run: self.run.clone(),
             activity: self.activity,
             job: None,
-            tier: decided.tier,
+            tier: decision_tier(&decided.decided_by),
             decision: decided.verdict,
             rule_id: decided.rule_id.to_owned(),
             class: class_name(decided.class).to_owned(),
@@ -263,15 +253,13 @@ impl Decisions {
         }
     }
 
-    /// Appends `refusal` as one line to the refusal file.
+    /// Appends `refusal` as one line to the refusal file. The Run writes
+    /// the folder too, so whatever it put in the file's place is refused
+    /// and no link is followed.
     fn annotate(&self, refusal: &Refusal) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(refusal)?;
         line.push(b'\n');
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.refusal_file)?
-            .write_all(&line)
+        eawf_platform::append::append_only_file(&self.refusal_file)?.write_all(&line)
     }
 }
 
@@ -283,11 +271,13 @@ impl DecisionSink for Decisions {
     }
 }
 
-const fn decision_tier(tier: RefusalTier) -> DecisionTier {
-    match tier {
-        RefusalTier::Rule => DecisionTier::Rule,
-        RefusalTier::Reviewer => DecisionTier::Reviewer,
-        RefusalTier::Operator => DecisionTier::Operator,
+/// Returns the tier of a decision `decided_by` made, so no row pairs a
+/// tier with a decider of another one.
+const fn decision_tier(decided_by: &DecidedBy) -> DecisionTier {
+    match decided_by {
+        DecidedBy::Rule => DecisionTier::Rule,
+        DecidedBy::Reviewer(_) => DecisionTier::Reviewer,
+        DecidedBy::Operator => DecisionTier::Operator,
     }
 }
 
@@ -303,27 +293,27 @@ const fn host_class_name(class: HostClass) -> &'static str {
     }
 }
 
-/// Returns the action class `text` when it is a class name, lowercase
-/// ASCII letters, digits, `_` and `.` as in `git.write`, and [`UNKNOWN`]
+/// Returns the action class `text` when it is the id of a row of the
+/// shared rule table, such as `git.write`, or [`EGRESS`], and [`UNKNOWN`]
 /// otherwise. A worker names the class of its own call, so this is where
-/// a URL or a path it sent stops.
+/// a host, a URL or a path it sent stops.
 fn class_name(text: &str) -> &str {
-    named(text, b"_.")
+    if text == EGRESS || RuleId::parse(text).is_some() {
+        text
+    } else {
+        UNKNOWN
+    }
 }
 
 /// Returns the target class `text` when it is a class name, lowercase
 /// ASCII letters, digits and `_` as in `git_local`, and [`UNKNOWN`]
 /// otherwise; with no `.`, no host name passes either.
 fn target_class_name(text: &str) -> &str {
-    named(text, b"_")
-}
-
-fn named<'a>(text: &'a str, marks: &[u8]) -> &'a str {
     let named = !text.is_empty()
         && text.len() <= CLASS_MAX
-        && text.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || marks.contains(&byte)
-        });
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
     if named { text } else { UNKNOWN }
 }
 
@@ -336,11 +326,12 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use eawf_jail::activity::Activity as JailActivity;
+    use eawf_hook::rules::RuleId;
+    use eawf_jail::activity::{Activity as JailActivity, EgressClass};
     use eawf_jail::policy::{JailPolicy, Profile};
     use eawf_jail::provider::Provider;
     use eawf_jail::proxy::host::Host;
-    use eawf_jail::proxy::rules::{EgressRules, Grants};
+    use eawf_jail::proxy::rules::{EgressDecision, EgressRules, Grants, HostClass, Verdict};
     use eawf_jail::proxy::server::{DecisionSink, Dial, Proxy, RunEgress};
     use eawf_layout::{Class, Instance, Repo, RuntimeKind};
     use eawf_model::keys::{Digest, RunKey, TaskKey};
@@ -541,9 +532,12 @@ mod tests {
                 },
             )
             .await;
+        decisions
+            .judged(&request("host.example")?, &git_write_refused())
+            .await;
 
         let rows = rows(&dir)?;
-        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows.len(), 3, "{rows:?}");
         assert_eq!(rows[0]["decision"], "deny");
         assert_eq!(rows[0]["rule_id"], "git.write");
         assert_eq!(rows[0]["class"], "git.write");
@@ -551,10 +545,47 @@ mod tests {
         assert_eq!(rows[1]["decision"], "allow");
         assert_eq!(rows[1]["rule_id"], "hub.read_tool");
         assert_eq!(rows[1]["scope"], "once");
+        assert_eq!(rows[2]["class"], "unknown", "the worker named a host");
         assert_eq!(
             fs::read_to_string(dir.join(REFUSAL_FILE))?.lines().count(),
-            1
+            2
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn egress_refusal_for_review_has_the_tier_of_its_row() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = fs::canonicalize(root.path())?;
+        let state = writable(&dir).await?;
+        let (_, digest) = policy()?;
+        let decisions = Decisions::new(
+            run()?,
+            Activity::Research,
+            digest,
+            state,
+            dir.join(REFUSAL_FILE),
+        );
+        decisions
+            .egress(&EgressDecision {
+                host: "example.org".to_owned(),
+                port: Some(443),
+                target_class: Some(HostClass::Open(EgressClass::Web)),
+                verdict: Verdict::Deny(eawf_jail::refusal::Refusal::new(
+                    RuleId::EgressReviewDomain,
+                    "the research quota is spent",
+                )?),
+            })
+            .await;
+
+        let rows = rows(&dir)?;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["rule_id"], "egress.review_domain");
+        assert_eq!(rows[0]["decided_by"], "rule");
+        assert_eq!(rows[0]["tier"], 1);
+        let refusal: Value = serde_json::from_str(&fs::read_to_string(dir.join(REFUSAL_FILE))?)?;
+        assert_eq!(refusal["rule_id"], "egress.review_domain");
+        assert_eq!(refusal["tier"], rows[0]["tier"]);
         Ok(())
     }
 
@@ -604,8 +635,56 @@ mod tests {
         Ok(())
     }
 
+    /// What a worker may leave where its refusal file goes, so that a line
+    /// of the hub would land in `target`.
+    #[cfg(unix)]
+    type Plant = fn(target: &Path, file: &Path) -> std::io::Result<()>;
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_is_not_written_through_a_planted_file() -> TestResult {
+        let symlink: Plant = |target, file| std::os::unix::fs::symlink(target, file);
+        let dangling: Plant =
+            |target, file| std::os::unix::fs::symlink(target.with_extension("new"), file);
+        let hard_link: Plant = |target, file| fs::hard_link(target, file);
+        let folder: Plant = |_, file| fs::create_dir(file);
+        for (plant, name) in [
+            (symlink, "symlink"),
+            (dangling, "dangling symlink"),
+            (hard_link, "hard link"),
+            (folder, "folder"),
+        ] {
+            let root = tempfile::tempdir()?;
+            let dir = fs::canonicalize(root.path())?;
+            let state = writable(&dir).await?;
+            let tmp = dir.join("tmp");
+            fs::create_dir(&tmp)?;
+            let target = dir.join("target");
+            fs::write(&target, "kept\n")?;
+            plant(&target, &tmp.join(REFUSAL_FILE))?;
+            let (_, digest) = policy()?;
+            let decisions = Decisions::new(
+                run()?,
+                Activity::Implement,
+                digest,
+                state,
+                tmp.join(REFUSAL_FILE),
+            );
+
+            decisions
+                .judged(&request("git.write")?, &git_write_refused())
+                .await;
+
+            assert_eq!(fs::read_to_string(&target)?, "kept\n", "{name}");
+            assert!(!target.with_extension("new").exists(), "{name}");
+            assert_eq!(rows(&dir)?.len(), 1, "{name}: the refusal is recorded");
+            assert_eq!(decisions.seal(), Ok(()), "{name}");
+        }
+        Ok(())
+    }
+
     #[test]
-    fn target_class_name_drops_a_host_name_a_class_name_keeps() {
+    fn target_class_name_keeps_class_names_and_drops_hosts() {
         for kept in ["web", "git_local", "a", &"x".repeat(64)] {
             assert_eq!(target_class_name(kept), kept);
         }
@@ -621,19 +700,25 @@ mod tests {
     }
 
     #[test]
-    fn class_name_keeps_class_names_and_drops_urls_and_paths() {
-        for kept in ["web", "git_local", "git.write", "a", &"x".repeat(64)] {
+    fn class_name_keeps_rule_table_classes_and_drops_hosts() {
+        for kept in ["git.publish", "fs.outside_writable", "egress"] {
             assert_eq!(class_name(kept), kept);
+        }
+        for rule in RuleId::ALL {
+            assert_eq!(class_name(rule.row().id), rule.row().id);
         }
         for dropped in [
             "",
+            "host.example",
             "https://example.org",
             "/etc",
             "C:\\x",
             "../up",
-            "Web",
-            "web host",
-            &"x".repeat(65),
+            "web",
+            "tool.unlisted",
+            "git.writes",
+            "GIT.WRITE",
+            " git.write",
         ] {
             assert_eq!(class_name(dropped), "unknown", "{dropped:?}");
         }

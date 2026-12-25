@@ -12,7 +12,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -43,6 +43,10 @@ const GATE_JOBS: [(&str, &str); 3] = [
 
 /// The gate job that runs the Windows jail rows when the jail paths changed.
 const JAIL_JOB: &str = "windows-jail";
+
+/// The gate job that runs the same rows from the x86_64 build under
+/// emulation, for information only.
+const EMULATED_JOB: &str = "windows-jail-x86_64";
 
 fn workspace_root() -> Result<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1018,11 +1022,16 @@ fn workflow_dist_build_static_relay_check_refuses_anything_but_a_static_executab
 #[test]
 fn workflow_gate_lane_gate_ok_fails_without_a_dist_success() -> Result<()> {
     let gate = workflow("gate.yaml")?;
-    let verdict = step(job(&gate, "gate-ok")?, "verdict")?;
+    let gate_ok = job(&gate, "gate-ok")?;
+    // GitHub counts a skipped required check as passed, so the job runs
+    // also after a job it needs failed or was cancelled.
+    assert_eq!(text(gate_ok, "if"), Some("always()"));
+    let verdict = step(gate_ok, "verdict")?;
     let scratch = tempfile::tempdir()?;
 
     for (suite, dist, own, code) in [
         ("success", "success", "true", 0),
+        ("cancelled", "success", "true", 1),
         ("success", "failure", "true", 1),
         ("success", "skipped", "true", 1),
         ("failure", "success", "true", 1),
@@ -1412,12 +1421,12 @@ fn workflow_gate_windows_jail_runs_j1_and_j2_on_windows_11_arm_when_due() -> Res
     let gate = workflow("gate.yaml")?;
     let jail = job(&gate, JAIL_JOB)?;
     assert_eq!(text(jail, "runs-on"), Some("windows-11-arm"));
+    assert_eq!(minutes(jail), Some(60));
     assert_eq!(needs(jail), ["plan"]);
     let due = format!("{GATE_DUE} && needs.plan.outputs.jail == 'true'");
     assert_eq!(text(jail, "if"), Some(due.as_str()));
 
-    // Node 24 and the locked worker bundle, then the aarch64 rows, then
-    // the one x86_64 run under emulation, which decides nothing.
+    // Node 24 and the locked worker bundle, then the aarch64 rows.
     let setup = uses(jail, "actions/setup-node")?;
     assert_eq!(setup.len(), 1, "{JAIL_JOB} installs Node once");
     let with = setup[0]
@@ -1438,34 +1447,17 @@ fn workflow_gate_windows_jail_runs_j1_and_j2_on_windows_11_arm_when_due() -> Res
         node,
         step_index(jail, "worker")?,
         step_index(jail, "jail rows")?,
-        step_index(jail, "jail rows x86_64")?,
     ];
     assert!(order.is_sorted(), "{order:?}");
 
-    let toolchain = text(step(jail, "toolchain")?, "run").context("the toolchain step runs")?;
-    assert!(
-        toolchain.contains("rustup target add x86_64-pc-windows-msvc"),
-        "{toolchain}"
-    );
     let native = text(step(jail, "jail rows")?, "run").context("the rows step runs")?;
     let call = Regex::new(r"(?m)^\s*just jail-rows(\s|$)")?;
     assert!(call.is_match(native), "{native}");
-    assert!(
-        !native.contains("--target"),
-        "the rows run the native aarch64 build"
-    );
-    let emulated = step(jail, "jail rows x86_64")?;
-    let script = text(emulated, "run").context("the x86_64 step runs")?;
-    assert!(
-        script.contains("just jail-rows --target x86_64-pc-windows-msvc"),
-        "{script}"
-    );
-    assert_eq!(
-        emulated
-            .as_mapping_get("continue-on-error")
-            .and_then(YamlOwned::as_bool),
-        Some(true)
-    );
+    // The job has a time limit of its own to keep, so no other run of the
+    // rows shares it.
+    for script in scripts(jail)? {
+        assert!(!script.contains("--target"), "{script}");
+    }
 
     // The recipe runs every test of the row binary, the ignored ones
     // included, one at a time, and the binary holds exactly these, all
@@ -1488,6 +1480,133 @@ fn workflow_gate_windows_jail_runs_j1_and_j2_on_windows_11_arm_when_due() -> Res
             .map(|name| ((*name).to_owned(), true))
             .collect::<BTreeMap<_, _>>()
     );
+    Ok(())
+}
+
+/// Whether `node`, a job or a step, passes over its own failure.
+fn continues_on_error(node: &YamlOwned) -> bool {
+    node.as_mapping_get("continue-on-error")
+        .is_some_and(|value| value.as_bool() != Some(false))
+}
+
+/// The time limit of `node`, a job or a step, in minutes.
+fn minutes(node: &YamlOwned) -> Option<i64> {
+    node.as_mapping_get("timeout-minutes")
+        .and_then(YamlOwned::as_integer)
+}
+
+#[test]
+fn workflow_gate_windows_jail_emulated_rows_start_beside_the_native_ones() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let (native, emulated) = (job(&gate, JAIL_JOB)?, job(&gate, EMULATED_JOB)?);
+    for key in ["needs", "runs-on"] {
+        assert_eq!(text(emulated, key), text(native, key), "{key}");
+    }
+    // A release starts when the gate run of a push has ended, so that run
+    // must not hold this job.
+    let due = text(native, "if").context("the native job has a condition")?;
+    assert_eq!(
+        text(emulated, "if"),
+        Some(format!("github.event_name == 'pull_request' && {due}").as_str())
+    );
+    let permissions = emulated
+        .as_mapping_get("permissions")
+        .and_then(YamlOwned::as_mapping)
+        .context("the emulated job sets its permissions")?;
+    assert_eq!(permissions.len(), 1, "{permissions:?}");
+    assert_eq!(
+        emulated
+            .as_mapping_get("permissions")
+            .and_then(|permissions| text(permissions, "contents")),
+        Some("read")
+    );
+    let release = workflow("release.yaml")?;
+    let prepare = text(job(&release, "prepare")?, "if").context("prepare has a condition")?;
+    assert!(
+        prepare.contains("github.event.workflow_run.event == 'push'"),
+        "{prepare}"
+    );
+    assert_eq!(
+        text(step(emulated, "toolchain")?, "run"),
+        Some("rustup toolchain install && rustup target add x86_64-pc-windows-msvc")
+    );
+    let rows = step(emulated, "rows")?;
+    assert_eq!(
+        text(rows, "run"),
+        Some("just jail-rows --target x86_64-pc-windows-msvc")
+    );
+    assert!(step_index(emulated, "worker")? < step_index(emulated, "rows")?);
+    Ok(())
+}
+
+/// A job that passes over its own failure is informational. Its result must
+/// reach neither a required check nor the run's conclusion.
+#[test]
+fn workflow_gate_windows_jail_informational_job_is_never_needed() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let jobs = jobs(&gate)?;
+    let informational: Vec<&str> = jobs
+        .iter()
+        .filter(|(_, job)| continues_on_error(job))
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(informational, [EMULATED_JOB]);
+    for (name, job) in &jobs {
+        for needed in needs(job) {
+            assert!(!informational.contains(&needed), "{name} needs {needed}");
+        }
+        // A step of a deciding job that is passed over would hide a failure.
+        for step in steps(job)? {
+            assert!(
+                *name == EMULATED_JOB || !continues_on_error(step),
+                "{name} passes over a failing step"
+            );
+        }
+    }
+
+    // A step out of time fails and is passed over; a job out of time is
+    // cancelled, which continue-on-error does not promise to pass over. So
+    // the step ends first, with room for the job's set-up.
+    let emulated = job(&gate, EMULATED_JOB)?;
+    let rows = step(emulated, "rows")?;
+    assert!(continues_on_error(rows));
+    assert_eq!(minutes(emulated), Some(90));
+    let limit = minutes(rows).context("the rows step has a time limit")?;
+    assert!(limit + 15 <= 90, "{limit}");
+
+    // Reuse looks up the check run gate-suite, which only the job of that
+    // name reports.
+    let plan = text(step(job(&gate, "plan")?, "plan")?, "run").context("plan runs")?;
+    assert!(plan.contains("check-runs?check_name=gate-suite&"), "{plan}");
+    for (name, job) in &jobs {
+        assert_eq!(text(job, "name"), None, "{name} reports under its own id");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_windows_jail_emulated_verdict_passes_whatever_the_rows_gave() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let verdict = step(job(&gate, EMULATED_JOB)?, "verdict")?;
+    assert_eq!(text(verdict, "if"), Some("${{ !cancelled() }}"));
+    let env = verdict
+        .as_mapping_get("env")
+        .context("the verdict reads the rows step")?;
+    assert_eq!(text(env, "ROWS"), Some("${{ steps.rows.outcome }}"));
+    let scratch = tempfile::tempdir()?;
+    for (outcome, said) in [
+        ("success", "passed"),
+        ("failure", "failed or ran out of time"),
+        ("skipped", "did not run"),
+    ] {
+        let ran = run_step(verdict, scratch.path(), &[("ROWS", outcome)])?;
+        assert_eq!(ran.code, Some(0), "{outcome}: {}", ran.stderr);
+        assert_eq!(
+            ran.summary,
+            format!("x86_64 jail rows under emulation: {said}\n")
+        );
+    }
     Ok(())
 }
 
@@ -1524,8 +1643,9 @@ fn workflow_gate_windows_jail_joins_gate_suite_only_when_due() -> Result<()> {
 /// prints `output` and exits with `exit`. `binary` is the row test the
 /// step's `ROWS` names, or `None` for windows-jail, whose recipe names
 /// its own. `setup` is the e2e test filter the step's `SETUP_ROW` names,
-/// and `hook` the eawf-hub library test filter its `HOOK_ROW` names, each
-/// with the output and exit of its run, for a step that runs one.
+/// and `hook` the eawf-hub library test its `HOOK_ROW` wants among the
+/// ignored ones, each with the output and exit of its run, for a step that
+/// runs one.
 #[cfg(target_os = "linux")]
 fn jail_rows(
     job_name: &str,
@@ -1548,7 +1668,7 @@ fn jail_rows(
         "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FAKE_JUST_LOG\"\n\
          if [ \"${2:-}\" = --test ] && [ \"${3:-}\" = e2e ]; then\n\
          printf '%s\\n' \"$FAKE_SETUP_OUTPUT\"\nexit \"$FAKE_SETUP_EXIT\"\nfi\n\
-         if [ \"${2:-}\" = --lib ]; then\n\
+         if [ \"${1:-}\" = jail-lib-rows ]; then\n\
          printf '%s\\n' \"$FAKE_HOOK_OUTPUT\"\nexit \"$FAKE_HOOK_EXIT\"\nfi\n\
          printf '%s\\n' \"$FAKE_JAIL_OUTPUT\"\nexit \"$FAKE_JAIL_EXIT\"\n",
     )?;
@@ -1581,17 +1701,46 @@ fn jail_rows(
         ]);
         calls.push(format!("jail-rows --test e2e {filter}"));
     }
-    if let Some((filter, output, exit)) = hook {
+    if let Some((wanted, output, exit)) = hook {
         env.extend([
-            ("HOOK_ROW", filter),
+            ("HOOK_ROW", wanted),
             ("FAKE_HOOK_OUTPUT", output),
             ("FAKE_HOOK_EXIT", exit),
         ]);
-        calls.push(format!("jail-rows --lib {filter}"));
+        calls.push("jail-lib-rows".to_owned());
     }
     let ran = run_step(rows, scratch.path(), &env)?;
     assert_eq!(ran.just_calls, calls);
     Ok(ran)
+}
+
+/// Two tests of the Windows jail row binary, and the panic of a failed row.
+#[cfg(target_os = "linux")]
+const ESCAPE_ROWS: &str = "rows_hold_inside_the_mxc_container_of_the_hub_run_launch";
+#[cfg(target_os = "linux")]
+const LOGIN_ROW: &str = "codex_run_reads_its_login_through_the_home_link_and_cannot_write_it";
+#[cfg(target_os = "linux")]
+const ROW_PANIC: &str = "thread 'rows' (42) panicked at crates/eawf-hub/tests/windows_jail_escape.rs:1277:5:\n\
+                         every attempt holds or reports its limit";
+
+/// Runs the "jail rows" step of the Windows job over the log libtest
+/// prints when each test of `failed` fails with the output beside it.
+#[cfg(target_os = "linux")]
+fn failed_jail_rows(failed: &[(&str, &str)]) -> Result<Ran> {
+    let mut log = format!("running {} tests\n", failed.len());
+    for (name, _) in failed {
+        log.push_str(&format!("test {name} ... FAILED\n"));
+    }
+    log.push_str("\nfailures:\n\n");
+    for (name, output) in failed {
+        log.push_str(&format!("---- {name} stdout ----\n{output}\n\n"));
+    }
+    log.push_str("\nfailures:\n");
+    for (name, _) in failed {
+        log.push_str(&format!("    {name}\n"));
+    }
+    log.push_str("\ntest result: FAILED. 0 passed; 1 failed; 0 ignored");
+    jail_rows(JAIL_JOB, None, None, None, &log, "101")
 }
 
 #[cfg(target_os = "linux")]
@@ -1608,16 +1757,17 @@ fn workflow_gate_windows_jail_reports_backend_unavailable_apart_from_a_failing_r
     assert_eq!(passed.code, Some(0), "{}", passed.stderr);
     assert!(!passed.summary.contains("backend_unavailable"));
 
-    // The container never started: the image cannot run the jail.
-    let unavailable = jail_rows(
-        JAIL_JOB,
-        None,
-        None,
-        None,
-        "Error: JailUnavailable { backend: Mxc, reason: \"the MXC container did not start: \
-         ProcessContainer is not supported\" }\ntest result: FAILED. 1 passed; 1 failed",
-        "101",
-    )?;
+    // The container never started: the image cannot run the jail. A test
+    // may then panic, once its diagnosis shows that the probe ran nothing.
+    let no_container = "JailUnavailable { backend: Mxc, reason: \"the MXC container did not \
+                        start: ProcessContainer is not supported\" }";
+    let returned = format!("Error: {no_container}");
+    let unstarted = format!(
+        "records of RUN-00000001:\n  run.error {{\"code\":\"jail_unavailable\",\"message\":\
+         \"the MXC container did not start\"}}\nprobe-results.jsonl:\n  none: not found\n\
+         {ROW_PANIC}"
+    );
+    let unavailable = failed_jail_rows(&[(LOGIN_ROW, &unstarted), (ESCAPE_ROWS, &returned)])?;
     assert_eq!(unavailable.code, Some(101));
     assert!(
         unavailable.summary.starts_with("backend_unavailable: "),
@@ -1625,23 +1775,76 @@ fn workflow_gate_windows_jail_reports_backend_unavailable_apart_from_a_failing_r
         unavailable.summary
     );
 
-    // A row escaped: the jail ran and failed.
-    let escaped = jail_rows(
+    // The jail refused for another cause, which the summary names in the
+    // refusal's own words.
+    for line in [
+        "Error: jail_unavailable: the hub runs in the window station Service-0x0-3e7$, \
+         which is not interactive",
+        "Error: JailUnavailable { backend: Mxc, reason: \"the MXC container request does \
+         not fit this host: no such folder\" }",
+    ] {
+        let refused = failed_jail_rows(&[(ESCAPE_ROWS, line)])?;
+        assert_eq!(refused.code, Some(101));
+        assert_eq!(refused.summary, format!("jail_unavailable: {line}\n"));
+    }
+
+    // A row escaped or did not hold: that wins over a refusal of another
+    // test, over one its own Run was right to report, and over a program of
+    // its diagnosis that did not start.
+    let ran = format!(
+        "probe-results.jsonl:\n{{\"row\":\"J2\"}}\n  run.error jail_unavailable\n{ROW_PANIC}"
+    );
+    let unstarted_program =
+        format!("  git.exe --version: not started: {no_container}\nError: ended");
+    for output in [
+        ROW_PANIC,
+        &format!("jail_unavailable\n{ROW_PANIC}"),
+        &ran,
+        &unstarted_program,
+    ] {
+        for others in [&[][..], &[(LOGIN_ROW, returned.as_str())]] {
+            let mut tests = others.to_vec();
+            tests.push((ESCAPE_ROWS, output));
+            let escaped = failed_jail_rows(&tests)?;
+            assert_eq!(escaped.code, Some(101));
+            assert_eq!(
+                escaped.summary,
+                format!(
+                    "jail rows failed: a row escaped or did not hold its limit: {ESCAPE_ROWS}\n"
+                ),
+                "{output}"
+            );
+        }
+    }
+
+    // No row ran: the build failed, here at a line that names a refusal.
+    let unbuilt = jail_rows(
         JAIL_JOB,
         None,
         None,
         None,
-        "thread 'rows_hold_inside_the_mxc_container_of_the_hub_run_launch' panicked:\n\
-         every attempt holds or reports its limit\ntest result: FAILED. 1 passed; 1 failed",
+        "error[E0425]: cannot find value `jail_unavailable`\nerror: could not compile `eawf-hub`",
         "101",
     )?;
-    assert_eq!(escaped.code, Some(101));
-    assert!(
-        escaped.summary.starts_with("jail rows failed: "),
-        "{}",
-        escaped.summary
+    assert_eq!(unbuilt.code, Some(101));
+    assert_eq!(
+        unbuilt.summary,
+        "jail rows failed: no row ran, so the build or the start of the tests failed\n"
     );
-    assert!(!escaped.summary.contains("backend_unavailable"));
+
+    // The test process ended inside a row.
+    let cut = jail_rows(
+        JAIL_JOB,
+        None,
+        None,
+        None,
+        &format!("running 7 tests\ntest {LOGIN_ROW} ... ok\ntest {ESCAPE_ROWS} ... "),
+        "101",
+    )?;
+    assert_eq!(
+        cut.summary,
+        "jail rows failed: the tests ended before each reported a result\n"
+    );
     Ok(())
 }
 
@@ -1916,9 +2119,9 @@ const SETUP_JAIL_ROW: (&str, &str) = (
     "setup_jail::linux::setup_jail_row_ok_when_bwrap_runs_the_probe_and_the_escape_rows",
 );
 
-/// The lane that also runs the ignored eawf-hub library test of the hub
-/// commit's pre-commit hook in the bwrap gate jail, and that test's path in
-/// the eawf-hub library.
+/// The lane that also runs every ignored eawf-hub library test, and the
+/// path of the one its log must show, that of the hub commit's pre-commit
+/// hook in the bwrap gate jail.
 const HOOK_JAIL_ROW: (&str, &str) = (
     "gate-linux",
     "jail::commit::tests::precommit_jailed_store_unchanged_and_confined_under_bwrap",
@@ -1933,7 +2136,7 @@ fn hub_test_source(binary: &str) -> Result<String> {
 #[test]
 fn workflow_gate_jail_lanes_run_the_rows_and_jail_off_inversion_after_the_suite() -> Result<()> {
     let gate = workflow("gate.yaml")?;
-    let call = Regex::new(r#"(?m)^\s*just jail-rows (--test "\$ROWS"|"\$@")(\s|$)"#)?;
+    let call = Regex::new(r#"(?m)^\s*(just|rows "\$ROWS" "") jail-rows --test "\$ROWS"(\s|$)"#)?;
     for (name, binary, condition, tests) in JAIL_LANES {
         let job = job(&gate, name)?;
         let rows = step(job, "jail rows")?;
@@ -2002,8 +2205,8 @@ fn workflow_gate_jail_lanes_linux_runs_the_ignored_setup_jail_row_after_its_rows
             .with_context(|| format!("{lane} runs {line}: {script}"))
     };
     assert!(
-        position("rows \"$ROWS\" \"\" --test \"$ROWS\" || status=$?")?
-            < position("rows e2e \"$SETUP_ROW\" --test e2e || status=$?")?
+        position("rows \"$ROWS\" \"\" jail-rows --test \"$ROWS\" || status=$?")?
+            < position("rows e2e \"$SETUP_ROW\" jail-rows --test e2e \"$SETUP_ROW\" || status=$?")?
     );
 
     // The filter names one ignored test, compiled on Linux, in a module
@@ -2045,12 +2248,12 @@ fn workflow_gate_jail_lanes_linux_runs_the_ignored_hub_commit_hook_row_after_the
             .with_context(|| format!("{lane} runs {line}: {script}"))
     };
     assert!(
-        position("rows e2e \"$SETUP_ROW\" --test e2e || status=$?")?
-            < position("rows eawf-hub \"$HOOK_ROW\" --lib || status=$?")?
+        position("rows e2e \"$SETUP_ROW\" jail-rows --test e2e \"$SETUP_ROW\" || status=$?")?
+            < position("rows library \"$HOOK_ROW\" jail-lib-rows || status=$?")?
     );
 
-    // The filter names one ignored test in the tests module of the source
-    // file its module path names, so the run cannot match nothing.
+    // The wanted test is an ignored one in the tests module of the source
+    // file its module path names, so the run cannot be one of no test.
     let (path, test) = filter.rsplit_once("::").context("a test path")?;
     let module = path
         .strip_suffix("::tests")
@@ -2072,6 +2275,90 @@ fn workflow_gate_jail_lanes_linux_runs_the_ignored_hub_commit_hook_row_after_the
     Ok(())
 }
 
+/// Every `.rs` file under `folder`.
+fn rust_files(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut folders = vec![folder.to_owned()];
+    let mut files = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The suite skips an ignored test, so each one of eawf-hub and eawf-jail
+/// must be in a run of a gate job: a library test in the unfiltered run of
+/// the Linux lane, and an integration test in a row binary, whose runs
+/// include every ignored test.
+#[test]
+fn workflow_gate_jail_lanes_run_every_ignored_hub_and_jail_test() -> Result<()> {
+    let recipes = recipes()?;
+    let recipe = recipes
+        .get("jail-lib-rows")
+        .context("the jail-lib-rows recipe")?;
+    assert_eq!(
+        recipe.body,
+        [
+            "cargo test --locked --package eawf-hub --package eawf-jail --features eawf-jail/jail-off --lib --no-fail-fast -- --ignored --test-threads=1"
+        ]
+    );
+
+    let crates = ["eawf-hub", "eawf-jail"].map(|name| Path::new("crates").join(name));
+    let root = workspace_root()?;
+    let row_binaries: Vec<PathBuf> = JAIL_LANES
+        .iter()
+        .map(|(_, binary, _, _)| *binary)
+        .chain([JAIL_TEST])
+        .map(|binary| root.join(format!("crates/eawf-hub/tests/{binary}.rs")))
+        .collect();
+    let ignored = Regex::new(r#"^(?:#\[.*\] *)?#\[ignore\b(?: = "([^"]*)")?"#)?;
+    let conditional = Regex::new(r"^(?:#\[.*\] *)?#\[cfg_attr\(.*\bignore\b")?;
+    for krate in crates {
+        let sources = root.join(&krate).join("src");
+        let mut in_library = 0;
+        for path in rust_files(&root.join(&krate))? {
+            let source = fs::read_to_string(&path)?;
+            for line in source.lines().map(str::trim) {
+                let at = path.display();
+                assert!(
+                    !conditional.is_match(line),
+                    "{at}: ignore it always: {line}"
+                );
+                let Some(found) = ignored.captures(line) else {
+                    continue;
+                };
+                if path.starts_with(&sources) {
+                    // The lane that runs it is Linux, so its reason names
+                    // what that lane has and the suite's other legs lack, or
+                    // that it writes outside a jail.
+                    let reason = found.get(1).map_or("", |reason| reason.as_str());
+                    assert!(
+                        ["bwrap", "systemd", "unjailed"]
+                            .iter()
+                            .any(|need| reason.contains(need)),
+                        "{at}: no gate step runs a library test ignored for {reason:?}"
+                    );
+                    in_library += 1;
+                } else {
+                    assert!(
+                        row_binaries.contains(&path),
+                        "{at}: no gate step runs {line}"
+                    );
+                }
+            }
+        }
+        assert!(in_library > 0, "{} has a library row", krate.display());
+    }
+    Ok(())
+}
+
 #[test]
 fn workflow_gate_jail_lanes_linux_host_installs_bubblewrap_and_loads_the_apparmor_profile()
 -> Result<()> {
@@ -2080,12 +2367,25 @@ fn workflow_gate_jail_lanes_linux_host_installs_bubblewrap_and_loads_the_apparmo
     let host = step(linux, "jail-host")?;
     assert_eq!(text(host, "name"), Some("jail host"));
     assert_eq!(text(host, "if"), Some("${{ !cancelled() }}"));
+    // The suite's own launch of a jailed Run needs the host as the rows do.
     let order = [
-        step_index(linux, "test")?,
         step_index(linux, "jail-host")?,
+        step_index(linux, "test")?,
         step_index(linux, "jail rows")?,
     ];
     assert!(order.is_sorted(), "{order:?}");
+    // A host that starts no jail reds the leg and still leaves the suite's
+    // verdict.
+    let suite = step(linux, "test")?;
+    assert_eq!(
+        text(suite, "if"),
+        Some("${{ !cancelled() && steps.worker.outcome == 'success' }}")
+    );
+    assert_eq!(
+        step_index(linux, "worker")? + 1,
+        step_index(linux, "jail-host")?
+    );
+    assert_eq!(text(step(linux, "worker")?, "id"), Some("worker"));
 
     let script = text(host, "run").context("the jail host step runs")?;
     let lines: BTreeSet<&str> = script.lines().map(str::trim).collect();
@@ -2249,8 +2549,8 @@ fn workflow_gate_jail_lanes_linux_fails_a_named_row_that_runs_no_test() -> Resul
     let other = passed(&format!("{hook}_too"));
     for (setup_output, hook_output, label, test) in [
         (none, hook_ok.as_str(), "e2e", setup),
-        (setup_ok.as_str(), none, "eawf-hub", hook),
-        (setup_ok.as_str(), other.as_str(), "eawf-hub", hook),
+        (setup_ok.as_str(), none, "library", hook),
+        (setup_ok.as_str(), other.as_str(), "library", hook),
     ] {
         let ran = jail_rows(
             lane,
@@ -2305,17 +2605,17 @@ fn workflow_gate_jail_lanes_linux_passes_a_named_row_whose_result_line_a_child_s
         "0",
     )?;
     assert_eq!(ran.code, Some(1), "{}", ran.stderr);
-    assert_eq!(
-        ran.summary,
-        format!("eawf-hub failed: {hook} did not run\n")
-    );
+    assert_eq!(ran.summary, format!("library failed: {hook} did not run\n"));
     Ok(())
 }
 
 #[test]
 fn workflow_gate_jail_lanes_keep_one_rust_cache_key_per_leg() -> Result<()> {
     let gate = workflow("gate.yaml")?;
-    let legs = GATE_JOBS.iter().map(|(name, _)| *name).chain([JAIL_JOB]);
+    let legs = GATE_JOBS
+        .iter()
+        .map(|(name, _)| *name)
+        .chain([JAIL_JOB, EMULATED_JOB]);
     for name in legs {
         let cache = uses(job(&gate, name)?, "Swatinem/rust-cache")?;
         assert_eq!(cache.len(), 1, "{name} restores one cache");
@@ -2327,6 +2627,20 @@ fn workflow_gate_jail_lanes_keep_one_rust_cache_key_per_leg() -> Result<()> {
         assert!(shared.is_none(), "{name} shares its cache key");
     }
     Ok(())
+}
+
+/// The log libtest prints when each test of `failed` fails, ending with its
+/// list of failed tests.
+#[cfg(target_os = "linux")]
+fn red_log(failed: &[&str]) -> String {
+    let each = |line: fn(&str) -> String| failed.iter().map(|name| line(name)).collect::<String>();
+    format!(
+        "{}\nfailures:\n\n{}\nfailures:\n{}\ntest result: FAILED. 0 passed; {} failed",
+        each(|name| format!("test {name} ... FAILED\n")),
+        each(|name| format!("---- {name} stdout ----\n    output\n\n")),
+        each(|name| format!("    {name}\n")),
+        failed.len()
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -2351,18 +2665,12 @@ fn workflow_gate_jail_lanes_report_the_failing_row_tests_of_each_lane() -> Resul
         assert_eq!(passed.code, Some(0), "{name}: {}", passed.stderr);
         assert_eq!(passed.summary, "", "{name}");
 
-        let one = format!(
-            "test {rows} ... FAILED\ntest {jail_off} ... ok\n\nfailures:\n\n\
-             test result: FAILED. 1 passed; 1 failed"
-        );
+        let one = format!("test {jail_off} ... ok\n{}", red_log(&[rows]));
         let ran = jail_rows(name, Some(binary), setup, hook, &one, "101")?;
         assert_eq!(ran.code, Some(101), "{name}");
         assert_eq!(ran.summary, format!("{binary} failed: {rows}\n"));
 
-        let both = format!(
-            "test {rows} ... FAILED\ntest {jail_off} ... FAILED\n\n\
-             test result: FAILED. 0 passed; 2 failed"
-        );
+        let both = red_log(&[rows, jail_off]);
         let ran = jail_rows(name, Some(binary), setup, hook, &both, "101")?;
         assert_eq!(ran.code, Some(101), "{name}");
         assert_eq!(
@@ -2389,7 +2697,7 @@ fn workflow_gate_jail_lanes_report_the_failing_row_tests_of_each_lane() -> Resul
     // A red setup jail row fails the step after green rows, and beside red
     // rows each run names its own failing test.
     let (_, binary, _, [rows, _]) = JAIL_LANES[0];
-    let red = format!("test {filter} ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed");
+    let red = red_log(&[filter]);
     let setup = Some((filter, red.as_str(), "101"));
     let hook = Some((hook_filter, hook_ok.as_str(), "0"));
     let ran = jail_rows(
@@ -2403,7 +2711,7 @@ fn workflow_gate_jail_lanes_report_the_failing_row_tests_of_each_lane() -> Resul
     assert_eq!(ran.code, Some(101));
     assert_eq!(ran.summary, format!("e2e failed: {filter}\n"));
 
-    let one = format!("test {rows} ... FAILED\n\ntest result: FAILED. 2 passed; 1 failed");
+    let one = red_log(&[rows]);
     let ran = jail_rows(setup_lane, Some(binary), setup, hook, &one, "101")?;
     assert_eq!(ran.code, Some(101));
     assert_eq!(
@@ -2411,10 +2719,19 @@ fn workflow_gate_jail_lanes_report_the_failing_row_tests_of_each_lane() -> Resul
         format!("{binary} failed: {rows}\ne2e failed: {filter}\n")
     );
 
-    // A red hook row fails the step after green rows and a green setup row,
-    // and names its own failing test.
-    let red_hook =
-        format!("test {hook_filter} ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed");
+    // Red library rows fail the step after green rows and a green setup
+    // row, and name the failing tests of both crates, also one whose result
+    // a build's output split from its name.
+    let jailed = "linux::tests::backend_probe_live_passes_on_this_host";
+    let red_hook = format!(
+        "{}\n\n{}",
+        red_log(&[hook_filter]).replacen(
+            " ... FAILED",
+            " ...     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s\nFAILED",
+            1
+        ),
+        red_log(&[jailed])
+    );
     let ran = jail_rows(
         hook_lane,
         Some(binary),
@@ -2424,18 +2741,25 @@ fn workflow_gate_jail_lanes_report_the_failing_row_tests_of_each_lane() -> Resul
         "0",
     )?;
     assert_eq!(ran.code, Some(101));
-    assert_eq!(ran.summary, format!("eawf-hub failed: {hook_filter}\n"));
+    assert_eq!(
+        ran.summary,
+        format!("library failed: {hook_filter}, {jailed}\n")
+    );
     Ok(())
 }
 
-// The Node lane: the TypeScript worker on the fast lane and every gate leg.
+// The Node lane: the TypeScript worker on the fast lane and every gate and
+// nightly test leg.
 
 /// The jobs that build and test the worker, by workflow.
-const NODE_JOBS: [(&str, &str); 4] = [
+const NODE_JOBS: [(&str, &str); 7] = [
     ("ci.yaml", "fast-linux"),
     ("gate.yaml", "gate-linux"),
     ("gate.yaml", "gate-macos"),
     ("gate.yaml", "gate-windows"),
+    ("nightly.yaml", "nightly-linux"),
+    ("nightly.yaml", "nightly-macos"),
+    ("nightly.yaml", "nightly-windows"),
 ];
 
 /// The lockfile the npm cache is keyed on.
@@ -2511,7 +2835,7 @@ fn workflow_node_lane_pins_setup_node_by_commit_sha_with_its_tag() -> Result<()>
         assert!(!pinned.is_match(unpinned), "{unpinned}");
     }
     let tagged = Regex::new(r"^\s*- uses: actions/setup-node@[0-9a-f]{40} # v\d+\.\d+\.\d+$")?;
-    for file in ["ci.yaml", "gate.yaml"] {
+    for file in ["ci.yaml", "gate.yaml", "nightly.yaml"] {
         let workflow = workflow(file)?;
         for (job_file, name) in NODE_JOBS {
             if job_file != file {
@@ -2719,6 +3043,71 @@ fn workflow_recipes_every_nightly_job_name_starts_nightly() -> Result<()> {
     assert!(!names.is_empty(), "nightly.yaml has jobs");
     for name in names {
         assert!(name.starts_with("nightly-"), "{name}");
+    }
+    Ok(())
+}
+
+/// The tools `job` installs through install-action.
+fn installed_tools(job: &YamlOwned) -> Result<BTreeSet<&str>> {
+    let install = uses(job, "taiki-e/install-action")?;
+    let with = install
+        .first()
+        .and_then(|step| step.as_mapping_get("with"))
+        .context("the job installs its tools")?;
+    Ok(text(with, "tool")
+        .context("the step names its tools")?
+        .split(',')
+        .collect())
+}
+
+/// A nightly test job runs the suite of its gate job, so it needs every
+/// set-up step the gate job takes before it. Left out are the steps and
+/// tools of the gate's other checks.
+#[test]
+fn workflow_recipes_nightly_test_jobs_set_up_what_their_gate_job_does() -> Result<()> {
+    let (gate, nightly) = (workflow("gate.yaml")?, workflow("nightly.yaml")?);
+    for (gate_name, image) in GATE_JOBS {
+        let name = gate_name.replace("gate-", "nightly-");
+        let (gated, night) = (job(&gate, gate_name)?, job(&nightly, &name)?);
+        assert_eq!(text(night, "runs-on"), Some(image), "{name}");
+        let env = night
+            .as_mapping_get("env")
+            .with_context(|| format!("{name} sets its environment"))?;
+        assert_eq!(text(env, "NEXTEST_PROFILE"), Some("nightly"), "{name}");
+        assert_eq!(text(env, "PROPTEST_CASES"), Some("10000"), "{name}");
+        assert!(!continues_on_error(night), "{name}");
+        for step in steps(night)? {
+            assert!(
+                !continues_on_error(step),
+                "{name} passes over a failing step"
+            );
+        }
+        let mut last = None;
+        for wanted in &steps(gated)?[..step_index(gated, "test")? + 1] {
+            let same = match (text(wanted, "uses"), text(wanted, "name")) {
+                // The nightly run checks out dev and saves no cache.
+                (Some(action), _) => steps(night)?.iter().position(|step| {
+                    text(step, "uses") == Some(action)
+                        && (!action.starts_with("actions/setup-node@") || step == wanted)
+                }),
+                (None, Some("supply chain" | "toolchain")) => continue,
+                (None, _) => steps(night)?.iter().position(|step| step == wanted),
+            };
+            assert!(same.is_some(), "{name} lacks {wanted:?}");
+            assert!(same > last, "{name} takes {wanted:?} too early");
+            last = same;
+        }
+        let missing: Vec<&str> = installed_tools(gated)?
+            .difference(&installed_tools(night)?)
+            .copied()
+            .filter(|tool| !["cargo-deny", "cargo-llvm-cov"].contains(tool))
+            .collect();
+        assert_eq!(missing, Vec::<&str>::new(), "{name}");
+        assert!(
+            text(step(night, "toolchain")?, "run")
+                .is_some_and(|run| run.starts_with("rustup toolchain install")),
+            "{name}"
+        );
     }
     Ok(())
 }

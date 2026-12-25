@@ -157,8 +157,8 @@ jobs:
           tool: just,cargo-nextest,cargo-deny,cargo-llvm-cov
           fallback: none
       # The secret-scan configuration test runs the pinned hook through
-      # pre-commit. It is compiled on Linux only, so only this job installs
-      # pre-commit.
+      # pre-commit. It is compiled on Linux only, so no other gate job
+      # installs pre-commit.
       - name: pre-commit
         run: pipx install pre-commit==4.7.0
       # The worker's oldest supported Node: the worker recipe and the xtask
@@ -171,8 +171,40 @@ jobs:
       - name: supply chain
         run: just deny
       - name: worker
+        id: worker
         run: just worker-test
+      # The suite holds a test that launches a jailed Run where bwrap is
+      # installed and only checks the refusal elsewhere, so bwrap comes
+      # before it. Ubuntu 24.04 restricts unprivileged user namespaces to
+      # binaries an AppArmor profile allows, and the runner image ships no
+      # profile for bwrap: the step loads one that allows /usr/bin/bwrap
+      # alone, which keeps the restriction for every other binary, as later
+      # releases do. The two profile commands are the ones eawf prints on
+      # 24.04.
+      # The jail's scope needs the runner user's systemd, which a lingering
+      # user manager provides. A host that cannot start a scoped jail fails
+      # here, apart from a row that escaped, and the suite runs all the same.
+      - name: jail host
+        id: jail-host
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap strace
+          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/bwrap > /dev/null
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          {
+            echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+            echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
+          } >> "$GITHUB_ENV"
+          systemd-run --user --scope --quiet -p MemoryMax=64M -p TasksMax=64 -- \
+            /usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net --die-with-parent /bin/true
       - name: test
+        if: ${{ !cancelled() && steps.worker.outcome == 'success' }}
         run: just test-all
       - name: coverage
         run: just coverage
@@ -221,42 +253,16 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       # The jail rows of each leg run after the suite and also when it
-      # failed, so a leg always carries its jail verdict. Ubuntu 24.04
-      # restricts unprivileged user namespaces to binaries an AppArmor
-      # profile allows, and the runner image ships no profile for bwrap:
-      # the step loads one that allows /usr/bin/bwrap alone, which keeps
-      # the restriction for every other binary, as later releases do. The
-      # two profile commands are the ones eawf prints on 24.04.
-      # The jail's scope needs the runner user's systemd, which a lingering
-      # user manager provides. A host that cannot start a scoped jail fails
-      # here, apart from a row that escaped.
-      - name: jail host
-        id: jail-host
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap strace
-          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/bwrap > /dev/null
-          sudo apparmor_parser -r /etc/apparmor.d/bwrap
-          sudo loginctl enable-linger "$(id -un)"
-          sudo systemctl start "user@$(id -u).service"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          {
-            echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
-            echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
-          } >> "$GITHUB_ENV"
-          systemd-run --user --scope --quiet -p MemoryMax=64M -p TasksMax=64 -- \
-            /usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net --die-with-parent /bin/true
+      # failed, so a leg always carries its jail verdict.
       # Every row test of the Linux table, ignored ones and the jail-off
-      # inversion included, then the ignored setup jail row and the ignored
-      # hub commit hook row, which need a working bwrap too; each red run
-      # names its failing test in the summary, and each runs whatever the
-      # others give. A run given one test's name passes only when cargo
-      # passed and printed that test's own line not ignored, as cargo
-      # passes a filter that matches nothing. With one test thread a
-      # child's output can split that line from its result.
+      # inversion included, then the ignored setup jail row and every
+      # ignored library test of eawf-hub and eawf-jail, which need a
+      # working bwrap or the user's systemd too; each red run names its
+      # failing tests in the summary, from the list libtest closes with,
+      # and each runs whatever the others give. A run with a
+      # wanted test passes only when cargo passed and printed that test's
+      # own line not ignored, as cargo passes a run of no test. With one
+      # test thread a child's output can split that line from its result.
       - name: jail rows
         if: ${{ !cancelled() && steps.jail-host.outcome == 'success' }}
         env:
@@ -266,16 +272,20 @@ jobs:
         run: |
           set -euo pipefail
           rows() {
-            local label="$1" only="$2" log run=0 failed verdict
+            local label="$1" want="$2" log run=0 failed verdict
             shift 2
             log="$RUNNER_TEMP/jail-rows-$label.log"
-            just jail-rows "$@" ${only:+"$only"} 2>&1 | tee "$log" || run=$?
+            just "$@" 2>&1 | tee "$log" || run=$?
             if [ "$run" -ne 0 ]; then
-              failed=$(awk '/^test .* \.\.\. FAILED$/ { sub(/^test /, ""); sub(/ \.\.\. FAILED$/, ""); printf "%s%s", sep, $0; sep = ", " }' "$log")
+              failed=$(awk '
+                /^failures:$/ { list = ""; next }
+                /^    [^ ]+$/ { list = list ", " $1 }
+                /^test result: FAILED/ { failed = failed list; list = "" }
+                END { print substr(failed, 3) }' "$log")
               verdict="$label failed: ${failed:-no row test reported a result}"
-            elif [ -n "$only" ] && ! awk -v want="test $only ... " 'index($0, want) == 1 && substr($0, length(want) + 1) !~ /^ignored/ { found = 1 } END { exit !found }' "$log"; then
+            elif [ -n "$want" ] && ! awk -v want="test $want ... " 'index($0, want) == 1 && substr($0, length(want) + 1) !~ /^ignored/ { found = 1 } END { exit !found }' "$log"; then
               run=1
-              verdict="$label failed: $only did not run"
+              verdict="$label failed: $want did not run"
             else
               return 0
             fi
@@ -284,9 +294,9 @@ jobs:
             return "$run"
           }
           status=0
-          rows "$ROWS" "" --test "$ROWS" || status=$?
-          rows e2e "$SETUP_ROW" --test e2e || status=$?
-          rows eawf-hub "$HOOK_ROW" --lib || status=$?
+          rows "$ROWS" "" jail-rows --test "$ROWS" || status=$?
+          rows e2e "$SETUP_ROW" jail-rows --test e2e "$SETUP_ROW" || status=$?
+          rows library "$HOOK_ROW" jail-lib-rows || status=$?
           exit "$status"
 
   gate-macos:
@@ -407,14 +417,93 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # The Windows jail rows J-1 and J-2, when the jail paths changed: the
-  # hosted Windows 11 Arm64 image can start the MXC ProcessContainer that
-  # the windows-2025 image lacks. Fork pull requests run it too.
+  # Every test of the Windows jail row binary, built for aarch64, when the
+  # jail paths changed: the hosted Windows 11 Arm64 image can start the MXC
+  # ProcessContainer that the windows-2025 image lacks. Fork pull requests
+  # run it too.
   windows-jail:
     needs: plan
     if: needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.jail == 'true'
     runs-on: windows-11-arm
     timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: just
+          fallback: none
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: worker/claude/package-lock.json
+      - name: worker
+        run: just worker-build
+      # A row that failed for its own sake is named first, whatever refusal
+      # another row reports. A failed test counts as refused only when its
+      # output holds a refusal and no result of the probe, which the test's
+      # diagnosis prints; a panic without that diagnosis is a failed row.
+      # The diagnosis also starts small programs in containers, and one that
+      # did not start refuses no row. When every failure is a refusal, a
+      # container that did not start is the image lacking the back end, and
+      # any other refusal is reported with its own line.
+      - name: jail rows
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/jail-rows.log"
+          status=0
+          just jail-rows 2>&1 | tee "$log" || status=$?
+          if [ "$status" -eq 0 ]; then exit 0; fi
+          failed=$(awk '
+            /^---- .* stdout ----$/ { name[++n] = $2; next }
+            probe { probe = 0; if ($0 !~ /^  none: /) ran[n] = 1 }
+            /^probe-results\.jsonl:$/ { probe = 1; diagnosed[n] = 1 }
+            /^thread .* panicked at / { panicked[n] = 1 }
+            /the MXC container did not start|JailUnavailable|jail_unavailable/ && !/: not started: / { refused[n] = 1 }
+            END {
+              for (i = 1; i <= n; i++)
+                if (!refused[i] || ran[i] || (panicked[i] && !diagnosed[i])) { printf "%s%s", sep, name[i]; sep = ", " }
+            }' "$log")
+          if ! grep -Eq '^test .* \.\.\. ' "$log"; then
+            verdict="jail rows failed: no row ran, so the build or the start of the tests failed"
+          elif [ -n "$failed" ]; then
+            verdict="jail rows failed: a row escaped or did not hold its limit: $failed"
+          elif grep -Fq 'the MXC container did not start' "$log"; then
+            verdict="backend_unavailable: the image started no MXC ProcessContainer, so no jail row ran"
+          elif refused=$(grep -Em1 'JailUnavailable|jail_unavailable' "$log"); then
+            verdict="jail_unavailable: $refused"
+          else
+            verdict="jail rows failed: the tests ended before each reported a result"
+          fi
+          echo "::error::$verdict"
+          echo "$verdict" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+  # The same tests from the shipped x86_64 build, under emulation. The job
+  # records whether they hold and decides nothing: no job needs it, and
+  # neither a failure of it nor running out of time fails the run. The rows
+  # step's own limit ends before the job's, because a step that runs out of
+  # time fails and is passed over by continue-on-error, while the job's
+  # limit cancels the job.
+  # It runs for pull requests only: release.yaml drafts a release once the
+  # whole gate run of a push to dev or main has ended, and would wait for
+  # this job.
+  windows-jail-x86_64:
+    needs: plan
+    if: github.event_name == 'pull_request' && needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true' && needs.plan.outputs.jail == 'true'
+    runs-on: windows-11-arm
+    timeout-minutes: 90
+    continue-on-error: true
     permissions:
       contents: read
     env:
@@ -438,37 +527,26 @@ jobs:
           cache-dependency-path: worker/claude/package-lock.json
       - name: worker
         run: just worker-build
-      # The native aarch64 build decides the job. A launch the jail refused
-      # is the image lacking the back end, reported apart from a row that
-      # escaped or did not hold.
       - name: jail rows
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/jail-rows.log"
-          status=0
-          just jail-rows 2>&1 | tee "$log" || status=$?
-          if [ "$status" -eq 0 ]; then exit 0; fi
-          if grep -Eq 'JailUnavailable|jail_unavailable' "$log"; then
-            verdict="backend_unavailable: the image started no MXC ProcessContainer, so no jail row ran"
-          else
-            verdict="jail rows failed: a row escaped or did not hold its limit"
-          fi
-          echo "::error::$verdict"
-          echo "$verdict" >> "$GITHUB_STEP_SUMMARY"
-          exit "$status"
-      # Whether the shipped x86_64 build holds the rows under emulation is
-      # untested; this run records it and decides nothing.
-      - name: jail rows x86_64
+        id: rows
+        timeout-minutes: 75
         continue-on-error: true
+        run: just jail-rows --target x86_64-pc-windows-msvc
+      - name: verdict
+        if: ${{ !cancelled() }}
+        env:
+          ROWS: ${{ steps.rows.outcome }}
         run: |
           set -euo pipefail
-          if just jail-rows --target x86_64-pc-windows-msvc; then
-            echo "x86_64 jail rows under emulation: passed" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::warning::the x86_64 jail rows failed under emulation"
-            echo "x86_64 jail rows under emulation: failed" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
+          case "$ROWS" in
+            success) verdict="passed" ;;
+            failure) verdict="failed or ran out of time" ;;
+            *) verdict="did not run" ;;
+          esac
+          if [ "$ROWS" != success ]; then
+            echo "::warning::the x86_64 jail rows under emulation: $verdict"
           fi
+          echo "x86_64 jail rows under emulation: $verdict" >> "$GITHUB_STEP_SUMMARY"
 
   gate-suite:
     if: always() && needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true'
@@ -478,7 +556,7 @@ jobs:
     permissions: {}
     steps:
       # windows-jail counts only when the jail paths changed; otherwise it
-      # is skipped as not due.
+      # is skipped as not due. windows-jail-x86_64 never counts.
       - name: aggregate
         env:
           LINUX: ${{ needs.gate-linux.result }}

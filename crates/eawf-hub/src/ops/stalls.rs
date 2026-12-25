@@ -26,7 +26,7 @@ use crate::repo_state::RepoState;
 use crate::resolve::repo_for;
 use crate::scheduler::queue::user_setting;
 use crate::server::Hub;
-use crate::worker::supervise::Start;
+use crate::worker::supervise::{HubRun, Start, hub_run};
 
 /// The methods this module serves.
 pub const METHODS: &[Method] = &[Method {
@@ -71,10 +71,10 @@ async fn stalled(hub: &Arc<Hub>, request: RunStallsRead) -> Result<RunStallsAnsw
     })
 }
 
-/// The standing stalls of the hub's live Runs, by Run key.
+/// The standing stalls of the hub's live Runs.
 #[derive(Debug, Default)]
 pub(crate) struct Stalls {
-    standing: Mutex<BTreeMap<String, (ProjectCode, RunStall)>>,
+    standing: Mutex<BTreeMap<HubRun, RunStall>>,
 }
 
 impl Stalls {
@@ -82,22 +82,21 @@ impl Stalls {
     /// key order.
     pub(crate) fn of(&self, project: &ProjectCode) -> Vec<RunStall> {
         self.lock()
-            .values()
-            .filter(|(of, _)| of == project)
+            .iter()
+            .filter(|((of, _), _)| of == project.as_str())
             .map(|(_, stall)| stall.clone())
             .collect()
     }
 
-    fn stand(&self, project: ProjectCode, stall: RunStall) {
-        self.lock()
-            .insert(stall.run.as_str().to_owned(), (project, stall));
+    fn stand(&self, project: &ProjectCode, stall: RunStall) {
+        self.lock().insert(hub_run(project, &stall.run), stall);
     }
 
-    fn clear(&self, run: &RunKey) {
-        self.lock().remove(run.as_str());
+    fn clear(&self, project: &ProjectCode, run: &RunKey) {
+        self.lock().remove(&hub_run(project, run));
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, (ProjectCode, RunStall)>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<HubRun, RunStall>> {
         self.standing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -205,7 +204,7 @@ impl<'a> StallWatch<'a> {
         self.heard_time = SystemTime::now();
         if self.steered {
             self.steered = false;
-            self.stalls.clear(&self.run);
+            self.stalls.clear(&self.project, &self.run);
         }
     }
 
@@ -245,7 +244,7 @@ impl<'a> StallWatch<'a> {
         self.steered = true;
         if let Some(since) = utc_timestamp(self.heard_time) {
             self.stalls.stand(
-                self.project.clone(),
+                &self.project,
                 RunStall {
                     run: self.run.clone(),
                     task: Some(self.task.clone()),
@@ -268,7 +267,7 @@ impl<'a> StallWatch<'a> {
 
 impl Drop for StallWatch<'_> {
     fn drop(&mut self) {
-        self.stalls.clear(&self.run);
+        self.stalls.clear(&self.project, &self.run);
     }
 }
 

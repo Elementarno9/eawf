@@ -21,6 +21,7 @@ use crate::registry::Refusal;
 use crate::repo_state::{Phase, RepoState};
 use crate::resolve::repo_for;
 use crate::server::Hub;
+use crate::worker::codex;
 
 /// The file name of the program whose `auth status` names how Claude Code
 /// is signed in.
@@ -49,12 +50,31 @@ const RAISE_KEY: &str = "hub-login-question";
 const API_KEY: &str = "ANTHROPIC_API_KEY";
 
 /// The login question a caller of [`raise`] waits on.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Asked {
     /// The repository it was opened in.
     project: ProjectCode,
     /// The key of its question set.
     set: String,
+}
+
+impl Asked {
+    /// Returns the repository the question was opened in.
+    pub(crate) const fn project(&self) -> &ProjectCode {
+        &self.project
+    }
+}
+
+/// What a look at a login question found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// It may still wait for its answer.
+    Waits,
+    /// It is answered, or its repository is no longer registered here.
+    Settled,
+    /// The folder of its registered repository is gone, so nobody can
+    /// answer it.
+    FolderGone,
 }
 
 /// Checks that a Claude worker may launch on the login `auth` of its route
@@ -81,6 +101,34 @@ pub fn gate(auth: LoginAuth, env: &HubEnv) -> Result<(), DomainError> {
         }),
         LoginAuth::Subscription | LoginAuth::ApiKey => Ok(()),
     }
+}
+
+/// Checks that a Codex worker may launch on the login `auth` with the hub's
+/// environment `env`, which the jail passes the `OPENAI_*` names of to the
+/// worker.
+///
+/// # Errors
+///
+/// Returns `login_missing` for `api_key` while `env` holds no
+/// `OPENAI_API_KEY`, or an empty one: the worker would send requests that
+/// name no login.
+pub(crate) fn codex_gate(auth: LoginAuth, env: &HubEnv) -> Result<(), DomainError> {
+    let key = env.get(OsStr::new(codex::session::API_KEY));
+    if auth != LoginAuth::ApiKey || key.is_some_and(|key| !key.is_empty()) {
+        return Ok(());
+    }
+    let name = codex::session::API_KEY;
+    Err(DomainError {
+        code: ErrorCode::LoginMissing,
+        message: format!(
+            "login_missing: accounts.codex.auth is api_key and the hub environment sets no {name}; the hub reads it at its start"
+        ),
+        entity_ref: None,
+        guard: None,
+        remediation: format!(
+            "set {name} where the hub starts and restart the hub, or run eawf config set --user accounts.codex.auth subscription, then dispatch again"
+        ),
+    })
 }
 
 /// Opens the login question in the repository `cwd` lies in, unless one
@@ -189,22 +237,49 @@ async fn waiting(hub: &Arc<Hub>) -> Result<Option<Asked>, Refusal> {
     Ok(None)
 }
 
-/// Returns whether the login question `asked` may still wait for its
-/// answer: `false` only once its repository, open and ready, holds it
-/// answered, or the registry no longer names the repository, as after its
-/// removal or its handover to another hub. While the registry or the
-/// repository cannot be read, as in a drain, the question counts as
-/// waiting. A repository not loaded is opened again to look.
-pub(crate) async fn still_waits(hub: &Arc<Hub>, asked: &Asked) -> bool {
+/// As [`waiting`], after opening every registered repository of `hub`, for
+/// a hub that has just started; one that does not open holds no question
+/// this hub can see answered.
+///
+/// # Errors
+///
+/// Refuses as the registry read does.
+pub(crate) async fn waiting_anywhere(hub: &Arc<Hub>) -> Result<Option<Asked>, Refusal> {
+    for entry in hub.registry.list()? {
+        if let Err(refusal) = repo_for(hub, &entry.main_root).await {
+            tracing::warn!(
+                project = entry.code.as_str(),
+                ?refusal,
+                "no login question is looked for in the repository"
+            );
+        }
+    }
+    waiting(hub).await
+}
+
+/// Looks at the login question `asked`. It is settled only once its
+/// repository, open and ready, holds it answered, or the registry no longer
+/// names the repository, as after its removal or its handover to another
+/// hub. While the registry or the repository cannot be read, as in a drain,
+/// the question counts as waiting. A repository not loaded is opened again
+/// to look.
+pub(crate) async fn look(hub: &Arc<Hub>, asked: &Asked) -> Look {
     let Ok(entries) = hub.registry.list() else {
-        return true;
+        return Look::Waits;
     };
     let Some(entry) = entries
         .into_iter()
         .find(|entry| entry.code == asked.project)
     else {
-        return false;
+        return Look::Settled;
     };
+    // A loaded repository answers from memory, so the folder is looked for
+    // first. Any other error than its absence may pass.
+    if std::fs::metadata(&entry.main_root)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Look::FolderGone;
+    }
     let phase = hub
         .repos
         .loaded()
@@ -213,7 +288,7 @@ pub(crate) async fn still_waits(hub: &Arc<Hub>, asked: &Asked) -> bool {
     let state = match phase {
         // Waiting here for a repository that is being closed could open one
         // that is being removed, so the next look sees to it.
-        Some(Phase::Recovering) => return true,
+        Some(Phase::Recovering) => return Look::Waits,
         Some(Phase::Ready) => {
             let repo = Repo {
                 main_root: entry.main_root,
@@ -223,7 +298,9 @@ pub(crate) async fn still_waits(hub: &Arc<Hub>, asked: &Asked) -> bool {
         }
         None => repo_for(hub, &entry.main_root).await.ok(),
     };
-    state.is_none_or(|state| logins(&state).contains(&(asked.set.clone(), QuestionStatus::Waiting)))
+    let waits = state
+        .is_none_or(|state| logins(&state).contains(&(asked.set.clone(), QuestionStatus::Waiting)));
+    if waits { Look::Waits } else { Look::Settled }
 }
 
 /// Returns the `authMethod` that `claude auth status` prints, run with the

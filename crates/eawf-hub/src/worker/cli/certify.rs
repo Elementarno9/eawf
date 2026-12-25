@@ -11,14 +11,15 @@
 //! probe before its next Run.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, UNIX_EPOCH};
 
 use eawf_config::model::{AtLeastOne, Provider};
-use eawf_jail::env::HubEnv;
+use eawf_jail::credential::{Credential, CredentialError, Login, Provider as Family};
+use eawf_jail::env::{HubEnv, RunEnv, jail_env};
 use eawf_model::runtime_ops::{
     CertifiedRuntime, CertifyOutcome, CertifyStageResult, ProbeCheck, ProbeFailure,
 };
@@ -31,6 +32,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use crate::route::Launch;
 use crate::worker::cli::adapter;
 use crate::worker::cli::argv::TurnKind;
+use crate::worker::supervise::WorkerProgram;
 
 /// The file under the hub home that lists the certified versions.
 pub const FILE: &str = "certifications.json";
@@ -38,6 +40,20 @@ pub const FILE: &str = "certifications.json";
 /// How long one probe may take: under the command line's 30 s answer
 /// timeout, so the operator reads the outcome rather than a timeout.
 const PROBE_WAIT: Duration = Duration::from_secs(25);
+
+/// The Run key the probe's environment is made with; no Run has it, and
+/// the program does not see it.
+const PROBE_RUN: &str = "RUN-00000000";
+
+/// The variables of a jailed Run that a probe does without: no proxy and no
+/// Run stands behind it.
+const NOT_PROBED: [&str; 5] = [
+    "EAWF_RUN",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+];
 
 /// The flags of the argument vector that the program accepts but its
 /// `--help` does not list as options; the probe turn passes both, so a
@@ -129,34 +145,43 @@ pub fn admits(file: &Path, claude: &Path) -> bool {
     })
 }
 
-/// Probes the program `claude`, a resolved path, run with the hub's
-/// environment `env`, in the scratch folder `folder`, and records the
-/// outcome in the certifications file `file`: a passed probe replaces the
-/// program's entry, a failed one removes it. `folder` is emptied first
-/// and removed after.
+/// Probes the program `claude`, a resolved path, in a new scratch folder
+/// under `folder`, and records the outcome in the certifications file
+/// `file`: a passed probe replaces the program's entry, a failed one
+/// removes it. The program gets the environment of a jailed Run made from
+/// the hub's environment `env` and the operator's home `operator_home`,
+/// with a private home in the scratch folder.
+///
+/// The caller lets one probe run at a time: `folder` is removed before and
+/// after, so a probe also removes what a hub that stopped in one left there.
 ///
 /// Returns what the probe found, stamped `probed_at`.
 ///
 /// # Errors
 ///
-/// Returns the I/O error of preparing `folder`, reading the program's
-/// file, or reading or writing `file`; a `file` that fails its model is
-/// replaced. A check that fails is a failure of the result, not an
+/// Returns the I/O error of emptying `folder` or making the scratch folder,
+/// before the program started, reading the
+/// program's file, or reading or writing `file`; a `file` that fails its
+/// model is replaced. A check that fails is a failure of the result, not an
 /// error.
 pub async fn certify(
     claude: &Path,
     env: &HubEnv,
+    operator_home: &Path,
     folder: &Path,
     file: &Path,
     probed_at: UtcTimestamp,
 ) -> io::Result<CertifyStageResult> {
     let identity = Identity::of(claude)?;
-    match std::fs::remove_dir_all(folder) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => std::fs::create_dir_all(folder)?,
+    clear(folder)?;
+    let scratch = Scratch::create(&folder.join(session_id()))?;
+    let env = probe_env(env, operator_home, &scratch)?;
+    let probed = tokio::time::timeout(PROBE_WAIT, probe(claude, &env, &scratch)).await;
+    // What a process that is still ending holds there, the next probe
+    // removes.
+    if let Err(error) = clear(folder) {
+        tracing::warn!(%error, "the probe's scratch folder was not removed");
     }
-    let probed = tokio::time::timeout(PROBE_WAIT, probe(claude, env, folder)).await;
-    std::fs::remove_dir_all(folder)?;
     let (version, failures) = probed.unwrap_or_else(|_| {
         (
             String::new(),
@@ -208,13 +233,113 @@ pub async fn certify(
     })
 }
 
-/// Runs every check on `claude` in `folder`; returns the version printed
-/// and the failed checks, in probe order. The turn runs only on a plan
-/// login, as on any other login it could not prove the plan login.
-async fn probe(claude: &Path, env: &HubEnv, folder: &Path) -> (String, Vec<ProbeFailure>) {
+/// Removes the probes' folder `folder` with everything in it, if it is
+/// there.
+fn clear(folder: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(folder) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// The folders of one probe.
+struct Scratch {
+    /// The private home of the program.
+    home: PathBuf,
+    /// Its temporary folder.
+    tmp: PathBuf,
+    /// The folder it works in.
+    work: PathBuf,
+}
+
+impl Scratch {
+    /// Creates the folders under `folder`, open to the hub's user only.
+    fn create(folder: &Path) -> io::Result<Self> {
+        let scratch = Self {
+            home: folder.join("home"),
+            tmp: folder.join("tmp"),
+            work: folder.join("work"),
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        for folder in [&scratch.home, &scratch.tmp, &scratch.work] {
+            builder.create(folder)?;
+        }
+        Ok(scratch)
+    }
+}
+
+/// Returns the environment of the probe in `scratch`: that of a jailed Run
+/// on the plan login of the operator whose home is `operator_home`, made
+/// from the hub's environment `hub`, but for what a probe has none of: the
+/// Run's key and its egress proxy, as the probe starts outside a jail.
+///
+/// # Errors
+///
+/// Returns an error when the placeholder Run key does not parse, which it
+/// always does.
+fn probe_env(hub: &HubEnv, operator_home: &Path, scratch: &Scratch) -> io::Result<HubEnv> {
+    // Whether the operator is signed in is what the probe finds out, so a
+    // login file that is not there only leaves its folder to name.
+    let credential = Credential::resolve(Family::Claude, Login::Subscription, hub, operator_home)
+        .unwrap_or_else(
+            |CredentialError::LoginMissing { store, .. }| Credential::Claude {
+                folder: store.parent().unwrap_or(&store).to_path_buf(),
+                file: store,
+            },
+        );
+    let path = adapter::search_path(hub).unwrap_or_default();
+    let run = RunEnv {
+        run: &PROBE_RUN.parse().map_err(io::Error::other)?,
+        credential: &credential,
+        home: &scratch.home,
+        tmp: &scratch.tmp,
+        path,
+        toolchain_cache: &scratch.tmp,
+    };
+    let mut env = jail_env(hub, &run);
+    for name in NOT_PROBED {
+        env.remove(OsStr::new(name));
+    }
+    #[cfg(windows)]
+    windows_env(hub, scratch, &mut env)?;
+    Ok(env)
+}
+
+/// Adds to `env` what a Windows program needs to start and what a Run's
+/// container sets beside the allow-list, with the folders of `scratch`.
+#[cfg(windows)]
+fn windows_env(hub: &HubEnv, scratch: &Scratch, env: &mut HubEnv) -> io::Result<()> {
+    let roaming = scratch.home.join(r"AppData\Roaming");
+    let local = scratch.home.join(r"AppData\Local");
+    for folder in [&roaming, &local] {
+        std::fs::create_dir_all(folder)?;
+    }
+    if let Some(root) = crate::worker::supervise::variable(hub, "SYSTEMROOT") {
+        env.insert("SYSTEMROOT".into(), root.to_owned());
+    }
+    env.extend([
+        ("USERPROFILE".into(), scratch.home.clone().into_os_string()),
+        ("APPDATA".into(), roaming.into_os_string()),
+        ("LOCALAPPDATA".into(), local.into_os_string()),
+        ("TEMP".into(), scratch.tmp.clone().into_os_string()),
+        ("TMP".into(), scratch.tmp.clone().into_os_string()),
+        ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()),
+        ("CLAUDE_CODE_USE_POWERSHELL_TOOL".into(), "1".into()),
+    ]);
+    Ok(())
+}
+
+/// Runs every check on `claude` in `scratch` with the environment `env`;
+/// returns the version printed and the failed checks, in probe order. The
+/// turn runs only on a plan login, as on any other login it could not prove
+/// the plan login.
+async fn probe(claude: &Path, env: &HubEnv, scratch: &Scratch) -> (String, Vec<ProbeFailure>) {
     let mut failures = Vec::new();
     let mut fail = |check, detail| failures.push(ProbeFailure { check, detail });
-    let version = output(claude, &["--version"], env).await;
+    let version = output(claude, &["--version"], env, scratch).await;
     let version = match version
         .as_deref()
         .map(str::split_whitespace)
@@ -240,31 +365,31 @@ async fn probe(claude: &Path, env: &HubEnv, folder: &Path) -> (String, Vec<Probe
     };
     let route = probe_route();
     let session = session_id();
-    let launched = adapter::command(
-        claude.as_os_str(),
-        &route,
-        folder,
-        folder,
-        &session,
-        TurnKind::Fresh,
-        env,
-    )
-    .await;
-    let launch = match launched {
-        Ok(launch) => launch,
-        Err(error @ adapter::CommandError::LoginMissing { .. }) => {
-            fail(ProbeCheck::Login, error.to_string());
+    let login = match login(claude, env, scratch).await {
+        Ok(login) => login,
+        Err(detail) => {
+            fail(ProbeCheck::Login, detail);
             return (version, failures);
         }
+    };
+    let program = match adapter::command(
+        claude.as_os_str(),
+        &route,
+        &scratch.home,
+        &scratch.home,
+        &session,
+        TurnKind::Fresh,
+    ) {
+        Ok(program) => program,
         Err(error) => {
             fail(ProbeCheck::Turn, error.to_string());
             return (version, failures);
         }
     };
-    match output(claude, &["--help"], env).await {
+    match output(claude, &["--help"], env, scratch).await {
         Ok(help) => {
             let listed = listed_flags(&help);
-            let missing: Vec<&str> = argv_flags(&launch.program.args)
+            let missing: Vec<&str> = argv_flags(&program.args)
                 .into_iter()
                 .filter(|flag| !UNLISTED_FLAGS.contains(flag) && !listed.contains(flag))
                 .collect();
@@ -280,14 +405,14 @@ async fn probe(claude: &Path, env: &HubEnv, folder: &Path) -> (String, Vec<Probe
             format!("--help did not run: {error}"),
         ),
     }
-    if launch.login != AuthSource::Subscription {
+    if login != AuthSource::Subscription {
         fail(
             ProbeCheck::Login,
             "auth status names no plan login; the probe proves the plan login only".to_owned(),
         );
         return (version, failures);
     }
-    if let Err(detail) = turn(&launch.program.program, &launch.program.args, env, folder).await {
+    if let Err(detail) = turn(&program, env, scratch).await {
         fail(ProbeCheck::Turn, detail);
     }
     (version, failures)
@@ -305,19 +430,61 @@ fn probe_route() -> Launch {
     }
 }
 
-/// Runs `program` with `args` and the environment `env` and returns its
-/// standard output, whatever its exit status.
-async fn output(program: &Path, args: &[&str], env: &HubEnv) -> io::Result<String> {
-    let output = tokio::process::Command::from(eawf_layout::process::command(program))
+/// Returns the command that starts `program` with `args` in the working
+/// folder of `scratch` with the environment `env` alone, killed when its
+/// handle drops.
+fn start<S: AsRef<OsStr>>(
+    program: &OsStr,
+    args: &[S],
+    env: &HubEnv,
+    scratch: &Scratch,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::from(eawf_layout::process::command(program));
+    command
         .args(args)
         .env_clear()
         .envs(env)
+        .current_dir(&scratch.work)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    command
+}
+
+/// Runs `program` with `args` in `scratch` with the environment `env` and
+/// returns its standard output, whatever its exit status.
+async fn output(
+    program: &Path,
+    args: &[&str],
+    env: &HubEnv,
+    scratch: &Scratch,
+) -> io::Result<String> {
+    let output = start(program.as_os_str(), args, env, scratch)
         .output()
         .await?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Returns the login that `claude auth status` names in `scratch` with the
+/// environment `env`.
+///
+/// # Errors
+///
+/// Returns why no login is named.
+async fn login(claude: &Path, env: &HubEnv, scratch: &Scratch) -> Result<AuthSource, String> {
+    let status = adapter::status(claude.as_os_str());
+    let mut child = start(&status.program, &status.args, env, scratch)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("claude auth status did not run: {error}"))?;
+    let printed = child
+        .stdout
+        .take()
+        .ok_or("claude auth status has no standard output")?;
+    let login = adapter::login(printed).await;
+    // It may print its answer and run on.
+    let _ = child.kill().await;
+    login.map_err(|error| error.to_string())
 }
 
 /// Returns every flag the option rows of `help` name: a row starts with a
@@ -346,32 +513,34 @@ fn argv_flags(args: &[OsString]) -> Vec<&str> {
         .collect()
 }
 
-/// Runs the probe turn: `program` with `args`, the environment `env` and
-/// the working folder `folder`, given one user line. A permission request
-/// is denied, as the probe asks for no tool.
+/// Runs the probe turn: `program` in `scratch` with the environment `env`,
+/// given one user line, and ends it. A permission request is denied, as the
+/// probe asks for no tool.
 ///
 /// # Errors
 ///
 /// Returns what the program gave when the turn did not end in a `result`
 /// of subtype `success` with `is_error` false, or when `system/init`
 /// named a key source.
-async fn turn(
-    program: &std::ffi::OsStr,
-    args: &[OsString],
-    env: &HubEnv,
-    folder: &Path,
-) -> Result<(), String> {
-    let mut child = tokio::process::Command::from(eawf_layout::process::command(program))
-        .args(args)
-        .env_clear()
-        .envs(env)
-        .current_dir(folder)
+async fn turn(program: &WorkerProgram, env: &HubEnv, scratch: &Scratch) -> Result<(), String> {
+    let mut child = start(&program.program, &program.args, env, scratch)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
         .spawn()
         .map_err(|error| format!("the probe turn did not start: {error}"))?;
+    let judged = converse(&mut child).await;
+    // The program still writes to its home as it ends, which goes next.
+    let _ = child.kill().await;
+    judged
+}
+
+/// Gives the probe turn `child` its user line and reads it to its `result`
+/// line.
+///
+/// # Errors
+///
+/// As [`turn`].
+async fn converse(child: &mut tokio::process::Child) -> Result<(), String> {
     let (Some(mut input), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err("the probe turn has no standard streams".to_owned());
     };
@@ -565,7 +734,7 @@ mod probe_tests {
     /// The option names the `--help` of Claude Code 2.1.355 lists for the
     /// argument vector: every flag but `--max-turns` and
     /// `--permission-prompt-tool`, which it accepts without listing.
-    const LISTED: [&str; 24] = [
+    const LISTED: [&str; 23] = [
         "-p, --print",
         "--input-format <format>",
         "--output-format <format>",
@@ -588,7 +757,6 @@ mod probe_tests {
         "--exclude-dynamic-system-prompt-sections",
         "--model <model>",
         "--effort <level>",
-        "--fallback-model <model>",
         "--json-schema <schema>",
     ];
 
@@ -621,7 +789,10 @@ mod probe_tests {
         /// `PATH` is that folder, then the system folders of `cat`. A turn without `--max-turns` or
         /// `--permission-prompt-tool stdio` ends in an error, as a
         /// program that refused either would; a turn records its arguments
-        /// in `turn-args` under `root`.
+        /// in `turn-args` and its home in `homes` under `root`. Every call
+        /// records its environment in a new `env-<n>` there and writes into
+        /// its configuration folder, and a probe that starts before an
+        /// earlier one reached its turn leaves `overlap`.
         fn install(&self, root: &Path) -> Result<(PathBuf, HubEnv), Box<dyn Error>> {
             use std::os::unix::fs::PermissionsExt as _;
             let root = std::fs::canonicalize(root)?;
@@ -641,6 +812,12 @@ mod probe_tests {
             let root = root.display();
             let script = format!(
                 "#!/bin/sh\n\
+                 n=$(ls '{root}' | grep -c '^env-')\n\
+                 env > '{root}'/env-$n\n\
+                 : > \"$CLAUDE_CONFIG_DIR/written\"\n\
+                 ls -ld \"$HOME\" \"$TMPDIR\" \"$PWD\" \"$PWD/..\" >> '{root}/modes'\n\
+                 [ ! -e '{root}/certify/left' ] || : > '{root}/left-seen'\n\
+                 [ \"$1\" != --version ] || mkdir '{root}/busy' 2>/dev/null || : > '{root}/overlap'\n\
                  case \"$1\" in\n\
                  --version) echo '{version}'; exit 0;;\n\
                  --help) cat '{root}/help.txt'; exit 0;;\n\
@@ -648,6 +825,8 @@ mod probe_tests {
                  esac\n\
                  echo \"$*\" > '{root}/turn-args'\n\
                  read -r prompt\n\
+                 echo \"$HOME\" >> '{root}/homes'\n\
+                 rmdir '{root}/busy'\n\
                  case \" $* \" in\n\
                  *' --max-turns '*' --permission-prompt-tool stdio '*|*' --permission-prompt-tool stdio '*' --max-turns '*) ;;\n\
                  *) echo '{{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"unknown option\"}}'; exit 1;;\n\
@@ -699,7 +878,7 @@ mod probe_tests {
         let (claude, env) = fake.install(root)?;
         let file = root.join(FILE);
         let folder = root.join("certify");
-        let result = certify(&claude, &env, &folder, &file, stamp()).await?;
+        let result = certify(&claude, &env, root, &folder, &file, stamp()).await?;
         assert!(!folder.exists(), "the scratch folder is removed");
         Ok((result, claude, file, env))
     }
@@ -899,7 +1078,8 @@ mod probe_tests {
         let file = root.path().join(FILE);
         std::fs::write(&file, r#"{"certified": [], "extra": 1}"#)?;
         assert!(!admits(&file, &claude));
-        let result = certify(&claude, &env, &root.path().join("certify"), &file, stamp()).await?;
+        let folder = root.path().join("certify");
+        let result = certify(&claude, &env, root.path(), &folder, &file, stamp()).await?;
         assert_eq!(result.outcome, CertifyOutcome::Passed);
         assert!(admits(&file, &claude));
         Ok(())
@@ -912,6 +1092,7 @@ mod probe_tests {
         let error = certify(
             &missing,
             &HubEnv::new(),
+            root.path(),
             &root.path().join("certify"),
             &root.path().join(FILE),
             stamp(),
@@ -920,6 +1101,249 @@ mod probe_tests {
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert!(!root.path().join(FILE).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn certify_probe_runs_with_a_private_claude_home() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let base = std::fs::canonicalize(root.path())?;
+        let (claude, mut env) = Fake::passing().install(&base)?;
+        let own = base.join("operator").join(".claude");
+        std::fs::create_dir_all(&own)?;
+        std::fs::write(own.join(".credentials.json"), "{}")?;
+        for name in ["EAWF_TEST_UNLISTED", "GH_TOKEN", "HTTPS_PROXY"] {
+            env.insert(name.into(), "of the hub".into());
+        }
+        let folder = base.join("certify");
+        let file = base.join(FILE);
+
+        let result = certify(
+            &claude,
+            &env,
+            &base.join("operator"),
+            &folder,
+            &file,
+            stamp(),
+        )
+        .await?;
+
+        assert_eq!(result.outcome, CertifyOutcome::Passed, "{result:?}");
+        // The shell sets the last three itself.
+        let allowed = [
+            "HOME",
+            "PATH",
+            "TMPDIR",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_CONFIG_GLOBAL",
+            "CARGO_HOME",
+            "UV_CACHE_DIR",
+            "npm_config_cache",
+            "PWD",
+            "SHLVL",
+            "_",
+        ];
+        for call in 0..4 {
+            let seen = std::fs::read_to_string(base.join(format!("env-{call}")))?;
+            let vars: std::collections::BTreeMap<&str, &str> = seen
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .collect();
+            for name in vars.keys() {
+                assert!(allowed.contains(name), "call {call} sees {name}");
+            }
+            for name in ["HOME", "CLAUDE_CONFIG_DIR", "TMPDIR", "PWD"] {
+                let path = Path::new(vars[name]);
+                assert!(path.starts_with(&folder), "call {call}: {name} is {path:?}");
+            }
+            assert_eq!(
+                Path::new(vars["CLAUDE_SECURESTORAGE_CONFIG_DIR"]),
+                own,
+                "the plan login is read in place"
+            );
+        }
+        assert!(!base.join("env-4").exists(), "a probe is four calls");
+        let left: Vec<OsString> = std::fs::read_dir(&own)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(left, [".credentials.json"], "the own folder is untouched");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn certify_serialises_concurrent_probes() -> TestResult {
+        use std::sync::Arc;
+
+        use crate::ops::Call;
+        use crate::worker::supervise::tests::{Fixture, SUBSCRIPTION, scenario};
+
+        let root = tempfile::tempdir()?;
+        let base = std::fs::canonicalize(root.path())?;
+        let (claude, env) = Fake::passing().install(&base)?;
+        let fixture = Fixture::with(scenario("report")?, SUBSCRIPTION, |workers| {
+            workers.env = env;
+        })
+        .await?;
+        let certify = |key: &str| {
+            fixture.hub.dispatch.call(
+                "conformance.certify",
+                Call {
+                    hub: Arc::clone(&fixture.hub),
+                    params: json!({"runtime": "claude-code", "idempotency_key": key}),
+                },
+            )
+        };
+
+        // No wait runs out, however long the machine takes for a probe.
+        let _still = crate::scheduler::queue::testing::stop_clock();
+        let (first, second) = tokio::join!(certify("first"), certify("second"));
+
+        for answer in [first?, second?] {
+            assert_eq!(answer["outcome"], "passed", "{answer}");
+        }
+        assert!(!base.join("overlap").exists(), "the probes overlapped");
+        let homes = std::fs::read_to_string(base.join("homes"))?;
+        let homes: Vec<&Path> = homes.lines().map(Path::new).collect();
+        assert_eq!(homes.len(), 2, "{homes:?}");
+        assert_ne!(homes[0], homes[1], "each probe has its own folder");
+        let file = &fixture.hub.workers.certifications;
+        let hub_home = file.parent().ok_or("no hub home")?;
+        for home in homes {
+            assert!(home.starts_with(hub_home.join("certify")), "{home:?}");
+        }
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(file)?)?;
+        assert_eq!(stored["certified"].as_array().map(Vec::len), Some(1));
+        assert_eq!(stored["certified"][0]["program"], json!(claude));
+        assert!(!hub_home.join(format!("{FILE}.staged")).exists());
+        assert!(!hub_home.join("certify").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn certify_probe_starts_in_an_emptied_folder_only_the_hub_user_opens() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let base = std::fs::canonicalize(root.path())?;
+        // What a hub that stopped in a probe left.
+        let left = base.join("certify").join("left");
+        std::fs::create_dir_all(&left)?;
+        std::fs::write(left.join("settings.json"), "{}")?;
+
+        let (result, _, _, _) = probe_of(&Fake::passing(), &base).await?;
+
+        assert_eq!(result.outcome, CertifyOutcome::Passed, "{result:?}");
+        assert!(!base.join("left-seen").exists(), "the probe saw it");
+        let modes = std::fs::read_to_string(base.join("modes"))?;
+        assert_eq!(modes.lines().count(), 4 * 4, "{modes}");
+        for mode in modes.lines() {
+            assert!(mode.starts_with("drwx------"), "{mode}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn certify_that_cannot_empty_its_folder_is_an_io_error() -> TestResult {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir()?;
+        let (claude, env) = Fake::passing().install(root.path())?;
+        let folder = root.path().join("certify");
+        // Nothing in a folder that is not writable can be removed.
+        let left = folder.join("left");
+        std::fs::create_dir_all(&left)?;
+        std::fs::write(left.join("settings.json"), "{}")?;
+        std::fs::set_permissions(&left, Permissions::from_mode(0o500))?;
+        let file = root.path().join(FILE);
+
+        let refused = certify(&claude, &env, root.path(), &folder, &file, stamp()).await;
+
+        std::fs::set_permissions(&left, Permissions::from_mode(0o700))?;
+        assert_eq!(
+            refused.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        assert!(!root.path().join("modes").exists(), "no probe ran");
+        assert!(!admits(&file, &claude));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn certify_behind_a_hung_probe_is_refused_as_busy_while_its_caller_waits() -> TestResult {
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use tokio::time::Instant;
+
+        use crate::ops::Call;
+        use crate::worker::supervise::tests::{Fixture, SUBSCRIPTION, scenario};
+
+        let root = tempfile::tempdir()?;
+        let base = std::fs::canonicalize(root.path())?;
+        let (claude, env) = Fake::passing().install(&base)?;
+        let started = base.join("started");
+        let script = format!("#!/bin/sh\n: > '{}'\nexec sleep 600\n", started.display());
+        std::fs::write(&claude, script)?;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))?;
+        let fixture = Fixture::with(scenario("report")?, SUBSCRIPTION, |workers| {
+            workers.env = env;
+        })
+        .await?;
+        let _still = crate::scheduler::queue::testing::stop_clock();
+        let asked = Instant::now();
+        let answered = [Cell::new(None), Cell::new(None)];
+        let certify = async |at: usize| {
+            let answer = fixture
+                .hub
+                .dispatch
+                .call(
+                    "conformance.certify",
+                    Call {
+                        hub: Arc::clone(&fixture.hub),
+                        params: json!({"runtime": "claude-code", "idempotency_key": at.to_string()}),
+                    },
+                )
+                .await;
+            answered[at].set(Some(asked.elapsed()));
+            answer
+        };
+        let clock = async {
+            while !started.exists() {
+                std::thread::sleep(Duration::from_millis(2));
+                tokio::task::yield_now().await;
+            }
+            // One tick at a time, so each answer shows when it came.
+            for _ in 0..300 {
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+                if answered.iter().all(|at| at.get().is_some()) {
+                    break;
+                }
+                tokio::time::advance(Duration::from_millis(100)).await;
+            }
+        };
+
+        let (first, second, ()) = tokio::join!(certify(0), certify(1), clock);
+
+        let second = second?;
+        assert_eq!(second["errors"][0]["code"], "busy", "{second}");
+        let message = second["errors"][0]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(&claude.display().to_string()), "{message}");
+        let waited = answered.map(|at| at.get().unwrap_or_default().as_secs());
+        assert_eq!(waited, [25, 4], "seconds until each answer");
+        let first = first?;
+        assert_eq!(first["outcome"], "failed", "{first}");
+        assert_eq!(
+            first["failures"][0]["detail"],
+            "the probe did not finish within 25 s"
+        );
         Ok(())
     }
 }

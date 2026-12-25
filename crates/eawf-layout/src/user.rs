@@ -7,9 +7,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::env::Env;
 use crate::instance::Instance;
@@ -26,6 +24,11 @@ pub const SOCKET_PATH_LIMIT: usize = 104;
 /// is too long. `/tmp` rather than `TMPDIR`, which macOS points at a
 /// per-user folder about 50 bytes deep.
 const SHORT_TEMP_ROOT: &str = "/tmp";
+
+/// The short root of a Run's proxy socket. The jail puts an empty folder
+/// over `/var`, while its `/tmp` is a folder the Run writes, in which a Run
+/// could put a link where the socket is mounted.
+const RUN_SHORT_ROOT: &str = "/var/tmp";
 
 /// The name of a short-root socket folder before its 16 hex digits.
 const SHORT_FOLDER_PREFIX: &str = "eawf-";
@@ -252,11 +255,7 @@ impl User {
         if self.join(run.as_os_str(), &["hub.sock"]).as_os_str().len() < SOCKET_PATH_LIMIT {
             return run;
         }
-        let key = format!(
-            "{SHORT_FOLDER_PREFIX}{:016x}",
-            fnv1a64(run.as_os_str().as_encoded_bytes())
-        );
-        self.join(OsStr::new(SHORT_TEMP_ROOT), &[&key])
+        self.join(OsStr::new(SHORT_TEMP_ROOT), &[&short_folder(&run)])
     }
 
     /// Returns an XDG base directory variable when it is set to an
@@ -357,12 +356,13 @@ impl std::error::Error for SocketFolderError {
     }
 }
 
-/// Checks the folder of the hub socket at `socket` before the hub binds
-/// it or a client connects through it. Only a short-root folder
-/// (`/tmp/eawf-<16 hex>`, see [`User::roots`]) is checked: its name is
-/// predictable, so another local user may have made it first to keep the
-/// hub out or to serve a socket of their own. Every other socket folder
-/// lies under a root of the user, or is made by the service manager.
+/// Checks the folder of the hub socket at `socket`, or of a Run's proxy
+/// socket, before the hub binds it or a client connects through it. Only a
+/// short-root folder (`/tmp/eawf-<16 hex>`, see [`User::roots`], or that of
+/// [`run_socket`]) is checked: its name is predictable, so another local
+/// user may have made it first to keep the hub out or to serve a socket of
+/// their own. Every other socket folder lies under a root of the user, or
+/// is made by the service manager.
 ///
 /// For [`SocketAccess::Bind`] a missing folder is created with mode 0700.
 /// For [`SocketAccess::Connect`] a missing folder passes; for
@@ -527,7 +527,8 @@ pub fn connect_socket_with<S>(
 }
 
 /// Returns the folder of `socket` when it is a short-root folder that
-/// [`User::bindable`] names: `/tmp/eawf-` and 16 lowercase hex digits.
+/// [`User::bindable`] or [`run_socket`] names: `/tmp/eawf-` or
+/// `/var/tmp/eawf-` and 16 lowercase hex digits.
 #[cfg(unix)]
 fn short_root_folder(socket: &Path) -> Option<&Path> {
     let folder = socket.parent()?;
@@ -539,7 +540,10 @@ fn short_root_folder(socket: &Path) -> Option<&Path> {
         && key
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    (hex && folder.parent() == Some(Path::new(SHORT_TEMP_ROOT))).then_some(folder)
+    let short = [SHORT_TEMP_ROOT, RUN_SHORT_ROOT]
+        .iter()
+        .any(|root| folder.parent() == Some(Path::new(root)));
+    (hex && short).then_some(folder)
 }
 
 /// Returns the effective uid of this process as the owner of a fresh
@@ -555,6 +559,28 @@ fn effective_uid() -> io::Result<u32> {
     std::fs::File::from(OwnedFd::from(reader))
         .metadata()
         .map(|metadata| metadata.uid())
+}
+
+/// The name of the short-root folder that stands in for `folder`:
+/// `eawf-<16 hex>`, keyed by its path.
+fn short_folder(folder: &Path) -> String {
+    let key = fnv1a64(folder.as_os_str().as_encoded_bytes());
+    format!("{SHORT_FOLDER_PREFIX}{key:016x}")
+}
+
+/// Returns the path of the Unix socket `name` a Run home `home` is served
+/// on: in `home` when that path is shorter than [`SOCKET_PATH_LIMIT`], else
+/// in the folder `/var/tmp/eawf-<16 hex>` keyed by `home`, which
+/// [`private_socket_folder`] makes and checks before the hub binds.
+#[must_use]
+pub fn run_socket(home: &Path, name: &str) -> PathBuf {
+    let socket = home.join(name);
+    if socket.as_os_str().len() < SOCKET_PATH_LIMIT {
+        return socket;
+    }
+    Path::new(RUN_SHORT_ROOT)
+        .join(short_folder(home))
+        .join(name)
 }
 
 /// Returns the Unix path `path` without repeated separators, a trailing

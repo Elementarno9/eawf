@@ -13,7 +13,7 @@ use std::process::{Child, Command, Output, Stdio};
 
 use eawf_layout::process;
 use eawf_layout::{Instance, Repo};
-use eawf_model::keys::RunKey;
+use eawf_model::keys::{ProjectCode, RunKey};
 
 use crate::credential::{Credential, Login, Provider};
 use crate::env::{HubEnv, RunEnv, jail_env};
@@ -141,20 +141,23 @@ pub struct RunJail {
     pub scope: String,
 }
 
-/// Returns the name of one transient user scope of `run` under
-/// `instance`: `eawf-<instance>-<run>-<launch>`. `launch` tells the scopes
-/// of one Run's workers apart, as systemd refuses a name until it has
-/// unloaded the last scope that had it.
+/// Returns the name of one transient user scope of the Run `run` of the
+/// repository `project` under `instance`:
+/// `eawf-<instance>-<project>.<run>-<launch>`. The project is part of it as
+/// each repository counts its own Run keys, and the dot ends it, as a
+/// project code may hold a hyphen but no dot. `launch` tells the scopes of
+/// one Run's workers apart, as systemd refuses a name until it has unloaded
+/// the last scope that had it.
 #[must_use]
-pub fn scope_unit(instance: &Instance, run: &RunKey, launch: u64) -> String {
-    format!("eawf-{}-{run}-{launch}", instance.as_str())
+pub fn scope_unit(instance: &Instance, project: &ProjectCode, run: &RunKey, launch: u64) -> String {
+    format!("eawf-{}-{project}.{run}-{launch}", instance.as_str())
 }
 
 /// Returns the pattern `systemctl` matches every scope [`scope_unit`]
-/// names for `run` under `instance` by.
+/// names for the Run `run` of the repository `project` under `instance` by.
 #[must_use]
-pub fn scope_pattern(instance: &Instance, run: &RunKey) -> String {
-    format!("eawf-{}-{run}-*.scope", instance.as_str())
+pub fn scope_pattern(instance: &Instance, project: &ProjectCode, run: &RunKey) -> String {
+    format!("eawf-{}-{project}.{run}-*.scope", instance.as_str())
 }
 
 impl RunJail {
@@ -189,7 +192,7 @@ impl RunJail {
                 file,
                 &self.operator_home.join("auth.json"),
             ),
-            Credential::ApiKey(_) => {}
+            Credential::ApiKey(_) | Credential::None => {}
         }
         bind(
             &mut argv,
@@ -975,10 +978,12 @@ mod tests {
 
     use super::{
         BWRAP, CheckStatus, Limits, OsRelease, RunJail, SYSTEMD_RUN, UBUNTU_2404_APPARMOR,
-        Workspace, backend_status, ea_dir,
+        Workspace, backend_status, ea_dir, scope_pattern, scope_unit,
     };
     use crate::credential::{Credential, Provider};
     use crate::env::HubEnv;
+    use eawf_layout::Instance;
+    use eawf_model::keys::ProjectCode;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1039,6 +1044,41 @@ mod tests {
     }
 
     #[test]
+    fn no_credential_renders_bind_and_pass_no_provider_store() -> TestResult {
+        let hub: HubEnv = PROVIDER_VARIABLES
+            .iter()
+            .map(|name| (OsString::from(name), OsString::from("parent")))
+            .collect();
+        let jail = jail(Credential::None)?;
+        // An API key login binds nothing either, so the two command lines
+        // are the same one.
+        let mut with_key = jail.clone();
+        with_key.credential = api_key();
+        assert_eq!(argv(&jail), argv(&with_key));
+        for arg in argv(&jail) {
+            assert!(
+                !arg.contains(".credentials.json") && !arg.contains("auth.json"),
+                "{arg}"
+            );
+        }
+        let env = jail.env(&hub)?;
+        for name in PROVIDER_VARIABLES {
+            assert!(!env.contains_key(OsStr::new(name)), "{name}");
+        }
+        Ok(())
+    }
+
+    /// The provider login variables and the provider home variables.
+    const PROVIDER_VARIABLES: [&str; 6] = [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    ];
+
+    #[test]
     fn linux_argv_rejects_ro_root_and_holds_an_empty_network() -> TestResult {
         let argv = argv(&jail(api_key())?);
         assert!(
@@ -1050,6 +1090,41 @@ mod tests {
         for (i, arg) in argv.iter().enumerate() {
             if arg.ends_with("bind") || arg.ends_with("bind-try") {
                 assert_ne!(argv.get(i + 1).map(String::as_str), Some("/"), "{argv:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linux_scope_pattern_matches_the_scopes_of_its_own_project_only() -> TestResult {
+        let instance = Instance::parse("test")?;
+        let run = "RUN-00000001".parse()?;
+        let codes = [
+            "AB",
+            "AB-C",
+            "AB_C",
+            "ABC",
+            "RUN",
+            "RUN-00000001",
+            "A-RUN-00000001",
+            "ABCDEFGHIJKLMNOP",
+        ]
+        .map(str::parse)
+        .into_iter()
+        .collect::<Result<Vec<ProjectCode>, _>>()?;
+        for project in &codes {
+            let pattern = scope_pattern(&instance, project, &run);
+            let prefix = pattern.strip_suffix("*.scope").ok_or("no wildcard")?;
+            for other in &codes {
+                let unit = scope_unit(&instance, other, &run, 7);
+                assert_eq!(
+                    unit.starts_with(prefix),
+                    project == other,
+                    "{pattern} {unit}"
+                );
+                // The bytes `systemd-run` keeps as they are in a unit name.
+                let plain = |byte: u8| byte.is_ascii_alphanumeric() || b":-_.".contains(&byte);
+                assert!(unit.bytes().all(plain), "{unit}");
             }
         }
         Ok(())

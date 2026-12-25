@@ -45,9 +45,9 @@ pub const fn estimate_mb(activity: Activity) -> u64 {
     }
 }
 
-/// Decides one Run with the estimate `estimate_mb` on `reading`, after
-/// `taken_mb` of the same reading went to Runs admitted before it: the
-/// reading does not see a Run's memory until its process has grown.
+/// Decides one Run with the estimate `estimate_mb` on `reading`, of which
+/// `taken_mb` went to Runs admitted shortly before it: the reading does
+/// not see a Run's memory until its process has grown.
 /// `held` is whether the budget interlock holds admission.
 ///
 /// # Errors
@@ -86,6 +86,9 @@ pub fn decide(
 pub struct MemoryShort {
     /// The available memory, in MB; `None` without a reading.
     pub available_mb: Option<u64>,
+    /// The estimates of the Runs admitted within the last minute, in MB,
+    /// which the reading may not show yet.
+    pub taken_mb: u64,
     /// The Run's estimate, in MB.
     pub estimate_mb: u64,
     /// The Run's activity, which sets the estimate.
@@ -101,7 +104,14 @@ impl fmt::Display for MemoryShort {
         }
         write!(
             f,
-            ", reserve {RESERVE_MB} MB, reviewer slot {REVIEWER_SLOT_MB} MB, estimate {} MB ({})",
+            ", reserve {RESERVE_MB} MB, reviewer slot {REVIEWER_SLOT_MB} MB, "
+        )?;
+        if self.taken_mb > 0 {
+            write!(f, "just admitted Runs {} MB, ", self.taken_mb)?;
+        }
+        write!(
+            f,
+            "estimate {} MB ({})",
             self.estimate_mb,
             activity_name(self.activity)
         )
@@ -137,8 +147,9 @@ mod tests {
 
     use super::{MemoryShort, RESERVE_MB, REVIEWER_SLOT_MB, decide, estimate_mb};
     use crate::scheduler::queue::testing::{
-        Fixture, SUBSCRIPTION, TestResult, WAIT, runs_with, task,
+        Fixture, SUBSCRIPTION, TestResult, WAIT, runs_with, stop_clock, task,
     };
+    use crate::scheduler::queue::{NOTICE_AFTER, RETRY_EVERY};
 
     /// The least memory that admits one Task Run: the reserve, the reviewer
     /// slot and the 4 GiB build estimate.
@@ -166,19 +177,14 @@ mod tests {
 
     /// Waits on a paused clock, without moving it, until `ready` holds:
     /// the store's writer is a thread of its own, so its records land in
-    /// real time while the hub's tasks run between the polls.
-    async fn settled(
-        what: &str,
-        mut ready: impl FnMut() -> Result<bool, Box<dyn Error>>,
-    ) -> TestResult {
-        for _ in 0..1000 {
-            if ready()? {
-                return Ok(());
-            }
+    /// real time while the hub's tasks run between the polls. Only the test
+    /// runner's limit ends the wait, as a loaded machine takes any time.
+    async fn settled(mut ready: impl FnMut() -> Result<bool, Box<dyn Error>>) -> TestResult {
+        while !ready()? {
             std::thread::sleep(Duration::from_millis(10));
             tokio::task::yield_now().await;
         }
-        Err(format!("{what} did not settle").into())
+        Ok(())
     }
 
     #[test]
@@ -257,6 +263,7 @@ mod tests {
     fn the_refusal_names_the_reading_and_the_estimate() {
         let short = MemoryShort {
             available_mb: Some(6911),
+            taken_mb: 0,
             estimate_mb: 4096,
             activity: Activity::Implement,
         };
@@ -264,8 +271,18 @@ mod tests {
             short.to_string(),
             "run_admission_refused: available 6911 MB, reserve 2048 MB, reviewer slot 768 MB, estimate 4096 MB (implement)"
         );
+        let taken = MemoryShort {
+            available_mb: Some(6912),
+            taken_mb: 768,
+            ..short
+        };
+        assert_eq!(
+            taken.to_string(),
+            "run_admission_refused: available 6912 MB, reserve 2048 MB, reviewer slot 768 MB, just admitted Runs 768 MB, estimate 4096 MB (implement)"
+        );
         let unread = MemoryShort {
             available_mb: None,
+            taken_mb: 0,
             estimate_mb: 768,
             activity: Activity::Research,
         };
@@ -297,7 +314,7 @@ mod tests {
         assert!(fixture.of("run.open")?.is_empty());
         assert!(fixture.of("run.phase")?.is_empty());
         assert!(!fixture.worktree(&task(1)).exists());
-        assert!(!fixture.hub.workers.runs.join(run).exists());
+        assert!(!fixture.run_home(run).exists());
         Ok(())
     }
 
@@ -318,34 +335,30 @@ mod tests {
     #[tokio::test]
     async fn queued_run_starts_within_35s_of_rising_reading() -> TestResult {
         let fixture = Fixture::new("report", SUBSCRIPTION, 1, 1024).await?;
-        tokio::time::pause();
+        let _still = stop_clock();
         let answer = fixture.dispatch(&task(1)).await?;
         assert_eq!(codes(&answer), ["run_admission_refused"], "{answer}");
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        // The retry timer is set once its task ran.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
         let queue = fixture.queue().await?;
         assert_eq!(runs_with(&queue, "QUEUED"), ["RUN-00000001"], "{queue}");
 
         fixture.set_memory_mb(FLOOR_MB);
-        let rose = tokio::time::Instant::now();
-        loop {
-            let queue = fixture.queue().await?;
-            if runs_with(&queue, "RUNNING") == ["RUN-00000001"] {
-                break;
-            }
-            assert!(
-                rose.elapsed() <= Duration::from_secs(35),
-                "not started 35 s after the reading rose: {queue}"
-            );
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        assert!(rose.elapsed() <= Duration::from_secs(35));
-        settled("the launch", || Ok(!fixture.of("run.open")?.is_empty())).await
+        tokio::time::advance(Duration::from_secs(35)).await;
+        // The clock moves no further, so the Run opens by then or never.
+        settled(|| Ok(!fixture.of("run.open")?.is_empty())).await?;
+        let queue = fixture.queue().await?;
+        assert_eq!(runs_with(&queue, "RUNNING"), ["RUN-00000001"], "{queue}");
+        Ok(())
     }
 
     #[tokio::test]
     async fn one_admission_waiting_notice_after_ten_minutes_cleared_at_start() -> TestResult {
         let fixture = Fixture::new("report", SUBSCRIPTION, 1, 1024).await?;
-        tokio::time::pause();
+        let _still = stop_clock();
         let answer = fixture.dispatch(&task(1)).await?;
         assert_eq!(codes(&answer), ["run_admission_refused"], "{answer}");
         let waiting = |fixture: &Fixture| -> Result<Vec<Value>, Box<dyn Error>> {
@@ -356,13 +369,16 @@ mod tests {
                 .collect())
         };
 
-        tokio::time::sleep(Duration::from_secs(9 * 60 + 45)).await;
-        tokio::task::yield_now().await;
+        let last = Duration::from_millis(1);
+        tokio::time::advance(NOTICE_AFTER - last).await;
+        fixture.hub.scheduler.admit(&fixture.hub).await;
         assert!(waiting(&fixture)?.is_empty(), "no notice before 10 minutes");
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        settled("the notice", || Ok(!waiting(&fixture)?.is_empty())).await?;
-        tokio::time::sleep(Duration::from_secs(5 * 60)).await;
-        settled("later passes", || Ok(true)).await?;
+        tokio::time::advance(last).await;
+        // The first pass files the notice, the later one files no second.
+        for _ in 0..2 {
+            fixture.hub.scheduler.admit(&fixture.hub).await;
+            tokio::time::advance(NOTICE_AFTER).await;
+        }
         let filed = waiting(&fixture)?;
         assert_eq!(filed.len(), 1, "{filed:?}");
         assert_eq!(filed[0]["cleared"], false);
@@ -374,13 +390,13 @@ mod tests {
         );
 
         fixture.set_memory_mb(FLOOR_MB);
-        // The clock moves in steps, so the retry timer fires between them.
-        let rose = tokio::time::Instant::now();
-        while runs_with(&fixture.queue().await?, "RUNNING").is_empty() {
-            assert!(rose.elapsed() <= Duration::from_secs(35), "not started");
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        // The retry timer alone starts the Run now. It is set anew after each
+        // pass, so the clock moves until one fired after the memory rose.
+        while fixture.of("run.open")?.is_empty() {
+            tokio::time::advance(RETRY_EVERY).await;
+            std::thread::sleep(Duration::from_millis(10));
         }
-        settled("the clearing", || Ok(waiting(&fixture)?.len() == 2)).await?;
+        settled(|| Ok(waiting(&fixture)?.len() == 2)).await?;
         let notices = waiting(&fixture)?;
         assert_eq!(notices[1]["cleared"], true, "{notices:?}");
         assert_eq!(notices[1]["key"], notices[0]["key"]);
@@ -414,8 +430,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let queue = fixture.queue().await?;
-        assert_eq!(runs_with(&queue, "RUNNING"), runs[..6], "{queue}");
-        assert_eq!(runs_with(&queue, "QUEUED"), runs[6..], "{queue}");
+        // A Run that ended is not in the queue; these say why it did.
+        let (errors, ends) = (fixture.of("run.error")?, fixture.of("run.status")?);
+        let why = format!("{queue}\nrun.error: {errors:?}\nrun.status: {ends:?}");
+        assert_eq!(runs_with(&queue, "RUNNING"), runs[..6], "{why}");
+        assert_eq!(runs_with(&queue, "QUEUED"), runs[6..], "{why}");
         assert_eq!(queue["runs"][6]["waiting"], "max_runs", "{queue}");
         assert_eq!(queue["admission"]["live_runs"], 6, "{queue}");
         assert_eq!(queue["admission"]["max_runs"], 6, "{queue}");

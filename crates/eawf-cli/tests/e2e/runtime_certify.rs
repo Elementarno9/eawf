@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use eawf_layout::Endpoint;
 use eawf_layout::process::command;
 use eawf_model::error::{ErrorCode, OkStatus, RefusalEnvelope, SuccessEnvelope};
-use eawf_model::runtime_ops::{CertifyOutcome, CertifyStageResult, ProbeCheck};
+use eawf_model::runtime_ops::{CertifyOutcome, CertifyStageResult};
 use eawf_testkit::{Client, TestHome};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -28,7 +28,7 @@ const CERTIFICATIONS: &str = "certifications.json";
 
 /// The option rows the fake's `--help` prints: those Claude Code 2.1.355
 /// lists for the `claude -p` argument vector.
-const LISTED: [&str; 24] = [
+const LISTED: [&str; 23] = [
     "-p, --print",
     "--input-format <format>",
     "--output-format <format>",
@@ -51,7 +51,6 @@ const LISTED: [&str; 24] = [
     "--exclude-dynamic-system-prompt-sections",
     "--model <model>",
     "--effort <level>",
-    "--fallback-model <model>",
     "--json-schema <schema>",
 ];
 
@@ -194,7 +193,7 @@ fn certify_prints_the_certified_version_and_records_it() -> TestResult {
 }
 
 #[test]
-fn certify_prints_each_failed_check_of_a_version_not_certified() -> TestResult {
+fn runtime_certify_not_certified_exits_3() -> TestResult {
     let scratch = TempDir::new()?;
     let listed: Vec<&str> = LISTED
         .into_iter()
@@ -205,7 +204,13 @@ fn certify_prints_each_failed_check_of_a_version_not_certified() -> TestResult {
     let hub = RunningHub::start(TestHome::new()?, path_with(bin)?)?;
 
     let text = output(hub.eawf(scratch.path(), &["runtime", "certify", "claude-code"]))?;
-    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    assert_eq!(text.status.code(), Some(3), "{text:?}");
+    assert_eq!(
+        String::from_utf8(text.stderr)?,
+        "error: providers.claude.driver = cli is not certified for Claude Code 2.1.355: help_flags: --help lists no --json-schema\n\
+         hint: repair what the failed checks name, then certify again\n\
+         exit_code: 3 (STATE_CONFLICT)\n"
+    );
     assert_eq!(
         String::from_utf8(text.stdout)?,
         format!(
@@ -217,17 +222,20 @@ fn certify_prints_each_failed_check_of_a_version_not_certified() -> TestResult {
         scratch.path(),
         &["--json", "runtime", "certify", "claude-code"],
     ))?;
-    let envelope: SuccessEnvelope<CertifyStageResult> =
-        serde_json::from_slice(&json_output.stdout)?;
-    assert_eq!(envelope.result.outcome, CertifyOutcome::Failed);
-    assert_eq!(
-        envelope
-            .result
-            .failures
-            .iter()
-            .map(|failure| failure.check)
-            .collect::<Vec<_>>(),
-        [ProbeCheck::HelpFlags]
+    assert_eq!(json_output.status.code(), Some(3), "{json_output:?}");
+    let envelope: RefusalEnvelope = serde_json::from_slice(&json_output.stdout)?;
+    assert_eq!(envelope.operation, "runtime certify");
+    let [error] = envelope.errors.as_slice() else {
+        return Err(format!("not one error: {:?}", envelope.errors).into());
+    };
+    assert_eq!(error.code, ErrorCode::DriverNotCertified);
+    assert_eq!(error.entity_ref.as_deref(), claude.to_str());
+    assert!(
+        error
+            .message
+            .ends_with("Claude Code 2.1.355: help_flags: --help lists no --json-schema"),
+        "{}",
+        error.message
     );
     let recorded: Value = serde_json::from_str(&fs::read_to_string(
         hub.home.roots().hub_home.join(CERTIFICATIONS),

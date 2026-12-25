@@ -337,6 +337,9 @@ pub fn run(args: &Args) -> Result<(), BootError> {
         instance,
     };
     let served = runtime.block_on(listen_and_serve(&roots, writer));
+    // This waits for the git calls that still change a worktree, which a new
+    // hub must not look at before.
+    drop(runtime);
     #[cfg(unix)]
     drop(lock);
     served

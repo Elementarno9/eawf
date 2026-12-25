@@ -24,16 +24,16 @@ use eawf_jail::credential::{self, Credential, CredentialError, Login};
 use eawf_jail::policy::Profile;
 use eawf_jail::proxy::host::Host;
 use eawf_layout::Repo;
-use eawf_model::error::ErrorCode;
+use eawf_model::error::{DomainError, ErrorCode};
 use eawf_model::keys::{RunKey, TaskKey};
 use eawf_model::kind::DeclaredKind;
 use eawf_model::plan::EffortBucket;
 use eawf_model::run::{RunBinding, RunRecord};
 use eawf_model::runtime_ops::{
-    Dispatch, DriverFallback, FallbackDriver, RunControlAnswer, RunControlParams,
-    SessionFallbackCause, TaskDispatchAnswer, TaskDispatchParams,
+    Dispatch, DriverFallback, FallbackDriver, RunControl, RunControlAnswer, RunControlKind,
+    RunControlParams, SessionFallbackCause, TaskDispatchAnswer, TaskDispatchParams,
 };
-use eawf_model::status::{EntityRef, EntityStatus, RunStatus};
+use eawf_model::status::{EntityRef, EntityStatus, Lifecycle as _, RunStatus};
 use eawf_store::error::StoreError;
 use eawf_store::log::NewRecord;
 use eawf_store::record::{Body, Driver, EntityCreated, EntityRow, LoginAuth, RequestStamp};
@@ -42,15 +42,16 @@ use serde::de::DeserializeOwned;
 use super::domain::{refusal, refused, stamped};
 use super::{Call, Method, Reply, result};
 use crate::idempotency::prior;
-use crate::index::{CurrentStatus, EntityKind, Index, RunsLoaded};
+use crate::index::{CurrentStatus, EntityKind, Index, RunsLoaded, is_terminal};
 use crate::jail::egress::Egress;
 use crate::registry::Refusal;
 use crate::repo_state::RepoState;
 use crate::resolve::repo_for;
 use crate::route::{self, Cause, Outcome, Role, RouteQuery, RouteSettings};
+use crate::scheduler::queue;
 use crate::server::Hub;
 use crate::worker::login;
-use crate::worker::supervise::{self, NotLaunchable, NotSent, Start};
+use crate::worker::supervise::{self, NotLaunchable, NotSent, Sent, Start};
 
 /// The methods this module serves.
 pub const METHODS: &[Method] = &[
@@ -113,11 +114,13 @@ pub(crate) struct Logins {
 ///
 /// # Errors
 ///
-/// Refuses a Task that does not exist with `identity_not_found`; a
-/// setting that cannot be read with its load code; a route no provider can
-/// take now with `run_admission_refused`, or `driver_not_certified` when
-/// a driver of the route refused; a provider with no login with
-/// `login_unset` or `login_missing`; and a store failure with its code.
+/// Refuses a Task that does not exist with `identity_not_found`; one with a
+/// Run that has not ended with `child_scope_active`, as both would work in the
+/// Task's one worktree; a setting that cannot be read with its load code; a
+/// route no provider can take now with `run_admission_refused`, or
+/// `driver_not_certified` when a driver of the route refused; a provider with
+/// no login with `login_unset` or `login_missing`; and a store failure with
+/// its code.
 /// A Run the free memory cannot take now is refused with
 /// `run_admission_refused` naming the queued Run, which stays queued.
 async fn dispatched(
@@ -139,19 +142,39 @@ async fn dispatched(
         if let Some(answer) = replayed(&state, &task, &stamp, runs)? {
             return Ok(answer);
         }
+        let earlier = state.read(|index| runs_of(index, runs, &task));
+        no_run_left(&task, &earlier)?;
         drop(alone);
         supervise::check_jail(&hub.workers, state.repo()).await;
     }
-    let alone = state.mutating().await;
-    let runs = state
-        .load_runs_locked(&alone)
-        .await
-        .map_err(|error| store_refusal(&state, &error))?;
-    if let Some(answer) = replayed(&state, &task, &stamp, runs)? {
-        return Ok(answer);
-    }
+    let mut live = hub.workers.live_runs();
+    let (alone, runs) = loop {
+        let alone = state.mutating().await;
+        let runs = state
+            .load_runs_locked(&alone)
+            .await
+            .map_err(|error| store_refusal(&state, &error))?;
+        if let Some(answer) = replayed(&state, &task, &stamp, runs)? {
+            return Ok(answer);
+        }
+        let earlier = state.read(|index| runs_of(index, runs, &task));
+        no_run_left(&task, &earlier)?;
+        // The supervisor of a Run that ended may be about to write its
+        // retry, which goes first; the Run is live until then.
+        live.mark_unchanged();
+        if !earlier
+            .iter()
+            .any(|(run, _)| hub.workers.is_live(state.project(), run))
+        {
+            break (alone, runs);
+        }
+        drop(alone);
+        live.changed()
+            .await
+            .map_err(|error| Refusal::Internal(format!("the live Runs: {error}")))?;
+    };
     let run = state.read(|index| next_run(index, runs))?;
-    let start = match start_for(hub, &state, &task, run.clone()) {
+    let start = match start_for(hub, &state, &task, run.clone()).await {
         Ok(start) => start,
         Err(NoStart::Refused(refusal)) => return Err(refusal),
         Err(NoStart::Session(cause)) => {
@@ -195,7 +218,7 @@ async fn dispatched(
         .map_err(|error| store_refusal(&state, &error))?
         .await
         .map_err(|error| store_refusal(&state, &error))?;
-    let channels = hub.workers.register(run.clone(), state.project().clone());
+    let channels = hub.workers.register(&run, state.project());
     drop(alone);
     if start.route.fallback == Some(Cause::LoginUnset) {
         // The Run starts on the other provider whether or not the question
@@ -213,6 +236,44 @@ async fn dispatched(
         dispatch: Dispatch::Run(run),
         replayed: false,
     })
+}
+
+/// The Runs bound to `task` with their status, in key order.
+pub(crate) fn runs_of(index: &Index, runs: RunsLoaded, task: &TaskKey) -> Vec<(RunKey, RunStatus)> {
+    index
+        .created_rows()
+        .filter_map(|row| match row {
+            EntityRow::Run(row) if row.binding == RunBinding::Task(task.clone()) => {
+                Some((row.key.clone(), run_status(index, &row.key, runs)?))
+            }
+            EntityRow::Run(_)
+            | EntityRow::Task(_)
+            | EntityRow::Track(_)
+            | EntityRow::Milestone(_)
+            | EntityRow::Batch(_) => None,
+        })
+        .collect()
+}
+
+/// Checks that each of `earlier`, the Runs of `task`, has ended.
+///
+/// # Errors
+///
+/// Refuses with `child_scope_active` naming the first that has not and how
+/// to cancel it.
+fn no_run_left(task: &TaskKey, earlier: &[(RunKey, RunStatus)]) -> Result<(), Refusal> {
+    let Some((run, status)) = earlier.iter().find(|(_, status)| !is_terminal(*status)) else {
+        return Ok(());
+    };
+    Err(refusal(
+        ErrorCode::ChildScopeActive,
+        run.as_str(),
+        format!(
+            "{task} has the Run {run}, which is {} and has not ended",
+            status.as_str()
+        ),
+        &format!("wait until {run} ends, or cancel it with eawf run cancel {run}"),
+    ))
 }
 
 /// Returns the answer of the earlier dispatch of `task` under the request
@@ -286,7 +347,7 @@ impl From<Refusal> for NoStart {
 /// Returns [`NoStart::Session`] when the route answers with the
 /// operator's session, and [`NoStart::Refused`] with the refusals
 /// [`dispatched`] names for a setting, a route, a driver or a login.
-pub(crate) fn start_for(
+pub(crate) async fn start_for(
     hub: &Hub,
     state: &RepoState,
     task: &TaskKey,
@@ -340,27 +401,50 @@ pub(crate) fn start_for(
                 match prepared {
                     Ok(program) => {
                         let (auth, login) = login_of(task, launch.provider, &logins)?;
-                        let credential = Credential::resolve(
-                            jail_provider(launch.provider),
-                            login,
-                            &hub.workers.env,
-                            &hub.workers.operator_home,
-                        );
+                        let gated = match launch.provider {
+                            Provider::Claude => Ok(()),
+                            Provider::Codex => login::codex_gate(auth, &hub.workers.env),
+                        };
+                        let credential = gated.and_then(|()| {
+                            Credential::resolve(
+                                jail_provider(launch.provider),
+                                login,
+                                &hub.workers.env,
+                                &hub.workers.operator_home,
+                            )
+                            .map_err(
+                                |error @ CredentialError::LoginMissing { .. }| {
+                                    DomainError {
+                                code: ErrorCode::LoginMissing,
+                                message: error.to_string(),
+                                entity_ref: None,
+                                guard: None,
+                                remediation:
+                                    "sign in with the provider's own program, then dispatch again"
+                                        .to_owned(),
+                            }
+                                },
+                            )
+                        });
                         match credential {
                             Ok(credential) => {
                                 break (launch, program, resolution.selector, auth, credential);
                             }
                             // The route fell back to a provider that is not
                             // signed in here, so it goes on without it.
-                            Err(CredentialError::LoginMissing { .. })
-                                if launch.fallback.is_some() => {}
-                            Err(error @ CredentialError::LoginMissing { .. }) => {
-                                return Err(refusal(
-                                    ErrorCode::LoginMissing,
-                                    task.as_str(),
-                                    error.to_string(),
-                                    "sign in with the provider's own program, then dispatch again",
-                                )
+                            Err(missing) if launch.fallback.is_some() => {
+                                tracing::warn!(
+                                    task = task.as_str(),
+                                    provider = ?launch.provider,
+                                    error = missing.message,
+                                    "a fall-back is skipped: its provider is not signed in"
+                                );
+                            }
+                            Err(missing) => {
+                                return Err(Refusal::Domain(DomainError {
+                                    entity_ref: Some(task.as_str().to_owned()),
+                                    ..missing
+                                })
                                 .into());
                             }
                         }
@@ -434,24 +518,27 @@ pub(crate) fn start_for(
             JailProfile::Trusting => Profile::Trusting,
         },
         credential,
-        egress: egress(&effective, state.repo(), task)?,
+        egress: egress(&effective, state.repo(), task).await?,
         program,
         prompt,
         token_cap: logins.max_tokens,
         resume: None,
         limited: false,
+        opened: None,
         retry_of: None,
     })
 }
 
-/// Sends the control `request` names to its live Run.
+/// Sends the control `request` names to its live Run. A cancel ends a Run
+/// that has no worker yet at once: one that waits for admission, and a
+/// QUEUED one this hub could not launch after a restart.
 ///
 /// # Errors
 ///
 /// Refuses a key that sent another request with `idempotency_conflict`;
 /// a Run that is not live on this hub with `illegal_transition`, naming
-/// its status; an unknown Run with `identity_not_found`; and a store
-/// failure with its code.
+/// its status, but for a cancel of a QUEUED one; an unknown Run with
+/// `identity_not_found`; and a store failure with its code.
 async fn controlled(
     hub: &Arc<Hub>,
     request: RunControlParams,
@@ -478,11 +565,14 @@ async fn controlled(
             replayed: true,
         });
     }
-    match hub
-        .workers
-        .control(&run, state.project(), &stamp, request.control)
-        .await
-    {
+    let sent = if kind == RunControlKind::Cancel {
+        cancelled(hub, &state, &run, &stamp).await?
+    } else {
+        hub.workers
+            .control(&run, state.project(), &stamp, request.control)
+            .await
+    };
+    match sent {
         Ok(sent) => Ok(RunControlAnswer {
             run,
             control: kind,
@@ -503,7 +593,18 @@ async fn controlled(
                 ErrorCode::IllegalTransition,
                 run.as_str(),
                 format!("{run} is {status:?} and not live on this hub, so it takes no control"),
-                "control a live Run; eawf run show names a Run's status",
+                match status {
+                    // Its hub was killed, or lost it.
+                    RunStatus::Running => "restart the hub, which ends the Run or resumes it",
+                    RunStatus::Queued
+                    | RunStatus::Suspended
+                    | RunStatus::Interrupted
+                    | RunStatus::Completed
+                    | RunStatus::Failed
+                    | RunStatus::Cancelled => {
+                        "control a live Run; eawf run show names a Run's status"
+                    }
+                },
             ),
             None => refusal(
                 ErrorCode::IdentityNotFound,
@@ -513,6 +614,66 @@ async fn controlled(
             ),
         }),
     }
+}
+
+/// Cancels the Run `run` of `state`, requested as `stamp`: a live one
+/// through its controls, a waiting one by ending it here, and a QUEUED or
+/// INTERRUPTED one no part of this hub holds by ending it in the store, once
+/// the Run home it kept is gone.
+///
+/// Returns what the cancel reached, or why it reached nothing.
+///
+/// # Errors
+///
+/// Refuses with the code of a store failure.
+async fn cancelled(
+    hub: &Arc<Hub>,
+    state: &RepoState,
+    run: &RunKey,
+    stamp: &RequestStamp,
+) -> Result<Result<Sent, NotSent>, Refusal> {
+    let refused = |error: StoreError| store_refusal(state, &error);
+    let send = || {
+        hub.workers
+            .send(run, state.project(), stamp, RunControl::Cancel)
+    };
+    let mut sending = send();
+    if matches!(sending, Err(NotSent::NotLive)) {
+        // A Run registers under the guard, so one that is not live here
+        // stays so until the guard drops.
+        let alone = state.mutating().await;
+        sending = send();
+        if matches!(sending, Err(NotSent::NotLive)) {
+            let runs = state.load_runs_locked(&alone).await.map_err(refused)?;
+            let status = state.read(|index| run_status(index, run, runs));
+            if let Some(status) = status
+                && state.read(|index| prior(index, stamp, runs))?.is_some()
+            {
+                // The same request ended it while this one waited.
+                return Ok(Ok(Sent {
+                    status,
+                    replayed: true,
+                }));
+            }
+            if matches!(status, Some(RunStatus::Queued | RunStatus::Interrupted)) {
+                hub.workers.remove_run_home(state.project(), run).await;
+                let status = queue::cancel_unstarted(state, &alone, run, Some(stamp))
+                    .await
+                    .map_err(refused)?;
+                queue::clear(state, run, "was cancelled").await;
+                return Ok(Ok(Sent {
+                    status,
+                    replayed: false,
+                }));
+            }
+        }
+    }
+    let sending = match sending {
+        Ok(sending) => sending,
+        Err(not_sent) => return Ok(Err(not_sent)),
+    };
+    hub.scheduler.end_cancelled(hub).await;
+    Ok(Ok(sending.settled().await))
 }
 
 /// The declared kind and effort bucket of `task`: its created row's, else
@@ -552,7 +713,7 @@ fn task_prompt(index: &Index, task: &TaskKey) -> (String, String) {
 }
 
 /// The status of `run`, `None` when no record names it.
-fn run_status(index: &Index, run: &RunKey, runs: RunsLoaded) -> Option<RunStatus> {
+pub(crate) fn run_status(index: &Index, run: &RunKey, runs: RunsLoaded) -> Option<RunStatus> {
     match index.status(&EntityRef::Run(run.clone()), runs)? {
         CurrentStatus::Known(EntityStatus::Run(status)) => Some(status),
         CurrentStatus::Known(
@@ -729,32 +890,44 @@ pub(crate) fn logins(effective: &Effective) -> Result<Logins, String> {
     })
 }
 
-/// Reads what the egress proxy of a Run of `task` in `repo` decides with:
-/// the host of `origin` and the effective `network.allow.run`.
+/// Reads what the egress proxies of a Run of `task` in `repo` and of its
+/// gate decide with: the hosts of `origin` and the effective
+/// `network.allow.run` and `network.allow.gate`.
 ///
 /// # Errors
 ///
-/// Refuses a `network.allow.run` that is not a list of host patterns with
-/// `schema_validation_failed`, and answers [`Refusal::Internal`] when git
-/// cannot be started.
-fn egress(effective: &Effective, repo: &Repo, task: &TaskKey) -> Result<Egress, Refusal> {
-    let granted = setting(effective, "network.allow.run")
-        .map_err(|message| {
-            refusal(
-                ErrorCode::SchemaValidationFailed,
-                task.as_str(),
-                message,
-                "correct the setting, then dispatch again",
-            )
-        })?
-        .unwrap_or_default();
-    let origin = eawf_git::repo::origin_host(&repo.main_root)
-        .map_err(|error| Refusal::Internal(format!("the origin of the repository: {error}")))?;
+/// Refuses a `network.allow` key that is not a list of host patterns with
+/// `schema_validation_failed`, and answers [`Refusal::Internal`] with
+/// git's text when git cannot read `origin`, as a Run started then could
+/// reach its hosts.
+async fn egress(effective: &Effective, repo: &Repo, task: &TaskKey) -> Result<Egress, Refusal> {
+    let hosts = |key| {
+        setting(effective, key)
+            .map(Option::unwrap_or_default)
+            .map_err(|message| {
+                refusal(
+                    ErrorCode::SchemaValidationFailed,
+                    task.as_str(),
+                    message,
+                    "correct the setting, then dispatch again",
+                )
+            })
+    };
+    let granted = hosts("network.allow.run")?;
+    let gate_granted = hosts("network.allow.gate")?;
+    let unread =
+        |error: String| Refusal::Internal(format!("the origin of the repository: {error}"));
+    let main = repo.main_root.clone();
+    let origin = tokio::task::spawn_blocking(move || eawf_git::repo::origin_hosts(&main))
+        .await
+        .map_err(|error| unread(error.to_string()))?
+        .map_err(|error| unread(error.to_string()))?;
     Ok(Egress {
         // A host that does not canonicalise is refused by the proxy as
         // malformed, so it needs no rule of its own.
-        git_remote: origin.as_deref().and_then(Host::parse),
+        git_remote: origin.iter().filter_map(|host| Host::parse(host)).collect(),
         granted,
+        gate_granted,
     })
 }
 

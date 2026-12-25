@@ -191,6 +191,17 @@ impl Fixture {
         confinement: Confinement,
         login: Login,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::with(root, confinement, login, |_, _| Ok(())).await
+    }
+
+    /// [`Fixture::new`] with the workers changed by `adjust` before the hub
+    /// starts, which also gets a folder every jail shows.
+    async fn with(
+        root: &Path,
+        confinement: Confinement,
+        login: Login,
+        adjust: impl FnOnce(&mut Workers, &Path) -> TestResult,
+    ) -> Result<Self, Box<dyn Error>> {
         let main = root.join("ABC");
         fs::create_dir_all(&main)?;
         git(
@@ -298,6 +309,7 @@ impl Fixture {
         workers.confinement = confinement;
         workers.relay = relay;
         workers.certified = vec![Provider::Claude];
+        adjust(&mut workers, &bin)?;
         let repos = Repos::new(Settings::new(WriterInfo {
             version: env!("CARGO_PKG_VERSION").parse()?,
             instance,
@@ -795,4 +807,167 @@ fn hub_opens_counts_the_hub_process_and_not_the_processes_it_starts() {
         hub_opens(&trace, store),
         [trace.lines().nth(1).unwrap_or_default()]
     );
+}
+
+/// What a fake `claude` starts with: it answers `claude auth status` with
+/// the plan login.
+const SIGNED_IN: &str =
+    "[ \"$1 $2\" = 'auth status' ] && { echo '{\"authMethod\":\"claude.ai\"}'; exit 0; }\n";
+
+/// Writes the shell script `body` as the executable `name` in `folder`.
+fn script(folder: &Path, name: &str, body: &str) -> Result<PathBuf, Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = folder.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}"))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    Ok(fs::canonicalize(path)?)
+}
+
+/// Makes the Runs of `workers` start `claude -p`, played by the shell
+/// script `body` in the folder `bin`, recorded as a certified version.
+fn on_claude_p(workers: &mut Workers, bin: &Path, body: &str) -> TestResult {
+    use std::io::Write as _;
+
+    let claude = script(bin, "claude", &format!("{SIGNED_IN}{body}"))?;
+    let file = fs::metadata(&claude)?;
+    let modified = file.modified()?.duration_since(std::time::UNIX_EPOCH)?;
+    let certified = json!({"certified": [{
+        "program": claude,
+        "version": "0.0.0",
+        "len": file.len(),
+        "modified_ns": u64::try_from(modified.as_nanos())?,
+        "probed_at": "2026-01-01T00:00:00Z",
+    }]});
+    fs::write(&workers.certifications, certified.to_string())?;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&workers.user_config)?
+        .write_all(b"[providers.claude]\ndriver = \"cli\"\n")?;
+    let path = std::env::join_paths([bin, Path::new("/usr/bin"), Path::new("/bin")])?;
+    workers.env.insert("PATH".into(), path);
+    workers.launcher = Launcher::Drivers;
+    Ok(())
+}
+
+/// Waits for the file `path`.
+async fn made(path: &Path) -> TestResult {
+    let deadline = tokio::time::Instant::now() + RECORD_WAIT;
+    while !path.exists() {
+        if tokio::time::Instant::now() > deadline {
+            return Err(format!("{} was not made", path.display()).into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+impl Fixture {
+    /// Cancels `run`; returns how long its end took.
+    async fn cancel(&self, run: &str) -> Result<Duration, Box<dyn Error>> {
+        let asked = std::time::Instant::now();
+        let cancelled = self
+            .call(
+                "runtime.run.control.request",
+                json!({"run": run, "control": "cancel", "idempotency_key": "cancel"}),
+            )
+            .await?;
+        let took = asked.elapsed();
+        assert_eq!(cancelled["status"], "CANCELLED", "{cancelled}");
+        assert_eq!(self.ended(run).await?["status"], "CANCELLED");
+        Ok(took)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs /usr/bin/bwrap and the user's systemd"]
+async fn cancel_sends_sigterm_to_the_jailed_claude_alone() -> TestResult {
+    let (_dir, root) = fixture_root()?;
+    write_operator_home(&root, true)?;
+    let recorded = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/claude-p")
+        .join("plan-login-init.jsonl");
+    let opening: Vec<String> = fs::read_to_string(recorded)?
+        .lines()
+        .take(2)
+        .map(str::to_owned)
+        .collect();
+    // A child of claude's, and one whose parent ended, which the jail's first
+    // process adopts; each notes a SIGTERM of its own.
+    let bystander = "\
+        trap ': > astray; exit' TERM\n\
+        : > \"bystander-$1\"\n\
+        while :; do sleep 0.05; done\n";
+    let body = "\
+        here=$(dirname \"$0\")\n\
+        trap ': > terminated; exit 143' TERM\n\
+        \"$here/bystander\" child < /dev/null > /dev/null &\n\
+        (\"$here/bystander\" orphan < /dev/null > /dev/null &)\n\
+        IFS= read -r prompt\n\
+        cat \"$here/opening.jsonl\"\n\
+        : > started\n\
+        cat > /dev/null\n\
+        while :; do sleep 0.05; done\n";
+    let fixture = Fixture::with(
+        &root,
+        Confinement::Jail,
+        Login::Subscription,
+        |workers, bin| {
+            fs::write(bin.join("opening.jsonl"), opening.join("\n") + "\n")?;
+            script(bin, "bystander", bystander)?;
+            on_claude_p(workers, bin, body)
+        },
+    )
+    .await?;
+    let tree = fixture.targets.worktree.clone();
+    let run = fixture.run().await?;
+    for mark in ["started", "bystander-child", "bystander-orphan"] {
+        made(&tree.join(mark)).await?;
+    }
+
+    fixture.cancel(&run).await?;
+
+    assert!(
+        tree.join("terminated").exists(),
+        "claude's own SIGTERM handler ran"
+    );
+    assert!(!tree.join("astray").exists(), "no other process got it");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs /usr/bin/bwrap and the user's systemd"]
+async fn cancel_before_the_relay_started_claude_waits_for_the_kill() -> TestResult {
+    let (_dir, root) = fixture_root()?;
+    write_operator_home(&root, true)?;
+    let fixture = Fixture::with(
+        &root,
+        Confinement::Jail,
+        Login::Subscription,
+        |workers, bin| {
+            on_claude_p(workers, bin, "exit 1\n")?;
+            // A relay that has not started its program: it has no child.
+            workers.relay = script(
+                bin,
+                "idle-relay",
+                "shift 3\n\
+                 [ \"$2 $3\" = 'auth status' ] && exec \"$@\"\n\
+                 : > started\n\
+                 exec sleep 600\n",
+            )?;
+            Ok(())
+        },
+    )
+    .await?;
+    let tree = fixture.targets.worktree.clone();
+    let run = fixture.run().await?;
+    made(&tree.join("started")).await?;
+
+    let took = fixture.cancel(&run).await?;
+
+    assert!(
+        took >= Duration::from_secs(10),
+        "the jail was ended early, after {took:?}"
+    );
+    Ok(())
 }

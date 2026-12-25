@@ -41,25 +41,26 @@ pub struct RunEnv<'a> {
 /// Returns the whole environment of a jailed Run: the allow-listed names
 /// of `hub` (`TERM`, `LANG`, `LC_*`, `USER`, `LOGNAME` and the Run's own
 /// provider family only: `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_*` for
-/// Claude, `OPENAI_*` for Codex) and the values the hub sets from `run`.
+/// Claude, `OPENAI_*` for Codex, neither for [`Credential::None`]) and the
+/// values the hub sets from `run`. A Run on the provider's plan login gets
+/// no key or token that would replace that login, except
+/// `ANTHROPIC_API_KEY`, with which the hub refuses to launch it.
 /// No other variable of `hub` reaches the Run, whatever its name.
 #[must_use]
 pub fn jail_env(hub: &HubEnv, run: &RunEnv<'_>) -> BTreeMap<OsString, OsString> {
     let provider = run.credential.provider();
     let mut env: BTreeMap<OsString, OsString> = hub
         .iter()
-        .filter(|(name, _)| name.to_str().is_some_and(|name| is_passed(name, provider)))
+        .filter(|(name, _)| {
+            name.to_str()
+                .is_some_and(|name| is_passed(name, run.credential))
+        })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     let home = run.home.as_os_str();
     let proxy = OsStr::new(PROXY_URL);
-    let provider_home = match provider {
-        Provider::Claude => "CLAUDE_CONFIG_DIR",
-        Provider::Codex => "CODEX_HOME",
-    };
-    let set: [(&str, OsString); 14] = [
+    let set: [(&str, OsString); 13] = [
         ("HOME", home.to_owned()),
-        (provider_home, home.to_owned()),
         ("PATH", run.path.to_owned()),
         ("TMPDIR", run.tmp.as_os_str().to_owned()),
         ("HTTPS_PROXY", proxy.to_owned()),
@@ -86,6 +87,21 @@ pub fn jail_env(hub: &HubEnv, run: &RunEnv<'_>) -> BTreeMap<OsString, OsString> 
         ),
     ];
     env.extend(set.map(|(name, value)| (OsString::from(name), value)));
+    let provider_home = match provider {
+        Some(Provider::Claude) => Some("CLAUDE_CONFIG_DIR"),
+        Some(Provider::Codex) => Some("CODEX_HOME"),
+        None => None,
+    };
+    if let Some(name) = provider_home {
+        env.insert(OsString::from(name), home.to_owned());
+    }
+    if provider == Some(Provider::Claude) {
+        // A Run keeps no memory of its own between sessions.
+        env.insert(
+            OsString::from("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
+            OsString::from("1"),
+        );
+    }
     if let Credential::Claude { folder, .. } = run.credential {
         // Claude Code reads the stored login from the operator's folder in
         // place, and every other configuration read from the private home.
@@ -97,15 +113,28 @@ pub fn jail_env(hub: &HubEnv, run: &RunEnv<'_>) -> BTreeMap<OsString, OsString> 
     env
 }
 
-/// Whether the hub's variable `name` passes into a Run of `provider`.
-/// Names are matched exactly, so `lc_all` is not `LC_ALL`.
-fn is_passed(name: &str, provider: Provider) -> bool {
+/// Whether the hub's variable `name` passes into a Run on `credential`,
+/// or into a jail that holds none. Names are matched exactly, so `lc_all`
+/// is not `LC_ALL`.
+fn is_passed(name: &str, credential: &Credential) -> bool {
     PASSED.contains(&name)
         || name.starts_with("LC_")
-        || match provider {
-            Provider::Claude => name == "CLAUDE_CODE_OAUTH_TOKEN" || name.starts_with("ANTHROPIC_"),
-            Provider::Codex => name.starts_with("OPENAI_"),
+        || match credential {
+            Credential::ApiKey(Provider::Claude) => is_claude(name),
+            // Claude Code sends this token in place of the plan login, and
+            // reports no key for it.
+            Credential::Claude { .. } => is_claude(name) && name != "ANTHROPIC_AUTH_TOKEN",
+            Credential::ApiKey(Provider::Codex) => name.starts_with("OPENAI_"),
+            // All that Codex reads on the plan login. Every other name is of
+            // another login or unused, and Codex hands it to its commands.
+            Credential::Codex { .. } => ["OPENAI_ORGANIZATION", "OPENAI_PROJECT"].contains(&name),
+            Credential::None => false,
         }
+}
+
+/// Whether `name` is a variable of the Claude family.
+fn is_claude(name: &str) -> bool {
+    name == "CLAUDE_CODE_OAUTH_TOKEN" || name.starts_with("ANTHROPIC_")
 }
 
 #[cfg(test)]
@@ -133,8 +162,13 @@ mod tests {
             "LOGNAME",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_BASE_URL",
             "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_IDENTITY_TOKEN_FILE",
+            "OPENAI_ORGANIZATION",
+            "OPENAI_PROJECT",
             "GH_TOKEN",
             "GITHUB_TOKEN",
             "AWS_ACCESS_KEY_ID",
@@ -228,6 +262,7 @@ mod tests {
                 "CLAUDE_CODE_OAUTH_TOKEN",
                 "ANTHROPIC_API_KEY",
                 "ANTHROPIC_BASE_URL",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
                 "CLAUDE_CONFIG_DIR",
                 "CLAUDE_SECURESTORAGE_CONFIG_DIR",
             ])
@@ -242,13 +277,30 @@ mod tests {
     }
 
     #[test]
-    fn env_allow_list_exact_for_a_codex_run_passes_no_claude_variable() -> TestResult {
+    fn env_allow_list_exact_for_a_codex_plan_run_passes_no_key_and_no_claude_variable() -> TestResult
+    {
         let credential = Credential::Codex {
             file: PathBuf::from("operator-codex/auth.json"),
         };
         assert_eq!(
             names(&render(&credential)?),
-            expected(&["OPENAI_API_KEY", "CODEX_HOME"])
+            expected(&["OPENAI_ORGANIZATION", "OPENAI_PROJECT", "CODEX_HOME"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn env_allow_list_exact_for_a_codex_api_key_run_passes_every_openai_variable() -> TestResult {
+        assert_eq!(
+            names(&render(&Credential::ApiKey(Provider::Codex))?),
+            expected(&[
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "OPENAI_IDENTITY_TOKEN_FILE",
+                "OPENAI_ORGANIZATION",
+                "OPENAI_PROJECT",
+                "CODEX_HOME",
+            ])
         );
         Ok(())
     }
@@ -261,10 +313,43 @@ mod tests {
             expected(&[
                 "CLAUDE_CODE_OAUTH_TOKEN",
                 "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
                 "ANTHROPIC_BASE_URL",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
                 "CLAUDE_CONFIG_DIR",
             ])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn no_credential_env_passes_and_sets_no_provider_variable() -> TestResult {
+        // `parent` holds a variable of each provider family.
+        assert_eq!(names(&render(&Credential::None)?), expected(&[]));
+        Ok(())
+    }
+
+    #[test]
+    fn jail_env_disables_claude_auto_memory() -> TestResult {
+        let value = |credential: &Credential| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(render(credential)?
+                .into_iter()
+                .find(|(name, _)| name == "CLAUDE_CODE_DISABLE_AUTO_MEMORY")
+                .map(|(_, value)| value))
+        };
+        let subscription = Credential::Claude {
+            folder: PathBuf::from("operator-claude"),
+            file: PathBuf::from("operator-claude/.credentials.json"),
+        };
+        for claude in [subscription, Credential::ApiKey(Provider::Claude)] {
+            assert_eq!(value(&claude)?.as_deref(), Some("1"), "{claude:?}");
+        }
+        let subscription = Credential::Codex {
+            file: PathBuf::from("operator-codex/auth.json"),
+        };
+        for codex in [subscription, Credential::ApiKey(Provider::Codex)] {
+            assert_eq!(value(&codex)?, None, "{codex:?}");
+        }
         Ok(())
     }
 

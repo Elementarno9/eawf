@@ -2,41 +2,19 @@
 //! index and the working tree as it was.
 //!
 //! The commit of a worker Run's reported paths is made with plumbing
-//! (`write-tree`, `commit-tree`, `update-ref`), and every git call of it
-//! turns the file system monitor and the hook folder off, so it runs no
-//! repository program in the caller's process: the hooks run in a jail
-//! before it.
+//! (`write-tree`, `commit-tree`, `update-ref`). Every git call of it is a
+//! closed one, which runs no repository program in the caller's process, as
+//! the hooks run in a jail before it, and is killed when it outlasts
+//! [`CALL_LIMIT`], with [`GitError::TimedOut`].
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use eawf_model::keys::{BatchKey, TaskKey};
 use eawf_model::rows::RepoPath;
 
-use crate::run::{self, GitError};
-
-/// The options each git call of a worker Run's commit starts with. A
-/// repository may name a file system monitor program or a hook folder
-/// inside the worktree, which the Run writes; these turn both off for the
-/// call, whatever the configuration says.
-const NO_REPOSITORY_PROGRAMS: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", HOOKS_OFF];
-
-/// A hook folder that holds no hook: the null device.
-#[cfg(not(windows))]
-const HOOKS_OFF: &str = "core.hooksPath=/dev/null";
-#[cfg(windows)]
-const HOOKS_OFF: &str = "core.hooksPath=NUL";
-
-/// Returns `args` after `-c core.fsmonitor=false -c core.hooksPath=<null
-/// device>`, so the git call they make runs no program the repository's
-/// configuration names.
-pub fn without_repository_programs<S: AsRef<OsStr>>(args: &[S]) -> Vec<OsString> {
-    NO_REPOSITORY_PROGRAMS
-        .iter()
-        .map(OsString::from)
-        .chain(args.iter().map(|arg| arg.as_ref().to_owned()))
-        .collect()
-}
+use crate::closed;
+use crate::run::{self, CALL_LIMIT, GitError};
 
 /// The Batch and Task a worker Run's commit is made for, written as its
 /// only trailers.
@@ -57,30 +35,125 @@ pub struct Committed {
     pub tree: String,
 }
 
+/// The entries of a worktree's git directory that say a rebase, a bisect or
+/// a sequence of picks is under way. Hooks commonly check less, or nothing,
+/// while one stands there.
+const IN_PROGRESS: [&str; 9] = [
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "BISECT_LOG",
+    "MERGE_HEAD",
+    "MERGE_MSG",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "REBASE_HEAD",
+];
+
+/// Why a worker Run's paths were not staged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StageError {
+    /// A git call failed.
+    #[error(transparent)]
+    Git(#[from] GitError),
+    /// A path goes through a filter that runs a program, which may be a
+    /// script of the worktree the Run changed.
+    #[error(
+        "{path} goes through the git filter {filter:?}, whose program the hub does not run on a worker's files"
+    )]
+    Filtered {
+        /// The path, relative to the worktree.
+        path: String,
+        /// The filter driver's name.
+        filter: String,
+    },
+    /// The worktree's git directory says an operation is under way.
+    #[error("the worktree is in the middle of a git operation: {entry} is in its git directory")]
+    InProgress {
+        /// The entry that says so.
+        entry: &'static str,
+    },
+}
+
 /// Makes the index of the worktree `root` hold its HEAD with exactly
 /// `paths` staged as the working tree has them, a deleted path as a
 /// removal. Each path is taken literally, never as a pattern, and every
 /// other change, staged or not, is left unstaged in the working tree.
 ///
+/// The index is made anew: the Run can write the old one, and git trusts
+/// what an index says of itself, so a forged one could commit content that
+/// is neither in HEAD nor in `paths`. No filter driver runs, on any file.
+///
 /// Returns whether the index now differs from HEAD.
 ///
 /// # Errors
 ///
-/// Returns [`GitError::Spawn`] when git cannot be started and
-/// [`GitError::Failed`] when the reset or `git add` fails, as for a path
-/// that neither exists nor is tracked, or one the ignore rules cover.
-pub fn stage_exactly(root: &Path, paths: &[RepoPath]) -> Result<bool, GitError> {
-    run::checked(root, &without_repository_programs(&["reset", "--quiet"]))?;
-    let mut add: Vec<&str> = vec!["--literal-pathspecs", "add", "--"];
-    add.extend(paths.iter().map(RepoPath::as_str));
-    run::checked(root, &without_repository_programs(&add))?;
-    let args = without_repository_programs(&["diff", "--cached", "--quiet"]);
-    let diff = run::output(root, &args)?;
+/// Returns [`StageError::Filtered`] for a path whose filter would run a
+/// program, by the attributes of the working tree or of HEAD,
+/// [`StageError::InProgress`] when the worktree's git directory
+/// says a rebase or the like is under way, and [`StageError::Git`] when git
+/// cannot be started, a path is, holds or lies in a repository of its own,
+/// or the reset or `git add` fails, as for a path that neither exists nor is
+/// tracked, or one the ignore rules cover.
+pub fn stage_exactly(root: &Path, paths: &[RepoPath]) -> Result<bool, StageError> {
+    git(root, &["read-tree", "--empty"])?;
+    git(root, &["reset", "--quiet"])?;
+    refuse_operation(root)?;
+    let paths: Vec<&str> = paths.iter().map(RepoPath::as_str).collect();
+    if let Some((path, filter)) = closed::filtered(root, &paths, CALL_LIMIT)? {
+        return Err(StageError::Filtered { path, filter });
+    }
+    closed::add(root, &[], &paths, CALL_LIMIT)?;
+    Ok(differs(root, &["diff", "--cached", "--quiet"])?)
+}
+
+/// Returns whether one of `paths`, relative to the worktree `root`, is not
+/// in the working tree as the index has it. No filter runs.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot be started, fails or does not end.
+pub fn differs_from_index(root: &Path, paths: &[PathBuf]) -> Result<bool, GitError> {
+    let diff: Vec<&OsStr> = ["--literal-pathspecs", "diff", "--quiet", "--"]
+        .map(OsStr::new)
+        .into_iter()
+        .chain(paths.iter().map(|path| path.as_os_str()))
+        .collect();
+    differs(root, &diff)
+}
+
+/// Runs the `git diff --quiet` call `args` in `root` and returns whether it
+/// found a difference.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot be started, fails or does not end.
+fn differs<S: AsRef<OsStr>>(root: &Path, args: &[S]) -> Result<bool, GitError> {
+    let diff = run::decoded(&closed::closed(root, args, CALL_LIMIT)?);
     match diff.status {
         Some(0) => Ok(false),
         Some(1) => Ok(true),
-        Some(_) | None => Err(run::failed(&args, &diff)),
+        Some(_) | None => Err(run::failed(args, &diff)),
     }
+}
+
+/// Checks that the git directory of the worktree `root` names no operation
+/// under way, once `git reset` removed what it clears by itself.
+///
+/// # Errors
+///
+/// Returns [`StageError::InProgress`] for the first entry found and
+/// [`StageError::Git`] when git does not name its directory.
+fn refuse_operation(root: &Path) -> Result<(), StageError> {
+    let printed = git(root, &["rev-parse", "--absolute-git-dir"])?;
+    let git_dir = Path::new(printed.trim_end_matches(['\r', '\n']));
+    for entry in IN_PROGRESS {
+        // A link that leads nowhere counts too.
+        if std::fs::symlink_metadata(git_dir.join(entry)).is_ok() {
+            return Err(StageError::InProgress { entry });
+        }
+    }
+    Ok(())
 }
 
 /// Returns the absolute folder of the object store the worktree `root`
@@ -91,14 +164,14 @@ pub fn stage_exactly(root: &Path, paths: &[RepoPath]) -> Result<bool, GitError> 
 /// Returns [`GitError::Spawn`] when git cannot be started and
 /// [`GitError::Failed`] when `root` is not in a git repository.
 pub fn object_dir(root: &Path) -> Result<PathBuf, GitError> {
-    let path = run::checked(
+    let path = git(
         root,
-        &without_repository_programs(&[
+        &[
             "rev-parse",
             "--path-format=absolute",
             "--git-path",
             "objects",
-        ]),
+        ],
     )?;
     Ok(PathBuf::from(path.trim_end_matches(['\r', '\n'])))
 }
@@ -125,16 +198,11 @@ pub struct Snapshot {
 /// [`GitError::Failed`] when the index cannot be written as a tree or
 /// `branch` names no commit.
 pub fn snapshot(root: &Path, branch: &str) -> Result<Snapshot, GitError> {
-    let tree = run::checked(root, &without_repository_programs(&["write-tree"]))?
+    let tree = git(root, &["write-tree"])?.trim().to_owned();
+    let branch = format!("refs/heads/{branch}^{{commit}}");
+    let parent = git(root, &["rev-parse", "--verify", &branch])?
         .trim()
         .to_owned();
-    let branch = format!("refs/heads/{branch}^{{commit}}");
-    let parent = run::checked(
-        root,
-        &without_repository_programs(&["rev-parse", "--verify", &branch]),
-    )?
-    .trim()
-    .to_owned();
     Ok(Snapshot { tree, parent })
 }
 
@@ -160,9 +228,9 @@ pub fn commit_snapshot(
     trailers: Trailers<'_>,
 ) -> Result<Committed, GitError> {
     let trailers = format!("Batch: {}\nTask: {}", trailers.batch, trailers.task);
-    let sha = run::checked(
+    let sha = git(
         root,
-        &without_repository_programs(&[
+        &[
             "commit-tree",
             &snapshot.tree,
             "-p",
@@ -171,25 +239,29 @@ pub fn commit_snapshot(
             message,
             "-m",
             &trailers,
-        ]),
+        ],
     )?
     .trim()
     .to_owned();
     let branch = format!("refs/heads/{branch}");
-    run::checked(
+    git(
         root,
-        &without_repository_programs(&[
-            "update-ref",
-            "--no-deref",
-            &branch,
-            &sha,
-            &snapshot.parent,
-        ]),
+        &["update-ref", "--no-deref", &branch, &sha, &snapshot.parent],
     )?;
     Ok(Committed {
         sha,
         tree: snapshot.tree.clone(),
     })
+}
+
+/// Runs the closed git call `args` on the worktree `root`, for at most
+/// [`CALL_LIMIT`], and returns its standard output.
+///
+/// # Errors
+///
+/// As [`closed::checked`].
+fn git<S: AsRef<OsStr>>(root: &Path, args: &[S]) -> Result<String, GitError> {
+    closed::checked(root, args, CALL_LIMIT)
 }
 
 /// Stages `paths`, relative to the worktree `root`, leaving every other
@@ -247,7 +319,10 @@ mod tests {
     use eawf_layout::Repo;
     use eawf_model::rows::RepoPath;
 
-    use super::{Trailers, commit_snapshot, object_dir, snapshot, stage_exactly};
+    use super::{
+        StageError, Trailers, commit_snapshot, differs_from_index, object_dir, snapshot,
+        stage_exactly,
+    };
     use crate::GitError;
 
     type TestResult = Result<(), Box<dyn Error>>;
@@ -325,7 +400,7 @@ mod tests {
         let (_root, dir) = repository()?;
         let refused = stage_exactly(&dir, &paths(&["absent"])?);
         assert!(
-            matches!(refused, Err(GitError::Failed { .. })),
+            matches!(refused, Err(StageError::Git(GitError::Failed { .. }))),
             "{refused:?}"
         );
         Ok(())
@@ -456,6 +531,165 @@ mod tests {
         assert_eq!(
             fs::canonicalize(object_dir(&tree)?)?,
             fs::canonicalize(dir.join(".git").join("objects"))?
+        );
+        Ok(())
+    }
+
+    /// Gives the repository `dir` a filter `mark` that leaves `marker`
+    /// behind when it runs, for every file named `*.held`, one of them
+    /// tracked.
+    fn marking_filter(dir: &Path, marker: &Path, setting: &str) -> Result<(), Box<dyn Error>> {
+        fs::write(dir.join(".gitattributes"), "*.held filter=mark\n")?;
+        fs::write(dir.join("tracked.held"), "one\n")?;
+        git(dir, &["add", ".gitattributes", "tracked.held"])?;
+        git(dir, &["commit", "--quiet", "-m", "held"])?;
+        let program = format!("echo ran >> '{}'; cat", marker.display());
+        git(
+            dir,
+            &["config", &format!("filter.mark.{setting}"), &program],
+        )?;
+        git(dir, &["config", "filter.mark.required", "true"])?;
+        Ok(())
+    }
+
+    #[test]
+    fn stage_exactly_refuses_a_path_whose_filter_runs_a_program_and_runs_none() -> TestResult {
+        for setting in ["clean", "process"] {
+            let (root, dir) = repository()?;
+            let marker = root.path().join("filter-ran");
+            marking_filter(&dir, &marker, setting)?;
+            fs::create_dir(dir.join("folder"))?;
+            fs::write(dir.join("folder").join("new.held"), "new\n")?;
+
+            let refused = stage_exactly(&dir, &paths(&["folder"])?);
+
+            assert_eq!(
+                refused,
+                Err(StageError::Filtered {
+                    path: "folder/new.held".to_owned(),
+                    filter: "mark".to_owned(),
+                })
+            );
+            assert!(!marker.exists(), "{setting} ran");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage_exactly_runs_no_filter_on_a_changed_path_it_is_not_given() -> TestResult {
+        let (root, dir) = repository()?;
+        let marker = root.path().join("filter-ran");
+        marking_filter(&dir, &marker, "clean")?;
+        fs::write(dir.join("tracked.held"), "two\n")?;
+        fs::write(dir.join("kept"), "two\n")?;
+
+        assert!(stage_exactly(&dir, &paths(&["kept"])?)?);
+        assert!(differs_from_index(&dir, &["tracked.held".into()])?);
+        assert!(!differs_from_index(&dir, &["kept".into()])?);
+
+        assert!(!marker.exists(), "the filter ran");
+        assert_eq!(git(&dir, &["diff", "--cached", "--name-only"])?, "kept\n");
+        Ok(())
+    }
+
+    #[test]
+    fn stage_exactly_stages_the_removal_of_a_path_with_a_filter() -> TestResult {
+        let (root, dir) = repository()?;
+        let marker = root.path().join("filter-ran");
+        marking_filter(&dir, &marker, "clean")?;
+        fs::remove_file(dir.join("tracked.held"))?;
+
+        assert!(stage_exactly(&dir, &paths(&["tracked.held"])?)?);
+        assert!(!marker.exists(), "the filter ran");
+        Ok(())
+    }
+
+    /// The index names, in its cached trees, a tree of an older commit for a
+    /// folder whose entries are HEAD's.
+    #[test]
+    fn stage_exactly_commits_nothing_a_forged_index_names() -> TestResult {
+        let (_root, dir) = repository()?;
+        let held = dir.join("folder").join("file");
+        fs::create_dir(dir.join("folder"))?;
+        for (text, subject) in [("old\n", "old"), ("new\n", "new")] {
+            fs::write(&held, text)?;
+            git(&dir, &["add", "folder"])?;
+            git(&dir, &["commit", "--quiet", "-m", subject])?;
+        }
+        let id = |name: &str| -> Result<Vec<u8>, Box<dyn Error>> {
+            let hex = git(&dir, &["rev-parse", name])?;
+            Ok(hex
+                .trim()
+                .as_bytes()
+                .chunks(2)
+                .map(|pair| u8::from_str_radix(&String::from_utf8_lossy(pair), 16))
+                .collect::<Result<_, _>>()?)
+        };
+        let (old, new) = (id("HEAD^:folder")?, id("HEAD:folder")?);
+        // git checks no trailing hash of all zeros.
+        git(&dir, &["config", "index.skipHash", "true"])?;
+        git(&dir, &["read-tree", "HEAD"])?;
+        let file = dir.join(".git").join("index");
+        let mut index = fs::read(&file)?;
+        let at = index
+            .windows(new.len())
+            .position(|window| window == new)
+            .ok_or("the index caches no tree of the folder")?;
+        index[at..at + old.len()].copy_from_slice(&old);
+        fs::write(&file, index)?;
+        // A changed entry makes git build the root anew from its folders.
+        fs::write(dir.join("kept"), "two\n")?;
+        git(&dir, &["add", "kept"])?;
+        assert_eq!(
+            git(
+                &dir,
+                &[
+                    "show",
+                    &format!("{}:folder/file", git(&dir, &["write-tree"])?.trim())
+                ]
+            )?,
+            "old\n",
+            "git trusts the forged index"
+        );
+
+        assert!(stage_exactly(&dir, &paths(&["kept"])?)?);
+
+        let tree = snapshot(&dir, "main")?.tree;
+        assert_eq!(
+            git(&dir, &["show", &format!("{tree}:folder/file")])?,
+            "new\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage_exactly_refuses_a_worktree_with_an_operation_under_way() -> TestResult {
+        let (_root, dir) = repository()?;
+        fs::write(dir.join("kept"), "two\n")?;
+        let entry = dir.join(".git").join("rebase-merge");
+        fs::create_dir(&entry)?;
+        assert_eq!(
+            stage_exactly(&dir, &paths(&["kept"])?),
+            Err(StageError::InProgress {
+                entry: "rebase-merge",
+            })
+        );
+        fs::remove_dir(&entry)?;
+        // The reset itself clears a merge.
+        let head = git(&dir, &["rev-parse", "HEAD"])?;
+        fs::write(dir.join(".git").join("MERGE_HEAD"), head)?;
+        assert!(stage_exactly(&dir, &paths(&["kept"])?)?);
+        assert!(!dir.join(".git").join("MERGE_HEAD").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn differs_from_index_refuses_a_folder_outside_any_repository() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let refused = differs_from_index(root.path(), &["kept".into()]);
+        assert!(
+            matches!(refused, Err(GitError::Failed { .. })),
+            "{refused:?}"
         );
         Ok(())
     }

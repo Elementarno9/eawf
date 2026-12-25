@@ -139,6 +139,36 @@
       "description": "A digest, `sha256:` plus 64 lowercase hex.",
       "type": "string"
     },
+    "EffortBucket": {
+      "description": "An effort size.",
+      "oneOf": [
+        {
+          "const": "XS",
+          "description": "Extra small.",
+          "type": "string"
+        },
+        {
+          "const": "S",
+          "description": "Small.",
+          "type": "string"
+        },
+        {
+          "const": "M",
+          "description": "Medium.",
+          "type": "string"
+        },
+        {
+          "const": "L",
+          "description": "Large.",
+          "type": "string"
+        },
+        {
+          "const": "XL",
+          "description": "Extra large.",
+          "type": "string"
+        }
+      ]
+    },
     "EntityDetail": {
       "description": "The fields one group's record carries beyond the common ones; the\nvariant names the group.",
       "oneOf": [
@@ -436,6 +466,17 @@
             "$ref": "#/$defs/CriterionText"
           },
           "type": "array"
+        },
+        "effort_bucket": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortBucket"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The effort bucket the Task is sized at; none for a Task created\nwithout one."
         },
         "intent": {
           "description": "Why the Task exists.",

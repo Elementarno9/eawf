@@ -407,7 +407,7 @@ mod tests {
         assert!(of_run(&fixture, "run.open", held)?.is_empty());
         assert!(of_run(&fixture, "run.phase", held)?.is_empty());
         assert!(!fixture.worktree(&task(3)).exists());
-        assert!(!fixture.hub.workers.runs.join(held).exists());
+        assert!(!fixture.run_home(held).exists());
         assert_eq!(
             fixture.of("budget.crossing")?.len(),
             1,

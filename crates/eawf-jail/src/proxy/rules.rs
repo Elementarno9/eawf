@@ -63,7 +63,7 @@ const CLOSED_UNDER_STRICT: &str = "is closed under the strict profile";
 pub enum HostClass {
     /// A class an activity can open.
     Open(EgressClass),
-    /// The exact host of `origin`, which only the hub reaches.
+    /// The exact host of a URL of `origin`, which only the hub reaches.
     GitRemote,
     /// A local, private, link-local or metadata address.
     Local,
@@ -133,32 +133,56 @@ pub struct EgressDecision {
     pub verdict: Verdict,
 }
 
-/// The rules one Run's proxy applies, compiled from its policy.
+/// The classes open for a gate, which runs repository code and no agent.
+const GATE_CLASSES: [EgressClass; 2] = [EgressClass::Registry, EgressClass::Granted];
+
+/// The rules one proxy applies: a Run's, compiled from its policy, or a
+/// gate's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressRules {
     profile: Profile,
     classes: &'static [EgressClass],
-    provider: Provider,
-    git_remote: Option<Host>,
+    /// The provider whose hosts are open; `None` for a gate.
+    provider: Option<Provider>,
+    git_remote: Vec<Host>,
 }
 
 impl EgressRules {
     /// Builds the rules of a Run under `policy`, driving `provider`, in a
-    /// repository whose `origin` is on `git_remote` (absent when it has no
-    /// `origin` or the remote is a local path).
+    /// repository the URLs of whose `origin`, for fetch and for push, are on
+    /// the hosts `git_remote` (none when it has no `origin` or every URL is
+    /// a local path).
     #[must_use]
-    pub const fn new(policy: &JailPolicy, provider: Provider, git_remote: Option<Host>) -> Self {
+    pub fn new(
+        policy: &JailPolicy,
+        provider: Provider,
+        git_remote: impl IntoIterator<Item = Host>,
+    ) -> Self {
         Self {
             profile: policy.profile,
             classes: policy.net.egress_classes,
-            provider,
-            git_remote,
+            provider: Some(provider),
+            git_remote: git_remote.into_iter().collect(),
+        }
+    }
+
+    /// Builds the rules of a gate, such as a pre-commit hook, under
+    /// `profile`, in a repository whose `origin` URLs are on the hosts
+    /// `git_remote`: `registry` and the granted hosts are open, no
+    /// provider's hosts are.
+    #[must_use]
+    pub fn gate(profile: Profile, git_remote: impl IntoIterator<Item = Host>) -> Self {
+        Self {
+            profile,
+            classes: &GATE_CLASSES,
+            provider: None,
+            git_remote: git_remote.into_iter().collect(),
         }
     }
 
     /// Decides one `CONNECT` to `host` on `port`.
     ///
-    /// The order is fixed: a local address is refused, then the exact host
+    /// The order is fixed: a local address is refused, then an exact host
     /// of `origin`, both whatever else the host matches; then the host's
     /// open class decides, provider first, then a grant, then `registry`,
     /// `docs` and `web`, under the profile's rule for each. A host in no
@@ -200,10 +224,10 @@ impl EgressRules {
             )?;
             return Ok((HostClass::Local, Verdict::Deny(refusal)));
         }
-        if self.git_remote.as_ref() == Some(host) {
+        if self.git_remote.contains(host) {
             let refusal = Refusal::new(
                 RuleId::EgressGitRemote,
-                "the host is the host of origin, class git_remote, which only the hub reaches",
+                "the host is a host of origin, class git_remote, which only the hub reaches",
             )?;
             return Ok((HostClass::GitRemote, Verdict::Deny(refusal)));
         }
@@ -277,8 +301,9 @@ impl EgressRules {
 
     const fn provider_hosts(&self) -> &'static [&'static str] {
         match self.provider {
-            Provider::Claude => &CLAUDE_HOSTS,
-            Provider::Codex => &CODEX_HOSTS,
+            Some(Provider::Claude) => &CLAUDE_HOSTS,
+            Some(Provider::Codex) => &CODEX_HOSTS,
+            None => &[],
         }
     }
 
@@ -325,4 +350,94 @@ pub fn malformed(host: &str, port: Option<u16>) -> Result<EgressDecision, Refusa
         target_class: None,
         verdict: Verdict::Deny(refusal),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use eawf_hook::rules::RuleId;
+
+    use super::{
+        CLAUDE_HOSTS, CODEX_HOSTS, EgressRules, Grants, HostClass, REGISTRY_HOSTS, ResearchQuota,
+        Verdict,
+    };
+    use crate::activity::EgressClass;
+    use crate::policy::Profile;
+    use crate::proxy::host::Host;
+
+    /// Grants `granted.example` and the host of `origin`.
+    struct Granted;
+
+    impl Grants for Granted {
+        fn is_granted(&self, host: &Host, _port: u16) -> bool {
+            ["granted.example", "git.example"].contains(&host.to_string().as_str())
+        }
+    }
+
+    /// Decides `raw` for a gate under `profile`: its class, the row that
+    /// decided and whether that row allows.
+    fn decide(
+        profile: Profile,
+        raw: &str,
+    ) -> Result<(Option<HostClass>, RuleId, bool), Box<dyn std::error::Error>> {
+        let host = |raw: &str| Host::parse(raw).ok_or_else(|| format!("{raw} does not parse"));
+        let rules = EgressRules::gate(profile, [host("git.example")?]);
+        let decision = rules.decide(&host(raw)?, 443, &Granted, &ResearchQuota::default())?;
+        Ok(match decision.verdict {
+            Verdict::Allow(rule) => (decision.target_class, rule, true),
+            Verdict::Deny(refusal) => (decision.target_class, refusal.rule_id, false),
+        })
+    }
+
+    #[test]
+    fn egress_rules_of_a_gate_open_registry_and_granted_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let allowed = |class| (Some(HostClass::Open(class)), RuleId::EgressAllowList, true);
+        for profile in [Profile::Standard, Profile::Trusting] {
+            for host in REGISTRY_HOSTS {
+                assert_eq!(
+                    decide(profile, host)?,
+                    allowed(EgressClass::Registry),
+                    "{host}"
+                );
+            }
+        }
+        for profile in [Profile::Strict, Profile::Standard, Profile::Trusting] {
+            assert_eq!(
+                decide(profile, "granted.example")?,
+                allowed(EgressClass::Granted)
+            );
+            for host in CLAUDE_HOSTS
+                .into_iter()
+                .chain(CODEX_HOSTS)
+                .chain(["docs.rs", "web.example"])
+            {
+                let (_, rule, allows) = decide(profile, host)?;
+                assert_eq!((rule, allows), (RuleId::EgressDefaultDeny, false), "{host}");
+            }
+            // The grant of the origin host does not open it.
+            assert_eq!(
+                decide(profile, "git.example")?,
+                (Some(HostClass::GitRemote), RuleId::EgressGitRemote, false)
+            );
+            assert_eq!(
+                decide(profile, "127.0.0.1")?,
+                (Some(HostClass::Local), RuleId::EgressLocal, false)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn egress_rules_of_a_gate_keep_the_registry_review_of_the_strict_profile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            decide(Profile::Strict, "crates.io")?,
+            (
+                Some(HostClass::Open(EgressClass::Registry)),
+                RuleId::EgressReviewDomain,
+                false
+            )
+        );
+        Ok(())
+    }
 }

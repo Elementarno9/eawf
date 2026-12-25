@@ -9,7 +9,7 @@ use std::path::Path;
 use eawf_cli::setup::{self, Context, Item};
 use eawf_layout::User;
 use eawf_model::error::{ErrorCode, ExitCode};
-use eawf_model::setup::{SetupAction, SetupEnvelope, SetupQuestion, SetupStatus};
+use eawf_model::setup::{SetupAction, SetupEnvelope, SetupQuestion, SetupRow, SetupStatus};
 
 use super::{DEV6, Invocation, VERSION, word_not_built};
 use crate::cli::{print_envelope, print_text};
@@ -22,6 +22,10 @@ const OPERATOR_ITEM: &str = "accounts";
 /// The variables that mark an agent session, each with its runtime.
 const AGENT_SESSIONS: [(&str, &str); 2] =
     [("CLAUDECODE", "Claude Code"), ("CODEX_THREAD_ID", "Codex")];
+
+/// What the operator does with [`OPERATOR_ITEM`] left unanswered in an
+/// agent session.
+const OWN_TERMINAL: &str = "run eawf setup in your own terminal";
 
 /// Arguments of `eawf setup`.
 #[derive(Debug, clap::Args)]
@@ -47,7 +51,9 @@ pub struct Args {
 /// Runs `eawf setup`: checks every item this build holds, applies the
 /// answers of `--answer` and, on a terminal without `--no-input` or
 /// `--json`, the operator's, then prints the rows: as one JSON document
-/// under `--json` or `--plan`, else as text.
+/// under `--json` or `--plan`, else as text. An agent session is never
+/// prompted for `accounts`: the row stays as checked, and its fix sends the
+/// operator to their own terminal.
 ///
 /// # Errors
 ///
@@ -72,10 +78,9 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     }
     let items = setup::items();
     let answers = answers(&args.answer, &items)?;
+    let session = agent_session(|variable| std::env::var_os(variable).is_some());
     if answers.contains_key(OPERATOR_ITEM)
-        && let Some((variable, runtime)) = AGENT_SESSIONS
-            .iter()
-            .find(|(variable, _)| std::env::var_os(variable).is_some())
+        && let Some((variable, runtime)) = session
     {
         return Err(hub_call::refuse(
             invocation,
@@ -92,12 +97,19 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     let context = context(invocation)?;
     let json = invocation.json || args.plan;
     let interactive = !json && !invocation.no_input && io::stdin().is_terminal();
-    let mut ask = |question: &SetupQuestion| interactive.then(|| prompt(question)).flatten();
-    let envelope =
+    let mut ask = |question: &SetupQuestion| {
+        (interactive && prompts(question, session.is_some()))
+            .then(|| prompt(question))
+            .flatten()
+    };
+    let mut envelope =
         setup::run(&context, &items, &answers, args.plan, &mut ask).map_err(|error| {
             let file = context.roots.hub_home.join(setup::SETUP_FILE);
             Failure::Defect(format!("{}: {error}", file.display()))
         })?;
+    if interactive && session.is_some() {
+        send_to_own_terminal(&mut envelope.rows);
+    }
     if json {
         print_envelope(&invocation.verb, &envelope)?;
     } else {
@@ -111,6 +123,37 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
         return Err(Failure::Exit(ExitCode::UserError));
     }
     Ok(())
+}
+
+/// Returns the variable that marks an agent session, with its runtime;
+/// `None` when `is_set` holds for neither.
+fn agent_session(is_set: impl Fn(&str) -> bool) -> Option<(&'static str, &'static str)> {
+    AGENT_SESSIONS
+        .into_iter()
+        .find(|(variable, _)| is_set(variable))
+}
+
+/// Whether the terminal may ask `question`: every one but the operator's
+/// own when `in_session`, as an agent could type the answer.
+fn prompts(question: &SetupQuestion, in_session: bool) -> bool {
+    !(in_session && question.id == OPERATOR_ITEM)
+}
+
+/// Makes [`OWN_TERMINAL`] the fix of the operator's row among `rows` when
+/// its question is unanswered. A missing row keeps its login command, which
+/// comes first.
+fn send_to_own_terminal(rows: &mut [SetupRow]) {
+    for row in rows
+        .iter_mut()
+        .filter(|row| row.item == OPERATOR_ITEM && row.action == SetupAction::Planned)
+    {
+        row.fix = Some(match &row.fix {
+            Some(login) if row.status == SetupStatus::Missing => {
+                format!("{login}, then {OWN_TERMINAL}")
+            }
+            _ => OWN_TERMINAL.to_owned(),
+        });
+    }
 }
 
 /// Reads the selected instance, its roots, this binary and `PATH`.
@@ -288,9 +331,9 @@ const fn action_word(action: SetupAction) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use eawf_cli::setup::{Check, Context, Fix, Item, Outcome};
-    use eawf_model::setup::SetupStatus;
+    use eawf_model::setup::{SetupAction, SetupQuestion, SetupRow, SetupStatus};
 
-    use super::answers;
+    use super::{agent_session, answers, prompts, send_to_own_terminal};
 
     fn check(_: &Context) -> Check {
         Check {
@@ -323,6 +366,65 @@ mod tests {
 
     fn raw(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    fn question(item: &str) -> SetupQuestion {
+        SetupQuestion {
+            id: item.to_owned(),
+            text: String::new(),
+            options: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn agent_session_never_prompts_the_accounts_item() {
+        for variable in ["CLAUDECODE", "CODEX_THREAD_ID"] {
+            let session = agent_session(|name| name == variable);
+            assert_eq!(session.map(|(name, _)| name), Some(variable));
+            assert!(!prompts(&question("accounts"), session.is_some()));
+            assert!(prompts(&question("node"), session.is_some()));
+        }
+        let session = agent_session(|_| false);
+        assert_eq!(session, None);
+        assert!(prompts(&question("accounts"), session.is_some()));
+        assert!(prompts(&question("node"), session.is_some()));
+    }
+
+    #[test]
+    fn agent_session_accounts_row_sends_the_operator_to_their_own_terminal() {
+        let row = |item: &str, status, action, fix: &str| SetupRow {
+            item: item.to_owned(),
+            status,
+            detail: "as checked".to_owned(),
+            fix: Some(fix.to_owned()),
+            question: Some(question(item)),
+            action,
+        };
+        let (degraded, missing) = (SetupStatus::Degraded, SetupStatus::Missing);
+        let mut rows = [
+            row("accounts", degraded, SetupAction::Planned, "answer it"),
+            row("accounts", missing, SetupAction::Planned, "codex login"),
+            row("accounts", degraded, SetupAction::None, "codex login"),
+            row("node", degraded, SetupAction::Planned, "answer it"),
+        ];
+        let checked = rows.clone();
+
+        send_to_own_terminal(&mut rows);
+
+        let fixes: Vec<_> = rows.iter().filter_map(|row| row.fix.as_deref()).collect();
+        assert_eq!(
+            fixes,
+            [
+                "run eawf setup in your own terminal",
+                "codex login, then run eawf setup in your own terminal",
+                "codex login",
+                "answer it",
+            ]
+        );
+        for (row, checked) in rows.iter().zip(&checked) {
+            assert_eq!((row.status, row.action), (checked.status, checked.action));
+            assert_eq!(row.detail, checked.detail);
+        }
     }
 
     #[test]

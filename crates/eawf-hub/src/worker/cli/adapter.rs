@@ -12,10 +12,10 @@
 //! after [`TERM_GRACE`]. The program's output is untrusted: each line is
 //! read by a closed model of the line kinds the certified version writes.
 
-use std::ffi::OsStr;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use eawf_jail::env::HubEnv;
@@ -28,8 +28,8 @@ use eawf_model::worker::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, DuplexStream,
-    Lines, ReadHalf, WriteHalf,
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+    DuplexStream, Lines, ReadHalf, WriteHalf,
 };
 use tokio::time::Instant;
 
@@ -61,9 +61,22 @@ const REPORT_SCHEMA: &str = "AgentReport";
 /// How long `claude auth status` may take before the launch is refused.
 const STATUS_WAIT: Duration = Duration::from_secs(10);
 
+/// The arguments that make `claude` print how it is signed in.
+const STATUS_ARGS: [&str; 2] = ["auth", "status"];
+
+/// The most bytes read of what `claude auth status` prints, a few hundred
+/// in practice.
+const STATUS_BYTES: u64 = 64 << 10;
+
 /// How long a cancelled program has to exit after its input closes before
-/// the hub sends it SIGTERM.
-const TERM_GRACE: Duration = Duration::from_secs(10);
+/// the hub sends it SIGTERM: half the supervisor's own grace, so a program
+/// that handles SIGTERM has the other half to end before the kill.
+const TERM_GRACE: Duration = Duration::from_secs(5);
+
+/// The `terminal_reason` values of a turn an interrupt cut off: while the
+/// model replied, while a tool ran, and while the stop hooks ran. The same
+/// as `CUT_REASONS` of the Agent SDK worker's `steer.ts`.
+const CUT_REASONS: [&str; 3] = ["aborted_streaming", "aborted_tools", "stop_hook_prevented"];
 
 /// The `apiKeySource` of `system/init` that names no key. It reads so on a
 /// plan login and on an empty home alike, so only another value is read:
@@ -98,7 +111,7 @@ pub fn launch(env: &HubEnv, certifications: &Path) -> Result<WorkerProgram, Driv
 /// certifier probes. A relative `PATH` folder is not searched.
 #[must_use]
 pub fn resolve(env: &HubEnv) -> Option<PathBuf> {
-    env.get(OsStr::new("PATH"))
+    search_path(env)
         .into_iter()
         .flat_map(std::env::split_paths)
         .filter(|folder| folder.is_absolute())
@@ -107,13 +120,9 @@ pub fn resolve(env: &HubEnv) -> Option<PathBuf> {
         .and_then(|path| std::fs::canonicalize(path).ok())
 }
 
-/// The `claude -p` launch of one Run and the login it runs on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CliLaunch {
-    /// The program, its arguments and the folders the jail shows.
-    pub program: WorkerProgram,
-    /// The login `claude auth status` named.
-    pub login: AuthSource,
+/// Returns the `PATH` of the hub's environment `env`.
+pub(crate) fn search_path(env: &HubEnv) -> Option<&OsStr> {
+    env.get(OsStr::new("PATH")).map(OsString::as_os_str)
 }
 
 /// Why a `claude -p` Run cannot launch; no process started.
@@ -145,49 +154,42 @@ impl CommandError {
     }
 }
 
-/// Builds the `claude -p` launch of a Run for the program `claude` that
+/// Builds the `claude -p` program of a Run for the program `claude` that
 /// [`launch`] found, on the route `route`, under the provider session id
-/// `session_id`, which the turn `turn` starts or resumes: reads the login
-/// with `claude auth status` in the hub's environment `env`, writes the
-/// Run settings file into the private home `home`, again on each later
-/// turn of the Run, and builds the argument vector with the `AgentReport`
-/// schema, naming the settings file in `seen_home`, the private home as
-/// the program sees it ([`seen_home`]).
+/// `session_id`, which the turn `turn` starts or resumes: writes the Run
+/// settings file into the private home `home`, again on each later turn of
+/// the Run, and builds the argument vector with the `AgentReport` schema,
+/// naming the settings file in `seen_home`, the private home as the program
+/// sees it ([`seen_home`]).
 ///
 /// # Errors
 ///
-/// Returns [`CommandError::LoginMissing`] when `claude auth status` names
-/// `authMethod` `none`, prints no `authMethod`, does not start or does not
-/// answer within 10 s; [`CommandError::Settings`] when the settings file
-/// cannot be written; and [`CommandError::TooLong`] when the command line
-/// is over the Windows limit.
-pub async fn command(
+/// Returns [`CommandError::Settings`] when the settings file cannot be
+/// written, and [`CommandError::TooLong`] when the command line is over the
+/// Windows limit.
+pub fn command(
     claude: &OsStr,
     route: &Launch,
     home: &Path,
     seen_home: &Path,
     session_id: &str,
     turn: TurnKind,
-    env: &HubEnv,
-) -> Result<CliLaunch, CommandError> {
-    let login = signed_in_with(claude, env).await?;
+) -> Result<WorkerProgram, CommandError> {
     let backend = Backend::for_host();
     argv::write_settings(home, backend).map_err(CommandError::Settings)?;
     let settings = seen_home.join(argv::SETTINGS_FILE);
     let report_schema = eawf_model::schema::schemas()[REPORT_SCHEMA]
         .as_value()
         .clone();
-    let program = argv::argv(&Invocation {
+    Ok(argv::argv(&Invocation {
         claude: Path::new(claude),
         route,
         session_id,
         turn,
         settings: &settings,
         backend,
-        fallback_model: None,
         report_schema: &report_schema,
-    })?;
-    Ok(CliLaunch { program, login })
+    })?)
 }
 
 /// Returns the folder where the program of a Run confined as
@@ -209,30 +211,49 @@ pub fn seen_home<'a>(
     }
 }
 
-/// Returns the login that `claude auth status`, run as `claude` with the
-/// environment `env`, names in `authMethod`, the only field read. A
-/// signed-out program exits 1 and still prints the field, so the exit
-/// status is not read.
-async fn signed_in_with(claude: &OsStr, env: &HubEnv) -> Result<AuthSource, CommandError> {
+/// Returns the program that prints how the program `claude` that [`launch`]
+/// found is signed in: `claude auth status`, whose output [`login`] reads.
+#[must_use]
+pub fn status(claude: &OsStr) -> WorkerProgram {
+    WorkerProgram {
+        program: claude.to_owned(),
+        args: STATUS_ARGS.map(OsString::from).to_vec(),
+        folders: Path::new(claude)
+            .parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect(),
+        contract: None,
+    }
+}
+
+/// Returns the login that `claude auth status` names in `authMethod`, the
+/// only field read of its standard output `printed`. A signed-out program
+/// exits 1 and still prints the field, so its exit status is not needed.
+///
+/// # Errors
+///
+/// Returns [`CommandError::LoginMissing`] when the program names
+/// `authMethod` `none`, prints no `authMethod`, or does not end its output
+/// within 10 s.
+pub async fn login(printed: impl AsyncRead + Unpin) -> Result<AuthSource, CommandError> {
     let missing = |reason: String| CommandError::LoginMissing { reason };
-    let mut status = tokio::process::Command::from(eawf_layout::process::command(claude));
-    status
-        .args(["auth", "status"])
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let output = match tokio::time::timeout(STATUS_WAIT, status.output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => return Err(missing(format!("claude auth status did not run: {error}"))),
+    let mut status = Vec::new();
+    let mut printed = printed.take(STATUS_BYTES);
+    match tokio::time::timeout(STATUS_WAIT, printed.read_to_end(&mut status)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            return Err(missing(format!(
+                "the output of claude auth status is unreadable: {error}"
+            )));
+        }
         Err(_) => {
             return Err(missing(
                 "claude auth status did not answer within 10 s".to_owned(),
             ));
         }
-    };
-    let method = serde_json::from_slice::<Value>(&output.stdout)
+    }
+    let method = serde_json::from_slice::<Value>(&status)
         .ok()
         .and_then(|status| status.get("authMethod")?.as_str().map(str::to_owned))
         .ok_or_else(|| missing("claude auth status printed no authMethod".to_owned()))?;
@@ -269,8 +290,12 @@ pub struct CliRun {
     pub effort: String,
     /// The first user message: the Task packet.
     pub prompt: String,
-    /// The program's process id, which a cancel signals.
+    /// The id of the process the launch started, which a cancel signals
+    /// unless `jailed`.
     pub pid: u32,
+    /// Whether that process is the Linux jail around the program: ending it
+    /// ends the program at once, so a cancel looks for the program in it.
+    pub jailed: bool,
     /// The Run, which its judge requests name.
     pub run: RunKey,
     /// The Task worktree the program works in.
@@ -350,6 +375,7 @@ where
         opening: Some(Opening::default()),
         interrupts: 0,
         interrupted: false,
+        judged: HashSet::new(),
         permissions: Permissions::new(run.run.clone(), run.cwd.clone(), &run.home, &run.tmp),
     };
     session.write(&user_line(&run.prompt, None)).await;
@@ -359,7 +385,7 @@ where
         tokio::select! {
             () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                 for response in session.permissions.expire(Instant::now()) {
-                    session.write(&response).await;
+                    session.respond(&response).await;
                 }
             }
             line = session.claude.next_line() => {
@@ -374,7 +400,7 @@ where
                     }
                     Some(line) => {
                         if session.control(&line).await {
-                            return session.cancel(run.pid).await;
+                            return session.cancel(run).await;
                         }
                     }
                 }
@@ -393,8 +419,12 @@ struct Session<R, W, H> {
     opening: Option<Opening>,
     /// The interrupt requests sent, which number their ids.
     interrupts: u64,
-    /// Whether an interrupt was sent since the last `result` line.
+    /// Whether the hub interrupted the Run, by an interrupt or a steer sent
+    /// now.
     interrupted: bool,
+    /// The ids of the permission requests that wait for the hub's
+    /// judgement and that the program has not withdrawn.
+    judged: HashSet<String>,
     /// The program's permission requests, some waiting for the hub.
     permissions: Permissions,
 }
@@ -430,9 +460,17 @@ where
         self.forward(value).await?;
         match kind {
             Line::Assistant { message } => self.open(run, message.cache_ttl()).await,
-            Line::Result { structured_output } => {
+            Line::Result {
+                structured_output,
+                terminal_reason,
+            } => {
                 self.open(run, CacheTtl::FiveMinutes).await?;
-                self.result(structured_output).await
+                self.result(structured_output, terminal_reason.as_deref())
+                    .await
+            }
+            Line::ControlCancelRequest { request_id } => {
+                self.judged.remove(&request_id);
+                Ok(())
             }
             Line::ControlRequest {
                 request_id,
@@ -481,8 +519,18 @@ where
 
     /// Writes the report a `result` line's `structured_output` holds, when
     /// it is a valid `AgentReport`, then closes the program's input unless
-    /// the line ends a turn the hub interrupted, which leaves the Run live.
-    async fn result(&mut self, structured_output: Option<Value>) -> Result<(), SessionError> {
+    /// an interrupt of the hub cut the turn off before it reported, as
+    /// `terminal_reason` names, which leaves the Run live. A turn that ended
+    /// by itself just as the interrupt came names no cut and ends the Run,
+    /// and so does one that reported, though its report is invalid.
+    async fn result(
+        &mut self,
+        structured_output: Option<Value>,
+        terminal_reason: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let cut = self.interrupted
+            && structured_output.is_none()
+            && terminal_reason.is_some_and(|reason| CUT_REASONS.contains(&reason));
         let report = structured_output.and_then(|output| {
             AgentReport::deserialize(&output)
                 .inspect_err(|error| {
@@ -490,12 +538,11 @@ where
                 })
                 .ok()
         });
-        let reported = report.is_some();
         if let Some(report) = report {
             self.send(&WorkerToHub::Report(Box::new(ReportMessage { report })))
                 .await?;
         }
-        if reported || !std::mem::take(&mut self.interrupted) {
+        if !cut {
             self.close_input().await;
         }
         Ok(())
@@ -529,9 +576,23 @@ where
             .map_err(|error| SessionError::Protocol(error.to_string()))?;
         match asked {
             Asked::Answer(response) => self.write(&response).await,
-            Asked::Judge(judge) => self.send(&WorkerToHub::GuardJudge(judge)).await?,
+            Asked::Judge(judge) => {
+                self.judged.insert(request_id.to_owned());
+                self.send(&WorkerToHub::GuardJudge(judge)).await?;
+            }
         }
         Ok(())
+    }
+
+    /// Writes `response`, the answer to a permission request that waited
+    /// for the hub, unless the program withdrew the request meanwhile.
+    async fn respond(&mut self, response: &Value) {
+        let waits = response["response"]["request_id"]
+            .as_str()
+            .is_some_and(|id| self.judged.remove(id));
+        if waits {
+            self.write(response).await;
+        }
     }
 
     /// Passes the hub line `line` on to the program: a steer as a user
@@ -545,7 +606,7 @@ where
             Ok(HubToWorker::Control(control)) => control,
             Ok(HubToWorker::Answer(answer)) => {
                 if let Some(response) = self.permissions.judgement(answer) {
-                    self.write(&response).await;
+                    self.respond(&response).await;
                 }
                 return false;
             }
@@ -553,6 +614,8 @@ where
         };
         match control {
             HubControl::Steer { priority, text } => {
+                // The program interrupts its turn for a steer sent now.
+                self.interrupted |= priority == SteerPriority::Now;
                 self.write(&user_line(&text, Some(priority))).await;
             }
             HubControl::Interrupt {} => {
@@ -583,13 +646,13 @@ where
         self.open(run, CacheTtl::FiveMinutes).await
     }
 
-    /// Cancels the program `pid`: closes its input and the hub's side, then
-    /// sends it SIGTERM if its output has not ended within [`TERM_GRACE`].
-    /// Its owner reaps it.
-    async fn cancel(mut self, pid: u32) -> Result<(), SessionError> {
+    /// Cancels the program of `run`: closes its input and the hub's side,
+    /// then sends it SIGTERM if its output has not ended within
+    /// [`TERM_GRACE`]. Its owner reaps it.
+    async fn cancel(mut self, run: &CliRun) -> Result<(), SessionError> {
         self.close_input().await;
-        // The supervisor's own wait for the exit, which kills when it runs
-        // out, starts once the hub's side ends, so after this grace.
+        // The supervisor kills the program 10 s after the cancel it sent, so
+        // this grace, which starts with that cancel, runs out first.
         self.hub.shutdown().await?;
         let claude = &mut self.claude;
         let drained = tokio::time::timeout(TERM_GRACE, async {
@@ -597,7 +660,12 @@ where
         })
         .await;
         if drained.is_err() {
-            terminate(pid).await;
+            #[cfg(target_os = "linux")]
+            if run.jailed {
+                terminate_jailed(run.pid).await;
+                return Ok(());
+            }
+            terminate(run.pid).await;
         }
         Ok(())
     }
@@ -679,9 +747,9 @@ async fn terminate(pid: u32) {
     kill.args(["-s", "TERM", "--"])
         .arg(format!("-{pid}"))
         .arg(pid.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     if let Err(error) = kill.status().await {
         tracing::warn!(pid, %error, "SIGTERM was not sent to the claude -p program");
     }
@@ -691,6 +759,116 @@ async fn terminate(pid: u32) {
 /// the program's job.
 #[cfg(not(unix))]
 async fn terminate(_pid: u32) {}
+
+/// Sends SIGTERM to the program in the Linux jail that the process
+/// `launched` started. When the program is not found nothing is signalled,
+/// as the end of any other process of the jail ends the program with it: its
+/// input is closed, and the supervisor's kill after its own grace ends it.
+#[cfg(target_os = "linux")]
+async fn terminate_jailed(launched: u32) {
+    // procfs and cgroupfs answer from memory, but the hub's other Runs wait
+    // for nothing read here.
+    let sent = tokio::task::spawn_blocking(move || {
+        terminate_found(|| jailed_program(Path::new("/proc"), Path::new(CGROUP_ROOT), launched))
+    })
+    .await
+    .map_err(io::Error::other)
+    .flatten();
+    if let Err(error) = sent {
+        tracing::warn!(launched, %error, "SIGTERM was not sent to the jailed claude -p program");
+    }
+}
+
+/// Sends SIGTERM to the process that `find` names, which it asks again once
+/// the process is held.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::NotFound`] when `find` names no process or then
+/// not the same one, and the operating system error when the process cannot
+/// be opened or signalled.
+#[cfg(target_os = "linux")]
+fn terminate_found(mut find: impl FnMut() -> Option<u32>) -> io::Result<()> {
+    let absent = || io::Error::new(io::ErrorKind::NotFound, "the jail shows no one program");
+    let program = find().ok_or_else(absent)?;
+    let held = eawf_platform::process::ProcessHandle::open(program)?;
+    // The id may have passed to another process before it was opened.
+    if find() != Some(program) {
+        return Err(absent());
+    }
+    held.terminate()
+}
+
+/// The root of the cgroup file system.
+#[cfg(target_os = "linux")]
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// The process id of the relay inside the jail: bubblewrap stays as the
+/// first process and starts the relay as the next.
+#[cfg(target_os = "linux")]
+const RELAY_PID: u32 = 2;
+
+/// Finds the program in the Linux jail that the process `launched` started,
+/// among the processes of the Run's scope: the one child of the relay, which
+/// is the second process of the jail. bubblewrap itself, the program's
+/// children, and their orphans, which the jail's first process adopts, are
+/// none. A process whose entry cannot be read, as it ended or is not the
+/// hub's, is passed over.
+///
+/// `proc` is the procfs and `cgroups` the root of the cgroup file system.
+///
+/// Returns `None` when the scope or the relay is not found, or when the relay
+/// has not one child, as before it started the program.
+#[cfg(target_os = "linux")]
+fn jailed_program(proc: &Path, cgroups: &Path, launched: u32) -> Option<u32> {
+    let cgroup = std::fs::read_to_string(proc.join(launched.to_string()).join("cgroup")).ok()?;
+    let scope = cgroup.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    let listed = std::fs::read_to_string(cgroups.join(scope).join("cgroup.procs")).ok()?;
+    let processes: Vec<ScopeProcess> = listed
+        .lines()
+        .filter_map(|pid| ScopeProcess::read(proc, pid.parse().ok()?))
+        .collect();
+    let only = |wanted: &dyn Fn(&ScopeProcess) -> bool| {
+        let mut found = processes.iter().filter(|process| wanted(process));
+        let first = found.next()?.pid;
+        found.next().is_none().then_some(first)
+    };
+    let init = only(&|process| process.parent == launched)?;
+    let relay = only(&|process| process.parent == init && process.inner == RELAY_PID)?;
+    only(&|process| process.parent == relay)
+}
+
+/// What the kernel says of one process of a Run's scope.
+#[cfg(target_os = "linux")]
+struct ScopeProcess {
+    /// Its id as the hub sees it.
+    pid: u32,
+    /// The id of its parent as the hub sees it.
+    parent: u32,
+    /// Its id in the innermost process namespace it is in.
+    inner: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl ScopeProcess {
+    /// Reads the process `pid` from the procfs `proc`; `None` when its entry
+    /// cannot be read.
+    fn read(proc: &Path, pid: u32) -> Option<Self> {
+        let status = std::fs::read_to_string(proc.join(pid.to_string()).join("status")).ok()?;
+        let last = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.split_whitespace().last())?
+                .parse()
+                .ok()
+        };
+        Some(Self {
+            pid,
+            parent: last("PPid:")?,
+            inner: last("NSpid:")?,
+        })
+    }
+}
 
 /// Reads `value` as `T`.
 fn closed<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, SessionError> {
@@ -703,14 +881,28 @@ fn closed<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, SessionErr
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Line {
-    System { subtype: String },
-    Assistant { message: AssistantMessage },
+    System {
+        subtype: String,
+    },
+    Assistant {
+        message: AssistantMessage,
+    },
     User {},
     StreamEvent {},
     RateLimitEvent {},
-    ControlRequest { request_id: String, request: Value },
+    ControlRequest {
+        request_id: String,
+        request: Value,
+    },
+    /// Withdraws the program's own request `request_id`.
+    ControlCancelRequest {
+        request_id: String,
+    },
     ControlResponse {},
-    Result { structured_output: Option<Value> },
+    Result {
+        structured_output: Option<Value>,
+        terminal_reason: Option<String>,
+    },
 }
 
 /// The fields of `system/init` the hello is built from.
@@ -842,6 +1034,7 @@ mod tests {
             prompt: "Work on Task DEMO-0001.".to_owned(),
             // No test of a pure stream cancels, so no process is signalled.
             pid: u32::MAX,
+            jailed: false,
             run: "RUN-00000001".parse().unwrap(),
             cwd: "/worktree".into(),
             home: "/jail/home".into(),
@@ -1254,6 +1447,194 @@ mod tests {
         assert_eq!(events(&hub).len(), lines.len());
     }
 
+    /// The `interrupt` transcript with the `terminal_reason` of its
+    /// `result` line set to `reason`; a null one is left out.
+    fn ending_for(reason: &Value) -> Vec<Value> {
+        let mut lines = transcript("interrupt.jsonl");
+        let result = lines.last_mut().unwrap().as_object_mut().unwrap();
+        result.remove("terminal_reason");
+        if !reason.is_null() {
+            result.insert("terminal_reason".to_owned(), reason.clone());
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn only_a_result_an_interrupt_cut_off_leaves_the_run_live() {
+        let mut cases = vec![(json!("completed"), false), (Value::Null, false)];
+        cases.extend(super::CUT_REASONS.map(|reason| (json!(reason), true)));
+        for (reason, live) in cases {
+            let mut harness = Harness::start(run(AuthSource::Subscription));
+            harness.next_input().await.unwrap();
+            harness.control(HubControl::Interrupt {}).await;
+            harness.next_input().await.unwrap();
+            harness.emit(&ending_for(&reason)).await;
+            if live {
+                // The steer goes out once the result is handled, as the
+                // session forwards the result first.
+                while let Some(line) = harness.hub_read.next_line().await.unwrap() {
+                    if line.contains(r#""type":"result""#) {
+                        break;
+                    }
+                }
+                harness
+                    .control(HubControl::Steer {
+                        priority: SteerPriority::Next,
+                        text: "Go on.".to_owned(),
+                    })
+                    .await;
+                let steer = harness.next_input().await;
+                assert_eq!(
+                    steer.map(|line| line["priority"].clone()),
+                    Some(json!("next")),
+                    "{reason}"
+                );
+            } else {
+                assert_eq!(harness.next_input().await, None, "{reason} ends the Run");
+            }
+            harness.end().await.0.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_result_that_no_interrupt_of_the_hub_caused_ends_the_run() {
+        let replayed = replay(
+            run(AuthSource::Subscription),
+            &ending_for(&json!("aborted_tools")),
+        )
+        .await;
+        replayed.result.unwrap();
+        assert_eq!(replayed.sent.len(), 1, "the input closes after the result");
+    }
+
+    /// Has the hub send `control`, then plays the interrupted turn with its
+    /// `result` line's structured output set to `output`; returns whether
+    /// the session keeps the program's input open after it.
+    async fn stays_live(control: HubControl, output: Option<Value>) -> bool {
+        let mut harness = Harness::start(run(AuthSource::Subscription));
+        harness.next_input().await.unwrap();
+        harness.control(control).await;
+        harness.next_input().await.unwrap();
+        let mut lines = ending_for(&json!("aborted_tools"));
+        if let Some(output) = output {
+            lines.last_mut().unwrap()["structured_output"] = output;
+        }
+        harness.emit(&lines).await;
+        while let Some(line) = harness.hub_read.next_line().await.unwrap() {
+            if line.contains(r#""type":"result""#) {
+                break;
+            }
+        }
+        // The result is handled before the next line of the hub.
+        harness
+            .control(HubControl::Steer {
+                priority: SteerPriority::Next,
+                text: "Go on.".to_owned(),
+            })
+            .await;
+        let live = harness.next_input().await.is_some();
+        harness.end().await.0.unwrap();
+        live
+    }
+
+    #[tokio::test]
+    async fn a_steer_sent_now_counts_as_an_interrupt_and_one_sent_next_does_not() {
+        for (priority, live) in [(SteerPriority::Now, true), (SteerPriority::Next, false)] {
+            let text = "Look here first.".to_owned();
+            let steer = HubControl::Steer { priority, text };
+            assert_eq!(stays_live(steer, None).await, live, "{priority:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_turn_that_carries_a_report_ends_the_run_even_with_an_invalid_one() {
+        for output in [report(), json!({"verdict": "none of the verdicts"})] {
+            assert!(
+                !stays_live(HubControl::Interrupt {}, Some(output.clone())).await,
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn cut_reasons_are_those_of_the_agent_sdk_worker() -> TestResult {
+        let steer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/claude/src/steer.ts");
+        let source = std::fs::read_to_string(steer)?;
+        let (_, list) = source
+            .split_once("const CUT_REASONS")
+            .and_then(|(_, rest)| rest.split_once("new Set(["))
+            .ok_or("steer.ts names no CUT_REASONS")?;
+        let (list, _) = list.split_once(']').ok_or("the list does not end")?;
+        let reasons: Vec<&str> = list
+            .split(',')
+            .map(|reason| reason.trim().trim_matches('"'))
+            .filter(|reason| !reason.is_empty())
+            .collect();
+        assert_eq!(reasons, super::CUT_REASONS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adapter_reads_control_cancel_request() {
+        use eawf_model::worker::{HubAnswer, Judgement, Reply};
+
+        let lines = transcript("can-use-tool.jsonl");
+        let asked = lines
+            .iter()
+            .position(|line| line["type"] == "control_request")
+            .unwrap();
+        let mut harness = Harness::start(run(AuthSource::Subscription));
+        harness.next_input().await.unwrap();
+        harness.emit(&lines[..2]).await;
+        for id in ["withdrawn", "kept"] {
+            let mut request = lines[asked].clone();
+            request["request_id"] = json!(id);
+            request["request"]["tool_name"] = json!("Bash");
+            request["request"]["input"] = json!({"command": "git push"});
+            harness.emit(&[request]).await;
+        }
+        harness
+            .emit(&[json!({"type": "control_cancel_request", "request_id": "withdrawn"})])
+            .await;
+        let mut judged = Vec::new();
+        // The session forwards the withdrawal before it acts on it, and acts
+        // on it before it reads the hub's next line.
+        loop {
+            let line = harness.hub_read.next_line().await.unwrap();
+            match WorkerToHub::parse(&line.expect("the session goes on")).unwrap() {
+                WorkerToHub::GuardJudge(request) => judged.push(request.id),
+                WorkerToHub::Event(event) if event.payload["type"] == "control_cancel_request" => {
+                    break;
+                }
+                WorkerToHub::Hello(_)
+                | WorkerToHub::Event(_)
+                | WorkerToHub::ToolCall(_)
+                | WorkerToHub::Report(_) => {}
+            }
+        }
+        assert_eq!(judged.len(), 2, "both requests went to the hub");
+        for id in judged {
+            let answer = HubToWorker::Answer(HubAnswer {
+                answer: id,
+                reply: Reply::Judgement(Judgement::Allow {
+                    rule_id: "test.allow".to_owned(),
+                }),
+            });
+            let line = serde_json::to_string(&answer).unwrap();
+            harness
+                .hub_write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let answered = harness.next_input().await.unwrap();
+        assert_eq!(
+            answered["response"]["request_id"], "kept",
+            "the withdrawn request gets no answer: {answered}"
+        );
+        harness.end().await.0.unwrap();
+    }
+
     #[test]
     fn launch_finds_claude_on_the_hub_path_and_refuses_without_one_or_uncertified() -> TestResult {
         let root = tempfile::tempdir()?;
@@ -1290,7 +1671,7 @@ mod tests {
     /// Writes the executable fake `claude` with the shell `body` into a new
     /// `bin/` under `root`, and returns its path and a hub environment whose
     /// `PATH` is that folder.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn fake_claude(
         root: &Path,
         body: &str,
@@ -1307,18 +1688,12 @@ mod tests {
         Ok((claude, env))
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn command_reads_the_login_writes_the_settings_and_builds_the_argv() -> TestResult {
+    #[test]
+    fn command_writes_the_settings_and_builds_the_argv() -> TestResult {
         use eawf_config::model::{AtLeastOne, Provider};
 
         let root = tempfile::tempdir()?;
-        let status = |method: &str| {
-            format!(
-                "[ \"$1 $2\" = \"auth status\" ] || exit 2\necho '{{\"authMethod\":\"{method}\",\"apiKeySource\":\"none\"}}'\nexit 1\n"
-            )
-        };
-        let (claude, env) = fake_claude(root.path(), &status("claude.ai"))?;
+        let claude = root.path().join("bin").join(super::CLAUDE);
         let home = root.path().join("home");
         std::fs::create_dir_all(&home)?;
         let route = crate::route::Launch {
@@ -1331,18 +1706,7 @@ mod tests {
         };
         let session = "0f8fad5b-d9cb-469f-a165-70867728950e";
         let fresh = TurnKind::Fresh;
-        let launched = super::command(
-            claude.as_os_str(),
-            &route,
-            &home,
-            &home,
-            session,
-            fresh,
-            &env,
-        )
-        .await?;
-        assert_eq!(launched.login, AuthSource::Subscription);
-        let program = &launched.program;
+        let program = super::command(claude.as_os_str(), &route, &home, &home, session, fresh)?;
         assert_eq!(program.program, claude.as_os_str());
         let args: Vec<&str> = program.args.iter().filter_map(|arg| arg.to_str()).collect();
         let after = |flag: &str| {
@@ -1373,9 +1737,7 @@ mod tests {
             &missing,
             session,
             fresh,
-            &env,
-        )
-        .await;
+        );
         assert!(
             matches!(&refused, Err(CommandError::Settings(error)) if error.kind() == std::io::ErrorKind::NotFound),
             "{refused:?}"
@@ -1384,55 +1746,55 @@ mod tests {
             refused.err().map(|error| error.code()),
             Some("run_home_unavailable")
         );
+        Ok(())
+    }
 
-        for body in [
-            status("none"),
-            "echo 'not json'\n".to_owned(),
-            "exit 0\n".to_owned(),
-        ] {
-            let root = tempfile::tempdir()?;
-            let (claude, env) = fake_claude(root.path(), &body)?;
-            let refused = super::command(
-                claude.as_os_str(),
-                &route,
-                &home,
-                &home,
-                session,
-                fresh,
-                &env,
-            )
-            .await;
+    #[test]
+    fn status_runs_auth_status_and_shows_the_folder_of_claude() {
+        let claude = Path::new("bin").join(super::CLAUDE);
+        let status = super::status(claude.as_os_str());
+        assert_eq!(status.program, claude.as_os_str());
+        assert_eq!(status.args, ["auth", "status"]);
+        assert_eq!(status.folders, [Path::new("bin")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn login_reads_auth_method_alone_and_refuses_output_that_names_none() {
+        let named = br#"{"authMethod":"claude.ai","apiKeySource":"none"}"#; // pragma: allowlist secret
+        assert_eq!(
+            super::login(&named[..]).await.unwrap(),
+            AuthSource::Subscription
+        );
+        for printed in ["{\"authMethod\":\"none\"}", "not json", "", "{}"] {
+            let refused = super::login(printed.as_bytes()).await;
             assert!(
                 matches!(refused, Err(CommandError::LoginMissing { .. })),
-                "{body}: {refused:?}"
+                "{printed:?}: {refused:?}"
             );
         }
-        let absent = root.path().join("no-claude");
-        let refused = super::command(
-            absent.as_os_str(),
-            &route,
-            &home,
-            &home,
-            session,
-            fresh,
-            &env,
-        )
-        .await;
+        // The program holds its output open and prints nothing.
+        let (_program, silent) = tokio::io::duplex(1);
+        let asked = tokio::time::Instant::now();
+        let refused = super::login(silent).await;
+        let waited = asked.elapsed();
+        assert!(
+            waited >= Duration::from_secs(10) && waited < Duration::from_millis(10_010),
+            "{waited:?}"
+        );
         assert_eq!(
             refused.err().map(|error| error.code()),
             Some("login_missing")
         );
-        Ok(())
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn command_names_the_settings_file_where_a_jailed_program_sees_it() -> TestResult {
+    #[test]
+    fn command_names_the_settings_file_where_a_jailed_program_sees_it() -> TestResult {
         use eawf_config::model::Provider;
         use eawf_jail::Confinement;
 
         let root = tempfile::tempdir()?;
-        let (claude, env) = fake_claude(root.path(), "echo '{\"authMethod\":\"claude.ai\"}'\n")?;
+        let claude = root.path().join("bin").join(super::CLAUDE);
         let home = root.path().join("hub/runs/RUN-00000042/home");
         let operator = root.path().join("operator");
         std::fs::create_dir_all(&home)?;
@@ -1446,15 +1808,14 @@ mod tests {
         };
         let session = "0f8fad5b-d9cb-469f-a165-70867728950e";
         let claude = claude.as_os_str();
-        let settings = |launch: &super::CliLaunch| {
-            let args = &launch.program.args;
+        let settings = |program: &crate::worker::supervise::WorkerProgram| {
+            let args = &program.args;
             let at = args.iter().position(|arg| arg == "--settings")?;
             args.get(at + 1).map(std::path::PathBuf::from)
         };
 
         let seen = super::seen_home(Confinement::Jail, &home, &operator);
-        let jailed =
-            super::command(claude, &route, &home, seen, session, TurnKind::Fresh, &env).await?;
+        let jailed = super::command(claude, &route, &home, seen, session, TurnKind::Fresh)?;
         assert_eq!(
             settings(&jailed),
             Some(operator.join("claude-settings.json")),
@@ -1464,8 +1825,7 @@ mod tests {
         assert!(!operator.join("claude-settings.json").exists());
 
         let seen = super::seen_home(Confinement::Off, &home, &operator);
-        let unjailed =
-            super::command(claude, &route, &home, seen, session, TurnKind::Fresh, &env).await?;
+        let unjailed = super::command(claude, &route, &home, seen, session, TurnKind::Fresh)?;
         assert_eq!(settings(&unjailed), Some(home.join("claude-settings.json")));
         Ok(())
     }
@@ -1473,7 +1833,7 @@ mod tests {
     // The program runs its own child, which must not outlive the cancel.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancel_closes_stdin_then_sends_sigterm_after_ten_seconds_and_leaves_no_orphan()
+    async fn cancel_closes_stdin_then_sends_sigterm_after_the_grace_and_leaves_no_orphan()
     -> TestResult {
         use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
         use std::process::Stdio;
@@ -1617,7 +1977,9 @@ mod tests {
             .position(|arg| *arg == "--settings")
             .map(|at| args[at + 1])
             .ok_or("no --settings")?;
-        let in_run_home = Path::new(&run).join("home").join("claude-settings.json");
+        let in_run_home = Path::new(&format!("ABC-{run}"))
+            .join("home")
+            .join("claude-settings.json");
         assert!(Path::new(settings).ends_with(in_run_home), "{settings}");
         let stdin = std::fs::read_to_string(bin.join("stdin.jsonl"))?;
         let first: Value = serde_json::from_str(stdin.lines().next().ok_or("no input")?)?;
@@ -1630,13 +1992,12 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn command_relaunches_a_salvage_turn_in_the_same_run_home_with_resume() -> TestResult {
+    #[test]
+    fn command_relaunches_a_salvage_turn_in_the_same_run_home_with_resume() -> TestResult {
         use eawf_config::model::Provider;
 
         let root = tempfile::tempdir()?;
-        let (claude, env) = fake_claude(root.path(), "echo '{\"authMethod\":\"claude.ai\"}'\n")?;
+        let claude = root.path().join("bin").join(super::CLAUDE);
         let home = root.path().join("home");
         std::fs::create_dir_all(&home)?;
         let route = crate::route::Launch {
@@ -1649,19 +2010,10 @@ mod tests {
         };
         let session = "0f8fad5b-d9cb-469f-a165-70867728950e";
         let claude = claude.as_os_str();
-        super::command(claude, &route, &home, &home, session, TurnKind::Fresh, &env).await?;
-        let salvage = super::command(
-            claude,
-            &route,
-            &home,
-            &home,
-            session,
-            TurnKind::Salvage,
-            &env,
-        )
-        .await
-        .map_err(|error| format!("the salvage turn did not relaunch: {error}"))?;
-        let args = &salvage.program.args;
+        super::command(claude, &route, &home, &home, session, TurnKind::Fresh)?;
+        let salvage = super::command(claude, &route, &home, &home, session, TurnKind::Salvage)
+            .map_err(|error| format!("the salvage turn did not relaunch: {error}"))?;
+        let args = &salvage.args;
         let after = |flag: &str| {
             let at = args.iter().position(|arg| arg == flag)?;
             args.get(at + 1).and_then(|arg| arg.to_str())
@@ -1850,6 +2202,443 @@ mod tests {
                 .is_some_and(|text| text.contains("continue where it stopped"))),
             "the resume steer reached the program: {input:?}"
         );
+        Ok(())
+    }
+
+    /// The user layer of a Claude Run on the plan login and this driver.
+    #[cfg(target_os = "linux")]
+    fn cli_layer() -> String {
+        format!(
+            "{}[providers.claude]\ndriver = \"cli\"\n",
+            crate::worker::supervise::tests::SUBSCRIPTION
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_auth_status_runs_in_the_run_jail() -> TestResult {
+        use crate::worker::supervise::Launcher;
+        use crate::worker::supervise::tests::Fixture;
+
+        let root = tempfile::tempdir()?;
+        let (claude, mut env) = fake_claude(
+            root.path(),
+            "here=$(dirname \"$0\")\n\
+             if [ \"$1 $2\" = \"auth status\" ]; then\n\
+               env > \"$here/auth-env.txt\"\n\
+               pwd > \"$here/auth-cwd.txt\"\n\
+               echo '{\"authMethod\":\"claude.ai\"}'\n\
+               exit 0\n\
+             fi\n\
+             IFS= read -r prompt\n\
+             cat \"$here/transcript.jsonl\"\n",
+        )?;
+        let bin = claude.parent().ok_or("no folder")?;
+        let lines = with_output("plan-login-init.jsonl", &report());
+        let transcript: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(bin.join("transcript.jsonl"), transcript)?;
+        let own = root.path().join("own");
+        std::fs::create_dir_all(&own)?;
+        std::fs::write(own.join(".credentials.json"), "{}")?;
+        env.insert("EAWF_TEST_UNLISTED".into(), "of the hub".into());
+        env.insert("CLAUDE_CONFIG_DIR".into(), own.into());
+        let fixture =
+            Fixture::with(Launcher::Drivers, &cli_layer(), |workers| workers.env = env).await?;
+        let run = fixture.run().await?;
+        assert_eq!(fixture.ended(&run).await?["status"], "COMPLETED");
+
+        let seen = std::fs::read_to_string(bin.join("auth-env.txt"))?;
+        let value = |name: &str| {
+            seen.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+        };
+        let home = fixture.run_home(&run).join("home");
+        // No message shows what was seen: a leak would put the variables of
+        // whoever runs the test in its output.
+        assert_eq!(value("CLAUDE_CONFIG_DIR"), home.to_str());
+        assert_eq!(value("HOME"), home.to_str());
+        assert_eq!(value("EAWF_RUN"), Some(run.as_str()));
+        assert_eq!(value("EAWF_TEST_UNLISTED"), None);
+        let cwd = std::fs::read_to_string(bin.join("auth-cwd.txt"))?;
+        assert!(cwd.trim().ends_with("abc-0001"), "in the worktree: {cwd}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resumed_cli_run_after_recovery_passes_resume() -> TestResult {
+        use eawf_model::run::{RunBinding, RunRecord};
+        use eawf_model::status::RunStatus;
+        use eawf_store::log::NewRecord;
+        use eawf_store::record::{
+            Activity, Body, EntityCreated, EntityRow, Provider, RequestStamp, RunKind, RunOpen,
+            RunSession, RunStatusSet,
+        };
+
+        use crate::worker::supervise::Launcher;
+        use crate::worker::supervise::tests::{Fixture, TASK};
+
+        let root = tempfile::tempdir()?;
+        let resume = with_output("plan-login-init.jsonl", &report());
+        let (claude, env) = relaunching_claude(root.path(), &[], &resume)?;
+        let bin = claude.parent().ok_or("no folder")?;
+        // Recovery stops the scopes of its instance, which every test
+        // process of the user shares, so this hub has one of its own.
+        let instance = eawf_layout::Instance::parse(&format!("t{}-cli", std::process::id()))?;
+        let fixture = Fixture::with(Launcher::Drivers, &cli_layer(), |workers| {
+            workers.env = env;
+            workers.instance = instance;
+        })
+        .await?;
+        let run: eawf_model::keys::RunKey = "RUN-00000001".parse()?;
+        let session = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let left = [
+            Body::EntityCreated(EntityCreated {
+                request: RequestStamp::new("runtime.task.dispatch", "first", &json!({}))?,
+                entity: EntityRow::Run(RunRecord {
+                    key: run.clone(),
+                    binding: RunBinding::Task(TASK.parse()?),
+                    status: RunStatus::Queued,
+                    exit_class: None,
+                    salvaged: false,
+                    retry_of: None,
+                    interrupted_cause: None,
+                    worktree_disposition: None,
+                }),
+            }),
+            Body::RunOpen(Box::new(RunOpen {
+                run: run.clone(),
+                kind: RunKind::Worker,
+                provider: Provider::Claude,
+                harness: None,
+                session_ref: session.to_owned(),
+                task_key: Some(TASK.parse()?),
+                job_key: None,
+                parent_run: None,
+                retry_of: None,
+                activity: Activity::Implement,
+                rules_digest: None,
+                memory_ids: None,
+                memory_digest: None,
+                memory_bytes: None,
+            })),
+            Body::RunStatus(RunStatusSet::moved(run.clone(), RunStatus::Running, None)),
+            Body::RunSession(RunSession {
+                run: run.clone(),
+                provider_session: session.to_owned(),
+            }),
+        ];
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        for body in left {
+            let actor = "hub".to_owned();
+            state.submit(NewRecord { actor, body })?.await?;
+        }
+        drop(state);
+        let closed = fixture.hub.repos.close(&"ABC".parse()?).await;
+        drop(closed.map_err(|error| error.to_string())?);
+
+        crate::recovery::at_boot(&fixture.hub).await;
+
+        let ended = fixture.ended(run.as_str()).await?;
+        assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        let (args, input) = launched(bin, 0)?;
+        assert_eq!(after(&args, "--resume"), Some(session), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "--session-id"), "{args:?}");
+        assert!(
+            input
+                .iter()
+                .any(|line| line["message"]["content"] == crate::recovery::RESUME_STEER),
+            "{input:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cli_cancel_sends_sigterm_before_the_supervisor_kills() -> TestResult {
+        use eawf_model::runtime_ops::RunControl;
+        use eawf_model::status::RunStatus;
+        use eawf_store::record::RequestStamp;
+
+        use crate::worker::supervise::Launcher;
+        use crate::worker::supervise::tests::Fixture;
+
+        let root = tempfile::tempdir()?;
+        let (claude, env) = fake_claude(
+            root.path(),
+            "[ \"$1 $2\" = \"auth status\" ] && { echo '{\"authMethod\":\"claude.ai\"}'; exit 0; }\n\
+             here=$(dirname \"$0\")\n\
+             trap ': > \"$here/terminated\"; exit 143' TERM\n\
+             IFS= read -r prompt\n\
+             cat \"$here/opening.jsonl\"\n\
+             cat > /dev/null\n\
+             : > \"$here/closed\"\n\
+             while :; do sleep 0.02; done\n",
+        )?;
+        let bin = claude.parent().ok_or("no folder")?;
+        let opening: String = transcript("plan-login-init.jsonl")[..2]
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(bin.join("opening.jsonl"), opening)?;
+        let fixture =
+            Fixture::with(Launcher::Drivers, &cli_layer(), |workers| workers.env = env).await?;
+        let run = fixture.run().await?;
+        fixture
+            .wait_for("run.phase", &run, |phase| phase["phase"] == "hello")
+            .await?;
+        // On a clock that stands still only the test lets a grace run out,
+        // however long the program and the hub take to act.
+        let still = crate::scheduler::queue::testing::stop_clock();
+        let sending = fixture
+            .hub
+            .workers
+            .send(
+                &run.parse()?,
+                &"ABC".parse()?,
+                &RequestStamp::new("runtime.run.control.request", "cancel", &json!({}))?,
+                RunControl::Cancel,
+            )
+            .map_err(|not_sent| format!("the cancel was not sent: {not_sent:?}"))?;
+        let reached = async |mark: &str| {
+            while !bin.join(mark).exists() {
+                std::thread::sleep(Duration::from_millis(2));
+                tokio::task::yield_now().await;
+            }
+        };
+        reached("closed").await;
+        assert!(!bin.join("terminated").exists(), "SIGTERM came at once");
+
+        tokio::time::advance(Duration::from_millis(5_001)).await;
+        reached("terminated").await;
+
+        drop(still);
+        tokio::time::resume();
+        assert_eq!(sending.settled().await.status, RunStatus::Cancelled);
+        assert_eq!(fixture.ended(&run).await?["status"], "CANCELLED");
+        Ok(())
+    }
+
+    /// A process of a scope: its id, and when its status can be read, its
+    /// parent and its id in the jail.
+    #[cfg(target_os = "linux")]
+    type Listed = (u32, Option<(u32, u32)>);
+
+    /// Writes a procfs and a cgroup file system under `root` in which the
+    /// process 10 runs in the scope `run.scope` with `processes`.
+    #[cfg(target_os = "linux")]
+    fn scope_of(root: &Path, processes: &[Listed]) -> TestResult {
+        let scope = root.join("cgroup/user/run.scope");
+        std::fs::create_dir_all(&scope)?;
+        let mut listed = String::new();
+        for (pid, known) in processes {
+            listed.push_str(&format!("{pid}\n"));
+            let entry = root.join("proc").join(pid.to_string());
+            std::fs::create_dir_all(&entry)?;
+            std::fs::write(entry.join("cgroup"), "0::/user/run.scope\n")?;
+            if let Some((parent, inner)) = known {
+                let status = format!("Name:\tx\nPPid:\t{parent}\nNSpid:\t{pid}\t{inner}\n");
+                std::fs::write(entry.join("status"), status)?;
+            }
+        }
+        std::fs::write(scope.join("cgroup.procs"), listed)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn jailed_program_is_the_one_child_of_the_relay() -> TestResult {
+        // The launched bubblewrap, the jail's first process and the relay.
+        let jail = [
+            (10, Some((1, 10))),
+            (11, Some((10, 1))),
+            (12, Some((11, 2))),
+        ];
+        let claude = (14, Some((12, 4)));
+        let child = (15, Some((14, 5)));
+        let orphan = (16, Some((11, 6)));
+        let unreadable = (17, None);
+        let cases: [(&str, &[Listed], Option<u32>); 6] = [
+            ("the program alone", &[claude], Some(14)),
+            (
+                "with a child, an orphan and an unreadable process",
+                &[unreadable, orphan, child, claude],
+                Some(14),
+            ),
+            ("no program yet", &[], None),
+            ("no program yet, unreadable process", &[unreadable], None),
+            ("an unreadable program", &[(14, None), child], None),
+            ("two children", &[claude, (18, Some((12, 7)))], None),
+        ];
+        for (case, rest, found) in cases {
+            let root = tempfile::tempdir()?;
+            scope_of(root.path(), &[&jail[..], rest].concat())?;
+            let find = |launched| {
+                let (proc, cgroups) = (root.path().join("proc"), root.path().join("cgroup"));
+                super::jailed_program(&proc, &cgroups, launched)
+            };
+            assert_eq!(find(10), found, "{case}");
+            assert_eq!(find(99), None, "{case}: the launched process is gone");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn jailed_program_is_not_found_before_the_relay_or_without_a_scope() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (proc, cgroups) = (root.path().join("proc"), root.path().join("cgroup"));
+        let find = || super::jailed_program(&proc, &cgroups, 10);
+        assert_eq!(find(), None, "no procfs entry");
+        scope_of(root.path(), &[(10, Some((1, 10)))])?;
+        assert_eq!(find(), None, "the launch has not started bubblewrap");
+        scope_of(root.path(), &[(10, Some((1, 10))), (11, Some((10, 1)))])?;
+        assert_eq!(find(), None, "no relay");
+        std::fs::remove_dir_all(&cgroups)?;
+        assert_eq!(find(), None, "no cgroup file system");
+        std::fs::write(proc.join("10/cgroup"), "1:name=x:/run.scope\n")?;
+        assert_eq!(find(), None, "a cgroup of version 1 only");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminate_found_signals_no_process_the_second_look_does_not_name() -> TestResult {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let mut child = std::process::Command::new("sleep").arg("600").spawn()?;
+        let pid = child.id();
+        // The first look names the child, as if the id had passed to it from
+        // the program that ended before it was opened.
+        for second in [None, Some(pid + 1)] {
+            let mut looks = [Some(pid), second].into_iter();
+            let refused = super::terminate_found(|| looks.next().flatten());
+            assert_eq!(
+                refused.map_err(|error| error.kind()),
+                Err(std::io::ErrorKind::NotFound),
+                "{second:?}"
+            );
+        }
+
+        // SIGKILL ends the child only if no SIGTERM did before.
+        child.kill()?;
+        assert_eq!(child.wait()?.signal(), Some(9));
+        Ok(())
+    }
+
+    /// A cli Run whose `claude auth status` runs without end, on a clock
+    /// that stands still since before it started.
+    #[cfg(target_os = "linux")]
+    struct HangingStatus {
+        _root: tempfile::TempDir,
+        fixture: crate::worker::supervise::tests::Fixture,
+        run: String,
+        /// The process id of `claude auth status`.
+        pid: String,
+        still: std::sync::mpsc::Sender<()>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl HangingStatus {
+        /// Needs a current-thread runtime.
+        async fn start() -> Result<Self, Box<dyn Error>> {
+            use crate::worker::supervise::Launcher;
+            use crate::worker::supervise::tests::Fixture;
+
+            let root = tempfile::tempdir()?;
+            let (claude, env) = fake_claude(
+                root.path(),
+                "here=$(dirname \"$0\")\n\
+                 echo $$ > \"$here/pid.new\"\n\
+                 mv \"$here/pid.new\" \"$here/pid\"\n\
+                 exec sleep 600\n",
+            )?;
+            let fixture =
+                Fixture::with(Launcher::Drivers, &cli_layer(), |workers| workers.env = env).await?;
+            let still = crate::scheduler::queue::testing::stop_clock();
+            let run = fixture.run().await?;
+            let file = claude.with_file_name("pid");
+            until(|| file.exists()).await;
+            let pid = std::fs::read_to_string(file)?.trim().to_owned();
+            Ok(Self {
+                _root: root,
+                fixture,
+                run,
+                pid,
+                still,
+            })
+        }
+
+        /// Whether the status process ended, reaped or not.
+        fn gone(&self) -> bool {
+            std::fs::read_to_string(Path::new("/proc").join(&self.pid).join("stat"))
+                .map_or(true, |stat| stat.contains(") Z "))
+        }
+    }
+
+    /// Lets the hub's tasks run, on a clock that stands still, until `ready`
+    /// holds.
+    #[cfg(target_os = "linux")]
+    async fn until(mut ready: impl FnMut() -> bool) {
+        while !ready() {
+            std::thread::sleep(Duration::from_millis(2));
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cli_cancel_during_auth_status_kills_it_and_ends_the_run_at_once() -> TestResult {
+        use eawf_model::runtime_ops::RunControl;
+        use eawf_model::status::RunStatus;
+        use eawf_store::record::RequestStamp;
+
+        let hanging = HangingStatus::start().await?;
+        let sending = hanging
+            .fixture
+            .hub
+            .workers
+            .send(
+                &hanging.run.parse()?,
+                &"ABC".parse()?,
+                &RequestStamp::new("runtime.run.control.request", "cancel", &json!({}))?,
+                RunControl::Cancel,
+            )
+            .map_err(|not_sent| format!("the cancel was not sent: {not_sent:?}"))?;
+        // The clock never moves, so no limit of the hub ends it.
+        until(|| hanging.gone()).await;
+
+        drop(hanging.still);
+        tokio::time::resume();
+        assert_eq!(sending.settled().await.status, RunStatus::Cancelled);
+        let ended = hanging.fixture.ended(&hanging.run).await?;
+        assert_eq!(ended["status"], "CANCELLED", "{ended}");
+        assert_eq!(ended["exit_class"], "cancelled", "{ended}");
+        assert!(ended["request"].is_object(), "names its cancel: {ended}");
+        assert!(hanging.fixture.of("run.error", &hanging.run)?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cli_auth_status_is_killed_at_its_limit() -> TestResult {
+        let hanging = HangingStatus::start().await?;
+        tokio::time::advance(Duration::from_millis(9_990)).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!hanging.gone(), "killed before the limit");
+        tokio::time::advance(Duration::from_millis(20)).await;
+        until(|| hanging.gone()).await;
+
+        drop(hanging.still);
+        tokio::time::resume();
+        let ended = hanging.fixture.ended(&hanging.run).await?;
+        assert_eq!(ended["status"], "FAILED", "{ended}");
+        let errors = hanging.fixture.of("run.error", &hanging.run)?;
+        assert_eq!(errors[0]["code"], "login_missing", "{errors:?}");
         Ok(())
     }
 }

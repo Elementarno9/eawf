@@ -32,18 +32,17 @@ pub const SETTINGS_FILE: &str = "claude-settings.json";
 
 /// The built-in tools of a Run's agent on Linux and macOS. Left out are
 /// the question tool, as a Run asks through its report; the plan-mode
-/// and worktree tools, as the hub owns the plan and the worktree; and
-/// the scheduling, messaging and notification tools of an interactive
-/// session, which has an operator where a Run has none.
-const TOOLS: [&str; 12] = [
+/// and worktree tools, as the hub owns the plan and the worktree; the
+/// scheduling, messaging and notification tools of an interactive
+/// session, which has an operator where a Run has none; and the Monitor
+/// and Skill tools, whose every call the permission table refuses.
+const TOOLS: [&str; 10] = [
     "Bash",
     "Edit",
     "Glob",
     "Grep",
-    "Monitor",
     "NotebookEdit",
     "Read",
-    "Skill",
     "Task",
     "ToolSearch",
     "WebSearch",
@@ -72,9 +71,6 @@ pub struct Invocation<'a> {
     pub settings: &'a Path,
     /// The jail back end of the host, which picks the shell tools.
     pub backend: Backend,
-    /// The model Claude Code switches to while the route's model is
-    /// overloaded; `None` passes no fallback.
-    pub fallback_model: Option<&'a str>,
     /// The JSON Schema of the `AgentReport` the Run ends with, passed
     /// inline because Claude Code reads the schema from no file.
     pub report_schema: &'a Value,
@@ -199,9 +195,6 @@ pub fn argv(invocation: &Invocation<'_>) -> Result<WorkerProgram, CommandLineToo
         ]
         .map(OsString::from),
     );
-    if let Some(model) = invocation.fallback_model {
-        args.extend(["--fallback-model", model].map(OsString::from));
-    }
     if let Some(turns) = max_turns {
         args.extend([
             OsString::from("--max-turns"),
@@ -311,7 +304,7 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     /// The vector of a Linux Run on Claude Code 2.1.354, flag by flag.
-    const GOLDEN: [&str; 41] = [
+    const GOLDEN: [&str; 39] = [
         "-p",
         "--input-format",
         "stream-json",
@@ -331,7 +324,7 @@ mod tests {
         "--strict-mcp-config",
         "--restricted",
         "--tools",
-        "Bash,Edit,Glob,Grep,Monitor,NotebookEdit,Read,Skill,Task,ToolSearch,WebSearch,Write",
+        "Bash,Edit,Glob,Grep,NotebookEdit,Read,Task,ToolSearch,WebSearch,Write",
         "--disallowedTools",
         "AskUserQuestion",
         "--permission-mode",
@@ -347,8 +340,6 @@ mod tests {
         "claude-opus-5-5",
         "--effort",
         "high",
-        "--fallback-model",
-        "claude-sonnet-5-5",
         "--max-turns",
         "40",
         "--json-schema",
@@ -369,7 +360,6 @@ mod tests {
     fn invocation<'a>(
         route: &'a Launch,
         backend: Backend,
-        fallback_model: Option<&'a str>,
         report_schema: &'a Value,
     ) -> Invocation<'a> {
         Invocation {
@@ -379,7 +369,6 @@ mod tests {
             turn: TurnKind::Fresh,
             settings: Path::new("home/claude-settings.json"),
             backend,
-            fallback_model,
             report_schema,
         }
     }
@@ -398,12 +387,7 @@ mod tests {
     fn argv_golden_for_claude_code_2_1_354_holds_every_headless_flag_and_no_bare() -> TestResult {
         let route = launch(Some(40))?;
         let schema = json!({"type": "object"});
-        let program = argv(&invocation(
-            &route,
-            Backend::Bwrap,
-            Some("claude-sonnet-5-5"),
-            &schema,
-        ))?;
+        let program = argv(&invocation(&route, Backend::Bwrap, &schema))?;
         assert_eq!(program.program, OsStr::new("bin/claude"));
         assert_eq!(strings(&program.args), GOLDEN);
         assert!(!program.args.iter().any(|arg| arg == "--bare"));
@@ -411,17 +395,15 @@ mod tests {
     }
 
     #[test]
-    fn argv_on_windows_gives_the_powershell_tool_for_bash_and_monitor() -> TestResult {
+    fn argv_on_windows_gives_the_powershell_tool_for_bash() -> TestResult {
         let route = launch(None)?;
         let schema = json!({});
-        let windows = argv(&invocation(&route, Backend::Mxc, None, &schema))?;
+        let windows = argv(&invocation(&route, Backend::Mxc, &schema))?;
         assert_eq!(
             value(&windows.args, "--tools"),
-            Some(
-                "Edit,Glob,Grep,NotebookEdit,Read,Skill,Task,ToolSearch,WebSearch,Write,PowerShell"
-            )
+            Some("Edit,Glob,Grep,NotebookEdit,Read,Task,ToolSearch,WebSearch,Write,PowerShell")
         );
-        let macos = argv(&invocation(&route, Backend::Seatbelt, None, &schema))?;
+        let macos = argv(&invocation(&route, Backend::Seatbelt, &schema))?;
         assert_eq!(value(&macos.args, "--tools"), Some(GOLDEN[19]));
         Ok(())
     }
@@ -435,22 +417,35 @@ mod tests {
             (Some(3), Some("3")),
         ] {
             let route = launch(limit)?;
-            let program = argv(&invocation(&route, Backend::Bwrap, None, &schema))?;
+            let program = argv(&invocation(&route, Backend::Bwrap, &schema))?;
             assert_eq!(value(&program.args, "--max-turns"), passed, "{limit:?}");
         }
         let route = launch(None)?;
-        let program = argv(&invocation(&route, Backend::Bwrap, None, &schema))?;
+        let program = argv(&invocation(&route, Backend::Bwrap, &schema))?;
         assert!(!program.args.iter().any(|arg| arg == "--max-turns"));
         Ok(())
     }
 
     #[test]
-    fn argv_without_a_fallback_model_passes_no_fallback_flag() -> TestResult {
-        let route = launch(None)?;
+    fn argv_offers_no_refused_tool() -> TestResult {
+        let route = launch(Some(40))?;
         let schema = json!({});
-        let program = argv(&invocation(&route, Backend::Bwrap, None, &schema))?;
-        assert!(!program.args.iter().any(|arg| arg == "--fallback-model"));
-        assert_eq!(program.args.last().and_then(|arg| arg.to_str()), Some("{}"));
+        for backend in [Backend::Bwrap, Backend::Seatbelt, Backend::Mxc] {
+            for turn in [TurnKind::Fresh, TurnKind::Resumed, TurnKind::Salvage] {
+                let program = argv(&Invocation {
+                    turn,
+                    ..invocation(&route, backend, &schema)
+                })?;
+                let tools = value(&program.args, "--tools").ok_or("no --tools")?;
+                assert!(
+                    !tools
+                        .split(',')
+                        .any(|tool| ["Monitor", "Skill"].contains(&tool)),
+                    "{backend:?} {turn:?}: {tools}"
+                );
+                assert!(!program.args.iter().any(|arg| arg == "--fallback-model"));
+            }
+        }
         Ok(())
     }
 
@@ -459,16 +454,16 @@ mod tests {
         let route = launch(Some(40))?;
         let padded = |pad: usize| json!({"description": "a".repeat(pad)});
         let empty = padded(0);
-        let base = argv(&invocation(&route, Backend::Mxc, None, &empty))?;
+        let base = argv(&invocation(&route, Backend::Mxc, &empty))?;
         let base_length = command_line_length(&base.program, &base.args) + 1;
         let fits = padded(COMMAND_LINE_LIMIT - base_length);
-        let at_limit = argv(&invocation(&route, Backend::Mxc, None, &fits))?;
+        let at_limit = argv(&invocation(&route, Backend::Mxc, &fits))?;
         assert_eq!(
             command_line_length(&at_limit.program, &at_limit.args) + 1,
             COMMAND_LINE_LIMIT
         );
         let over = padded(COMMAND_LINE_LIMIT - base_length + 1);
-        let refused = argv(&invocation(&route, Backend::Mxc, None, &over));
+        let refused = argv(&invocation(&route, Backend::Mxc, &over));
         assert!(
             matches!(
                 refused,
@@ -485,12 +480,7 @@ mod tests {
         let report = schemas.get("AgentReport").ok_or("no AgentReport schema")?;
         let schema = serde_json::to_value(report)?;
         let route = launch(Some(40))?;
-        let program = argv(&invocation(
-            &route,
-            Backend::Mxc,
-            Some("claude-sonnet-5-5"),
-            &schema,
-        ))?;
+        let program = argv(&invocation(&route, Backend::Mxc, &schema))?;
         assert_eq!(
             value(&program.args, "--json-schema"),
             Some(schema.to_string().as_str())
@@ -583,7 +573,7 @@ mod tests {
         ] {
             let program = argv(&Invocation {
                 turn,
-                ..invocation(&route, Backend::Bwrap, None, &schema)
+                ..invocation(&route, Backend::Bwrap, &schema)
             })?;
             assert_eq!(value(&program.args, "--resume"), Some(session), "{turn:?}");
             assert!(
@@ -596,7 +586,7 @@ mod tests {
         let unlimited = launch(None)?;
         let salvage = argv(&Invocation {
             turn: TurnKind::Salvage,
-            ..invocation(&unlimited, Backend::Mxc, None, &schema)
+            ..invocation(&unlimited, Backend::Mxc, &schema)
         })?;
         assert_eq!(
             value(&salvage.args, "--tools"),

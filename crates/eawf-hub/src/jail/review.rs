@@ -247,7 +247,7 @@ pub trait Reviewer: Send + Sync + fmt::Debug {
 }
 
 /// The reviewer of a hub that cannot start a reviewer Run: every review
-/// fails, so the call is refused at the reviewer tier.
+/// fails, so the hub refuses the call itself.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoReviewerRun;
 
@@ -273,11 +273,13 @@ pub struct Answered {
 
 /// A cached verdict for one `(class, target)` of the requesting Run.
 #[derive(Debug, Clone)]
-enum Cached {
-    /// An allow of scope `run`.
-    Allow { rule_id: String },
-    /// A deny.
-    Deny { refusal: Refusal },
+struct Cached {
+    /// The reviewer Run that gave it.
+    reviewer: RunKey,
+    /// An allow of scope `run`, or a deny.
+    judgement: Judgement,
+    /// The scope of an allow; `None` for a deny.
+    scope: Option<GrantScope>,
 }
 
 /// The review state of one Run.
@@ -352,12 +354,14 @@ impl Reviews {
     /// the answer.
     ///
     /// A cached verdict of the Run answers an equal call again with no
-    /// reviewer Run and no new row; a reviewer Run decides any other. A
-    /// call for the operator is refused at the operator tier, as no
-    /// operator question for a single call opens yet. The denial that
-    /// reaches [`DENIALS_IN_A_ROW`] or [`DENIALS_PER_RUN`] opens the
-    /// Run's one operator question and answers `blocked`; a reviewer that
-    /// fails, and an escalation, count as denials.
+    /// reviewer Run, and its row names the reviewer Run that gave it; a
+    /// reviewer Run decides any other. The hub itself refuses, at the rule
+    /// tier, a call for the operator, as no operator question for a single
+    /// call opens yet, each call after the denial limit, and one whose
+    /// reviewer failed. The denial that reaches [`DENIALS_IN_A_ROW`] or
+    /// [`DENIALS_PER_RUN`] opens the Run's one operator question and
+    /// answers `blocked`; a reviewer that fails, and an escalation, count
+    /// as denials.
     pub async fn request(
         &self,
         decisions: &Decisions,
@@ -380,11 +384,11 @@ impl Reviews {
             let tally = self.lock();
             (tally.cache.get(&key).cloned(), tally.blocked)
         };
-        let (judgement, denied) = match (blocked, cached) {
+        let judgement = match (blocked, cached) {
             (true, _) => {
                 let judgement = refuse(
                     rule_id,
-                    Tier::Reviewer,
+                    Tier::Rule,
                     format!(
                         "{} reached the reviewer's denial limit, so no further call is reviewed",
                         self.run
@@ -396,10 +400,15 @@ impl Reviews {
                     blocked: false,
                 };
             }
-            (false, Some(Cached::Allow { rule_id })) => (Judgement::Allow { rule_id }, false),
-            (false, Some(Cached::Deny { refusal })) => (Judgement::Deny { refusal }, true),
+            (false, Some(cached)) => {
+                decisions
+                    .reviewed(request, &cached.judgement, &cached.reviewer, cached.scope)
+                    .await;
+                cached.judgement
+            }
             (false, None) => self.review(decisions, request, rule_id, call, key).await,
         };
+        let denied = matches!(judgement, Judgement::Deny { .. });
         let blocked = self.lock().count(denied);
         if blocked {
             self.ask().await;
@@ -409,7 +418,7 @@ impl Reviews {
 
     /// Starts a reviewer Run for `call` of `request`, records its
     /// decision, caches a deny and an allow of scope `run` under `key`,
-    /// and returns the judgement and whether it denies.
+    /// and returns the judgement.
     async fn review(
         &self,
         decisions: &Decisions,
@@ -417,17 +426,17 @@ impl Reviews {
         rule_id: &str,
         call: Request,
         key: (String, String),
-    ) -> (Judgement, bool) {
+    ) -> Judgement {
         let run = self.reviewer_run(&call);
         let Reviewed { run, verdict } = match self.reviewer.review(run).await {
             Ok(reviewed) => reviewed,
             Err(failed) => {
-                let judgement = refuse(rule_id, Tier::Reviewer, failed.to_string());
+                let judgement = refuse(rule_id, Tier::Rule, failed.to_string());
                 decisions.judged(request, &judgement).await;
-                return (judgement, true);
+                return judgement;
             }
         };
-        let (judgement, scope, cached) = match verdict.verdict {
+        let (judgement, scope, keep) = match verdict.verdict {
             Decision::Allow => {
                 // `strict` lets a reviewer grant one call only.
                 let scope = match (verdict.scope, self.profile) {
@@ -435,18 +444,10 @@ impl Reviews {
                     (Scope::Run, Profile::Strict) | (Scope::Once, _) => GrantScope::Once,
                 };
                 let rule_id = rule_id.to_owned();
-                let cached = (scope == GrantScope::Run).then(|| Cached::Allow {
-                    rule_id: rule_id.clone(),
-                });
-                (Judgement::Allow { rule_id }, Some(scope), cached)
+                let keep = scope == GrantScope::Run;
+                (Judgement::Allow { rule_id }, Some(scope), keep)
             }
-            Decision::Deny => {
-                let refusal = refusal(rule_id, Tier::Reviewer, verdict.reason);
-                let cached = Some(Cached::Deny {
-                    refusal: refusal.clone(),
-                });
-                (Judgement::Deny { refusal }, None, cached)
-            }
+            Decision::Deny => (refuse(rule_id, Tier::Reviewer, verdict.reason), None, true),
             Decision::Escalate => (
                 refuse(
                     rule_id,
@@ -457,15 +458,19 @@ impl Reviews {
                     ),
                 ),
                 None,
-                None,
+                false,
             ),
         };
         decisions.reviewed(request, &judgement, &run, scope).await;
-        if let Some(cached) = cached {
+        if keep {
+            let cached = Cached {
+                reviewer: run,
+                judgement: judgement.clone(),
+                scope,
+            };
             self.lock().cache.insert(key, cached);
         }
-        let denied = matches!(judgement, Judgement::Deny { .. });
-        (judgement, denied)
+        judgement
     }
 
     /// Returns the reviewer Run of `call`.
@@ -524,11 +529,10 @@ impl Reviews {
     }
 }
 
-/// Returns the hub's answer to `request`, which the rule `rule` sent to
-/// review at `tier`, when no reviewer Run decides it: a call for the
-/// operator is refused at the operator tier, as no operator question for
-/// a single call opens yet, and a call for the reviewer at the reviewer
-/// tier, as [`NoReviewerRun`] fails every review.
+/// Returns the hub's own refusal of `request`, which the rule `rule` sent
+/// to review at `tier`, when no reviewer Run decides it: no operator
+/// question for a single call opens yet, and [`NoReviewerRun`] fails every
+/// review. The hub decides it, so it is refused at the rule tier.
 pub(crate) fn unavailable(request: &GuardJudge, rule: RuleId, tier: Tier) -> Judgement {
     let reason = match tier {
         Tier::Reviewer => ReviewFailed {
@@ -540,25 +544,20 @@ pub(crate) fn unavailable(request: &GuardJudge, rule: RuleId, tier: Tier) -> Jud
             request.tool, request.class
         ),
     };
-    refuse(rule.row().id, tier, reason)
-}
-
-/// Returns the refusal of a reviewed call under `rule_id` at `tier`.
-fn refusal(rule_id: &str, tier: Tier, reason: String) -> Refusal {
-    Refusal {
-        denied: Denied,
-        rule_id: rule_id.to_owned(),
-        tier: wire_tier(tier),
-        reason,
-        remedy: DO_WITHOUT.to_owned(),
-    }
+    refuse(rule.row().id, Tier::Rule, reason)
 }
 
 /// Returns the judgement refusing a reviewed call under `rule_id` at
 /// `tier`.
 fn refuse(rule_id: &str, tier: Tier, reason: String) -> Judgement {
     Judgement::Deny {
-        refusal: refusal(rule_id, tier, reason),
+        refusal: Refusal {
+            denied: Denied,
+            rule_id: rule_id.to_owned(),
+            tier: wire_tier(tier),
+            reason,
+            remedy: DO_WITHOUT.to_owned(),
+        },
     }
 }
 
@@ -700,8 +699,8 @@ mod tests {
         use serde_json::{Value, json};
 
         use super::super::{
-            Answered, DENIALS_IN_A_ROW, DENIALS_PER_RUN, Decision, REVIEWER_TURNS, ReviewFailed,
-            Reviewed, Reviewer, ReviewerRun, Reviewing, Reviews, Scope, Verdict,
+            Answered, DENIALS_IN_A_ROW, DENIALS_PER_RUN, Decision, NoReviewerRun, REVIEWER_TURNS,
+            ReviewFailed, Reviewed, Reviewer, ReviewerRun, Reviewing, Reviews, Scope, Verdict,
         };
         use crate::jail::record::{Decisions, REFUSAL_FILE};
         use crate::ops::Call;
@@ -801,21 +800,23 @@ mod tests {
         impl Requesting {
             /// Asks for the review of a call of class `class` to `target`.
             async fn ask(&self, class: &str, target: &str) -> Answered {
+                let rule = RuleId::parse(class).unwrap();
+                self.ask_under(rule, Tier::Reviewer, target).await
+            }
+
+            /// Asks for the decision at `tier` of a call to `target` under
+            /// the rule `rule`.
+            async fn ask_under(&self, rule: RuleId, tier: Tier, target: &str) -> Answered {
                 let request = GuardJudge {
                     id: 1,
                     run: self.reviews.run.clone(),
                     tool: "WebFetch".to_owned(),
-                    class: class.to_owned(),
+                    class: rule.row().id.to_owned(),
                     target_class: target.to_owned(),
                     input_digest: format!("sha256:{}", "0".repeat(64)).try_into().unwrap(),
                 };
                 self.reviews
-                    .request(
-                        &self.decisions,
-                        &request,
-                        RuleId::EgressReviewDomain,
-                        Tier::Reviewer,
-                    )
+                    .request(&self.decisions, &request, rule, tier)
                     .await
             }
         }
@@ -842,6 +843,16 @@ mod tests {
             }))
         }
 
+        /// Whether the hub itself refused the call under `rule`.
+        fn refused_by_the_hub(answered: &Answered, rule: &str) -> bool {
+            matches!(
+                &answered.judgement,
+                Judgement::Deny { refusal }
+                    if refusal.rule_id == rule && refusal.tier == RefusalTier::Rule
+            )
+        }
+
+        /// Whether a reviewer Run refused the call.
         fn denied(answered: &Answered) -> bool {
             matches!(
                 &answered.judgement,
@@ -870,12 +881,14 @@ mod tests {
                 .into_iter()
                 .filter(|row| row["decided_by"] != "rule")
                 .collect();
-            assert_eq!(reviewed.len(), 1, "{reviewed:?}");
-            assert_eq!(reviewed[0]["decided_by"], "reviewer:RUN-00000901");
-            assert_eq!(reviewed[0]["run"], "RUN-00000001");
-            assert_eq!(reviewed[0]["tier"], 2);
-            assert_eq!(reviewed[0]["decision"], "allow");
-            assert_eq!(reviewed[0]["scope"], "run");
+            assert_eq!(reviewed.len(), 2, "one row per answer: {reviewed:?}");
+            for row in &reviewed {
+                assert_eq!(row["decided_by"], "reviewer:RUN-00000901");
+                assert_eq!(row["run"], "RUN-00000001");
+                assert_eq!(row["tier"], 2);
+                assert_eq!(row["decision"], "allow");
+                assert_eq!(row["scope"], "run");
+            }
 
             let second = requesting(&fixture, "RUN-00000002", &stub).await?;
             let answered = second.ask("egress.review_domain", "example.org").await;
@@ -885,9 +898,30 @@ mod tests {
                 .into_iter()
                 .filter(|row| row["decided_by"] != "rule")
                 .collect();
-            assert_eq!(reviewed.len(), 2, "{reviewed:?}");
-            assert_eq!(reviewed[1]["decided_by"], "reviewer:RUN-00000902");
-            assert_eq!(reviewed[1]["run"], "RUN-00000002");
+            assert_eq!(reviewed.len(), 3, "{reviewed:?}");
+            assert_eq!(reviewed[2]["decided_by"], "reviewer:RUN-00000902");
+            assert_eq!(reviewed[2]["run"], "RUN-00000002");
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn reviewer_cached_deny_is_recorded_for_each_answer() -> TestResult {
+            let fixture = Fixture::new(Launcher::Drivers, SUBSCRIPTION).await?;
+            let stub = Stub::answering([Decision::Deny]);
+            let run = requesting(&fixture, "RUN-00000001", &stub).await?;
+            for _ in 0..2 {
+                let answered = run.ask("egress.review_domain", "example.org").await;
+                assert!(denied(&answered), "{answered:?}");
+            }
+            assert_eq!(stub.runs().len(), 1);
+            let rows = rows(&fixture)?;
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            for row in &rows {
+                assert_eq!(row["tier"], 2, "{row}");
+                assert_eq!(row["decided_by"], "reviewer:RUN-00000901", "{row}");
+                assert_eq!(row["decision"], "deny", "{row}");
+                assert_eq!(row["scope"], Value::Null, "{row}");
+            }
             Ok(())
         }
 
@@ -946,7 +980,11 @@ mod tests {
             }
             assert_eq!(forks(&fixture).await?, 1);
             let after = run.ask("egress.review_domain", "late.example").await;
-            assert!(denied(&after) && !after.blocked, "{after:?}");
+            assert!(
+                refused_by_the_hub(&after, "egress.review_domain"),
+                "{after:?}"
+            );
+            assert!(!after.blocked, "{after:?}");
             assert_eq!(stub.runs().len(), 4, "no reviewer Run after the limit");
             assert_eq!(forks(&fixture).await?, 1, "exactly one question");
             Ok(())
@@ -1087,34 +1125,86 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn review_rows_match_tier_and_decided_by() -> TestResult {
+            let fixture = Fixture::new(Launcher::Drivers, SUBSCRIPTION).await?;
+            let stub = Stub::answering([Decision::Allow, Decision::Deny, Decision::Escalate]);
+            let run = requesting(&fixture, "RUN-00000001", &stub).await?;
+            let operator_only = run
+                .ask_under(RuleId::FsConfigWrite, Tier::Operator, "ci_config")
+                .await;
+            assert!(refused_by_the_hub(&operator_only, "fs.config_write"));
+            // An allow and its cached answer, then a deny, an escalation and
+            // the deny that reaches the limit.
+            for target in ["allowed", "allowed", "denied"] {
+                run.ask("egress.review_domain", target).await;
+            }
+            // The row names the reviewer that passed the call on, while the
+            // worker is told that the operator decides.
+            let escalated = run.ask("egress.review_domain", "escalated").await;
+            assert!(
+                matches!(
+                    &escalated.judgement,
+                    Judgement::Deny { refusal }
+                        if refusal.rule_id == "egress.review_domain"
+                            && refusal.tier == RefusalTier::Operator
+                ),
+                "{escalated:?}"
+            );
+            run.ask("egress.review_domain", "limit").await;
+            let after_limit = run.ask("egress.review_domain", "late").await;
+            assert!(refused_by_the_hub(&after_limit, "egress.review_domain"));
+
+            // A hub whose reviewer Run fails refuses the call itself.
+            let state = state(&fixture).await?;
+            let failing = Requesting {
+                reviews: Reviews::new(
+                    Arc::clone(&fixture.hub),
+                    state,
+                    ("RUN-00000001".parse()?, TASK.parse()?),
+                    Profile::Standard,
+                    Arc::new(NoReviewerRun),
+                ),
+                decisions: run.decisions,
+            };
+            let failed = failing.ask("egress.review_domain", "failed").await;
+            assert!(refused_by_the_hub(&failed, "egress.review_domain"));
+
+            let rows: Vec<(Value, String)> = rows(&fixture)?
+                .into_iter()
+                .map(|row| {
+                    let decided_by = row["decided_by"].as_str().unwrap_or_default().to_owned();
+                    (row["tier"].clone(), decided_by)
+                })
+                .collect();
+            let reviewer = |run: &str| (json!(2), format!("reviewer:{run}"));
+            let rule = || (json!(1), "rule".to_owned());
+            assert_eq!(
+                rows,
+                [
+                    rule(),
+                    reviewer("RUN-00000901"),
+                    reviewer("RUN-00000901"),
+                    reviewer("RUN-00000902"),
+                    reviewer("RUN-00000903"),
+                    reviewer("RUN-00000904"),
+                    rule(),
+                    rule(),
+                ]
+            );
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn request_refuses_a_call_for_the_operator_with_no_reviewer_run() -> TestResult {
             let fixture = Fixture::new(Launcher::Drivers, SUBSCRIPTION).await?;
             let stub = Stub::answering([Decision::Allow]);
             let run = requesting(&fixture, "RUN-00000001", &stub).await?;
-            let request = GuardJudge {
-                id: 3,
-                run: "RUN-00000001".parse()?,
-                tool: "Write".to_owned(),
-                class: "fs.config_write".to_owned(),
-                target_class: "ci_config".to_owned(),
-                input_digest: format!("sha256:{}", "0".repeat(64)).try_into()?,
-            };
             for _ in 0..DENIALS_IN_A_ROW + 1 {
                 let answered = run
-                    .reviews
-                    .request(
-                        &run.decisions,
-                        &request,
-                        RuleId::FsConfigWrite,
-                        Tier::Operator,
-                    )
+                    .ask_under(RuleId::FsConfigWrite, Tier::Operator, "ci_config")
                     .await;
                 assert!(
-                    matches!(
-                        &answered.judgement,
-                        Judgement::Deny { refusal }
-                            if refusal.rule_id == "fs.config_write" && refusal.tier == RefusalTier::Operator
-                    ),
+                    refused_by_the_hub(&answered, "fs.config_write"),
                     "{answered:?}"
                 );
                 assert!(!answered.blocked);

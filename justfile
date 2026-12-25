@@ -53,9 +53,13 @@ dist-binaries target out:
     if [ "${1%-windows-msvc}" != "$1" ]; then s=.exe; else s=; fi; r="${CARGO_TARGET_DIR:-target}/$1/release"; cp "$r/eawf$s" "$r/eawfd$s" "$r/eawf-hook$s" "$2/$1/"
     case "$1" in *-linux-gnu) cp "${CARGO_TARGET_DIR:-target}/${1%-gnu}-musl/release/eawf-jail-relay" "$2/$1/" ;; esac
 
-# Run jail row tests one at a time, ignored ones included: the Windows rows J-1 and J-2 (no test off Windows) and each test target or name filter given, e.g. `just jail-rows --test linux_jail_escape` or `just jail-rows --target x86_64-pc-windows-msvc`.
+# Run jail row tests one at a time, ignored ones included: every test of the Windows jail row binary (none off Windows) and each test target or name filter given, e.g. `just jail-rows --test linux_jail_escape` or `just jail-rows --target x86_64-pc-windows-msvc`.
 jail-rows *args:
     cargo test --locked --workspace --test windows_jail_escape "$@" -- --include-ignored --test-threads=1
+
+# Run every ignored library test of eawf-hub and eawf-jail, one at a time: those that need a working bwrap or the user's systemd. It takes no filter, so a new one runs too.
+jail-lib-rows:
+    cargo test --locked --package eawf-hub --package eawf-jail --features eawf-jail/jail-off --lib --no-fail-fast -- --ignored --test-threads=1
 
 # Build the Windows jail row test without running it, and the probe and eawfd it starts, as testkit's sibling build does, and copy the three to <out>, so a run with EAWF_TEST_BIN_DIR=<out> builds nothing, e.g. `just jail-test-binary jail-test`.
 jail-test-binary out:

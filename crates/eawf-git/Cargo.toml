@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 eawf-layout = { workspace = true }
 eawf-model = { workspace = true }
+eawf-platform = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

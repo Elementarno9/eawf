@@ -19,3 +19,4 @@ mod setup_jail;
 mod setup_node;
 mod stale_build;
 mod statusline_hook;
+mod task_create;

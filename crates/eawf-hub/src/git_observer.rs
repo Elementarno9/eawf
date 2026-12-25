@@ -355,7 +355,8 @@ async fn run_git(
 
 /// Reads the main checkout's `HEAD`, then each linked worktree's, sorted
 /// by worktree name. A worktree folder without a `HEAD`, one being added
-/// or removed, is left out.
+/// or removed, is left out, and so is one whose `HEAD` is no text file of at
+/// most [`HEAD_BYTES`].
 async fn read_heads(common_dir: &Path) -> Result<Vec<WorktreeHead>, CheckError> {
     let main = common_dir.join("HEAD");
     let head = read_head(&main).await?.ok_or_else(|| CheckError::Read {
@@ -378,11 +379,23 @@ async fn read_heads(common_dir: &Path) -> Result<Vec<WorktreeHead>, CheckError> 
     };
     let mut linked = Vec::new();
     while let Some(entry) = entries.next_entry().await.map_err(unreadable)? {
-        if let Some(head) = read_head(&entry.path().join("HEAD")).await? {
-            linked.push(WorktreeHead {
+        match read_head(&entry.path().join("HEAD")).await {
+            Ok(Some(head)) => linked.push(WorktreeHead {
                 worktree: Some(entry.file_name().to_string_lossy().into_owned()),
                 head,
-            });
+            }),
+            Ok(None) => {}
+            // A Run can write its worktree's HEAD, and what it writes there
+            // must not cost the repository its git facts.
+            Err(CheckError::Read { path, source })
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+                ) =>
+            {
+                tracing::debug!(path = %path.display(), error = %source, "a worktree's HEAD is left out");
+            }
+            Err(error) => return Err(error),
         }
     }
     linked.sort_by(|a, b| a.worktree.cmp(&b.worktree));
@@ -390,9 +403,21 @@ async fn read_heads(common_dir: &Path) -> Result<Vec<WorktreeHead>, CheckError> 
     Ok(heads)
 }
 
-/// Reads one `HEAD` file; `None` when it, or its folder, is absent.
+/// The most bytes a `HEAD` file holds: a ref name with room to spare.
+const HEAD_BYTES: u64 = 64 << 10;
+
+/// Reads one `HEAD` file, following no link and waiting on no FIFO; `None`
+/// when it, or its folder, is absent.
 async fn read_head(path: &Path) -> Result<Option<Head>, CheckError> {
-    match tokio::fs::read_to_string(path).await {
+    let file = path.to_path_buf();
+    let read = tokio::task::spawn_blocking(move || {
+        let bytes = eawf_platform::read::regular_file(&file, HEAD_BYTES)?;
+        String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    });
+    match read
+        .await
+        .unwrap_or_else(|error| Err(io::Error::other(error)))
+    {
         Ok(text) => {
             let text = text.trim_end();
             Ok(Some(match text.strip_prefix("ref: ") {
@@ -456,4 +481,41 @@ fn dirs_to_watch(common_dir: &Path) -> Vec<(PathBuf, Names)> {
         dirs.push((worktrees, Names::Any));
     }
     dirs
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use super::{Head, read_heads};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worktree_head_that_is_no_text_file_is_left_out() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let common = root.path();
+        fs::write(common.join("HEAD"), "ref: refs/heads/main\n")?;
+        let head = |name: &str| common.join("worktrees").join(name).join("HEAD");
+        for name in ["binary", "fifo", "good", "huge", "link"] {
+            fs::create_dir_all(head(name).parent().ok_or("no parent")?)?;
+        }
+        fs::write(head("binary"), [0xff, 0xfe])?;
+        let made = eawf_layout::process::command("mkfifo")
+            .arg(head("fifo"))
+            .stdin(std::process::Stdio::null())
+            .status()?;
+        assert!(made.success());
+        fs::write(head("good"), "ref: refs/heads/good\n")?;
+        fs::write(head("huge"), vec![b'a'; 1 << 20])?;
+        std::os::unix::fs::symlink(Path::new("../good/HEAD"), head("link"))?;
+
+        let heads = tokio::time::timeout(Duration::from_secs(20), read_heads(common)).await??;
+
+        let names: Vec<_> = heads.iter().map(|head| head.worktree.as_deref()).collect();
+        assert_eq!(names, [None, Some("good")]);
+        assert_eq!(heads[1].head, Head::Symbolic("refs/heads/good".to_owned()));
+        Ok(())
+    }
 }

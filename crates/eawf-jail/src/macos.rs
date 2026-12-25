@@ -199,7 +199,7 @@ impl RunSandbox {
         for service in TRUST_SERVICES {
             lookup(&mut profile, service);
         }
-        if self.credential.provider() == Provider::Codex {
+        if self.credential.provider() == Some(Provider::Codex) {
             section(
                 &mut profile,
                 "preferences Codex loads its configuration from",
@@ -321,7 +321,7 @@ impl RunSandbox {
                 rule(&mut profile, READ, "literal", file);
                 granted.push(file);
             }
-            Credential::ApiKey(_) => {}
+            Credential::ApiKey(_) | Credential::None => {}
         }
         section(
             &mut profile,
@@ -477,7 +477,10 @@ impl RunSandbox {
 /// [`Confinement::Off`], with the Run's folders and environment and no
 /// jail. The process leads a process group of its own. Standard input and
 /// output are piped, as the worker protocol runs over them; standard error
-/// is discarded.
+/// is discarded, and the program inherits no other open file: it would keep a
+/// pipe the hub makes for another program at that moment open for as long as
+/// the Run lasts. The hub's other children, as git, end soon and give back
+/// what they inherit.
 ///
 /// `hub` is the hub's own environment, read by name only.
 ///
@@ -502,8 +505,9 @@ pub fn launch_run(
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    eawf_platform::process::inherit_only_streams(&mut command)
+        .and_then(|()| command.spawn())
         .map_err(|error| LaunchError::JailUnavailable {
             backend: Backend::Seatbelt,
             reason: format!(
@@ -677,6 +681,60 @@ mod tests {
     #[test]
     fn seatbelt_profile_golden_matches_the_fixture() -> TestResult {
         assert_eq!(sandbox(claude())?.profile(), GOLDEN);
+        Ok(())
+    }
+
+    #[test]
+    fn no_credential_seatbelt_profile_grants_no_keychain_folder_or_login_file() -> TestResult {
+        let jail = sandbox(Credential::None)?;
+        let profile = jail.profile();
+        for store in ["Keychains", ".credentials.json", "auth.json", "cfprefs"] {
+            assert!(!profile.contains(store), "{store}: {profile}");
+        }
+        // Each login does open its own store, so the check above can fail.
+        assert!(sandbox(claude())?.profile().contains("Keychains"));
+        assert!(sandbox(codex())?.profile().contains("auth.json"));
+        let hub: HubEnv = [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+        ]
+        .map(|name| (OsString::from(name), OsString::from("parent")))
+        .into();
+        let env = jail.env(&hub)?;
+        for name in env.keys().filter_map(|name| name.to_str()) {
+            for family in ["CLAUDE_", "ANTHROPIC_", "OPENAI_", "CODEX_"] {
+                assert!(!name.starts_with(family), "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_opens_neither_the_gate_home_nor_its_socket() -> TestResult {
+        for credential in [claude(), codex(), api_key()] {
+            let sandbox = sandbox(credential)?;
+            let run_dir = sandbox.run_home.parent().ok_or("no Run home")?;
+            let profile = sandbox.profile();
+            let opened: Vec<&str> = lines(&profile)
+                .into_iter()
+                .filter(|line| line.starts_with("(allow file-read* "))
+                .filter_map(|line| line.split('"').nth(1))
+                .collect();
+            assert!(
+                opened
+                    .iter()
+                    .any(|path| sandbox.run_home == Path::new(path))
+            );
+            for gate in ["gate-home", "gate-proxy.sock"] {
+                let gate = run_dir.join(gate);
+                assert!(
+                    !opened.iter().any(|path| gate.starts_with(path)),
+                    "{}: {profile}",
+                    gate.display()
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1135,6 +1193,132 @@ mod tests {
         let mut sandbox = sandbox(api_key())?;
         sandbox.toolchain_dirs.push(root().join("a:b"));
         assert!(sandbox.env(&hub()).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod launch_tests {
+    use std::ffi::{OsStr, OsString};
+    use std::io::{BufRead as _, BufReader};
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+
+    use eawf_layout::Repo;
+    use eawf_layout::process::command;
+
+    use super::{Limits, RunSandbox, Workspace, launch_run};
+    use crate::Confinement;
+    use crate::credential::Credential;
+    use crate::env::HubEnv;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Names the folder of the test's Run to the process that stands for the
+    /// hub, and the confinement it starts the Run with.
+    const HUB: [&str; 2] = ["EAWF_TEST_LAUNCH_ROOT", "EAWF_TEST_LAUNCH_JAIL"];
+
+    const NAME: &str = "macos::launch_tests::a_worker_keeps_no_open_file_of_the_hub";
+
+    /// The worker: it says which of the hub's descriptors 7 and 8 it has and
+    /// then runs on, long after the hub is gone.
+    const WORKER: &str = "if { :; } <&7; then echo open 7; fi 2>/dev/null
+if { :; } >&8; then echo open 8; fi 2>/dev/null
+echo looked
+exec sleep 15";
+
+    /// The process that stands for the hub is this test once more, with two
+    /// descriptors that are not closed on exec: 8 is a pipe whose end this
+    /// one waits for.
+    #[test]
+    fn a_worker_keeps_no_open_file_of_the_hub() -> TestResult {
+        if let [Some(root), Some(jail)] = HUB.map(std::env::var_os) {
+            return start_worker(Path::new(&root), &jail);
+        }
+        let root = std::env::temp_dir().join(format!("eawf-launch-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        let jails: &[&str] = if cfg!(feature = "jail-off") {
+            &["on", "off"]
+        } else {
+            &["on"]
+        };
+        for jail in jails {
+            let output = command("/bin/sh")
+                .args(["-c", "exec \"$0\" \"$@\" 7</dev/null 8>&1"])
+                .arg(std::env::current_exe()?)
+                .args([NAME, "--exact", "--nocapture", "--test-threads", "1"])
+                .envs(HUB.into_iter().zip([root.as_os_str(), OsStr::new(jail)]))
+                .stdin(Stdio::null())
+                .output()?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            let worker = text
+                .split("worker ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .ok_or_else(|| format!("{jail}: no worker: {text}"))?;
+            let kill = |signal: &str| command("/bin/kill").args([signal, worker]).output();
+            let lives = kill("-0")?.status.success();
+            let _ = kill("-9");
+            assert!(lives, "{jail}: the pipe ended only with the worker: {text}");
+            assert!(output.status.success(), "{jail}: {text}");
+        }
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// Starts the worker as the hub does, prints its process id and checks
+    /// what it says of the descriptors.
+    fn start_worker(root: &Path, jail: &OsStr) -> TestResult {
+        let made = |name: &str| -> std::io::Result<PathBuf> {
+            let folder = root.join(name);
+            std::fs::create_dir_all(&folder)?;
+            Ok(folder)
+        };
+        let sandbox = RunSandbox {
+            run: "RUN-00000042".parse()?,
+            operator_home: made("operator")?,
+            run_home: made("run/home")?,
+            run_tmp: made("run/tmp")?,
+            proxy_port: 49_152,
+            workspace: Workspace::Worktree {
+                path: made(&format!("main/{}/wt", Repo::WORKTREES_DIR_REL))?,
+                git_admin: made("main/.git/worktrees/wt")?,
+            },
+            main_checkout: made("main")?,
+            toolchain_dirs: Vec::new(),
+            toolchain_cache: made("cache")?,
+            credential: Credential::None,
+            limits: Limits { tasks_max: 1024 },
+        };
+        #[cfg(feature = "jail-off")]
+        let confinement = if jail == "off" {
+            Confinement::Off
+        } else {
+            Confinement::Jail
+        };
+        #[cfg(not(feature = "jail-off"))]
+        let confinement = Confinement::Jail;
+        let args = ["-c", WORKER].map(OsString::from);
+
+        let mut worker = launch_run(
+            &sandbox,
+            &HubEnv::default(),
+            OsStr::new("/bin/sh"),
+            &args,
+            confinement,
+        )?;
+
+        println!("worker {} of {}", worker.id(), jail.display());
+        let printed = worker.stdout.take().ok_or("no output")?;
+        let mut said = Vec::new();
+        for line in BufReader::new(printed).lines() {
+            said.push(line?);
+            if said.last().is_some_and(|line| line == "looked") {
+                break;
+            }
+        }
+        assert_eq!(said, ["looked"]);
         Ok(())
     }
 }

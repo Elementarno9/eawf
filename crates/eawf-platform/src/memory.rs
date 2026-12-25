@@ -2,7 +2,8 @@
 //!
 //! On Linux the reading is `MemAvailable` of `/proc/meminfo`, capped by the
 //! headroom of the slice that holds the hub's own control group, when that
-//! slice sets a `memory.max`. The hub's own group is never read: the hub
+//! slice sets a `memory.max`, which counts the file cache the kernel would
+//! reclaim as free. The hub's own group is never read: the hub
 //! unit's `MemoryMax` bounds the hub alone, while its Runs start in scopes
 //! beside it, so its headroom would refuse every Run. On macOS the reading
 //! is the free and inactive pages of the virtual memory statistics, on
@@ -12,7 +13,13 @@ use std::io;
 
 /// Returns the bytes of memory available to start a Run: the smaller of
 /// the system's `MemAvailable` and, when the hub runs in a slice with a
-/// `memory.max`, that slice's `memory.max` minus its `memory.current`.
+/// `memory.max`, that slice's `memory.max` minus its `memory.current` less
+/// the inactive file cache of its `memory.stat`, which the kernel reclaims
+/// before the slice runs out, as it does what `MemAvailable` counts. The
+/// active file cache counts as used, as a Run's build may be reading it.
+///
+/// A slice whose `memory.stat` cannot be read, or names no inactive file
+/// cache, has all of its `memory.current` counted as used.
 ///
 /// A slice whose `memory.max` reads `max`, or that has no `memory.max`
 /// file because the memory controller is off for it, sets no cap; so does
@@ -139,7 +146,11 @@ fn available_from(read: impl Fn(&str) -> io::Result<String>) -> io::Result<u64> 
         Err(error) => return Err(error),
     };
     let current = read(&format!("{CGROUP_ROOT}{slice}/memory.current"))?;
-    Ok(slice_headroom(&max, &current)?.map_or(system, |headroom| system.min(headroom)))
+    let cache = read(&format!("{CGROUP_ROOT}{slice}/memory.stat"))
+        .ok()
+        .and_then(|stat| inactive_file(&stat))
+        .unwrap_or(0);
+    Ok(slice_headroom(&max, &current, cache)?.map_or(system, |headroom| system.min(headroom)))
 }
 
 /// Returns the bytes of the `MemAvailable` line of `meminfo`, the text of
@@ -172,11 +183,21 @@ fn parent_slice(cgroup: &str) -> Option<&str> {
     name.ends_with(".slice").then_some(parent)
 }
 
-/// Returns a slice's `memory.max` minus its `memory.current`, zero when
-/// the slice is already over its limit, or `None` when `memory.max` reads
-/// `max` and so sets no limit.
+/// Returns the bytes of the `inactive_file` line of `stat`, the text of a
+/// group's `memory.stat`; `None` when it has none.
 #[cfg(any(target_os = "linux", test))]
-fn slice_headroom(max: &str, current: &str) -> io::Result<Option<u64>> {
+fn inactive_file(stat: &str) -> Option<u64> {
+    stat.lines()
+        .find_map(|line| line.strip_prefix("inactive_file "))
+        .and_then(|bytes| bytes.trim().parse().ok())
+}
+
+/// Returns a slice's `memory.max` minus its `memory.current` less `cache`,
+/// the bytes of it the kernel can reclaim; zero when the slice is already
+/// over its limit, or `None` when `memory.max` reads `max` and so sets no
+/// limit.
+#[cfg(any(target_os = "linux", test))]
+fn slice_headroom(max: &str, current: &str, cache: u64) -> io::Result<Option<u64>> {
     let max = max.trim();
     if max == "max" {
         return Ok(None);
@@ -185,8 +206,8 @@ fn slice_headroom(max: &str, current: &str) -> io::Result<Option<u64>> {
         text.parse::<u64>()
             .map_err(|_| invalid(format!("{file} is no byte count: {text:?}")))
     };
-    let current = bytes(current.trim(), "memory.current")?;
-    Ok(Some(bytes(max, "memory.max")?.saturating_sub(current)))
+    let used = bytes(current.trim(), "memory.current")?.saturating_sub(cache);
+    Ok(Some(bytes(max, "memory.max")?.saturating_sub(used)))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -201,8 +222,8 @@ mod tests {
     use std::io;
 
     use super::{
-        available_bytes, available_from, mem_available, parent_slice, reclaimable_bytes,
-        slice_headroom,
+        available_bytes, available_from, inactive_file, mem_available, parent_slice,
+        reclaimable_bytes, slice_headroom,
     };
 
     /// The head of a real `/proc/meminfo`, with `MemAvailable` after the
@@ -324,19 +345,56 @@ SwapCached:            0 kB
     #[test]
     fn slice_headroom_is_max_minus_current() -> io::Result<()> {
         assert_eq!(
-            slice_headroom("8589934592\n", "6442450944\n")?,
+            slice_headroom("8589934592\n", "6442450944\n", 0)?,
             Some(2 * GIB)
         );
-        assert_eq!(slice_headroom("1\n", "1\n")?, Some(0));
-        assert_eq!(slice_headroom("1\n", "2\n")?, Some(0));
-        assert_eq!(slice_headroom("max\n", "6442450944\n")?, None);
+        assert_eq!(slice_headroom("1\n", "1\n", 0)?, Some(0));
+        assert_eq!(slice_headroom("1\n", "2\n", 0)?, Some(0));
+        assert_eq!(slice_headroom("max\n", "6442450944\n", 0)?, None);
         Ok(())
+    }
+
+    #[test]
+    fn slice_headroom_counts_the_reclaimable_cache_as_free() -> io::Result<()> {
+        assert_eq!(slice_headroom("10\n", "9\n", 4)?, Some(5));
+        assert_eq!(slice_headroom("10\n", "12\n", 1)?, Some(0));
+        // The two files are read one after the other, so the cache can
+        // read larger than the memory in use.
+        assert_eq!(slice_headroom("10\n", "3\n", 4)?, Some(10));
+        assert_eq!(slice_headroom("max\n", "9\n", 4)?, None);
+        Ok(())
+    }
+
+    /// A `memory.stat` with 1 GiB of inactive file cache, among the lines
+    /// it must not be confused with.
+    const STAT_FIXTURE: &str = "\
+anon 2147483648
+file 4294967296
+inactive_anon 536870912
+active_anon 1610612736
+inactive_file 1073741824
+active_file 3221225472
+workingset_refault_file 7
+";
+
+    #[test]
+    fn reads_the_inactive_file_cache_of_a_memory_stat() {
+        assert_eq!(inactive_file(STAT_FIXTURE), Some(GIB));
+        assert_eq!(inactive_file("inactive_file 0\n"), Some(0));
+        for stat in [
+            "",
+            "active_file 1\n",
+            "inactive_file\n",
+            "inactive_file -1\n",
+        ] {
+            assert_eq!(inactive_file(stat), None, "{stat:?}");
+        }
     }
 
     #[test]
     fn slice_headroom_refuses_a_reading_that_is_no_number() {
         for (max, current) in [("", "0"), ("8G", "0"), ("-1", "0"), ("1", "")] {
-            let kind = slice_headroom(max, current).map_err(|error| error.kind());
+            let kind = slice_headroom(max, current, 0).map_err(|error| error.kind());
             assert_eq!(kind, Err(io::ErrorKind::InvalidData), "{max:?} {current:?}");
         }
     }
@@ -372,6 +430,18 @@ SwapCached:            0 kB
     }
 
     #[test]
+    fn the_slice_cap_leaves_its_inactive_file_cache_out() -> io::Result<()> {
+        let mut files = hub_in_slice("8589934592\n", "6442450944\n");
+        let stat = format!("{}/memory.stat", slice());
+        files.files.insert(stat.clone(), STAT_FIXTURE.to_owned());
+        assert_eq!(files.available()?, 3 * GIB);
+
+        files.files.insert(stat, "anon 1\n".to_owned());
+        assert_eq!(files.available()?, 2 * GIB, "no inactive_file line");
+        Ok(())
+    }
+
+    #[test]
     fn slice_memory_max_of_max_reads_as_no_cap() -> io::Result<()> {
         let files = hub_in_slice("max\n", "6442450944\n");
         assert_eq!(files.available()?, SYSTEM_BYTES);
@@ -390,7 +460,8 @@ SwapCached:            0 kB
                 files.read_under(&slice()),
                 [
                     format!("{}/memory.max", slice()),
-                    format!("{}/memory.current", slice())
+                    format!("{}/memory.current", slice()),
+                    format!("{}/memory.stat", slice())
                 ]
             );
         }

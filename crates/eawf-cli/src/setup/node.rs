@@ -186,9 +186,12 @@ fn apply(context: &Context, option: &str) -> Result<Outcome, String> {
     let root = context.user.claude_sdk_root();
     let folder = root.join(&bundle.version);
     if fs::symlink_metadata(&folder).is_ok() {
+        // Setup made the folder read-only, so removing it fails until it is
+        // writable again.
         return Err(format!(
-            "{} exists and holds another lockfile; remove it, then run eawf setup --answer node={INSTALL}",
-            folder.display()
+            "{} exists and holds another lockfile; make it writable with {}, remove it, then run eawf setup --answer node={INSTALL}",
+            folder.display(),
+            writable_command(&folder)
         ));
     }
     let partial = root.join(format!(".{}.partial", bundle.version));
@@ -210,6 +213,18 @@ fn apply(context: &Context, option: &str) -> Result<Outcome, String> {
     read_only(&folder)
         .map_err(|error| format!("cannot make {} read-only: {error}", folder.display()))?;
     Ok(Outcome::Fixed(vec![folder]))
+}
+
+/// The command that makes `folder` and everything under it writable. On
+/// Windows `attrib` with `/S` takes only what is under the folder, so a
+/// second call takes the folder itself.
+fn writable_command(folder: &Path) -> String {
+    let folder = folder.display();
+    if cfg!(windows) {
+        format!("attrib -R \"{folder}\\*\" /S /D and attrib -R \"{folder}\"")
+    } else {
+        format!("chmod -R u+w \"{folder}\"")
+    }
 }
 
 /// Runs npm in `partial` over the lockfile `lock`, then writes the
@@ -440,7 +455,76 @@ fn read_only(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::release;
+    use std::fs;
+    use std::path::Path;
+
+    use eawf_layout::{Env, Instance, System, User};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::super::Context;
+    use super::{
+        BUNDLE_DIR, INSTALL, LOCKFILE, NPM, SDK_PACKAGE, apply, platform_package, release,
+    };
+
+    /// The context of a machine under `root` whose binary has a worker
+    /// bundle beside it and whose `PATH` holds an `npm`.
+    fn context(root: &Path) -> Context {
+        let (app, bin) = (root.join("app"), root.join("bin"));
+        fs::create_dir_all(app.join(BUNDLE_DIR)).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join(NPM), "").unwrap();
+        let lock = json!({"packages": {
+            "": {"engines": {"node": ">=20"}},
+            format!("node_modules/{SDK_PACKAGE}"): {
+                "version": "0.3.354",
+                "optionalDependencies": {platform_package(): "0.3.354"},
+            },
+        }});
+        fs::write(app.join(BUNDLE_DIR).join(LOCKFILE), lock.to_string()).unwrap();
+        let user = User {
+            system: System::host(),
+            env: Env::from_iter([("EAWF_HOME", root.join("hub"))]),
+            home: root.to_path_buf(),
+        };
+        Context {
+            instance: "test".to_owned(),
+            version: "0.1.0-dev.1".parse().unwrap(),
+            roots: user.roots(&Instance::parse("test").unwrap()),
+            user,
+            exe: app.join("eawf"),
+            bin_dir: app,
+            path: Some(bin.into_os_string()),
+        }
+    }
+
+    #[test]
+    fn node_existing_folder_fix_text_makes_the_folder_writable_first() {
+        let root = TempDir::new().unwrap();
+        let context = context(root.path());
+        let folder = context.user.claude_sdk_root().join("0.3.354");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(LOCKFILE), "another").unwrap();
+
+        let refused = apply(&context, INSTALL).unwrap_err();
+
+        let shown = folder.display();
+        let writable = if cfg!(windows) {
+            format!("attrib -R \"{shown}\\*\" /S /D and attrib -R \"{shown}\"")
+        } else {
+            format!("chmod -R u+w \"{shown}\"")
+        };
+        assert!(refused.starts_with(&format!("{shown} exists")), "{refused}");
+        let order = [
+            writable.as_str(),
+            "remove it",
+            "eawf setup --answer node=install",
+        ]
+        .map(|part| refused.find(part));
+        assert!(order.iter().all(Option::is_some), "{refused}");
+        assert!(order.is_sorted(), "{refused}");
+        assert!(folder.join(LOCKFILE).is_file(), "setup removes nothing");
+    }
 
     #[test]
     fn release_reads_node_and_engines_forms() {

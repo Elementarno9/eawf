@@ -155,10 +155,13 @@ impl Approvals {
         let (approval, crossing) = match request.method.as_str() {
             method::COMMAND_EXECUTION_REQUEST_APPROVAL => {
                 let asked: CommandExecutionRequestApprovalParams = closed(&params)?;
-                (
-                    Approval::Command,
-                    asked.command.as_deref().and_then(classify_shell),
-                )
+                // An approval that names no command cannot be classed, so it
+                // never counts as tier 0.
+                let crossing = asked
+                    .command
+                    .as_deref()
+                    .map_or(Some(UNJUDGED), classify_shell);
+                (Approval::Command, crossing)
             }
             method::FILE_CHANGE_REQUEST_APPROVAL => {
                 let asked: FileChangeRequestApprovalParams = closed(&params)?;
@@ -422,7 +425,7 @@ mod tests {
 
     use eawf_jail::policy::Profile;
     use eawf_model::worker::{GuardJudge, HubAnswer, HubToWorker, Judgement, Reply, WorkerToHub};
-    use eawf_store::record::{Body, RateLimitStatus};
+    use eawf_store::record::{Body, LoginAuth, RateLimitStatus};
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 
@@ -446,6 +449,7 @@ mod tests {
     fn run() -> CodexRun {
         CodexRun {
             run: RUN.parse().unwrap(),
+            auth: LoginAuth::Subscription,
             model: "gpt-5.5".to_owned(),
             effort: "high".to_owned(),
             cwd: PathBuf::from("worktree"),
@@ -767,6 +771,40 @@ mod tests {
                 "{command}"
             );
             assert_eq!(played.reports(), 1, "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn command_approval_without_a_command_is_refused_unjudged() {
+        let mut absent = command_approval("");
+        absent["params"].as_object_mut().unwrap().remove("command");
+        let mut null = absent.clone();
+        null["params"]["command"] = Value::Null;
+        for approval in [absent, null] {
+            let played = play(
+                before_completion(vec![approval.clone()]),
+                policy,
+                Vec::new(),
+            )
+            .await;
+            played.result.as_ref().unwrap();
+            let judged = played.judged();
+            assert_eq!(judged.len(), 1, "{approval}");
+            assert_eq!(judged[0].tool, "commandExecution");
+            assert_eq!(judged[0].class, "guard.unjudged");
+            assert!(
+                matches!(
+                    policy(judged[0]).as_slice(),
+                    [Judgement::Deny { refusal }] if refusal.rule_id == "guard.unjudged"
+                ),
+                "the hub refuses the class"
+            );
+            assert_eq!(
+                played.answer()["result"],
+                json!({"decision": "decline"}),
+                "{approval}"
+            );
+            assert_eq!(played.reports(), 1, "{approval}");
         }
     }
 

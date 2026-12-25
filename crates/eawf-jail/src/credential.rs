@@ -30,10 +30,14 @@ pub enum Login {
     ApiKey,
 }
 
-/// The credential a Run's jail exposes: at most the one store of the Run's
-/// own provider, so a Claude Run never sees the Codex file and the reverse.
+/// The credential a jail exposes: at most the one store of the Run's own
+/// provider, so a Claude Run never sees the Codex file and the reverse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Credential {
+    /// No provider at all, for a jail that runs repository code and no
+    /// agent, such as a gate's: it binds no store, passes no provider
+    /// variable and names no provider home.
+    None,
     /// An API key login of the provider; the jail binds no file.
     ApiKey(Provider),
     /// Claude under `subscription`: `file` is `.credentials.json` in the
@@ -120,13 +124,15 @@ impl Credential {
         })
     }
 
-    /// Returns the provider the credential signs in to.
+    /// Returns the provider the credential signs in to; `None` for
+    /// [`Credential::None`].
     #[must_use]
-    pub const fn provider(&self) -> Provider {
+    pub const fn provider(&self) -> Option<Provider> {
         match self {
-            Self::ApiKey(provider) => *provider,
-            Self::Claude { .. } => Provider::Claude,
-            Self::Codex { .. } => Provider::Codex,
+            Self::None => None,
+            Self::ApiKey(provider) => Some(*provider),
+            Self::Claude { .. } => Some(Provider::Claude),
+            Self::Codex { .. } => Some(Provider::Codex),
         }
     }
 }
@@ -291,7 +297,7 @@ mod tests {
         for provider in [Provider::Claude, Provider::Codex] {
             let credential = Credential::resolve(provider, Login::ApiKey, &HubEnv::new(), home)?;
             assert_eq!(credential, Credential::ApiKey(provider));
-            assert_eq!(credential.provider(), provider);
+            assert_eq!(credential.provider(), Some(provider));
         }
         Ok(())
     }

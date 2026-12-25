@@ -8,12 +8,37 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result};
+use regex::Regex;
 use serde_json::json;
 use tempfile::TempDir;
 
 /// The fire proof of the slow-test timeout; the first override of
 /// `.config/nextest.toml` names it.
 const SLOW_TIMEOUT_TEST: &str = "nextest_slow_timeout_reports_slow_and_terminates_hung_tests";
+
+/// The property tests that take seconds at the nightly case count, in
+/// order: the nightly profile gives each a longer limit.
+const SLOW_PROPERTIES: [&str; 8] = [
+    "record_kinds_roundtrip_blob_ref",
+    "record_kinds_roundtrip_criterion_evidence",
+    "record_kinds_roundtrip_milestone_sealed",
+    "record_kinds_roundtrip_run_status",
+    "record_kinds_roundtrip_segment_open",
+    "record_kinds_roundtrip_task_status",
+    "seal_no_committed_digest_in_generated_decision_rows",
+    "seal_no_committed_digest_in_generated_seals",
+];
+
+/// The property tests that take about 0.1 s at the nightly case count.
+const QUICK_PROPERTIES: [&str; 7] = [
+    "transition_batch_table_refuses_every_other_pair",
+    "transition_other_tables_refuse_every_other_milestone_pair",
+    "transition_other_tables_refuse_every_other_plan_revision_pair",
+    "transition_other_tables_refuse_every_other_question_pair",
+    "transition_other_tables_refuse_every_other_track_pair",
+    "transition_run_table_refuses_every_other_pair",
+    "transition_task_table_refuses_every_other_pair",
+];
 
 fn workspace_root() -> Result<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -108,8 +133,13 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
             overrides.push((name.as_str(), entry));
         }
     }
-    assert_eq!(overrides.len(), 6, "six overrides in every profile");
-    assert!(overrides.iter().all(|(profile, _)| *profile == "default"));
+    let profiles: Vec<&str> = overrides.iter().map(|(profile, _)| *profile).collect();
+    assert_eq!(
+        profiles,
+        [
+            "default", "default", "default", "default", "default", "default", "nightly"
+        ]
+    );
     let slow = overrides[0]
         .1
         .as_table()
@@ -280,6 +310,58 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
         Some(e2e_timeout)
     );
     Ok(())
+}
+
+/// The nightly run raises the case count of every test in a `proptest!`
+/// block, whatever count the block sets. A new one belongs in one of the two
+/// lists once it is timed at `PROPTEST_CASES=10000`; one that costs disk
+/// syncs drives a `TestRunner` instead, which keeps its own count.
+#[test]
+fn nextest_nightly_limits_cover_every_property_test_the_case_count_reaches() -> Result<()> {
+    let root = workspace_root()?;
+    let mut known: Vec<&str> = SLOW_PROPERTIES
+        .into_iter()
+        .chain(QUICK_PROPERTIES)
+        .collect();
+    known.sort_unstable();
+    assert_eq!(property_tests(&root.join("crates"))?, known);
+
+    let config: toml::Table =
+        toml::from_str(&fs::read_to_string(root.join(".config/nextest.toml"))?)?;
+    let overrides = lookup(&config, "profile.nightly.overrides")?
+        .as_array()
+        .context("the nightly overrides are an array")?;
+    let filter = SLOW_PROPERTIES
+        .map(|name| format!("test(={name})"))
+        .join(" | ");
+    let expected: toml::Table = toml::from_str(&format!(
+        "filter = \"{filter}\"\nslow-timeout = {{ period = \"60s\", terminate-after = 5 }}"
+    ))?;
+    assert_eq!(overrides, &[toml::Value::Table(expected)]);
+    Ok(())
+}
+
+/// The names of the tests in the `proptest!` blocks under `folder`, sorted.
+fn property_tests(folder: &Path) -> Result<Vec<String>> {
+    let block = Regex::new(r"(?m)^\s*proptest!")?;
+    let property = Regex::new(r"(?m)^\s*fn (\w+)\(\s*\w+ in ")?;
+    let mut folders = vec![folder.to_owned()];
+    let mut names = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let text = fs::read_to_string(&path)?;
+                if block.is_match(&text) {
+                    names.extend(property.captures_iter(&text).map(|name| name[1].to_owned()));
+                }
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// The eawf-hub modules whose tests start the fake worker, in order: each

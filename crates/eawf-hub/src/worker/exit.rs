@@ -8,6 +8,10 @@
 //! notice in place of a second retry. No model decides any of it.
 
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 use eawf_config::model::{ClaudeAuth, CodexAuth, Provider};
 use eawf_layout::Repo;
@@ -133,6 +137,41 @@ impl Observed {
     }
 }
 
+/// What the exit status of a worker process says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// It exited with success.
+    Success,
+    /// It exited with an error status, or its status is not known.
+    Failure,
+    /// A signal ended it.
+    Signal,
+}
+
+#[cfg(unix)]
+impl From<std::process::ExitStatus> for Ended {
+    /// The jail and its relay report a worker a signal ended as 128 plus
+    /// the signal, as a shell does, so such a status is a signal too.
+    fn from(status: std::process::ExitStatus) -> Self {
+        match status.code() {
+            Some(0) => Self::Success,
+            None | Some(129..=192) => Self::Signal,
+            Some(_) => Self::Failure,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl From<std::process::ExitStatus> for Ended {
+    fn from(status: std::process::ExitStatus) -> Self {
+        if status.success() {
+            Self::Success
+        } else {
+            Self::Failure
+        }
+    }
+}
+
 /// How a worker process ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Exit {
@@ -142,6 +181,20 @@ pub(crate) enum Exit {
     Failure,
     /// Killed out of memory, as its cgroup reports.
     OutOfMemory,
+}
+
+impl Exit {
+    /// Returns how a worker with the exit status `ended` ended, given
+    /// whether its Run's scope counted an out-of-memory kill. The kernel
+    /// kills by a signal, so a worker that exited with a status of its own
+    /// outlived the kill of another process of its Run.
+    pub(crate) const fn of(ended: Ended, oom_killed: bool) -> Self {
+        match ended {
+            Ended::Success => Self::Success,
+            Ended::Signal if oom_killed => Self::OutOfMemory,
+            Ended::Signal | Ended::Failure => Self::Failure,
+        }
+    }
 }
 
 /// Why the hub stopped a worker before it ended by itself.
@@ -338,7 +391,8 @@ pub(crate) fn tools_off(tool: &str) -> Refusal {
 }
 
 /// Writes the QUEUED retry Run of `failed`, bound to `task`, into `state`
-/// under the next free Run key. The record is filed as a dispatch of the
+/// under the next free Run key and the repository's mutation guard `alone`.
+/// The record is filed as a dispatch of the
 /// Task under the idempotency key `retry:<failed>`, so a second retry of
 /// one Run is refused.
 ///
@@ -350,6 +404,7 @@ pub(crate) fn tools_off(tool: &str) -> Refusal {
 /// refusal, such as a full writer queue, or no Run key left.
 pub(crate) async fn open_retry(
     state: &RepoState,
+    alone: &tokio::sync::MutexGuard<'_, ()>,
     task: &TaskKey,
     failed: &RunKey,
 ) -> Result<RunKey, String> {
@@ -359,9 +414,8 @@ pub(crate) async fn open_retry(
         &json!({"task": task.as_str(), "retry_of": failed.as_str()}),
     )
     .map_err(|error| error.to_string())?;
-    let alone = state.mutating().await;
     let runs = state
-        .load_runs_locked(&alone)
+        .load_runs_locked(alone)
         .await
         .map_err(|error| error.to_string())?;
     let retry = state
@@ -455,19 +509,44 @@ const fn name(class: RunExitClass) -> &'static str {
     }
 }
 
-/// The out-of-memory kills counted in the cgroup above a worker's own.
+/// The root of the cgroup file system.
+#[cfg(target_os = "linux")]
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// How long the Run's ending may wait for systemd's word on its scope: a
+/// hundred times what it takes on an idle machine.
+#[cfg(target_os = "linux")]
+const SCOPE_ANSWERS: Duration = Duration::from_secs(2);
+
+/// The program that asks systemd.
+#[cfg(target_os = "linux")]
+const SYSTEMCTL: &str = "systemctl";
+
+/// How often the hub asks systemd whether the scope is settled.
+#[cfg(target_os = "linux")]
+const SCOPE_POLL: Duration = Duration::from_millis(20);
+
+/// The out-of-memory kills counted in a worker's own cgroup, its Run's
+/// scope: the cgroups above it count the kills of every other Run too.
 ///
-/// A Run's transient scope is removed as soon as its last process exits,
-/// before the hub reaps the worker, so its own `memory.events` is gone by
-/// then; the parent's counts are hierarchical and outlive it.
+/// systemd removes the scope's cgroup within a millisecond or two of its
+/// last process, often before the hub reaps the worker. It reads the count
+/// first and keeps the scope as failed with the result `oom-kill`, so the
+/// hub asks systemd for a count it can no longer read itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OomWatch {
-    /// The parent cgroup's `memory.events`.
+    /// The cgroup's `memory.events`.
     #[cfg(target_os = "linux")]
-    events: std::path::PathBuf,
+    events: PathBuf,
     /// Its `oom_kill` count when the watch started.
     #[cfg(target_os = "linux")]
     before: u64,
+    /// The unit name of the cgroup's scope; `None` when it is no scope.
+    #[cfg(target_os = "linux")]
+    scope: Option<String>,
+    /// The program that asks systemd about the scope.
+    #[cfg(target_os = "linux")]
+    systemctl: PathBuf,
 }
 
 impl OomWatch {
@@ -476,14 +555,39 @@ impl OomWatch {
     /// here, and where the cgroup or its counts cannot be read.
     #[cfg(target_os = "linux")]
     pub(crate) fn start(pid: u32) -> Option<Self> {
+        #[cfg(test)]
+        if let Some(watch) = tests::STAND_IN.with_borrow(Clone::clone) {
+            return Some(watch);
+        }
         let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-        let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
-        let parent = std::path::Path::new(path.trim()).parent()?;
-        let events = std::path::Path::new("/sys/fs/cgroup")
-            .join(parent.strip_prefix("/").unwrap_or(parent))
-            .join("memory.events");
-        let before = oom_kills(&std::fs::read_to_string(&events).ok()?)?;
-        Some(Self { events, before })
+        Self::of(Path::new(CGROUP_ROOT), &cgroup)
+    }
+
+    /// Starts watching the cgroup that `cgroup`, the text of a process's
+    /// `/proc/<pid>/cgroup`, names below the cgroup file system `root`. A
+    /// worker killed right after its hello may have lost its scope by now,
+    /// which the kernel marks in the text; that scope began with no kill.
+    #[cfg(target_os = "linux")]
+    fn of(root: &Path, cgroup: &str) -> Option<Self> {
+        let path = cgroup.lines().find_map(|line| line.strip_prefix("0::/"))?;
+        let path = path.strip_suffix(" (deleted)").unwrap_or(path);
+        let events = root.join(path).join("memory.events");
+        let scope = path
+            .rsplit('/')
+            .next()
+            .filter(|name| name.ends_with(".scope"))
+            .map(str::to_owned);
+        let before = match std::fs::read_to_string(&events) {
+            Ok(text) => oom_kills(&text)?,
+            Err(_) if scope.is_some() => 0,
+            Err(_) => return None,
+        };
+        Some(Self {
+            events,
+            before,
+            scope,
+            systemctl: SYSTEMCTL.into(),
+        })
     }
 
     /// Off Linux no out-of-memory kill is reported, so there is no watch.
@@ -492,19 +596,132 @@ impl OomWatch {
         None
     }
 
-    /// Returns whether an out-of-memory kill was counted since the start.
+    /// Returns whether an out-of-memory kill was counted since the start,
+    /// for a worker that has exited. After one, the failed scope is cleared
+    /// from systemd in the background.
     #[cfg(target_os = "linux")]
-    pub(crate) fn fired(&self) -> bool {
-        std::fs::read_to_string(&self.events)
-            .ok()
-            .and_then(|text| oom_kills(&text))
-            .is_some_and(|now| now > self.before)
+    pub(crate) async fn fired(&self) -> bool {
+        let fired = match (std::fs::read_to_string(&self.events), &self.scope) {
+            (Ok(text), _) => oom_kills(&text).is_some_and(|now| now > self.before),
+            (Err(_), Some(scope)) => ended_by_oom(&self.systemctl, scope).await,
+            (Err(_), None) => false,
+        };
+        if fired && let Some(scope) = self.scope.clone() {
+            let systemctl = self.systemctl.clone();
+            tokio::spawn(async move { clear_failed(&systemctl, &scope).await });
+        }
+        fired
     }
 
     /// Off Linux a watch never starts, so it never fires.
     #[cfg(not(target_os = "linux"))]
-    pub(crate) const fn fired(&self) -> bool {
-        false
+    pub(crate) fn fired(&self) -> std::future::Ready<bool> {
+        std::future::ready(false)
+    }
+}
+
+/// Asks systemd, through the program `systemctl`, whether the user scope
+/// `scope`, whose cgroup is gone, ended by an out-of-memory kill. Without
+/// that answer within [`SCOPE_ANSWERS`] it did not, and a query that still
+/// runs then is killed.
+#[cfg(target_os = "linux")]
+async fn ended_by_oom(systemctl: &Path, scope: &str) -> bool {
+    let answered = async {
+        loop {
+            if let Some(oom) = ask_systemd(systemctl, scope).await? {
+                return Ok::<_, std::io::Error>(oom);
+            }
+            tokio::time::sleep(SCOPE_POLL).await;
+        }
+    };
+    match tokio::time::timeout(SCOPE_ANSWERS, answered).await {
+        Ok(Ok(oom)) => oom,
+        Ok(Err(error)) => {
+            tracing::warn!(scope, %error, "systemd was not asked about the Run's scope");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                scope,
+                "systemd did not say in time how the Run's scope ended"
+            );
+            false
+        }
+    }
+}
+
+/// Has systemd, through the program `systemctl`, forget the user scope
+/// `scope` once it failed by an out-of-memory kill, as it keeps every failed
+/// scope loaded otherwise. The count may be read while the scope still ends,
+/// so its result is awaited first. Takes at most twice [`SCOPE_ANSWERS`]; a
+/// scope that could not be cleared stays.
+#[cfg(target_os = "linux")]
+async fn clear_failed(systemctl: &Path, scope: &str) {
+    if !ended_by_oom(systemctl, scope).await {
+        return;
+    }
+    let reset = ask(systemctl, &["reset-failed"], scope);
+    match tokio::time::timeout(SCOPE_ANSWERS, reset).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::debug!(scope, %error, "the Run's failed scope stays"),
+        Err(_) => tracing::debug!(scope, "the Run's failed scope was not cleared in time"),
+    }
+}
+
+/// Asks once, as [`oom_result`] reads the answer.
+///
+/// # Errors
+///
+/// As [`ask`].
+#[cfg(target_os = "linux")]
+async fn ask_systemd(systemctl: &Path, scope: &str) -> std::io::Result<Option<bool>> {
+    let shown = ask(
+        systemctl,
+        &["show", "-p", "ActiveState", "-p", "Result"],
+        scope,
+    )
+    .await?;
+    Ok(oom_result(&shown))
+}
+
+/// Runs `verb`, a verb of `systemctl` with its options, on the user scope
+/// `scope` alone and returns what it printed. Dropping the future kills it.
+///
+/// # Errors
+///
+/// Returns the error of starting `systemctl`, and one naming its status
+/// when it failed.
+#[cfg(target_os = "linux")]
+async fn ask(systemctl: &Path, verb: &[&str], scope: &str) -> std::io::Result<String> {
+    let output = tokio::process::Command::from(eawf_layout::process::command(systemctl))
+        .arg("--user")
+        .args(verb)
+        .args(["--", scope])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if !output.status.success() {
+        let status = output.status;
+        return Err(std::io::Error::other(format!("systemctl: {status}")));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Reads from `shown`, what `systemctl show` prints of a unit's
+/// `ActiveState` and `Result`, whether the unit ended by an out-of-memory
+/// kill; `None` while it has not ended.
+#[cfg(target_os = "linux")]
+fn oom_result(shown: &str) -> Option<bool> {
+    let value = |name: &str| {
+        shown
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+    };
+    match value("ActiveState") {
+        Some("active" | "activating" | "deactivating") => None,
+        Some(_) => Some(value("Result") == Some("oom-kill")),
+        None => Some(false),
     }
 }
 
@@ -526,9 +743,32 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        After, Exit, Observed, SALVAGE_MESSAGE, Stop, after, classify, resumable, resume_steer,
-        salvages, settle, settle_salvage, tools_off,
+        After, Ended, Exit, Observed, SALVAGE_MESSAGE, Stop, after, classify, resumable,
+        resume_steer, salvages, settle, settle_salvage, tools_off,
     };
+
+    #[cfg(target_os = "linux")]
+    thread_local! {
+        /// The watch every worker started from this thread gets in place of
+        /// one on its real cgroup, which a test cannot make a scope of.
+        pub(super) static STAND_IN: std::cell::RefCell<Option<super::OomWatch>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Writes a `systemctl` to `path` that adds its arguments as a line to
+    /// the file `asked` and then `does` the rest in the shell.
+    #[cfg(target_os = "linux")]
+    fn stub_systemctl(
+        path: &std::path::Path,
+        asked: &std::path::Path,
+        does: &str,
+    ) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\n{does}\n", asked.display());
+        std::fs::write(path, script)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+    }
 
     /// The provider messages of one claude -p fixture.
     fn fixture(text: &str) -> Observed {
@@ -898,6 +1138,293 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_exit_status_of_128_plus_a_signal_is_a_signal_death() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::ExitStatus;
+
+        let ended = |raw| Ended::from(ExitStatus::from_raw(raw));
+        assert_eq!(ended(9), Ended::Signal, "killed by SIGKILL");
+        let cases = [
+            (0, Ended::Success),
+            (1, Ended::Failure),
+            (128, Ended::Failure),
+            (129, Ended::Signal),
+            (137, Ended::Signal),
+            (192, Ended::Signal),
+            (193, Ended::Failure),
+            (255, Ended::Failure),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(ended(code << 8), expected, "exit status {code}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn oom_class_needs_a_signal_death_and_the_runs_own_count()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let slice = root.path().join("app.slice");
+        let count = |group: &str, kills: u32| {
+            let group = slice.join(group);
+            std::fs::create_dir_all(&group)?;
+            std::fs::write(
+                group.join("memory.events"),
+                format!("max 9\noom {kills}\noom_kill {kills}\noom_group_kill 0\n"),
+            )
+        };
+        for group in ["", "own.scope", "other.scope"] {
+            count(group, 1)?;
+        }
+        let mut watch =
+            super::OomWatch::of(root.path(), "0::/app.slice/own.scope\n").ok_or("no watch")?;
+        watch.systemctl = root.path().join("no-systemctl");
+        assert!(!watch.fired().await);
+
+        // Another Run's kill counts in its own scope and in the slice.
+        count("other.scope", 2)?;
+        count("", 2)?;
+        let fired = watch.fired().await;
+        assert_eq!(Exit::of(Ended::Signal, fired), Exit::Failure);
+
+        count("own.scope", 2)?;
+        let fired = watch.fired().await;
+        assert_eq!(Exit::of(Ended::Signal, fired), Exit::OutOfMemory);
+        assert_eq!(Exit::of(Ended::Failure, fired), Exit::Failure);
+        assert_eq!(Exit::of(Ended::Success, fired), Exit::Success);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scope_gone_before_its_watch_is_still_asked_about() -> Result<(), std::io::Error> {
+        let root = tempfile::tempdir()?;
+        let watch = |cgroup: &str| super::OomWatch::of(root.path(), cgroup);
+
+        let gone = watch("0::/app.slice/own.scope (deleted)\n");
+        assert_eq!(gone.as_ref().map(|gone| gone.before), Some(0));
+        let scope = gone.and_then(|gone| gone.scope);
+        assert_eq!(scope.as_deref(), Some("own.scope"));
+
+        // systemd is only asked about a scope.
+        for cgroup in [
+            "0::/app.slice/hub.service\n",
+            "0::/\n",
+            "1:cpu:/a.scope\n",
+            "",
+        ] {
+            assert_eq!(watch(cgroup), None, "{cgroup:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oom_class_of_a_scope_that_is_gone_is_read_from_its_systemd_result() {
+        let shown = |state: &str, result: &str| {
+            super::oom_result(&format!("Result={result}\nActiveState={state}\n"))
+        };
+        assert_eq!(shown("failed", "oom-kill"), Some(true));
+        assert_eq!(shown("failed", "timeout"), Some(false));
+        assert_eq!(shown("inactive", "success"), Some(false));
+        for state in ["active", "activating", "deactivating"] {
+            assert_eq!(shown(state, "oom-kill"), None, "{state}");
+        }
+        for shown in ["", "Result=oom-kill\n"] {
+            assert_eq!(super::oom_result(shown), Some(false), "{shown:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn oom_class_is_failure_without_a_timely_answer_of_systemd()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let asked = dir.path().join("asked");
+        let stub = |name: &str, does: &str| -> std::io::Result<std::path::PathBuf> {
+            let path = dir.path().join(name);
+            stub_systemctl(&path, &asked, does)?;
+            Ok(path)
+        };
+        let killed = "echo ActiveState=failed; echo Result=oom-kill";
+        // On the stopped clock no answer is late.
+        let still = crate::scheduler::queue::testing::stop_clock();
+        let answers = [
+            (stub("killed", killed)?, true),
+            (
+                stub("ended", "echo ActiveState=inactive; echo Result=success")?,
+                false,
+            ),
+            (stub("silent", "")?, false),
+            (stub("failing", &format!("{killed}; exit 1"))?, false),
+            (dir.path().join("missing"), false),
+        ];
+        for (systemctl, oom) in answers {
+            let fired = super::ended_by_oom(&systemctl, "own.scope").await;
+            assert_eq!(fired, oom, "{}", systemctl.display());
+            let exit = if oom {
+                Exit::OutOfMemory
+            } else {
+                Exit::Failure
+            };
+            assert_eq!(Exit::of(Ended::Signal, fired), exit);
+        }
+        let asked = std::fs::read_to_string(&asked)?;
+        assert_eq!(asked.lines().count(), 4, "{asked}");
+        for query in asked.lines() {
+            assert_eq!(query, "--user show -p ActiveState -p Result -- own.scope");
+        }
+
+        // The clock now jumps to the limit while the hub waits.
+        drop(still);
+        for late in [
+            stub("hung", "exec sleep 600")?,
+            stub("unsettled", "echo ActiveState=active; echo Result=oom-kill")?,
+        ] {
+            let waits = tokio::time::Instant::now();
+            assert!(!super::ended_by_oom(&late, "own.scope").await);
+            let waited = waits.elapsed();
+            let limit = std::time::Duration::from_secs(2);
+            assert!(waited >= limit, "{}: {waited:?}", late.display());
+            assert!(waited < limit + super::SCOPE_POLL, "{waited:?}");
+        }
+        Ok(())
+    }
+
+    /// Waits until `done`, on real time while the clock may stand still;
+    /// fails with `what` after a minute, which only a broken hub takes.
+    #[cfg(target_os = "linux")]
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_query_of_systemd_that_is_late_is_killed() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let systemctl = dir.path().join("systemctl");
+        let pid = dir.path().join("pid");
+        stub_systemctl(
+            &systemctl,
+            &dir.path().join("asked"),
+            &format!("echo $$ > '{}'\nexec sleep 600", pid.display()),
+        )?;
+        let started = || std::fs::read_to_string(&pid).is_ok_and(|pid| pid.ends_with('\n'));
+
+        // The clock jumps to the limit once the query runs.
+        let still = crate::scheduler::queue::testing::stop_clock();
+        let runs = async {
+            until("the query never started", started).await;
+            drop(still);
+        };
+        let (oom, ()) = tokio::join!(super::ended_by_oom(&systemctl, "own.scope"), runs);
+
+        assert!(!oom);
+        let stat = format!("/proc/{}/stat", std::fs::read_to_string(&pid)?.trim());
+        // A killed process nobody reaped yet is a zombie.
+        let dead = || {
+            std::fs::read_to_string(&stat).map_or(true, |stat| {
+                stat.rsplit(") ")
+                    .next()
+                    .is_some_and(|rest| rest.starts_with('Z'))
+            })
+        };
+        until("the late query runs on", dead).await;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_watch_that_fired_clears_the_runs_own_scope() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let asked = dir.path().join("asked");
+        let systemctl = dir.path().join("systemctl");
+        stub_systemctl(
+            &systemctl,
+            &asked,
+            "echo ActiveState=failed; echo Result=oom-kill",
+        )?;
+        let events = dir.path().join("memory.events");
+        std::fs::write(&events, "oom_kill 1\n")?;
+        let mut watch = super::OomWatch {
+            events,
+            before: 1,
+            scope: Some("own.scope".to_owned()),
+            systemctl,
+        };
+        // On the stopped clock no answer is late.
+        let _still = crate::scheduler::queue::testing::stop_clock();
+        assert!(!watch.fired().await, "no kill since the start");
+
+        watch.before = 0;
+        assert!(watch.fired().await);
+
+        let show = "--user show -p ActiveState -p Result -- own.scope\n";
+        let cleared = format!("{show}--user reset-failed -- own.scope\n");
+        until("the failed scope was not cleared", || {
+            std::fs::read_to_string(&asked).is_ok_and(|asked| asked == cleared)
+        })
+        .await;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_the_runs_own_scope_failed_out_of_memory_is_cleared()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let still = crate::scheduler::queue::testing::stop_clock();
+        let asks = async |name: &str, state: &str, result: &str, reset: &str| {
+            let systemctl = dir.path().join(name);
+            let asked = dir.path().join(format!("{name}.asked"));
+            let does = format!(
+                "case $2 in\nshow) echo ActiveState={state}; echo Result={result} ;;\n*) {reset} ;;\nesac"
+            );
+            stub_systemctl(&systemctl, &asked, &does)?;
+            super::clear_failed(&systemctl, "own.scope").await;
+            std::fs::read_to_string(asked)
+        };
+        let show = "--user show -p ActiveState -p Result -- own.scope\n";
+        let cleared = format!("{show}--user reset-failed -- own.scope\n");
+
+        assert_eq!(asks("killed", "failed", "oom-kill", ":").await?, cleared);
+        assert_eq!(
+            asks("refused", "failed", "oom-kill", "exit 1").await?,
+            cleared
+        );
+        assert_eq!(asks("ended", "inactive", "success", ":").await?, show);
+        assert_eq!(asks("timeout", "failed", "timeout", ":").await?, show);
+
+        // Once the hub waits for the reset that hangs, the clock jumps to
+        // the limit.
+        let waits = tokio::time::Instant::now();
+        let hung = async {
+            let asked = dir.path().join("hung.asked");
+            while !std::fs::read_to_string(&asked).is_ok_and(|asked| asked == cleared) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                tokio::task::yield_now().await;
+            }
+            drop(still);
+        };
+        let (asked, ()) = tokio::join!(asks("hung", "failed", "oom-kill", "exec sleep 600"), hung);
+        assert_eq!(asked?, cleared);
+        let waited = waits.elapsed();
+        let limit = super::SCOPE_ANSWERS;
+        assert!(
+            waited >= limit && waited < limit + super::SCOPE_POLL,
+            "{waited:?}"
+        );
+        Ok(())
+    }
+
     /// Runs the worker through the Runs these tests launch, on Linux where
     /// the jail-off back end runs.
     #[cfg(target_os = "linux")]
@@ -908,6 +1435,7 @@ mod tests {
 
         use serde_json::{Value, json};
 
+        use super::super::OomWatch;
         use crate::worker::supervise::tests::{
             Fixture, SUBSCRIPTION, TASK, TestResult, fake_worker, scenario,
         };
@@ -1227,6 +1755,50 @@ mod tests {
             Ok(())
         }
 
+        /// Plays a worker killed by a signal whose scope is gone, which the
+        /// stand-in for systemd says was killed out of memory.
+        #[tokio::test]
+        async fn a_killed_worker_whose_gone_scope_ran_out_of_memory_ends_oom() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let asked = dir.path().join("asked");
+            let systemctl = dir.path().join("systemctl");
+            super::stub_systemctl(
+                &systemctl,
+                &asked,
+                "echo ActiveState=failed; echo Result=oom-kill",
+            )?;
+            super::STAND_IN.set(Some(OomWatch {
+                events: dir.path().join("gone").join("memory.events"),
+                before: 0,
+                scope: Some("own.scope".to_owned()),
+                systemctl,
+            }));
+            let launcher = Launcher::Program(WorkerProgram {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#""$0" no_report < /dev/null | head -n 1; kill -9 $$"#.into(),
+                    fake_worker()?.into_os_string(),
+                ],
+                folders: Vec::new(),
+                contract: None,
+            });
+            let fixture = Fixture::new(launcher, SUBSCRIPTION).await?;
+            let run = fixture.run().await?;
+
+            let ended = fixture.ended(&run).await?;
+
+            assert_eq!(ended["exit_class"], "oom", "{ended}");
+            let notice = first_notice(&fixture).await?;
+            assert_eq!(notice["code"], "oom_twice", "{notice}");
+            let asked = fs::read_to_string(asked)?;
+            assert_eq!(
+                asked.lines().next(),
+                Some("--user show -p ActiveState -p Result -- own.scope")
+            );
+            Ok(())
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[ignore = "caps a scope's memory through systemd-run --user; run on a host with a user systemd"]
         async fn a_second_out_of_memory_kill_files_the_oom_notice() -> TestResult {
@@ -1253,6 +1825,8 @@ mod tests {
                 ]
                 .map(Into::into),
             );
+            let mark = format!("eawf-oom-test-{}", std::process::id());
+            args.push(format!("--description={mark}").into());
             args.extend([fake_worker()?.into_os_string(), "oom".into()]);
             let launcher = Launcher::Program(WorkerProgram {
                 program: "env".into(),
@@ -1272,7 +1846,26 @@ mod tests {
             assert_eq!(notice["code"], "oom_twice", "{notice}");
             let text = notice["text"].as_str().unwrap_or_default();
             assert!(text.contains("4096 MiB"), "{text}");
-            Ok(())
+
+            // Neither scope stays loaded, failed or not.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let units = tokio::process::Command::new("systemctl")
+                    .args(["--user", "list-units", "--all", "--full", "--plain"])
+                    .args(["--no-legend", "--type=scope"])
+                    .output()
+                    .await?;
+                assert!(units.status.success(), "{units:?}");
+                let units = String::from_utf8(units.stdout)?;
+                let loaded: Vec<_> = units.lines().filter(|unit| unit.contains(&mark)).collect();
+                if loaded.is_empty() {
+                    return Ok(());
+                }
+                if tokio::time::Instant::now() > deadline {
+                    return Err(format!("scopes stay loaded: {loaded:?}").into());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
         }
     }
 }

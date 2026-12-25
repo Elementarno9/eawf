@@ -931,7 +931,8 @@ async fn writer_group_commit_paces_the_status_snapshot_under_a_flood() -> TestRe
     let flood = Instant::now();
     let mut last = None;
     let mut number = 0;
-    while flood.elapsed() < Duration::from_millis(1_600) {
+    // A slow machine takes longer than that for enough records.
+    while flood.elapsed() < Duration::from_millis(1_600) || number <= 100 {
         let mut answers = Vec::new();
         for _ in 0..32 {
             answers.push(state.submit(task(number)?)?);
@@ -955,8 +956,6 @@ async fn writer_group_commit_paces_the_status_snapshot_under_a_flood() -> TestRe
         last,
         "the last write misses the last commit"
     );
-    assert!(number > 100, "the flood committed only {number} records");
-
     assert!(sightings.len() >= 3, "saw {} rewrites", sightings.len());
     let most = flooded.as_millis() / 500 + 3;
     assert!(

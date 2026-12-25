@@ -92,10 +92,9 @@ impl Contract {
         cwd: &Path,
         session_id: &str,
     ) -> Result<Vec<u8>, serde_json::Error> {
-        let output_schema = eawf_model::schema::schemas()
-            .get(REPORT_SCHEMA)
-            .map(|schema| schema.as_value().clone())
-            .unwrap_or_default();
+        let output_schema = eawf_model::schema::schemas()[REPORT_SCHEMA]
+            .as_value()
+            .clone();
         let mut line = serde_json::to_vec(&RunContract {
             prompt,
             cwd,
@@ -463,6 +462,23 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
 
     #[test]
+    fn contract_line_carries_the_agent_report_schema() -> TestResult {
+        let fake = FakeInstall::new(true)?;
+        let program = launch(&fake.install, &route())?;
+        let contract = program.contract.ok_or("the launch carries no contract")?;
+
+        let line = contract.line("Do the work", Path::new("/w/abc-0001"), "session-1")?;
+
+        let value: Value = serde_json::from_slice(&line)?;
+        let committed = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas")
+            .join("AgentReport.json");
+        let committed: Value = serde_json::from_slice(&fs::read(committed)?)?;
+        assert_eq!(value["output_schema"], committed);
+        Ok(())
+    }
+
+    #[test]
     fn claude_sdk_folder_without_this_platforms_claude_refuses() -> TestResult {
         let fake = FakeInstall::new(false)?;
         fake.install_folder(&fake.lock)?;
@@ -555,9 +571,10 @@ for await (const line of createInterface({ input: process.stdin })) {
         /// The variables the jail sets for a Claude Run on a subscription
         /// login, plus `LANG`, the one variable of the hub's below that it
         /// passes.
-        const RUN_ENV: [&str; 16] = [
+        const RUN_ENV: [&str; 17] = [
             "ALL_PROXY",
             "CARGO_HOME",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
             "CLAUDE_CONFIG_DIR",
             "CLAUDE_SECURESTORAGE_CONFIG_DIR",
             "EAWF_RUN",
