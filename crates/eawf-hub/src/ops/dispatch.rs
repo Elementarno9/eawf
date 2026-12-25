@@ -17,7 +17,7 @@ use eawf_config::catalogue::CATALOGUE;
 use eawf_config::load::{self, LayerInputs, LayerText};
 use eawf_config::merge::{self, Effective};
 use eawf_config::model::{
-    ClaudeAuth, ClaudeDriver, CodexAuth, FallbackCause, JailProfile, Provider,
+    AtLeastOne, ClaudeAuth, ClaudeDriver, CodexAuth, FallbackCause, JailProfile, Provider,
 };
 use eawf_jail::activity::Activity;
 use eawf_jail::credential::{self, Credential, CredentialError, Login};
@@ -44,6 +44,7 @@ use super::{Call, Method, Reply, result};
 use crate::idempotency::prior;
 use crate::index::{CurrentStatus, EntityKind, Index, RunsLoaded, is_terminal};
 use crate::jail::egress::Egress;
+use crate::jail::review::{self, ReviewerRun};
 use crate::registry::Refusal;
 use crate::repo_state::RepoState;
 use crate::resolve::repo_for;
@@ -51,7 +52,7 @@ use crate::route::{self, Cause, Outcome, Role, RouteQuery, RouteSettings};
 use crate::scheduler::queue;
 use crate::server::Hub;
 use crate::worker::login;
-use crate::worker::supervise::{self, NotLaunchable, NotSent, Sent, Start};
+use crate::worker::supervise::{self, NotLaunchable, NotSent, Review, Sent, Start};
 
 /// The methods this module serves.
 pub const METHODS: &[Method] = &[
@@ -238,12 +239,16 @@ async fn dispatched(
     })
 }
 
-/// The Runs bound to `task` with their status, in key order.
+/// The Runs that do the work of `task` with their status, in key order. A
+/// reviewer Run only reads beside one of them, so it is not among them.
 pub(crate) fn runs_of(index: &Index, runs: RunsLoaded, task: &TaskKey) -> Vec<(RunKey, RunStatus)> {
     index
         .created_rows()
         .filter_map(|row| match row {
-            EntityRow::Run(row) if row.binding == RunBinding::Task(task.clone()) => {
+            EntityRow::Run(row)
+                if row.binding == RunBinding::Task(task.clone())
+                    && !review::is_reviewer(index, &row.key, runs) =>
+            {
                 Some((row.key.clone(), run_status(index, &row.key, runs)?))
             }
             EntityRow::Run(_)
@@ -355,6 +360,72 @@ pub(crate) async fn start_for(
 ) -> Result<Start, NoStart> {
     let ((kind, size), (title, prompt)) =
         state.read(|index| (task_kind_and_bucket(index, task), task_prompt(index, task)));
+    let work = Work {
+        activity: Activity::for_task(kind),
+        role: Role::Executor,
+        size,
+        title,
+        prompt,
+        max_turns: None,
+        review: None,
+    };
+    start_on(hub, state, task, run, work).await
+}
+
+/// Resolves what the reviewer Run `run`, in the repository `state`, launches
+/// for the review `asked` describes and `review` awaits, as [`start_for`]
+/// does for a Run of the Task: on the route of activity `review` and role
+/// `reviewer`, within the turns `asked` names. Nothing is written.
+///
+/// # Errors
+///
+/// As [`start_for`].
+pub(crate) async fn start_review(
+    hub: &Hub,
+    state: &RepoState,
+    run: RunKey,
+    asked: ReviewerRun,
+    review: Review,
+) -> Result<Start, NoStart> {
+    let max_turns = AtLeastOne::try_from(i64::from(asked.max_turns))
+        .map_err(|error| Refusal::Internal(format!("the turns of a review: {error}")))?;
+    let work = Work {
+        activity: Activity::Review,
+        role: Role::Reviewer,
+        size: None,
+        title: format!("Review a call of {}", asked.requesting),
+        prompt: asked.prompt,
+        max_turns: Some(max_turns),
+        review: Some(review),
+    };
+    start_on(hub, state, &asked.task, run, work).await
+}
+
+/// What one Run of a Task is started to do.
+struct Work {
+    activity: Activity,
+    role: Role,
+    /// The Task's effort bucket, where it picks the route.
+    size: Option<EffortBucket>,
+    title: String,
+    prompt: String,
+    /// The turn limit in place of the route's.
+    max_turns: Option<AtLeastOne>,
+    review: Option<Review>,
+}
+
+/// [`start_for`] for `work`.
+///
+/// # Errors
+///
+/// As [`start_for`].
+async fn start_on(
+    hub: &Hub,
+    state: &RepoState,
+    task: &TaskKey,
+    run: RunKey,
+    work: Work,
+) -> Result<Start, NoStart> {
     let effective = effective(&hub.workers.user_config, state.repo())?;
     let settings = RouteSettings::read(&effective).map_err(|error| {
         refusal(
@@ -372,11 +443,10 @@ pub(crate) async fn start_for(
             "correct the setting, then dispatch again",
         )
     })?;
-    let activity = Activity::for_task(kind);
     let query = RouteQuery {
-        activity: Some(route_activity(activity)),
-        role: Role::Executor,
-        size,
+        activity: Some(route_activity(work.activity)),
+        role: work.role,
+        size: work.size,
         other_than: None,
     };
     let mut availability = hub.workers.availability();
@@ -388,7 +458,10 @@ pub(crate) async fn start_for(
                 Refusal::Internal("the matched selector holds no route".to_owned())
             })?;
         match outcome {
-            Outcome::Launch(launch) => {
+            Outcome::Launch(mut launch) => {
+                if work.max_turns.is_some() {
+                    launch.max_turns = work.max_turns;
+                }
                 #[cfg(any(windows, test))]
                 supervise::jail_checked(&hub.workers, state.repo()).map_err(Refusal::Domain)?;
                 let prepared = supervise::prepare(
@@ -503,7 +576,7 @@ pub(crate) async fn start_for(
         // A Task row carries no Batch yet, and a plan that would bind its
         // Tasks to Batches cannot be applied, so no Run knows its Batch.
         batch: None,
-        title,
+        title: work.title,
         driver: (launch.provider == Provider::Claude).then_some(match logins.driver {
             ClaudeDriver::Sdk => Driver::Sdk,
             ClaudeDriver::Cli => Driver::Cli,
@@ -511,7 +584,7 @@ pub(crate) async fn start_for(
         route: launch,
         selector,
         auth,
-        activity,
+        activity: work.activity,
         profile: match logins.profile {
             JailProfile::Strict => Profile::Strict,
             JailProfile::Standard => Profile::Standard,
@@ -520,12 +593,13 @@ pub(crate) async fn start_for(
         credential,
         egress: egress(&effective, state.repo(), task).await?,
         program,
-        prompt,
+        prompt: work.prompt,
         token_cap: logins.max_tokens,
         resume: None,
         limited: false,
         opened: None,
         retry_of: None,
+        review: work.review,
     })
 }
 

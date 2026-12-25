@@ -6,7 +6,8 @@
 //! and the available memory, less a reserve kept free of Runs and less
 //! the reviewer slot, covers the Run's estimate. The reviewer slot is
 //! held out of the pool every other Run sees, so a Task Run never draws
-//! on it. A Run admission refuses is not dropped: the queue keeps it and
+//! on it. A reviewer Run takes that slot alone, whatever the pool holds, and
+//! waits while another one has it. A Run admission refuses is not dropped: the queue keeps it and
 //! asks again.
 
 use std::fmt;
@@ -79,6 +80,24 @@ pub fn decide(
         Some(pool) if pool >= estimate_mb => Ok(()),
         Some(_) | None => Err(AdmissionWait::Memory),
     }
+}
+
+/// Decides one reviewer Run, which takes the reviewer slot and nothing of
+/// the pool. `held` is whether the budget interlock holds admission, and
+/// `taken` whether a live reviewer Run has the slot.
+///
+/// # Errors
+///
+/// Returns [`AdmissionWait::BudgetInterlock`] while `held` and
+/// [`AdmissionWait::ReviewerSlot`] while the slot is `taken`.
+pub const fn decide_reviewer(held: bool, taken: bool) -> Result<(), AdmissionWait> {
+    if held {
+        return Err(AdmissionWait::BudgetInterlock);
+    }
+    if taken {
+        return Err(AdmissionWait::ReviewerSlot);
+    }
+    Ok(())
 }
 
 /// The memory refusal of one Run, rendered as the operator reads it.
@@ -459,5 +478,148 @@ mod tests {
             assert_eq!(cancelled["status"], "CANCELLED", "{cancelled}");
         }
         Ok(())
+    }
+
+    /// The tests whose Runs are shell scripts, which only Linux builds.
+    #[cfg(target_os = "linux")]
+    mod with_reviewers {
+        use std::error::Error;
+        use std::time::Duration;
+
+        use serde_json::Value;
+
+        use crate::scheduler::queue::testing::{
+            Fixture, SUBSCRIPTION, TestResult, WAIT, runs_with, task,
+        };
+        use crate::worker::supervise::tests::shell_worker;
+
+        /// A hub that admits two Task Runs, each of which asks for a review and
+        /// ends once it is decided. A reviewer Run ends once the file named after
+        /// it is in the folder this returns too.
+        async fn two_reviewed() -> Result<(Fixture, tempfile::TempDir), Box<dyn Error>> {
+            let gates = tempfile::tempdir()?;
+            let script = format!(
+                r#"
+case "$EAWF_RUN" in RUN-00000001 | RUN-00000002) ;; *)
+  while [ ! -e '{}'/"$EAWF_RUN" ]; do sleep 0.05; done
+  exec "$0" report ;;
+esac
+exec 3<&0
+"$0" report < /dev/null | {{
+  IFS= read -r hello
+  printf '%s\n' "$hello"
+  printf '{{"kind":"guard.judge","id":1,"run":"%s","tool":"Read","class":"fs.read_path","target_class":"outside","input_digest":"sha256:%064d"}}\n' "$EAWF_RUN" 0
+  IFS= read -r line <&3
+  IFS= read -r line <&3
+  cat
+}}"#,
+                gates.path().display()
+            );
+            let launcher = shell_worker(&script)?;
+            let layer = format!("{SUBSCRIPTION}\n[hub]\nmax_runs = 2\n");
+            let fixture = Fixture::with("report", &layer, 2, u64::MAX >> 20, |workers| {
+                workers.launcher = launcher;
+            })
+            .await?;
+            for number in 1..=2 {
+                fixture.dispatch(&task(number)).await?;
+            }
+            Ok((fixture, gates))
+        }
+
+        /// Waits until the queue of `fixture` lists the RUNNING Runs `running`
+        /// and the QUEUED Runs `queued`, and returns it.
+        async fn lists(
+            fixture: &Fixture,
+            running: &[&str],
+            queued: &[&str],
+        ) -> Result<Value, Box<dyn Error>> {
+            let deadline = tokio::time::Instant::now() + WAIT;
+            loop {
+                let queue = fixture.queue().await?;
+                if runs_with(&queue, "RUNNING") == running && runs_with(&queue, "QUEUED") == queued
+                {
+                    return Ok(queue);
+                }
+                if tokio::time::Instant::now() > deadline {
+                    return Err(format!("not {running:?} and {queued:?}: {queue}").into());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn reviewer_slot_admits_one_reviewer_run_outside_the_pool() -> TestResult {
+            let (fixture, gates) = two_reviewed().await?;
+            let [one, two, first, second] = [
+                "RUN-00000001",
+                "RUN-00000002",
+                "RUN-00000003",
+                "RUN-00000004",
+            ];
+
+            let queue = lists(&fixture, &[one, two, first], &[second]).await?;
+            assert_eq!(queue["admission"]["max_runs"], 2, "{queue}");
+            assert_eq!(queue["admission"]["live_runs"], 2, "{queue}");
+            assert_eq!(queue["runs"][3]["waiting"], "reviewer_slot", "{queue}");
+
+            std::fs::write(gates.path().join(first), "")?;
+            takes_over(&fixture, first, second).await?;
+            std::fs::write(gates.path().join(second), "")?;
+            lists(&fixture, &[], &[]).await?;
+            Ok(())
+        }
+
+        /// Waits until the reviewer Run `first` ended and `second` has its slot.
+        async fn takes_over(fixture: &Fixture, first: &str, second: &str) -> TestResult {
+            let deadline = tokio::time::Instant::now() + WAIT;
+            loop {
+                let queue = fixture.queue().await?;
+                let running = runs_with(&queue, "RUNNING");
+                let runs = |run: &str| running.iter().any(|running| running == run);
+                assert!(
+                    !(runs(first) && runs(second)),
+                    "both have the slot: {queue}"
+                );
+                if runs(second) {
+                    return Ok(());
+                }
+                if tokio::time::Instant::now() > deadline {
+                    return Err(format!("{second} does not start: {queue}").into());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn reviewer_slot_wait_ends_with_the_run_that_asked() -> TestResult {
+            let (fixture, _gates) = two_reviewed().await?;
+            let queue = lists(
+                &fixture,
+                &["RUN-00000001", "RUN-00000002", "RUN-00000003"],
+                &["RUN-00000004"],
+            )
+            .await?;
+            // Which author's reviewer waits depends on who asked first. The
+            // queue lists the Runs in key order, the authors first.
+            let (waits, stays) = if queue["runs"][2]["task"] == queue["runs"][0]["task"] {
+                ("RUN-00000002", "RUN-00000001")
+            } else {
+                ("RUN-00000001", "RUN-00000002")
+            };
+
+            fixture.cancel(waits).await?;
+
+            lists(&fixture, &[stays, "RUN-00000003"], &[]).await?;
+            assert!(
+                fixture
+                    .of("run.status")?
+                    .iter()
+                    .any(|set| set["run"] == "RUN-00000004" && set["status"] == "CANCELLED")
+            );
+            fixture.cancel(stays).await?;
+            lists(&fixture, &[], &[]).await?;
+            Ok(())
+        }
     }
 }

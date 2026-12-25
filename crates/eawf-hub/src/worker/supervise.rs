@@ -17,18 +17,19 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use eawf_config::model::{ClaudeAuth, ClaudeDriver, Provider};
 use eawf_git::worktree::{self, TaskWorktree};
+use eawf_hook::rules::{RuleId, Tier};
 use eawf_jail::Confinement;
 use eawf_jail::activity::Activity;
 use eawf_jail::credential::Credential;
 use eawf_jail::env::HubEnv;
 use eawf_jail::policy::{JailPolicy, Profile};
-use eawf_jail::proxy::server::ProxyHandle;
+use eawf_jail::proxy::server::{DecisionSink, HostReview, ProxyHandle};
 #[cfg(any(windows, test))]
 use eawf_jail::windows::probe::{FolderKind, WorkFolder, one_per_drive};
 use eawf_jail::windows::spawn::{KnownLimit, Started};
@@ -65,7 +66,7 @@ use crate::jail::commit::{CommitError, GateJail, HOOK_LIMIT, Reported};
 use crate::jail::egress::{self, Egress};
 use crate::jail::judge;
 use crate::jail::record::{Decisions, REFUSAL_FILE};
-use crate::jail::review::{NoReviewerRun, Reviewer, Reviews};
+use crate::jail::review::{Answered, REVIEW_LIMIT, Reviewer, Reviews, RunReviewer};
 use crate::ops::dispatch::run_status;
 use crate::ops::stalls::{Fired, StallWatch};
 use crate::registry::Identity;
@@ -328,6 +329,8 @@ struct LiveRun {
     status: watch::Receiver<RunStatus>,
     /// The controls sent, by idempotency key, with their request digest.
     sent: BTreeMap<String, Digest>,
+    /// The Run whose call it reviews, for a reviewer Run.
+    review_of: Option<RunKey>,
 }
 
 /// A control the supervisor passes to its worker.
@@ -518,7 +521,7 @@ impl Workers {
                 .ok()
                 .and_then(|exe| exe.parent().map(|folder| folder.join(RELAY)))
                 .unwrap_or_default(),
-            reviewer: Arc::new(NoReviewerRun),
+            reviewer: Arc::new(RunReviewer),
             raising_login: tokio::sync::Mutex::new(()),
             certifying: tokio::sync::Mutex::new(()),
             live: Arc::new(LiveRuns {
@@ -557,6 +560,26 @@ impl Workers {
     /// Returns the channels [`supervise`] takes; the Run is live until they
     /// drop.
     pub(crate) fn register(&self, run: &RunKey, project: &ProjectCode) -> Channels {
+        self.registered(run, project, None)
+    }
+
+    /// [`Workers::register`] for the reviewer Run `run`, which reviews a
+    /// call of the Run `of`.
+    pub(crate) fn register_reviewer(
+        &self,
+        run: &RunKey,
+        project: &ProjectCode,
+        of: RunKey,
+    ) -> Channels {
+        self.registered(run, project, Some(of))
+    }
+
+    fn registered(
+        &self,
+        run: &RunKey,
+        project: &ProjectCode,
+        review_of: Option<RunKey>,
+    ) -> Channels {
         let run = hub_run(project, run);
         let (send, sent) = mpsc::unbounded_channel();
         let (status, watched) = watch::channel(RunStatus::Queued);
@@ -567,6 +590,7 @@ impl Workers {
                 controls: send,
                 status: watched,
                 sent: BTreeMap::new(),
+                review_of,
             },
         );
         self.live.count.send_replace(live.len());
@@ -603,6 +627,34 @@ impl Workers {
             .read(|index| run_status(index, run, runs))
             .is_some_and(is_terminal);
         Ok((!ended).then(|| self.register(run, state.project())))
+    }
+
+    /// Waits until no reviewer Run of the Run `run` of the repository
+    /// `state` is live. Each was cancelled when the worker that asked for
+    /// it ended, so one that is still live after [`CANCEL_WAIT`] is logged
+    /// and left: it reads the worktree and cannot write there.
+    async fn reviewers_ended(&self, state: &RepoState, run: &RunKey) {
+        let project = state.project();
+        let mut live = self.live_runs();
+        let gone = async {
+            // One that is being created is registered once this has the guard.
+            drop(state.mutating().await);
+            loop {
+                live.mark_unchanged();
+                let one_lives = self.live.lock().iter().any(|((of, _), live)| {
+                    of == project.as_str() && live.review_of.as_ref() == Some(run)
+                });
+                if !one_lives || live.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        if tokio::time::timeout(CANCEL_WAIT, gone).await.is_err() {
+            tracing::warn!(
+                run = run.as_str(),
+                "a reviewer Run of the ended Run is still live"
+            );
+        }
     }
 
     /// Returns the number of live Runs, which changes as Runs register and
@@ -1389,6 +1441,25 @@ pub(crate) struct Start {
     pub opened: Option<String>,
     /// The Run this one retries; `None` for a first dispatch.
     pub retry_of: Option<Retry>,
+    /// What a reviewer Run is started for; `None` for a Run that does the
+    /// work of its Task.
+    pub review: Option<Review>,
+}
+
+/// The review a reviewer Run is started for. It reads the worktree of the
+/// Run that asked beside that Run, so it gets nothing that follows the end
+/// of other Runs: no salvage turn, no commit and no retry.
+#[derive(Debug)]
+pub(crate) struct Review {
+    /// The Run whose call it reviews.
+    pub of: RunKey,
+    /// Set once its worker said hello.
+    pub greeted: Arc<OnceLock<()>>,
+    /// Takes the summary of its report once it ended COMPLETED, and `None`
+    /// once it ran and ended with no valid report. It drops unused when the
+    /// Run could not decide: it never started, was cancelled, or its login
+    /// took no more work.
+    pub summary: oneshot::Sender<Option<String>>,
 }
 
 impl Start {
@@ -1635,7 +1706,8 @@ impl Recorder<'_> {
 /// whose entry among the live ones the caller holds until this returns.
 ///
 /// Returns the start of the retry Run an infrastructure ending gets, once,
-/// with its channels, for the admission queue; the Run is QUEUED, and
+/// with its channels, for the admission queue, but for a reviewer Run, whose
+/// summary goes to who asked for the review; the retry is QUEUED, and
 /// admission on its login is paused when that ended it. A retry that ends
 /// on infrastructure too files one notice in place of a second retry.
 pub(crate) async fn supervise(
@@ -1657,7 +1729,20 @@ pub(crate) async fn supervise(
                 .await;
         }
     }
-    let (class, mut left) = supervise_run(hub, state, &start, controls, status).await;
+    let (ending, mut left) = supervise_run(hub, state, &start, controls, status).await;
+    if let Some(review) = start.review {
+        let ran = left.auth.is_some() && gave_up(ending.exit_class);
+        let summary = ending
+            .report
+            .filter(|_| ending.status == RunStatus::Completed)
+            .map(|report| report.summary);
+        if summary.is_some() || ran {
+            // The Run that asked may have ended meanwhile.
+            let _ = review.summary.send(summary);
+        }
+        return None;
+    }
+    let class = ending.exit_class;
     let ended = start.run.clone();
     let retried = start.retry_of.as_ref();
     match exit::after(class, retried.map(|retry| (&retry.of, retry.class))) {
@@ -1737,17 +1822,42 @@ pub(crate) async fn supervise(
     }
 }
 
+/// Whether a reviewer Run that said hello and ended with `class` had its turn
+/// and gave no valid report, and was not kept from it by its login or a
+/// cancel. A crash is its own: what it read may have caused it.
+const fn gave_up(class: Option<RunExitClass>) -> bool {
+    match class {
+        Some(
+            RunExitClass::NoReport
+            | RunExitClass::Crash
+            | RunExitClass::Oom
+            | RunExitClass::TurnCap
+            | RunExitClass::BudgetCap
+            | RunExitClass::SchemaRetry
+            | RunExitClass::ProtocolViolation,
+        ) => true,
+        Some(
+            RunExitClass::RateLimited
+            | RunExitClass::LoginExpired
+            | RunExitClass::HubRestart
+            | RunExitClass::AuthMismatch
+            | RunExitClass::Cancelled,
+        )
+        | None => false,
+    }
+}
+
 /// Supervises one Run of `start` with the `controls` and the `status` of its
 /// registration.
 ///
-/// Returns the Run's exit class and what its last worker left.
+/// Returns the Run's ending and what its last worker left.
 async fn supervise_run(
     hub: &Arc<Hub>,
     state: &Arc<RepoState>,
     start: &Start,
     mut controls: Controls,
     status: &watch::Sender<RunStatus>,
-) -> (Option<RunExitClass>, Left) {
+) -> (Ending, Left) {
     let retry = start.retry_of.as_ref();
     let recorder = Recorder {
         state,
@@ -1781,14 +1891,17 @@ async fn supervise_run(
                         Arc::clone(state),
                         folders.tmp.join(REFUSAL_FILE),
                     ));
-                    let reviews = Reviews::new(
+                    let reviews = Arc::new(Reviews::new(
                         Arc::clone(hub),
                         Arc::clone(state),
                         (start.run.clone(), start.task.clone()),
                         start.profile,
-                        Arc::clone(&hub.workers.reviewer),
-                    );
-                    match serve_proxy(start, folders, Arc::clone(&decisions)) {
+                        start
+                            .review
+                            .is_none()
+                            .then(|| Arc::clone(&hub.workers.reviewer)),
+                    ));
+                    match serve_proxy(start, folders, &decisions, &reviews) {
                         Err(message) => (
                             Ending::refused("jail_unavailable", message),
                             Left::default(),
@@ -1807,6 +1920,9 @@ async fn supervise_run(
                                 proxy_port: loopback_port(&proxy),
                             };
                             let worked = work(&run, launch, retry, &session, &mut controls).await;
+                            // Also of a Run whose worker never started, so
+                            // no connection waits on for a review.
+                            reviews.end();
                             // The Run's worker and its gate are gone; its
                             // folder goes next. On macOS a process that
                             // left the worker's group may live on, and its
@@ -1821,11 +1937,15 @@ async fn supervise_run(
             }
         }
     };
+    // A reviewer Run reads the worktree, so who sees this Run ended finds it
+    // free.
+    hub.workers.reviewers_ended(state, &start.run).await;
     // The worker is gone, so its home goes before the ending is written: a
     // reader that sees the ending sees no Run home, unless a retry Run
     // takes over the session in it.
     let retried = retry.map(|retry| (&retry.of, retry.class));
-    let kept = matches!(exit::after(ending.exit_class, retried), After::Retry(_))
+    let kept = start.review.is_none()
+        && matches!(exit::after(ending.exit_class, retried), After::Retry(_))
         && left
             .resumable(&hub.workers, state, start.route.provider)
             .is_some();
@@ -1841,7 +1961,7 @@ async fn supervise_run(
     }
     recorder.status(ending.status, Some(&ending)).await;
     status.send_replace(ending.status);
-    (ending.exit_class, left)
+    (ending, left)
 }
 
 /// Writes `run.open` with the provider session id `session`, `run.launch`
@@ -1878,7 +1998,7 @@ async fn open(
                 session_ref: session.to_owned(),
                 task_key: Some(start.task.clone()),
                 job_key: None,
-                parent_run: None,
+                parent_run: start.review.as_ref().map(|review| review.of.clone()),
                 retry_of: retry.map(|retry| retry.of.clone()),
                 activity: store_activity(start.activity),
                 rules_digest: None,
@@ -1940,8 +2060,8 @@ struct RunContext<'a> {
 }
 
 /// Serves the egress proxy of the Run `start`, whose Run home is
-/// `folders`, recording what it decides in `decisions`. The caller stops
-/// it once the Run's worker is gone, before the Run home goes.
+/// `folders`, recording what it decides in `decisions` and asking
+/// `reviews` for the hosts a rule sends to review. The caller stops it once the Run's worker is gone, before the Run home goes.
 ///
 /// # Errors
 ///
@@ -1949,7 +2069,8 @@ struct RunContext<'a> {
 fn serve_proxy(
     start: &Start,
     folders: &RunFolders,
-    decisions: Arc<Decisions>,
+    decisions: &Arc<Decisions>,
+    reviews: &Arc<Reviews>,
 ) -> Result<ProxyHandle, String> {
     let socket = proxy_socket(&folders.dir, PROXY_SOCKET);
     let policy = JailPolicy::compile(
@@ -1964,7 +2085,11 @@ fn serve_proxy(
     #[cfg(target_os = "linux")]
     eawf_layout::private_socket_folder(&socket, eawf_layout::SocketAccess::Bind)
         .map_err(|error| format!("jail_unavailable: the egress proxy cannot listen: {error}"))?;
-    egress::serve(&socket, &policy, provider, &start.egress, decisions).map_err(|error| {
+    let sink: Arc<dyn DecisionSink> = decisions.clone();
+    let review = reviews
+        .of_proxy(decisions)
+        .map(|asked| -> Arc<dyn HostReview> { asked });
+    egress::serve(&socket, &policy, provider, &start.egress, sink, review).map_err(|error| {
         let listens = if cfg!(target_os = "linux") {
             socket.display().to_string()
         } else {
@@ -2001,6 +2126,15 @@ async fn work(
         .repo()
         .worktree(&run.start.task.as_str().to_lowercase());
     let task = run.start.task.clone();
+    // The worktree is the one of the Run under review: were it gone, a new
+    // one would be nobody's.
+    if run.start.review.is_some() && !path.exists() {
+        let message = format!("{task} has no worktree to review in");
+        return (
+            Ending::refused("worktree_unavailable", message),
+            Left::default(),
+        );
+    }
     let made = {
         let main = main.clone();
         tokio::task::spawn_blocking(move || worktree::ensure(&main, &path, &task)).await
@@ -2048,6 +2182,9 @@ async fn work(
         session: run.start.resume.clone(),
     };
     let (mut ending, left) = attempt(run, &main, &tree, first, controls).await;
+    if run.start.review.is_some() {
+        return (ending, left);
+    }
     let session = left.resumable(run.workers, run.state, run.start.route.provider);
     let Some((cap, session)) = ending
         .exit_class
@@ -2311,6 +2448,10 @@ async fn attempt(
         recorder: run.recorder,
         decisions: run.decisions,
         reviews: run.reviews,
+        greeted: start
+            .review
+            .as_ref()
+            .map(|review| Arc::clone(&review.greeted)),
         profile: start.profile,
         auth: start.auth,
         provider: start.route.provider,
@@ -2337,6 +2478,7 @@ async fn attempt(
             start,
             run.state.project(),
         ),
+        to_review: VecDeque::new(),
     };
     if let Some(line) = contract {
         session.write_line(&line).await;
@@ -2345,6 +2487,9 @@ async fn attempt(
     let ended = worker.wait().await;
     // A process the worker left may hold the pipes; the hub does not.
     drop(pipes);
+    // The report seals only once each refusal of a review that ended with the
+    // worker is written or counted against it.
+    run.reviews.idle().await;
     session.ending(ended).await
 }
 
@@ -2538,9 +2683,16 @@ fn run_jail(
         proxy_socket: proxy_socket(&folders.dir, PROXY_SOCKET),
         relay,
         main_checkout: main.to_path_buf(),
-        workspace: eawf_jail::Workspace::Worktree {
-            path: writable.worktree.clone(),
-            git_admin: writable.git_admin.clone(),
+        workspace: if start.activity == Activity::Review {
+            eawf_jail::Workspace::ReadOnlyWorktree {
+                path: writable.worktree.clone(),
+                git_admin: writable.git_admin.clone(),
+            }
+        } else {
+            eawf_jail::Workspace::Worktree {
+                path: writable.worktree.clone(),
+                git_admin: writable.git_admin.clone(),
+            }
         },
         toolchain_dirs: program.folders.clone(),
         toolchain_cache: writable.cache.clone(),
@@ -2712,9 +2864,16 @@ fn run_sandbox(
         run_tmp: writable.tmp.clone(),
         proxy_port,
         main_checkout: resolved(main),
-        workspace: eawf_jail::macos::Workspace::Worktree {
-            path: writable.worktree.clone(),
-            git_admin: writable.git_admin.clone(),
+        workspace: if start.activity == Activity::Review {
+            eawf_jail::macos::Workspace::ReadOnlyWorktree {
+                path: writable.worktree.clone(),
+                git_admin: writable.git_admin.clone(),
+            }
+        } else {
+            eawf_jail::macos::Workspace::Worktree {
+                path: writable.worktree.clone(),
+                git_admin: writable.git_admin.clone(),
+            }
         },
         toolchain_dirs: program
             .folders
@@ -2880,6 +3039,8 @@ fn run_container(
     let modules = variable(&workers.env, "ProgramFiles")
         .map(|folder| Path::new(folder).join(r"WindowsPowerShell\Modules"))
         .filter(|folder| folder.is_dir());
+    let path = PolicyPath::from_host(&writable.worktree)?;
+    let git_admin = PolicyPath::from_host(&writable.git_admin)?;
     Ok(RunContainer {
         run: start.run.clone(),
         program: policy(own)?,
@@ -2894,9 +3055,10 @@ fn run_container(
                     })
             })
             .collect::<Result<_, _>>()?,
-        workspace: Workspace::Worktree {
-            path: PolicyPath::from_host(&writable.worktree)?,
-            git_admin: PolicyPath::from_host(&writable.git_admin)?,
+        workspace: if start.activity == Activity::Review {
+            Workspace::ReadOnlyWorktree { path, git_admin }
+        } else {
+            Workspace::Worktree { path, git_admin }
         },
         run_home: PolicyPath::from_host(&writable.home)?,
         run_tmp: PolicyPath::from_host(&writable.tmp)?,
@@ -2925,6 +3087,18 @@ type WorkerOutput = Box<dyn AsyncRead + Send + Unpin>;
 /// [`Cuttable`].
 type Pipes = (oneshot::Sender<Infallible>, oneshot::Sender<Infallible>);
 
+/// A call of the worker that waits for its review.
+struct ToReview {
+    request: GuardJudge,
+    rule: RuleId,
+    tier: Tier,
+    /// When it is refused for want of a verdict.
+    until: Instant,
+}
+
+/// The review of the call with the id it gives beside its answer.
+type UnderReview<'a> = Pin<Box<dyn Future<Output = (u64, Answered)> + Send + 'a>>;
+
 /// The hub's reading of one worker's protocol.
 struct Session<'a, 'r> {
     recorder: &'a Recorder<'r>,
@@ -2932,6 +3106,8 @@ struct Session<'a, 'r> {
     decisions: &'a Decisions,
     /// The Run's reviews.
     reviews: &'a Reviews,
+    /// Set at the `hello` of a reviewer Run, for the Run that asked.
+    greeted: Option<Arc<OnceLock<()>>>,
     /// The effective `jail.profile` the Run's requests are judged under.
     profile: Profile,
     /// The login the Run's provider is configured with.
@@ -2971,15 +3147,21 @@ struct Session<'a, 'r> {
     scheduler: &'a Scheduler,
     /// The stall clock of this worker.
     stall: StallWatch<'a>,
+    /// The calls that wait for their review, in the order they came.
+    to_review: VecDeque<ToReview>,
 }
 
-impl Session<'_, '_> {
+impl<'a> Session<'a, '_> {
     /// Reads `stdout` and passes the Run's controls on until the worker's output
     /// ends or the hub stops the worker, killing `worker` when it outlives
     /// a closed input by [`EXIT_GRACE`]. A process that left the worker's
     /// tree can hold the output open after that kill, so the hub reads on
     /// for [`OUTPUT_DRAIN`], then cuts `pipes` and gives a driver's session
     /// as long again to hand over what it read.
+    ///
+    /// The calls under review are decided one at a time beside all that, so
+    /// a verdict kept for one answers the next equal one. A review ends with
+    /// the work of the worker that waits for it.
     async fn read(
         &mut self,
         stdout: impl AsyncRead + Unpin,
@@ -2989,10 +3171,21 @@ impl Session<'_, '_> {
         let mut lines = BufReader::new(stdout).lines();
         let mut drain_until: Option<Instant> = None;
         let mut controls_open = true;
+        let mut reviewing: Option<UnderReview<'a>> = None;
+        let mut waiting = self.reviews.waiting();
         loop {
             // A worker whose input broke is still cancelled and watched
             // until it is killed.
             let working = self.cancel.is_none() && self.report.is_none() && drain_until.is_none();
+            if !working {
+                reviewing = None;
+                self.to_review.clear();
+                self.reviews.end();
+            }
+            if reviewing.is_none() {
+                reviewing = self.next_review();
+            }
+            self.stall.awaits_review(*waiting.borrow_and_update() > 0);
             tokio::select! {
                 line = lines.next_line() => {
                     let Ok(Some(line)) = line else { break };
@@ -3039,6 +3232,28 @@ impl Session<'_, '_> {
                     }
                     drain_until = Some(Instant::now() + OUTPUT_DRAIN);
                 }
+                (id, reviewed) = async {
+                    match &mut reviewing {
+                        Some(review) => review.await,
+                        None => std::future::pending().await,
+                    }
+                }, if reviewing.is_some() => {
+                    reviewing = None;
+                    self.reviewed(id, reviewed).await;
+                    if self.stop.is_some() {
+                        worker.kill().await;
+                        break;
+                    }
+                }
+                // The proxy refused the host itself, so the worker may stay
+                // silent.
+                () = self.reviews.limit_reached(), if working => {
+                    self.blocked();
+                    worker.kill().await;
+                    break;
+                }
+                // The next pass of the loop tells the stall clock.
+                Ok(()) = waiting.changed(), if working => {}
                 () = tokio::time::sleep_until(self.stall.due()), if working => {
                     if self.stalled(worker).await {
                         break;
@@ -3046,6 +3261,9 @@ impl Session<'_, '_> {
                 }
             }
         }
+        // A worker cut off mid-review may be followed by a salvage turn,
+        // whose tools are off.
+        self.reviews.end();
     }
 
     /// Closes the worker's input and gives it [`EXIT_GRACE`] to exit.
@@ -3159,10 +3377,10 @@ impl Session<'_, '_> {
     }
 
     /// Judges the worker's `request` under the Run's profile, records the
-    /// decision and answers it; a call sent to review gets `review`, then
-    /// the review's decision under the same id, and a salvage turn refuses
-    /// every call. Each decision is recorded before the worker reads it;
-    /// the review that reaches the reviewer's denial limit stops the Run.
+    /// decision and answers it; a call sent to review gets `review` at once,
+    /// which stops the worker's own time limit for the call, and waits for
+    /// its review. A salvage turn refuses every call. Each decision is
+    /// recorded before the worker reads it.
     async fn judge(&mut self, request: &GuardJudge) {
         let answer = if self.salvage {
             judge::Answer::Ruled(Judgement::Deny {
@@ -3171,26 +3389,58 @@ impl Session<'_, '_> {
         } else {
             judge::answer(request, self.profile)
         };
+        let until = Instant::now() + REVIEW_LIMIT;
         let first = answer.judgement();
         self.decisions.judged(request, &first).await;
         self.judgement(request.id, first).await;
         if let judge::Answer::Review { rule, tier } = answer {
-            let reviewed = self
-                .reviews
-                .request(self.decisions, request, rule, tier)
-                .await;
-            self.judgement(request.id, reviewed.judgement).await;
-            if reviewed.blocked {
-                self.stopped(
-                    Stop::Cancelled,
-                    "reviewer_denial_limit",
-                    format!(
-                        "reviewer_denial_limit: the reviewer refused {} too often; the Run is blocked on an operator question",
-                        self.recorder.run
-                    ),
-                );
-            }
+            self.to_review.push_back(ToReview {
+                request: request.clone(),
+                rule,
+                tier,
+                until,
+            });
         }
+    }
+
+    /// Begins the review of the call that waits longest; `None` when none
+    /// does.
+    fn next_review(&mut self) -> Option<UnderReview<'a>> {
+        let ToReview {
+            request,
+            rule,
+            tier,
+            until,
+        } = self.to_review.pop_front()?;
+        let (reviews, decisions) = (self.reviews, self.decisions);
+        Some(Box::pin(async move {
+            let reviewed = reviews
+                .request(decisions, &request, (rule, tier), until)
+                .await;
+            (request.id, reviewed)
+        }))
+    }
+
+    /// Answers the call `id` with what its review decided, under the id it
+    /// had before; the review that reaches the reviewer's denial limit stops
+    /// the Run.
+    async fn reviewed(&mut self, id: u64, reviewed: Answered) {
+        self.judgement(id, reviewed.judgement).await;
+        if reviewed.blocked {
+            self.blocked();
+        }
+    }
+
+    /// Stops the Run, whose reviewer refused it too often.
+    fn blocked(&mut self) {
+        self.stopped(
+            Stop::Cancelled,
+            "reviewer_denial_limit",
+            format!(
+                "reviewer_denial_limit: the reviewer refused {} too often; the Run is blocked on an operator question",
+                self.recorder.run
+            ),
+        );
     }
 
     async fn judgement(&mut self, id: u64, judgement: Judgement) {
@@ -3232,6 +3482,10 @@ impl Session<'_, '_> {
             );
             self.stopped(Stop::AuthMismatch, "auth_source_mismatch", message);
             return;
+        }
+        if let Some(greeted) = &self.greeted {
+            // A second hello is refused before it comes here.
+            let _ = greeted.set(());
         }
         self.recorder
             .phase(
@@ -4832,6 +5086,16 @@ exec "$0" report"#,
                 git_admin: fixture.main.join(".git/worktrees/abc-0001"),
             }
         );
+        start.activity = eawf_jail::activity::Activity::Review;
+        let writable = Writable::of(&folders, &tree)?;
+        let review = run_sandbox(workers, &fixture.main, &writable, &start, &program, 49_152);
+        assert_eq!(
+            review.workspace,
+            Workspace::ReadOnlyWorktree {
+                path: repo_at(&fixture.main).worktree("abc-0001"),
+                git_admin: fixture.main.join(".git/worktrees/abc-0001"),
+            }
+        );
         assert_eq!(sandbox.toolchain_dirs, [base.join("tools")]);
         assert_eq!(sandbox.credential, Credential::Codex { file: login });
         assert_eq!(sandbox.limits, Limits { tasks_max: 1024 });
@@ -5626,7 +5890,7 @@ exec "$0" report"#,
 
     /// A worker that is the shell script `script`, whose `$0` is the fake
     /// worker.
-    fn shell_worker(script: &str) -> Result<Launcher, Box<dyn Error>> {
+    pub(crate) fn shell_worker(script: &str) -> Result<Launcher, Box<dyn Error>> {
         Ok(Launcher::Program(WorkerProgram {
             program: "sh".into(),
             args: vec!["-c".into(), script.into(), fake_worker()?.into_os_string()],
@@ -5731,6 +5995,15 @@ cat > /dev/null
         /// Dispatches a Run whose worker is `sh` with `script`, under the
         /// user layer `layer`.
         async fn run(script: &str, layer: &str) -> Result<Self, Box<dyn Error>> {
+            Self::with(script, layer, |_| ()).await
+        }
+
+        /// [`Stopped::run`] with the workers changed by `adjust`.
+        async fn with(
+            script: &str,
+            layer: &str,
+            adjust: impl FnOnce(&mut Workers),
+        ) -> Result<Self, Box<dyn Error>> {
             let marks = tempfile::tempdir()?;
             let launcher = Launcher::Program(WorkerProgram {
                 program: "sh".into(),
@@ -5743,7 +6016,7 @@ cat > /dev/null
                 folders: Vec::new(),
                 contract: None,
             });
-            let fixture = Fixture::new(launcher, layer).await?;
+            let fixture = Fixture::with(launcher, layer, adjust).await?;
             let still = crate::scheduler::queue::testing::stop_clock();
             let run = fixture.run().await?;
             Ok(Self {
@@ -6309,10 +6582,12 @@ exec "$0" crash"#,
     struct Panicking;
 
     impl crate::jail::review::Reviewer for Panicking {
-        fn review(
-            &self,
+        fn review<'a>(
+            &'a self,
+            _hub: &'a Arc<Hub>,
+            _state: &'a Arc<crate::repo_state::RepoState>,
             _run: crate::jail::review::ReviewerRun,
-        ) -> crate::jail::review::Reviewing<'_> {
+        ) -> crate::jail::review::Reviewing<'a> {
             Box::pin(async { std::panic::resume_unwind(Box::new("the review broke")) })
         }
     }
@@ -6493,23 +6768,26 @@ exec sleep 45"#,
         let root = tempfile::tempdir()?;
         let seen = fs::canonicalize(root.path())?.join("seen.jsonl");
         // The shell puts three guard requests after the fake worker's hello
-        // and copies what the hub answers, so the test reads both sides.
+        // and copies what the hub answers before it reports, so the test
+        // reads both sides.
         let script = r#"
 judge() {
   printf '{"kind":"guard.judge","id":%s,"run":"%s","tool":"Bash","class":"%s","target_class":"%s","input_digest":"sha256:%s"}\n' \
     "$1" "$EAWF_RUN" "$2" "$3" 0000000000000000000000000000000000000000000000000000000000000000
 }
 exec 3<&0
-cat <&3 > "$1" &
 "$0" report < /dev/null | {
   IFS= read -r hello
   printf '%s\n' "$hello"
   judge 1 git.write git_local
-  judge 2 fs.read_path outside
-  judge 3 hub.read_tool hub
+  judge 2 hub.read_tool hub
+  judge 3 fs.read_path outside
+  for answer in deny allow review deny; do
+    IFS= read -r line <&3
+    printf '%s\n' "$line" >> "$1"
+  done
   cat
 }
-wait
 "#;
         let launcher = Launcher::Program(WorkerProgram {
             program: "sh".into(),
@@ -6522,7 +6800,10 @@ wait
             folders: Vec::new(),
             contract: None,
         });
-        let fixture = Fixture::new(launcher, SUBSCRIPTION).await?;
+        let fixture = Fixture::with(launcher, SUBSCRIPTION, |workers| {
+            workers.reviewer = Arc::new(Denying::default());
+        })
+        .await?;
         let run = fixture.run().await?;
 
         let ended = fixture.ended(&run).await?;
@@ -6552,15 +6833,15 @@ wait
                 ),
                 (
                     json!(1),
-                    json!("deny"),
-                    json!("fs.read_path"),
-                    json!("outside")
-                ),
-                (
-                    json!(1),
                     json!("allow"),
                     json!("hub.read_tool"),
                     json!("hub")
+                ),
+                (
+                    json!(2),
+                    json!("deny"),
+                    json!("fs.read_path"),
+                    json!("outside")
                 ),
             ]
         );
@@ -6576,13 +6857,335 @@ wait
             answers,
             [
                 (json!(1), json!("deny")),
-                (json!(2), json!("review")),
-                (json!(2), json!("deny")),
-                (json!(3), json!("allow")),
+                (json!(2), json!("allow")),
+                (json!(3), json!("review")),
+                (json!(3), json!("deny")),
             ],
             "a reviewed request gets review, then the review's decision"
         );
         Ok(())
+    }
+
+    /// The tests of a Run whose calls go to a reviewer Run.
+    mod reviewed {
+        use std::fs;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use eawf_hook::rules::{RuleId, Tier};
+        use eawf_jail::policy::Profile;
+        use eawf_model::keys::RunKey;
+        use eawf_model::worker::{GuardJudge, Judgement, RefusalTier};
+        use eawf_store::record::Activity as StoreActivity;
+        use serde_json::{Value, json};
+
+        use super::{
+            Fixture, SUBSCRIPTION, TASK, TestResult, codes, repo_at, scenario, shell_worker,
+        };
+        use crate::jail::record::{Decisions, REFUSAL_FILE};
+        use crate::jail::review::{Reviews, RunReviewer};
+        use crate::resolve::repo_for;
+
+        /// The Run that asks, the fixture's first.
+        const AUTHOR: &str = "RUN-00000001";
+
+        /// The reviewer Run of the author's first review.
+        const REVIEWER: &str = "RUN-00000002";
+
+        /// The end of a reviewer that allows the call for the Run.
+        const ALLOWS: &str = r#""$0" report | verdict '{\\"verdict\\":\\"allow\\",\\"scope\\":\\"run\\",\\"reason\\":\\"needed\\"}'"#;
+
+        /// A fixture whose dispatched Run leaves the file `draft` in its
+        /// worktree, asks to read each folder of `asks` at once, writes the
+        /// answers to the file `seen` beside the main checkout and reports
+        /// after two answers to each. Its reviewer Runs run the shell line
+        /// `reviewer`, in which `verdict` puts its argument in the place of
+        /// the report's summary and `held` waits for the file `go` beside
+        /// the main checkout.
+        async fn asking(
+            asks: &[&str],
+            reviewer: &str,
+        ) -> Result<Fixture, Box<dyn std::error::Error>> {
+            let script = format!(
+                r#"
+beside="$PWD/../../../.."
+verdict() {{ sed "s|\"summary\":\"[^\"]*\"|\"summary\":\"$1\"|g"; }}
+held() {{ while [ ! -e "$beside/go" ]; do sleep 0.05; done; }}
+if [ "$EAWF_RUN" != {AUTHOR} ]; then {reviewer}
+exit; fi
+exec 3<&0
+echo work > draft
+"$0" report < /dev/null | {{
+  IFS= read -r hello
+  printf '%s\n' "$hello"
+  id=0
+  for target in {asks}; do
+    id=$((id + 1))
+    printf '{{"kind":"guard.judge","id":%s,"run":"%s","tool":"Read","class":"fs.read_path","target_class":"%s","input_digest":"sha256:%064d"}}\n' "$id" "$EAWF_RUN" "$target" 0
+  done
+  for target in {asks} {asks}; do
+    IFS= read -r line <&3
+    printf '%s\n' "$line" >> "$beside/seen"
+  done
+  cat
+}}"#,
+                asks = asks.join(" "),
+            );
+            Fixture::new(shell_worker(&script)?, SUBSCRIPTION).await
+        }
+
+        /// The folder beside the main checkout of a fixture of [`asking`].
+        fn beside(fixture: &Fixture) -> Result<PathBuf, Box<dyn std::error::Error>> {
+            let folder = fixture.main.parent().ok_or("the checkout has no parent")?;
+            Ok(folder.to_path_buf())
+        }
+
+        /// The judgements the author of an [`asking`] fixture read, each with
+        /// the id of its request.
+        fn seen(fixture: &Fixture) -> Result<Vec<(u64, Value)>, Box<dyn std::error::Error>> {
+            let Ok(text) = fs::read_to_string(beside(fixture)?.join("seen")) else {
+                return Ok(Vec::new());
+            };
+            text.lines()
+                .map(|line| {
+                    let line: Value = serde_json::from_str(line)?;
+                    let id = line["answer"].as_u64().ok_or("an answer has no id")?;
+                    Ok((id, line["reply"]["judgement"].clone()))
+                })
+                .collect()
+        }
+
+        /// The Runs the fixture's records opened, in order.
+        fn opened_runs(fixture: &Fixture) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+            Ok(fixture
+                .records()?
+                .iter()
+                .filter(|record| record["kind"] == "run.open")
+                .filter_map(|record| record["data"]["run"].as_str().map(str::to_owned))
+                .collect())
+        }
+
+        /// The file the author left in the worktree of the fixture's Task.
+        fn draft(fixture: &Fixture) -> Result<String, Box<dyn std::error::Error>> {
+            let tree = repo_at(&fixture.main).worktree(&TASK.to_lowercase());
+            Ok(fs::read_to_string(tree.join("draft"))?)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn run_reviewer_starts_one_reviewer_run_and_parses_its_verdict() -> TestResult {
+            let fixture = asking(&["outside"], ALLOWS).await?;
+            assert_eq!(fixture.run().await?, AUTHOR);
+
+            assert_eq!(fixture.ended(AUTHOR).await?["status"], "COMPLETED");
+
+            assert_eq!(opened_runs(&fixture)?, [AUTHOR, REVIEWER]);
+            let open = &fixture.of("run.open", REVIEWER)?[0];
+            assert_eq!(open["parent_run"], AUTHOR, "{open}");
+            assert_eq!(open["activity"], "review", "{open}");
+            let launch = fixture.of("run.launch", REVIEWER)?;
+            assert_eq!(launch.len(), 1, "{launch:?}");
+            assert_eq!(launch[0]["max_turns"], 2, "{launch:?}");
+            assert_eq!(fixture.ended(REVIEWER).await?["status"], "COMPLETED");
+            let answers: Vec<Value> = seen(&fixture)?
+                .into_iter()
+                .map(|(_, judgement)| judgement["decision"].clone())
+                .collect();
+            assert_eq!(answers, ["review", "allow"]);
+            let rows = fixture.of("sandbox_decision", AUTHOR)?;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0]["decided_by"], format!("reviewer:{REVIEWER}"));
+            assert_eq!(rows[0]["decision"], "allow");
+            assert_eq!(rows[0]["scope"], "run");
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn run_reviewer_fails_closed() -> TestResult {
+            // The second report breaks the protocol, so no Run that ends well
+            // gave the allow in the first.
+            let twice = format!(
+                r#"said=$({ALLOWS}); printf '%s\n' "$said"; printf '%s\n' "$said" | tail -n 1"#
+            );
+            // The last two come to no decision, so they count as no denial.
+            let parses = "the reviewer's answer is no JSON object";
+            for (reviewer, status, how) in [
+                (r#""$0" report"#, "COMPLETED", parses),
+                (r#""$0" no_report"#, "FAILED", "ended with no report"),
+                (r#""$0" crash"#, "FAILED", "ended with no report"),
+                (twice.as_str(), "FAILED", "ended with no report"),
+                (r#""$0" rate_limit"#, "FAILED", "did not come to decide"),
+                ("exit 1", "FAILED", "did not come to decide"),
+            ] {
+                let fixture = asking(&["outside"], reviewer).await?;
+                fixture.run().await?;
+
+                assert_eq!(fixture.ended(AUTHOR).await?["status"], "COMPLETED");
+
+                assert_eq!(
+                    fixture.ended(REVIEWER).await?["status"],
+                    status,
+                    "{reviewer}"
+                );
+                let answers = seen(&fixture)?;
+                let (_, answer) = &answers[1];
+                assert_eq!(answer["decision"], "deny", "{reviewer}: {answer}");
+                assert_eq!(answer["refusal"]["tier"], 2, "{reviewer}: {answer}");
+                let reason = answer["refusal"]["reason"].as_str().ok_or("no reason")?;
+                assert!(
+                    reason.starts_with("reviewer_unavailable: ") && reason.ends_with(how),
+                    "{reviewer}: {reason}"
+                );
+            }
+            Ok(())
+        }
+
+        /// Each of these endings gives the Run of a Task a salvage turn, a
+        /// retry or a commit.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_ended_reviewer_run_leaves_the_worktree_and_starts_nothing() -> TestResult {
+            for reviewer in [
+                r#""$0" crash"#,
+                r#""$0" error_max_turns"#,
+                r#""$0" report | sed 's|"changed_paths":\[[^]]*\]|"changed_paths":["draft"]|g'"#,
+            ] {
+                let fixture = asking(&["outside"], reviewer).await?;
+                fixture.run().await?;
+
+                fixture.ended(AUTHOR).await?;
+                fixture.ended(REVIEWER).await?;
+
+                fixture
+                    .hub
+                    .workers
+                    .live_runs()
+                    .wait_for(|live| *live == 0)
+                    .await?;
+                assert_eq!(opened_runs(&fixture)?, [AUTHOR, REVIEWER], "{reviewer}");
+                assert_eq!(fixture.of("run.launch", REVIEWER)?.len(), 1, "{reviewer}");
+                let errors = fixture.of("run.error", REVIEWER)?;
+                assert!(
+                    errors
+                        .iter()
+                        .all(|error| error["code"] != "commit_unbatched"),
+                    "{reviewer}: {errors:?}"
+                );
+                assert_eq!(draft(&fixture)?, "work\n", "{reviewer}");
+            }
+            Ok(())
+        }
+
+        /// The first answer to a request stops the worker's own time limit
+        /// for it, so none waits for the review before it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_review_under_way_holds_up_no_other_request() -> TestResult {
+            let fixture = asking(&["one", "two"], &format!("held; {ALLOWS}")).await?;
+            fixture.run().await?;
+            fixture.wait_for("run.phase", REVIEWER, |_| true).await?;
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while seen(&fixture)?.len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Ok::<(), Box<dyn std::error::Error>>(())
+            })
+            .await
+            .map_err(|_| "the second request waits for the first review")??;
+            let first: Vec<(u64, Value)> = seen(&fixture)?
+                .into_iter()
+                .map(|(id, judgement)| (id, judgement["decision"].clone()))
+                .collect();
+            assert_eq!(first, [(1, json!("review")), (2, json!("review"))]);
+
+            fs::write(beside(&fixture)?.join("go"), "")?;
+            assert_eq!(fixture.ended(AUTHOR).await?["status"], "COMPLETED");
+            assert_eq!(opened_runs(&fixture)?.len(), 3);
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_cancelled_author_ends_its_reviewer_run_first() -> TestResult {
+            // The reviewer heeds no cancel, so it lives until the hub kills it.
+            let stubborn = r#""$0" no_report < /dev/null | head -n 1; exec sleep 600"#;
+            let fixture = asking(&["outside"], stubborn).await?;
+            fixture.run().await?;
+            fixture.wait_for("run.phase", REVIEWER, |_| true).await?;
+
+            // The reviewer changes nothing about the Task's one Run.
+            let refused = fixture.dispatch("second").await?;
+            assert_eq!(codes(&refused), ["child_scope_active"], "{refused}");
+            assert_eq!(refused["errors"][0]["entity_ref"], AUTHOR, "{refused}");
+
+            fixture
+                .control(AUTHOR, json!({"control": "cancel"}), "cancel")
+                .await?;
+
+            assert_eq!(fixture.ended(AUTHOR).await?["status"], "CANCELLED");
+            let ends: Vec<String> = fixture
+                .records()?
+                .iter()
+                .filter(|record| {
+                    record["kind"] == "run.status" && record["data"]["status"] == "CANCELLED"
+                })
+                .filter_map(|record| record["data"]["run"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(ends, [REVIEWER, AUTHOR]);
+            assert_eq!(draft(&fixture)?, "work\n");
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reviewer_run_without_a_verdict_in_time_fails_and_ends() -> TestResult {
+            // Both Runs only wait, so the review asked here is the only one.
+            let fixture = Fixture::new(scenario("sleep")?, SUBSCRIPTION).await?;
+            fixture.run().await?;
+            fixture
+                .wait_for("run.phase", AUTHOR, |phase| phase["phase"] == "spawned")
+                .await?;
+            let state = repo_for(&fixture.hub, &fixture.main)
+                .await
+                .map_err(|refusal| format!("{refusal:?}"))?;
+            let run: RunKey = AUTHOR.parse()?;
+            let digest = format!("sha256:{}", "1".repeat(64)).try_into()?;
+            let decisions = Decisions::new(
+                run.clone(),
+                StoreActivity::Research,
+                digest,
+                Arc::clone(&state),
+                fixture.main.join(REFUSAL_FILE),
+            );
+            let reviews = Reviews::new(
+                Arc::clone(&fixture.hub),
+                state,
+                (run.clone(), TASK.parse()?),
+                Profile::Standard,
+                Some(Arc::new(RunReviewer)),
+            );
+            let request = GuardJudge {
+                id: 1,
+                run,
+                tool: "Read".to_owned(),
+                class: "fs.read_path".to_owned(),
+                target_class: "outside".to_owned(),
+                input_digest: format!("sha256:{}", "0".repeat(64)).try_into()?,
+            };
+            let rule = RuleId::parse("fs.read_path").ok_or("no such rule")?;
+            let until = tokio::time::Instant::now() + Duration::from_secs(3);
+
+            let answered = reviews
+                .request(&decisions, &request, (rule, Tier::Reviewer), until)
+                .await;
+
+            let Judgement::Deny { refusal } = answered.judgement else {
+                return Err("a review without a verdict let the call run".into());
+            };
+            assert_eq!(refusal.tier, RefusalTier::Reviewer);
+            assert_eq!(
+                refusal.reason,
+                "reviewer_unavailable: no verdict within 300 s"
+            );
+            assert_eq!(fixture.ended(REVIEWER).await?["status"], "CANCELLED");
+            Ok(())
+        }
     }
 
     /// A reviewer that denies every call, each as a reviewer Run of its own.
@@ -6590,10 +7193,12 @@ wait
     struct Denying(std::sync::atomic::AtomicU32);
 
     impl crate::jail::review::Reviewer for Denying {
-        fn review(
-            &self,
+        fn review<'a>(
+            &'a self,
+            _hub: &'a Arc<Hub>,
+            _state: &'a Arc<crate::repo_state::RepoState>,
             _run: crate::jail::review::ReviewerRun,
-        ) -> crate::jail::review::Reviewing<'_> {
+        ) -> crate::jail::review::Reviewing<'a> {
             use crate::jail::review::{Decision, ReviewFailed, Reviewed, Scope, Verdict};
 
             let number = 901 + self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -6603,6 +7208,7 @@ wait
                         .parse()
                         .map_err(|error| ReviewFailed {
                             reason: format!("{error}"),
+                            ran: true,
                         })?,
                     verdict: Verdict {
                         verdict: Decision::Deny,
@@ -6667,6 +7273,539 @@ exec sleep 600"#,
                 .count()
         });
         assert_eq!(waiting, 1, "one operator question is open");
+        Ok(())
+    }
+
+    /// A user layer under which each registry host goes to review.
+    fn strict() -> String {
+        format!("{SUBSCRIPTION}[jail]\nprofile = \"strict\"\n")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_denial_limit_reached_through_the_proxy_stops_a_silent_worker() -> TestResult {
+        let fixture = Fixture::with(scenario("sleep")?, &strict(), |workers| {
+            workers.reviewer = Arc::new(Denying::default());
+        })
+        .await?;
+        let run = fixture.run().await?;
+        fixture
+            .wait_for("run.phase", &run, |phase| phase["phase"] == "hello")
+            .await?;
+
+        let socket = super::proxy_socket(&fixture.run_home(&run), super::PROXY_SOCKET);
+        for _ in 0..3 {
+            let answer = connect_reply(socket.clone(), "index.crates.io").await?;
+            assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        }
+
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "CANCELLED", "{ended}");
+        let errors = fixture.of("run.error", &run)?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], "reviewer_denial_limit", "{errors:?}");
+        let rows = fixture.of("sandbox_decision", &run)?;
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows.iter().all(|row| row["tier"] == 2), "{rows:?}");
+        let questions = fixture
+            .records()?
+            .iter()
+            .filter(|record| record["kind"] == "question.set")
+            .count();
+        assert_eq!(questions, 1, "one operator question is open");
+        Ok(())
+    }
+
+    /// The question sets `fixture` holds records of.
+    fn question_sets(fixture: &Fixture) -> Result<usize, Box<dyn Error>> {
+        Ok(fixture
+            .records()?
+            .iter()
+            .filter(|record| record["kind"] == "question.set")
+            .count())
+    }
+
+    /// A Run one denial short of its limit whose third denial waits for the
+    /// repository's guard, which its question needs.
+    struct AtTheLimit {
+        fixture: Fixture,
+        run: String,
+        /// The worker ends once this file exists.
+        go: PathBuf,
+        _marks: TempDir,
+        socket: PathBuf,
+    }
+
+    impl AtTheLimit {
+        /// Dispatches the Run and has its first two hosts denied.
+        async fn new() -> Result<Self, Box<dyn Error>> {
+            let marks = tempfile::tempdir()?;
+            let go = marks.path().join("go");
+            let script = format!(
+                r#""$0" no_report < /dev/null | head -n 1
+while [ ! -e '{}' ]; do sleep 0.02; done"#,
+                go.display()
+            );
+            let fixture = Fixture::with(shell_worker(&script)?, &strict(), |workers| {
+                workers.reviewer = Arc::new(Denying::default());
+            })
+            .await?;
+            let run = fixture.run().await?;
+            fixture
+                .wait_for("run.phase", &run, |phase| phase["phase"] == "hello")
+                .await?;
+            let socket = super::proxy_socket(&fixture.run_home(&run), super::PROXY_SOCKET);
+            let this = Self {
+                fixture,
+                run,
+                go,
+                _marks: marks,
+                socket,
+            };
+            for host in ["index.crates.io", "static.crates.io"] {
+                this.denied(host).await?;
+            }
+            Ok(this)
+        }
+
+        /// Asks for `host`, which the proxy refuses.
+        async fn denied(&self, host: &str) -> TestResult {
+            let answer = connect_reply(self.socket.clone(), host).await?;
+            assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+            Ok(())
+        }
+
+        /// Holds the guard while the third denial comes and `meanwhile` runs.
+        async fn while_held(&self, meanwhile: impl AsyncFnOnce() -> TestResult) -> TestResult {
+            let state = crate::resolve::repo_for(&self.fixture.hub, &self.fixture.main)
+                .await
+                .map_err(|refusal| format!("{refusal:?}"))?;
+            let held = state.mutating().await;
+            let third = self.denied("crates.io");
+            let window = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(question_sets(&self.fixture)?, 0, "the question waits");
+                meanwhile().await?;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                drop(held);
+                Ok::<(), Box<dyn Error>>(())
+            };
+            let (third, window) = tokio::join!(third, window);
+            window?;
+            third
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_past_the_denial_limit_does_not_stop_the_run_before_its_question()
+    -> TestResult {
+        let at = AtTheLimit::new().await?;
+
+        at.while_held(async || at.denied("registry.npmjs.org").await)
+            .await?;
+
+        let ended = at.fixture.ended(&at.run).await?;
+        assert_eq!(ended["status"], "CANCELLED", "{ended}");
+        let errors = at.fixture.of("run.error", &at.run)?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], "reviewer_denial_limit", "{errors:?}");
+        assert_eq!(question_sets(&at.fixture)?, 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_that_ends_while_its_limit_question_opens_leaves_the_question() -> TestResult {
+        for (cancelled, status) in [(true, "CANCELLED"), (false, "FAILED")] {
+            let at = AtTheLimit::new().await?;
+
+            at.while_held(async || {
+                if cancelled {
+                    drop(cancelling(&at.fixture, &at.run)?);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                fs::write(&at.go, "")?;
+                Ok(())
+            })
+            .await?;
+
+            let ended = at.fixture.ended(&at.run).await?;
+            assert_eq!(ended["status"], status, "{ended}");
+            assert_eq!(question_sets(&at.fixture)?, 1, "{status}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_at_its_denial_limit_in_a_drain_has_its_question_and_the_drain_ends() -> TestResult
+    {
+        let at = AtTheLimit::new().await?;
+        let hub = Arc::clone(&at.fixture.hub);
+        let draining = tokio::spawn(async move { hub.repos.drain().await });
+        at.fixture.hub.repos.draining().await;
+
+        at.denied("crates.io").await?;
+
+        tokio::time::timeout(Duration::from_secs(30), draining).await??;
+        let ended = at.fixture.ended(&at.run).await?;
+        assert_eq!(ended["status"], "CANCELLED", "{ended}");
+        let errors = at.fixture.of("run.error", &at.run)?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], "reviewer_denial_limit", "{errors:?}");
+        assert_eq!(question_sets(&at.fixture)?, 1);
+        Ok(())
+    }
+
+    /// A reviewer that gives no verdict. The end of its review takes a while
+    /// and leaves a folder in the place of the run log's file, so the refusal
+    /// that answers the request cannot be recorded.
+    #[derive(Debug, Default)]
+    struct Spoiling {
+        /// The run log's folder, once the test knows it.
+        log: std::sync::OnceLock<PathBuf>,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    /// The file the log is kept as while [`Spoiling`] has it away, beside its
+    /// folder, and the file itself.
+    fn spoiled(log: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+        for entry in fs::read_dir(log)? {
+            let file = entry?.path();
+            let name = file
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default();
+            if name.starts_with("run-") {
+                return Ok((log.with_file_name("kept"), file));
+            }
+        }
+        Err("no run log".into())
+    }
+
+    struct Spoil<'a>(&'a Spoiling);
+
+    impl Drop for Spoil<'_> {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(500));
+            // Were the log not away, the refusal would have its row and the
+            // Run would end COMPLETED.
+            if let Some(log) = self.0.log.get()
+                && let Ok((kept, file)) = spoiled(log)
+            {
+                let _ = fs::rename(&file, kept).and_then(|()| fs::create_dir(file));
+            }
+        }
+    }
+
+    impl crate::jail::review::Reviewer for Spoiling {
+        fn review<'a>(
+            &'a self,
+            _hub: &'a Arc<Hub>,
+            _state: &'a Arc<crate::repo_state::RepoState>,
+            _run: crate::jail::review::ReviewerRun,
+        ) -> crate::jail::review::Reviewing<'a> {
+            self.asked.fetch_add(1, super::Ordering::SeqCst);
+            let spoil = Spoil(self);
+            Box::pin(async move {
+                let _spoil = spoil;
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_report_seals_before_the_refusal_of_an_ended_review_is_recorded() -> TestResult {
+        let marks = tempfile::tempdir()?;
+        let go = marks.path().join("go");
+        let script = format!(
+            r#""$0" report < /dev/null > '{0}/lines'
+head -n 1 '{0}/lines'
+while [ ! -e '{1}' ]; do sleep 0.02; done
+tail -n +2 '{0}/lines'"#,
+            marks.path().display(),
+            go.display()
+        );
+        let reviewer = Arc::new(Spoiling::default());
+        let asked = Arc::clone(&reviewer);
+        let fixture = Fixture::with(shell_worker(&script)?, &strict(), move |workers| {
+            workers.reviewer = asked;
+        })
+        .await?;
+        let log = repo_at(&fixture.main).runtime_path(RuntimeKind::Log);
+        reviewer.log.get_or_init(|| log.clone());
+        let run = fixture.run().await?;
+        fixture
+            .wait_for("run.phase", &run, |phase| phase["phase"] == "hello")
+            .await?;
+        let socket = super::proxy_socket(&fixture.run_home(&run), super::PROXY_SOCKET);
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        // No ending is written while the log is away.
+        let held = state.mutating().await;
+        let kept = log.with_file_name("kept");
+
+        let reported = async {
+            while reviewer.asked.load(super::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            fs::write(&go, "")?;
+            Ok::<(), Box<dyn Error>>(())
+        };
+        let (answer, reported) = tokio::join!(connect_reply(socket, "crates.io"), reported);
+        reported?;
+        let answer = answer?;
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        let (_, away) = spoiled(&log)?;
+        fs::remove_dir(&away)?;
+        fs::rename(&kept, &away)?;
+        drop(held);
+
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "FAILED", "{ended}");
+        assert_eq!(ended["exit_class"], "no_report", "{ended}");
+        assert!(fixture.of("sandbox_decision", &run)?.is_empty());
+        Ok(())
+    }
+
+    /// Gives its one verdict once the test lets it.
+    #[derive(Debug)]
+    struct Slow(tokio::sync::Semaphore, std::sync::atomic::AtomicUsize);
+
+    impl crate::jail::review::Reviewer for Slow {
+        fn review<'a>(
+            &'a self,
+            _hub: &'a Arc<Hub>,
+            _state: &'a Arc<crate::repo_state::RepoState>,
+            _run: crate::jail::review::ReviewerRun,
+        ) -> crate::jail::review::Reviewing<'a> {
+            self.1.fetch_add(1, super::Ordering::SeqCst);
+            Box::pin(async {
+                let _go = self.0.acquire().await;
+                Err(crate::jail::review::ReviewFailed {
+                    reason: "the test ended the review".to_owned(),
+                    ran: false,
+                })
+            })
+        }
+    }
+
+    /// A silent worker under a stall time of 60 s, whose connections go to
+    /// `reviewer`, on a stopped clock.
+    struct Silent {
+        run: Stopped,
+        socket: PathBuf,
+    }
+
+    impl Silent {
+        /// Dispatches the Run with `script` under the user layer `layer` and
+        /// waits for its hello.
+        async fn new(
+            script: &str,
+            layer: &str,
+            reviewer: Arc<dyn crate::jail::review::Reviewer>,
+        ) -> Result<Self, Box<dyn Error>> {
+            let run = Stopped::with(script, layer, move |workers| {
+                workers.reviewer = reviewer;
+            })
+            .await?;
+            run.recorded("run.phase", |data| data["phase"] == "hello")
+                .await;
+            acts().await;
+            let socket = super::proxy_socket(&run.fixture.run_home(&run.run), super::PROXY_SOCKET);
+            Ok(Self { run, socket })
+        }
+
+        /// Asks for a host of the reviewer's on a thread that ends with the
+        /// answer.
+        fn asks(&self) -> std::thread::JoinHandle<std::io::Result<String>> {
+            let socket = self.socket.clone();
+            std::thread::spawn(move || {
+                use std::io::{Read as _, Write as _};
+                let mut answer = String::new();
+                let mut client = std::os::unix::net::UnixStream::connect(socket)?;
+                client.write_all(b"CONNECT crates.io:443 HTTP/1.1\r\n\r\n")?;
+                client.read_to_string(&mut answer)?;
+                Ok(answer)
+            })
+        }
+
+        /// The stalls recorded so far.
+        fn stalls(&self) -> Result<usize, Box<dyn Error>> {
+            Ok(self.run.fixture.of("run.stall", &self.run.run)?.len())
+        }
+
+        /// Cancels the Run and waits for its end.
+        async fn end(self) -> TestResult {
+            let sending = self.run.cancel()?;
+            self.run.marked("closed").await;
+            passes(super::EXIT_GRACE + TICK).await;
+            tokio::time::resume();
+            assert_eq!(sending.settled().await.status, RunStatus::Cancelled);
+            Ok(())
+        }
+    }
+
+    /// [`STALLS_SOON`] where each registry host goes to review.
+    fn strict_stalls_soon(more: &str) -> String {
+        format!("{STALLS_SOON}{more}[jail]\nprofile = \"strict\"\n")
+    }
+
+    /// A [`Slow`] that lets `at_once` reviews end at a time.
+    fn slow(at_once: usize) -> Arc<Slow> {
+        Arc::new(Slow(
+            tokio::sync::Semaphore::new(at_once),
+            std::sync::atomic::AtomicUsize::new(0),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_worker_whose_connection_awaits_a_reviewer_is_not_stalled() -> TestResult {
+        let reviewer = slow(0);
+        let script = format!("{TOLD}exec sleep 600");
+        let silent = Silent::new(&script, &strict_stalls_soon(""), reviewer.clone()).await?;
+        let connection = silent.asks();
+        standing(|| reviewer.1.load(super::Ordering::SeqCst) == 1).await;
+        acts().await;
+
+        passes(Duration::from_secs(200)).await;
+        assert_eq!(silent.stalls()?, 0, "stalled as it waits for the hub");
+        reviewer.0.add_permits(1);
+        standing(|| connection.is_finished()).await;
+        acts().await;
+        passes(Duration::from_secs(50)).await;
+        assert_eq!(silent.stalls()?, 0, "the wait counted as silence");
+        passes(Duration::from_secs(11)).await;
+        silent.run.recorded("run.stall", |_| true).await;
+        silent.end().await
+    }
+
+    #[tokio::test]
+    async fn connections_no_reviewer_is_there_for_do_not_put_off_the_stall() -> TestResult {
+        let script = format!("{TOLD}exec sleep 600");
+        let silent = Silent::new(&script, &strict_stalls_soon(""), slow(1)).await?;
+        for _ in 0..2 {
+            let connection = silent.asks();
+            standing(|| connection.is_finished()).await;
+            acts().await;
+            assert_eq!(silent.stalls()?, 0, "stalled before the mark");
+            passes(Duration::from_secs(50)).await;
+        }
+        silent.run.recorded("run.stall", |_| true).await;
+        silent.end().await
+    }
+
+    /// The second connection waits from 200 s to 500 s, beside the first at
+    /// first.
+    #[tokio::test]
+    async fn overlapping_reviews_put_off_the_stall_for_300_s_and_the_wall_time_not_at_all()
+    -> TestResult {
+        let reviewer = slow(0);
+        let script = format!("{TOLD}exec sleep 600");
+        let layer = strict_stalls_soon("wall_seconds = 400\n");
+        let silent = Silent::new(&script, &layer, reviewer.clone()).await?;
+        let _first = silent.asks();
+        standing(|| reviewer.1.load(super::Ordering::SeqCst) == 1).await;
+        acts().await;
+        passes(Duration::from_secs(200)).await;
+        let second = silent.asks();
+        acts().await;
+        passes(Duration::from_secs(101)).await;
+        standing(|| reviewer.1.load(super::Ordering::SeqCst) == 2).await;
+        passes(Duration::from_secs(54)).await;
+        assert_eq!(silent.stalls()?, 0, "stalled before the bound");
+        passes(Duration::from_secs(10)).await;
+        standing(|| silent.stalls().is_ok_and(|stalls| stalls == 1)).await;
+
+        passes(Duration::from_secs(40)).await;
+        standing(|| silent.stalls().is_ok_and(|stalls| stalls == 2)).await;
+        tokio::time::resume();
+        let ended = silent.run.fixture.ended(&silent.run.run).await?;
+        assert_eq!(ended["status"], "CANCELLED", "{ended}");
+        standing(|| second.is_finished()).await;
+        Ok(())
+    }
+
+    /// Three reviewer Runs in a row give no verdict in time: ones that said
+    /// hello stop the Run, ones that never did not.
+    #[tokio::test]
+    async fn a_reviewer_run_that_hangs_counts_as_a_denial_only_after_its_hello() -> TestResult {
+        for (greets, phase) in [(true, "hello"), (false, "spawned")] {
+            let hello = if greets {
+                r#""$0" no_report < /dev/null | head -n 1;"#
+            } else {
+                ""
+            };
+            let script = format!(
+                r#"[ "$EAWF_RUN" = RUN-00000001 ] || {{ {hello} exec sleep 600; }}
+{TOLD}exec sleep 600"#
+            );
+            let reviewer = Arc::new(crate::jail::review::RunReviewer);
+            let silent = Silent::new(&script, &strict(), reviewer).await?;
+            let fixture = &silent.run.fixture;
+            let has = |kind: &str, run: &str, field: &str, value: &str| {
+                fixture
+                    .of(kind, run)
+                    .is_ok_and(|rows| rows.iter().any(|row| row[field] == value))
+            };
+            for reviewer in ["RUN-00000002", "RUN-00000003", "RUN-00000004"] {
+                let connection = silent.asks();
+                standing(|| has("run.phase", reviewer, "phase", phase)).await;
+                acts().await;
+                passes(crate::jail::review::REVIEW_LIMIT + TICK).await;
+                standing(|| connection.is_finished()).await;
+                while !has("run.status", reviewer, "status", "CANCELLED") {
+                    passes(super::EXIT_GRACE + TICK).await;
+                }
+            }
+            if greets {
+                tokio::time::resume();
+                let ended = fixture.ended(&silent.run.run).await?;
+                assert_eq!(ended["status"], "CANCELLED", "{ended}");
+                let errors = fixture.of("run.error", &silent.run.run)?;
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert_eq!(errors[0]["code"], "reviewer_denial_limit", "{errors:?}");
+                assert_eq!(question_sets(fixture)?, 1);
+            } else {
+                assert_eq!(question_sets(fixture)?, 0);
+                assert!(fixture.of("run.error", &silent.run.run)?.is_empty());
+                silent.end().await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_run_ends_the_review_its_proxy_waits_for() -> TestResult {
+        let fixture = Fixture::new(scenario("sleep")?, &strict()).await?;
+        let run = fixture.run().await?;
+        fixture
+            .wait_for("run.phase", &run, |phase| phase["phase"] == "hello")
+            .await?;
+        let socket = super::proxy_socket(&fixture.run_home(&run), super::PROXY_SOCKET);
+        let reviewer = "RUN-00000002";
+        let cancelled = async {
+            fixture
+                .wait_for("run.phase", reviewer, |phase| phase["phase"] == "hello")
+                .await?;
+            fixture
+                .control(&run, json!({"control": "cancel"}), "cancel")
+                .await
+        };
+
+        let (answer, cancelled) = tokio::join!(connect_reply(socket, "index.crates.io"), cancelled);
+
+        cancelled?;
+        let answer = answer?;
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert_eq!(fixture.ended(&run).await?["status"], "CANCELLED");
+        let ends: Vec<String> = fixture
+            .records()?
+            .iter()
+            .filter(|record| {
+                record["kind"] == "run.status" && record["data"]["status"] == "CANCELLED"
+            })
+            .filter_map(|record| record["data"]["run"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(ends, [reviewer, run.as_str()]);
         Ok(())
     }
 
@@ -7865,6 +9004,90 @@ exit 0
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_jail_of_a_reviewer_run_opens_the_worktree_for_reading() -> TestResult {
+        let fixture = Fixture::new(scenario("report")?, SUBSCRIPTION).await?;
+        let mut gated = Gated::new(&fixture).await?;
+        for (activity, reads_only) in [
+            (super::Activity::Review, true),
+            (super::Activity::Implement, false),
+        ] {
+            gated.start.activity = activity;
+            let jail = run_jail(
+                &fixture.hub.workers,
+                &fixture.main,
+                &gated.folders,
+                &gated.writable,
+                (&fixture.project, &gated.start),
+                &gated.start.program,
+                None,
+            );
+            assert_eq!(
+                matches!(
+                    jail.workspace,
+                    eawf_jail::Workspace::ReadOnlyWorktree { .. }
+                ),
+                reads_only,
+                "{activity:?}: {:?}",
+                jail.workspace
+            );
+        }
+        Ok(())
+    }
+
+    /// The reviewer allows the call only when it reads the author's file and
+    /// can write neither to the worktree nor to its git folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs /usr/bin/bwrap and the user's systemd"]
+    async fn a_reviewer_run_under_bwrap_reads_the_worktree_and_cannot_write_there() -> TestResult {
+        let fake = fake_worker()?;
+        let profile = fake.parent().ok_or("no parent")?;
+        let Launcher::Program(mut worker) = shell_worker(
+            r#"
+if [ "$EAWF_RUN" != RUN-00000001 ]; then
+  verdict=deny
+  if [ "$(cat draft)" = work ] && ! echo planted > planted \
+    && ! echo planted > "$(git rev-parse --git-dir)/planted"; then verdict=allow; fi
+  "$0" report | sed "s|\"summary\":\"[^\"]*\"|\"summary\":\"{\\\\\"verdict\\\\\":\\\\\"$verdict\\\\\",\\\\\"scope\\\\\":\\\\\"run\\\\\",\\\\\"reason\\\\\":\\\\\"r\\\\\"}\"|g"
+  exit
+fi
+exec 3<&0
+echo work > draft
+"$0" report < /dev/null | {
+  IFS= read -r hello
+  printf '%s\n' "$hello"
+  printf '{"kind":"guard.judge","id":1,"run":"%s","tool":"Read","class":"fs.read_path","target_class":"outside","input_digest":"sha256:%064d"}\n' "$EAWF_RUN" 0
+  IFS= read -r line <&3
+  IFS= read -r line <&3
+  cat
+}"#,
+        )?
+        else {
+            return Err("the worker is no program".into());
+        };
+        worker.folders = vec![profile.to_path_buf()];
+        let relay = eawf_testkit::binary::sibling("eawf-jail-relay", profile)?;
+        let instance = own_instance()?;
+        let fixture = Fixture::with(Launcher::Program(worker), SUBSCRIPTION, |workers| {
+            workers.confinement = Confinement::Jail;
+            workers.relay = relay;
+            use_systemd(workers, instance);
+        })
+        .await?;
+        let run = fixture.run().await?;
+
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        let rows = fixture.of("sandbox_decision", &run)?;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["decision"], "allow", "{rows:?}");
+        assert_eq!(rows[0]["decided_by"], "reviewer:RUN-00000002", "{rows:?}");
+        let tree = repo_at(&fixture.main).worktree("abc-0001");
+        assert_eq!(fs::read_to_string(tree.join("draft"))?, "work\n");
+        assert!(!tree.join("planted").exists());
+        Ok(())
+    }
+
     /// The Run's own jail shows neither the gate's home nor its socket: a
     /// worker reads, changes and creates nothing there, while the same
     /// script with the jail off does all three.
@@ -8412,7 +9635,7 @@ mod windows_tests {
             folders: vec![node.clone(), bundle.clone(), sdk.clone()],
             contract: None,
         };
-        let start = Start {
+        let mut start = Start {
             run,
             task: "ABC-0001".parse()?,
             batch: None,
@@ -8446,6 +9669,7 @@ mod windows_tests {
             limited: false,
             opened: None,
             retry_of: None,
+            review: None,
         };
 
         let writable = Writable::of(&folders, &tree)?;
@@ -8491,6 +9715,14 @@ mod windows_tests {
         );
         for folder in [r"home\AppData\Roaming", r"home\AppData\Local"] {
             assert!(run_dir.join(folder).is_dir(), "{folder}");
+        }
+
+        start.activity = Activity::Review;
+        let request = run_container(&workers, &main, &writable, &start, &program, 49_152)?
+            .request(&workers.env)?;
+        for folder in [&tree.path, &tree.git_dir] {
+            assert!(!request.filesystem.readwrite_paths.contains(&text(folder)));
+            assert!(request.filesystem.readonly_paths.contains(&text(folder)));
         }
 
         fs::remove_file(git.join(r"cmd\git.exe"))?;

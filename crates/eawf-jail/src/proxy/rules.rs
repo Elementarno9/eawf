@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 
 use eawf_hook::rules::RuleId;
+use eawf_model::keys::RunKey;
 
 use crate::activity::EgressClass;
 use crate::policy::{JailPolicy, Profile};
@@ -131,6 +132,19 @@ pub struct EgressDecision {
     pub target_class: Option<HostClass>,
     /// Allowed or refused, and under which row.
     pub verdict: Verdict,
+    /// The reviewer Run that gave the verdict; `None` when a rule or the
+    /// hub itself did.
+    pub reviewed_by: Option<ReviewedBy>,
+}
+
+/// The reviewer Run that decided a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewedBy {
+    /// Its key.
+    pub run: RunKey,
+    /// Whether its allow holds until the asking Run ends, and not for this
+    /// one request only.
+    pub for_run: bool,
 }
 
 /// The classes open for a gate, which runs repository code and no agent.
@@ -207,6 +221,7 @@ impl EgressRules {
             port: Some(port),
             target_class: Some(class),
             verdict,
+            reviewed_by: None,
         })
     }
 
@@ -349,6 +364,7 @@ pub fn malformed(host: &str, port: Option<u16>) -> Result<EgressDecision, Refusa
         port,
         target_class: None,
         verdict: Verdict::Deny(refusal),
+        reviewed_by: None,
     })
 }
 

@@ -234,12 +234,20 @@ pub enum RequestError {
     },
 }
 
-/// What a Run writes: the folder that is also its working directory.
+/// The folder a Run works in, which is also its working directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Workspace {
     /// A Task or scratch worktree, with its own git admin entry, the one
     /// writable part of the shared git directory.
     Worktree {
+        /// The worktree's folder.
+        path: PolicyPath,
+        /// `<main checkout>\.git\worktrees\<name>`.
+        git_admin: PolicyPath,
+    },
+    /// A Task worktree with its git admin entry that the Run reads and never
+    /// writes: a reviewer Run works beside the Run whose worktree it is.
+    ReadOnlyWorktree {
         /// The worktree's folder.
         path: PolicyPath,
         /// `<main checkout>\.git\worktrees\<name>`.
@@ -252,7 +260,9 @@ pub enum Workspace {
 impl Workspace {
     fn path(&self) -> &PolicyPath {
         match self {
-            Self::Worktree { path, .. } | Self::Output(path) => path,
+            Self::Worktree { path, .. }
+            | Self::ReadOnlyWorktree { path, .. }
+            | Self::Output(path) => path,
         }
     }
 }
@@ -398,7 +408,7 @@ pub struct RunContainer {
     pub program: PolicyPath,
     /// The worker's arguments, quoted into the command line.
     pub args: Vec<String>,
-    /// The folder the Run writes and starts in.
+    /// The folder the Run works and starts in.
     pub workspace: Workspace,
     /// The Run's private home `<hub home>\runs\<PROJECT>-<RUN>\home`,
     /// which holds its profile, application data and git configuration.
@@ -605,10 +615,11 @@ impl RunContainer {
         let path = self.path_value(&tool_folders)?;
         let env = self.env(hub, &path)?;
         let workspace = self.workspace.path();
-        let mut readwrite = vec![workspace.clone()];
-        if let Workspace::Worktree { git_admin, .. } = &self.workspace {
-            readwrite.push(git_admin.clone());
-        }
+        let mut readwrite = match &self.workspace {
+            Workspace::Worktree { path, git_admin } => vec![path.clone(), git_admin.clone()],
+            Workspace::Output(path) => vec![path.clone()],
+            Workspace::ReadOnlyWorktree { .. } => Vec::new(),
+        };
         readwrite.extend([
             self.run_home.clone(),
             self.run_tmp.clone(),
@@ -628,6 +639,9 @@ impl RunContainer {
                 git_admin.join("gitdir"),
                 git_admin.join("config.worktree"),
             ]);
+        }
+        if let Workspace::ReadOnlyWorktree { path, git_admin } = &self.workspace {
+            readonly.extend([path.clone(), git_admin.clone()]);
         }
         match &self.credential {
             Credential::Claude { file, .. } | Credential::Codex { file } => {
@@ -1601,6 +1615,25 @@ mod tests {
         assert_eq!(request.process.cwd, out.as_str());
         assert_eq!(request.filesystem.readwrite_paths.first(), Some(&out.0));
         assert_eq!(request.filesystem.readwrite_paths.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn review_workspace_is_read_only_in_every_render() -> TestResult {
+        let mut review = container(claude_login())?;
+        review.workspace = Workspace::ReadOnlyWorktree {
+            path: path(WORKTREE)?,
+            git_admin: path(ADMIN)?,
+        };
+        let review = review.request(&HubEnv::new())?;
+        assert_eq!(review.process.cwd, WORKTREE);
+        let writable = render(claude_login())?.filesystem;
+        for folder in [WORKTREE, ADMIN].map(str::to_owned) {
+            assert!(review.filesystem.readonly_paths.contains(&folder));
+            assert!(!review.filesystem.readwrite_paths.contains(&folder));
+            assert!(writable.readwrite_paths.contains(&folder));
+            assert!(!writable.readonly_paths.contains(&folder));
+        }
         Ok(())
     }
 

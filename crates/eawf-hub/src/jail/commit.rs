@@ -1510,7 +1510,7 @@ mod tests {
         let operator = committing.folders.path().join("operator-config");
         fs::write(
             &operator,
-            "[hook \"a.b\"]\n\tevent = pre-commit\n\tevent = pre-push\n\tcommand = \"echo ran >> $TMPDIR/ran; exit 3\"\n\tenabled\n",
+            "[hook \"a.b\"]\n\tevent = pre-commit\n\tevent = pre-push\n\tcommand = \"echo ran >> $TMPDIR/ran; exit 3\"\n\tenabled = true\n",
         )?;
         let path = operator.to_string_lossy().into_owned();
         git_in(main, &["config", "include.path", &path])?;

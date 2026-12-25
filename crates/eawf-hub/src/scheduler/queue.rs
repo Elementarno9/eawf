@@ -113,6 +113,9 @@ struct Live {
     estimate_mb: u64,
     queued_at: UtcTimestamp,
     admitted: Instant,
+    /// Whether it is a reviewer Run, which has the reviewer slot and takes
+    /// nothing of the pool.
+    reviewer: bool,
 }
 
 /// What one admission pass decided, acted on outside the lock.
@@ -173,6 +176,12 @@ impl Scheduler {
         let activity = start.activity;
         let estimate_mb = admission::estimate_mb(activity);
         let repo = Arc::clone(&state);
+        // What the queue shows until the first pass decides the Run.
+        let wait = if start.review.is_some() {
+            AdmissionWait::ReviewerSlot
+        } else {
+            AdmissionWait::MaxRuns
+        };
         let queued = Waiting {
             state,
             start,
@@ -180,7 +189,7 @@ impl Scheduler {
             estimate_mb,
             queued_at: registry::now()?,
             since: Instant::now(),
-            wait: AdmissionWait::MaxRuns,
+            wait,
             noticed: false,
         };
         self.lock().waiting.push(queued);
@@ -425,6 +434,7 @@ impl Scheduler {
         }
         let none_live = inner.live.is_empty();
         reading.live_runs = live_count(&inner);
+        let mut slot_taken = inner.live.values().any(|live| live.reviewer);
         let mut taken_mb = taken_mb(&inner);
         let mut decided = Decided::default();
         for mut waiting in std::mem::take(&mut inner.waiting) {
@@ -435,15 +445,22 @@ impl Scheduler {
             let paused = self
                 .logins
                 .paused(waiting.start.route.provider, waiting.start.auth);
+            let reviewer = waiting.start.review.is_some();
             let admitted = if paused {
                 Err(AdmissionWait::LoginPaused)
+            } else if reviewer {
+                admission::decide_reviewer(held, slot_taken)
             } else {
                 admission::decide(reading, held, taken_mb, waiting.estimate_mb)
             };
             match admitted {
                 Ok(()) => {
-                    taken_mb = taken_mb.saturating_add(waiting.estimate_mb);
-                    reading.live_runs += 1;
+                    if reviewer {
+                        slot_taken = true;
+                    } else {
+                        taken_mb = taken_mb.saturating_add(waiting.estimate_mb);
+                        reading.live_runs += 1;
+                    }
                     inner.live.insert(
                         hub_run(waiting.state.project(), &waiting.start.run),
                         Live {
@@ -454,6 +471,7 @@ impl Scheduler {
                             estimate_mb: waiting.estimate_mb,
                             queued_at: waiting.queued_at.clone(),
                             admitted: Instant::now(),
+                            reviewer,
                         },
                     );
                     decided.started.push(waiting);
@@ -476,13 +494,15 @@ impl Scheduler {
     }
 
     /// Reroutes each waiting Run on a paused login, then files the pause
-    /// notices whose counts changed.
+    /// notices whose counts changed. A reviewer Run keeps its route, as a
+    /// reroute picks one for the work of a Task.
     async fn reroute(&self, hub: &Hub) {
         let filings = {
             let mut inner = self.lock();
             let waiting = inner
                 .waiting
                 .iter_mut()
+                .filter(|waiting| waiting.start.review.is_none())
                 .map(|waiting| (&waiting.state, &mut waiting.start));
             self.logins.reroute(hub, waiting)
         };
@@ -848,18 +868,20 @@ pub(crate) fn run_urn(project: &ProjectCode, run: &RunKey) -> Result<Urn, UrnErr
     })
 }
 
-/// The number of live Runs; `hub.max_runs` bounds it far below `u32`.
+/// The number of live Runs in the pool, so without a reviewer Run;
+/// `hub.max_runs` bounds it far below `u32`.
 fn live_count(inner: &Inner) -> u32 {
-    u32::try_from(inner.live.len()).unwrap_or(u32::MAX)
+    let pooled = inner.live.values().filter(|live| !live.reviewer);
+    u32::try_from(pooled.count()).unwrap_or(u32::MAX)
 }
 
-/// The estimates of the live Runs admitted less than [`HOLD_ESTIMATE`] ago,
-/// in MB.
+/// The estimates of the live Runs in the pool admitted less than
+/// [`HOLD_ESTIMATE`] ago, in MB.
 fn taken_mb(inner: &Inner) -> u64 {
     inner
         .live
         .values()
-        .filter(|live| live.admitted.elapsed() < HOLD_ESTIMATE)
+        .filter(|live| !live.reviewer && live.admitted.elapsed() < HOLD_ESTIMATE)
         .fold(0, |sum, live| sum.saturating_add(live.estimate_mb))
 }
 

@@ -2,7 +2,8 @@
 //!
 //! A live worker Run that has sent no line for its provider's
 //! `stall_seconds` is stalled: the supervisor steers it once, and cancels
-//! it when it is still silent at its `wall_seconds` after launch. Each of
+//! it when it is still silent at its `wall_seconds` after launch. The time
+//! it waits for a reviewer Run is no silence, up to a limit. Each of
 //! the two steps writes one `run.stall` record of the silence so far.
 //! `runtime.run.stalls.read` lists the stalls that stand.
 
@@ -21,6 +22,7 @@ use tokio::time::Instant;
 
 use super::domain::refused;
 use super::{Call, Method, Reply, params, result};
+use crate::jail::review::REVIEW_LIMIT;
 use crate::registry::{self, Refusal};
 use crate::repo_state::RepoState;
 use crate::resolve::repo_for;
@@ -126,6 +128,11 @@ pub(crate) struct StallWatch<'a> {
     heard_at: Instant,
     /// The same moment on the wall clock, which the records name.
     heard_time: SystemTime,
+    /// Since when a request waits for a reviewer Run; `None` when none does.
+    review_since: Option<Instant>,
+    /// The time spent waiting for reviewer Runs since the last line and
+    /// before `review_since`, at most [`REVIEW_LIMIT`].
+    reviewed: Duration,
     /// Whether the standing silence was steered already.
     steered: bool,
 }
@@ -182,14 +189,18 @@ impl<'a> StallWatch<'a> {
             wall_at: now + wall,
             heard_at: now,
             heard_time: SystemTime::now(),
+            review_since: None,
+            reviewed: Duration::ZERO,
             steered: false,
         }
     }
 
     /// When [`StallWatch::fire`] is due: the stall mark of the silence, and
-    /// once it was steered, the wall time, but not before the mark.
+    /// once it was steered, the wall time, but not before the mark. A request
+    /// that waits for a reviewer Run now may use up what is left out.
     pub(crate) fn due(&self) -> Instant {
-        let mark = self.heard_at + self.stall;
+        let left_out = self.review_since.map_or(self.reviewed, |_| REVIEW_LIMIT);
+        let mark = self.heard_at + self.stall + left_out;
         if self.steered {
             self.wall_at.max(mark)
         } else {
@@ -202,9 +213,28 @@ impl<'a> StallWatch<'a> {
     pub(crate) fn heard(&mut self) {
         self.heard_at = Instant::now();
         self.heard_time = SystemTime::now();
+        self.review_since = self.review_since.map(|_| self.heard_at);
+        self.reviewed = Duration::ZERO;
         if self.steered {
             self.steered = false;
             self.stalls.clear(&self.project, &self.run);
+        }
+    }
+
+    /// Takes in whether any request of the Run is `waiting` for a reviewer
+    /// Run now. The worker is silent then for the hub's sake, so that time is
+    /// left out of its silence, however many wait at once, but no more than
+    /// [`REVIEW_LIMIT`] between two of its lines: a request is no line, and a
+    /// silent worker's processes can go on sending them. A silence already
+    /// steered runs on to the wall time.
+    pub(crate) fn awaits_review(&mut self, waiting: bool) {
+        match (waiting, self.review_since) {
+            (true, None) if !self.steered => self.review_since = Some(Instant::now()),
+            (false, Some(since)) => {
+                self.reviewed = REVIEW_LIMIT.min(self.reviewed + since.elapsed());
+                self.review_since = None;
+            }
+            (true | false, _) => {}
         }
     }
 
@@ -301,7 +331,7 @@ mod tests {
     use eawf_model::keys::{RunKey, TaskKey};
     use serde_json::json;
 
-    use super::{Fired, StallWatch, Stalls};
+    use super::{Fired, REVIEW_LIMIT, StallWatch, Stalls};
     use crate::repo_state::RepoState;
     use crate::resolve::repo_for;
     use crate::scheduler::queue::testing::{Fixture, SUBSCRIPTION, TestResult, task};
@@ -381,6 +411,33 @@ mod tests {
         // Heard again, the next deadline is a steer, not the cancel.
         tokio::time::sleep_until(watch.due()).await;
         assert!(matches!(watch.fire(&state, None).await, Fired::Steer(_)));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_line_gives_a_waiting_request_its_whole_time_again() -> TestResult {
+        let stalls = Stalls::default();
+        let mut watch = StallWatch::with(&stalls, "ABC".parse()?, keys()?, STALL, WALL);
+        watch.awaits_review(true);
+        tokio::time::advance(Duration::from_secs(200)).await;
+        watch.heard();
+        let heard = tokio::time::Instant::now();
+        assert_eq!(watch.due(), heard + STALL + REVIEW_LIMIT);
+        tokio::time::advance(Duration::from_secs(200)).await;
+        watch.awaits_review(false);
+        assert_eq!(watch.due(), heard + STALL + Duration::from_secs(200));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_steered_silence_keeps_its_wall_time_when_a_request_waits() -> TestResult {
+        let stalls = Stalls::default();
+        let mut watch = StallWatch::with(&stalls, "ABC".parse()?, keys()?, STALL, WALL);
+        let launched = tokio::time::Instant::now();
+        tokio::time::advance(STALL).await;
+        watch.steered = true;
+        watch.awaits_review(true);
+        assert_eq!(watch.due(), launched + WALL);
         Ok(())
     }
 

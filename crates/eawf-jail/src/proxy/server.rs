@@ -23,7 +23,7 @@ use crate::proxy::host::{Host, is_local_address};
 use crate::proxy::rules::{
     EgressDecision, EgressRules, Grants, HostClass, ResearchQuota, Verdict, malformed,
 };
-use crate::refusal::Refusal;
+use crate::refusal::{Refusal, RefusalError};
 
 /// The longest request head the proxy reads before it refuses the
 /// request; a `CONNECT` head is a few hundred bytes.
@@ -44,6 +44,16 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 pub trait DecisionSink: Send + Sync {
     /// Records one decision, before the client sees its answer.
     fn record(&self, decision: EgressDecision);
+}
+
+/// Decides the hosts a rule sends to review. The hub's implementation
+/// starts a reviewer Run, or answers from an earlier verdict.
+pub trait HostReview: Send + Sync {
+    /// Decides `decision`, the refusal of `host` under
+    /// [`RuleId::EgressReviewDomain`], and returns what holds in its place:
+    /// an allow, or the refusal the client gets, which is recorded already.
+    /// Blocks the calling connection's thread until then.
+    fn review(&self, host: &Host, decision: EgressDecision) -> EgressDecision;
 }
 
 /// Resolves a host name or address on a port to the addresses to try, in
@@ -127,6 +137,9 @@ pub struct RunEgress {
     pub quota: Arc<ResearchQuota>,
     /// The Run's decision record.
     pub sink: Arc<dyn DecisionSink>,
+    /// Decides the hosts a rule sends to review; `None` for a gate and a
+    /// reviewer Run, which ask nobody, so the rule's refusal stands.
+    pub review: Option<Arc<dyn HostReview>>,
     /// Where allowed tunnels go.
     pub dial: Dial,
 }
@@ -273,22 +286,18 @@ fn handle(client: Stream, egress: &RunEgress) -> io::Result<()> {
     let mut reader = BufReader::new(client.try_clone()?);
     let mut writer = client;
     let target = read_head(&mut reader)?;
-    let decision = match &target {
+    let decided = match &target {
         Some(Target {
             host,
             port: Some(port),
         }) => match Host::parse(host) {
-            Some(canonical) => {
-                egress
-                    .rules
-                    .decide(&canonical, *port, egress.grants.as_ref(), &egress.quota)
-            }
-            None => malformed(host, Some(*port)),
+            Some(canonical) => decide(egress, &canonical, *port),
+            None => malformed(host, Some(*port)).map(Decided::unrecorded),
         },
-        Some(Target { host, port: None }) => malformed(host, None),
-        None => malformed("", None),
+        Some(Target { host, port: None }) => malformed(host, None).map(Decided::unrecorded),
+        None => malformed("", None).map(Decided::unrecorded),
     };
-    let Ok(decision) = decision else {
+    let Ok(Decided { decision, recorded }) = decided else {
         return writer
             .write_all(b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n");
     };
@@ -307,13 +316,54 @@ fn handle(client: Stream, egress: &RunEgress) -> io::Result<()> {
         Verdict::Allow(_) => b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec(),
         Verdict::Deny(refusal) => denial(refusal, &decision.host).into_bytes(),
     };
-    egress.sink.record(decision);
+    if !recorded {
+        egress.sink.record(decision);
+    }
     writer.write_all(&reply)?;
     let Some(upstream) = upstream else {
         return writer.shutdown(Shutdown::Write);
     };
     writer.set_read_timeout(None)?;
     tunnel(reader, writer, upstream)
+}
+
+/// A decision, and whether its row is written already.
+struct Decided {
+    decision: EgressDecision,
+    recorded: bool,
+}
+
+impl Decided {
+    const fn unrecorded(decision: EgressDecision) -> Self {
+        Self {
+            decision,
+            recorded: false,
+        }
+    }
+}
+
+/// Decides a `CONNECT` to `host` on `port` by the rules of `egress`, and by
+/// its reviewer when the rules send the host there.
+///
+/// # Errors
+///
+/// As [`EgressRules::decide`].
+fn decide(egress: &RunEgress, host: &Host, port: u16) -> Result<Decided, RefusalError> {
+    let decision = egress
+        .rules
+        .decide(host, port, egress.grants.as_ref(), &egress.quota)?;
+    Ok(match (&egress.review, &decision.verdict) {
+        (Some(reviewer), Verdict::Deny(refusal))
+            if refusal.rule_id == RuleId::EgressReviewDomain =>
+        {
+            let decision = reviewer.review(host, decision);
+            Decided {
+                recorded: matches!(decision.verdict, Verdict::Deny(_)),
+                decision,
+            }
+        }
+        _ => Decided::unrecorded(decision),
+    })
 }
 
 /// Reads the request head and returns the target of a `CONNECT`, or
@@ -391,6 +441,7 @@ fn refuse_resolved_local(decision: EgressDecision) -> io::Result<EgressDecision>
     Ok(EgressDecision {
         target_class: Some(HostClass::Local),
         verdict: Verdict::Deny(refusal),
+        reviewed_by: None,
         ..decision
     })
 }
@@ -480,6 +531,7 @@ pub fn self_test(scratch: &Path) -> Result<(), SelfTestError> {
             grants: Arc::new(NoGrants),
             quota: Arc::default(),
             sink: Arc::new(Discard),
+            review: None,
             dial: Dial::Fixed(upstream_address),
         })
         .map_err(SelfTestError::Setup)?;

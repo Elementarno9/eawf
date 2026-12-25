@@ -8,8 +8,12 @@ use eawf_hook::rules::{RuleId, Tier};
 use eawf_model::run::RunBinding;
 
 use super::host::Host;
-use super::rules::{EgressDecision, EgressRules, Grants, HostClass, ResearchQuota, Verdict};
-use super::server::{DecisionSink, Dial, Endpoint, Proxy, ProxyHandle, RunEgress, Stream};
+use super::rules::{
+    EgressDecision, EgressRules, Grants, HostClass, ResearchQuota, ReviewedBy, Verdict,
+};
+use super::server::{
+    DecisionSink, Dial, Endpoint, HostReview, Proxy, ProxyHandle, RunEgress, Stream,
+};
 use crate::activity::{Activity, EgressClass};
 use crate::policy::{JailPolicy, Profile};
 use crate::provider::Provider;
@@ -105,6 +109,16 @@ fn serve(
     grants: Arc<dyn Grants>,
     dial: Dial,
 ) -> Result<(ProxyHandle, Arc<Recorder>, PathBuf), Box<dyn std::error::Error>> {
+    serve_reviewed(rules, grants, dial, None)
+}
+
+/// [`serve`] with the reviewer `review`.
+fn serve_reviewed(
+    rules: EgressRules,
+    grants: Arc<dyn Grants>,
+    dial: Dial,
+    review: Option<Arc<dyn HostReview>>,
+) -> Result<(ProxyHandle, Arc<Recorder>, PathBuf), Box<dyn std::error::Error>> {
     let dir = scratch()?;
     let proxy = Proxy::bind(&dir.join("proxy.sock"))?;
     let recorder = Arc::new(Recorder::default());
@@ -114,6 +128,7 @@ fn serve(
         grants,
         quota: Arc::default(),
         sink,
+        review,
         dial,
     })?;
     Ok((handle, recorder, dir))
@@ -137,6 +152,166 @@ fn untouched_upstream() -> std::io::Result<(TcpListener, SocketAddr)> {
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
     Ok((listener, address))
+}
+
+mod reviewed {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+
+    use eawf_hook::rules::RuleId;
+
+    use super::{
+        Dial, EgressDecision, EgressRules, GrantHosts, Host, HostClass, HostReview, Profile,
+        ReviewedBy, TestResult, Verdict, connect, denied, host, read_reply, rule_of, rules,
+        serve_reviewed, untouched_upstream,
+    };
+    use crate::activity::Activity;
+
+    /// Allows every host it is asked for when `allows`, and keeps the hosts.
+    struct Asked {
+        allows: bool,
+        hosts: Mutex<Vec<String>>,
+    }
+
+    impl Asked {
+        fn new(allows: bool) -> Arc<Self> {
+            Arc::new(Self {
+                allows,
+                hosts: Mutex::default(),
+            })
+        }
+    }
+
+    impl HostReview for Asked {
+        fn review(&self, host: &Host, decision: EgressDecision) -> EgressDecision {
+            self.hosts.lock().unwrap().push(host.to_string());
+            let verdict = if self.allows {
+                Verdict::Allow(RuleId::EgressReviewDomain)
+            } else {
+                decision.verdict
+            };
+            EgressDecision {
+                verdict,
+                reviewed_by: Some(ReviewedBy {
+                    run: "RUN-00000002".parse().unwrap(),
+                    for_run: true,
+                }),
+                ..decision
+            }
+        }
+    }
+
+    /// Asks a proxy of `rules` and `review` for each host of `hosts`, and
+    /// returns the first line of each reply and the decisions recorded.
+    fn ask(
+        rules: EgressRules,
+        dial: Dial,
+        review: &Arc<Asked>,
+        hosts: &[&str],
+    ) -> Result<(Vec<String>, Vec<EgressDecision>), Box<dyn std::error::Error>> {
+        let grants = Arc::new(GrantHosts(vec![host("granted.example")]));
+        let review: Arc<dyn HostReview> = review.clone();
+        let (proxy, recorder, dir) = serve_reviewed(rules, grants, dial, Some(review))?;
+        let mut replies = Vec::new();
+        for host in hosts {
+            let request = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+            let mut client = connect(proxy.endpoint(), &request)?;
+            client.shutdown(std::net::Shutdown::Write)?;
+            let reply = read_reply(&mut client)?;
+            replies.push(reply.lines().next().unwrap_or_default().to_owned());
+        }
+        proxy.stop();
+        std::fs::remove_dir_all(&dir)?;
+        let decisions = recorder.0.lock().unwrap().clone();
+        Ok((replies, decisions))
+    }
+
+    #[test]
+    fn a_reviewer_opens_or_shuts_the_host_a_rule_sends_to_it() -> TestResult {
+        for (allows, answer) in [(true, "HTTP/1.1 200"), (false, "HTTP/1.1 403")] {
+            let upstream = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let address = upstream.local_addr()?;
+            // The upstream closes each tunnel at once.
+            std::thread::spawn(move || upstream.accept().map(drop));
+            let review = Asked::new(allows);
+            let (replies, decisions) = ask(
+                rules(Activity::Implement, Profile::Strict, None),
+                Dial::Fixed(address),
+                &review,
+                &["index.crates.io"],
+            )?;
+            assert!(replies[0].starts_with(answer), "{replies:?}");
+            assert_eq!(*review.hosts.lock().unwrap(), ["index.crates.io"]);
+            // The reviewer records its refusals itself.
+            assert_eq!(decisions.len(), usize::from(allows), "{decisions:?}");
+            assert!(
+                decisions
+                    .iter()
+                    .all(|decision| { !denied(decision) && decision.reviewed_by.is_some() }),
+                "{decisions:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Under these rules every one of the hosts has a refusal or a grant of
+    /// its own.
+    #[test]
+    fn no_other_refusal_reaches_the_reviewer() -> TestResult {
+        let (_upstream, address) = untouched_upstream()?;
+        let review = Asked::new(true);
+        for (profile, activity, hosts) in [
+            (
+                Profile::Strict,
+                Activity::Implement,
+                &[
+                    "127.0.0.1",
+                    "localhost",
+                    "origin.example",
+                    "docs.rs",
+                    "example.org",
+                    "not a host",
+                ][..],
+            ),
+            (Profile::Strict, Activity::Review, &["index.crates.io"][..]),
+            (Profile::Standard, Activity::Implement, &["example.org"][..]),
+        ] {
+            let (replies, decisions) = ask(
+                rules(activity, profile, Some("origin.example")),
+                Dial::Fixed(address),
+                &review,
+                hosts,
+            )?;
+            assert!(
+                replies
+                    .iter()
+                    .all(|reply| reply.starts_with("HTTP/1.1 403")),
+                "{replies:?}"
+            );
+            assert_eq!(decisions.len(), hosts.len(), "{decisions:?}");
+        }
+        assert_eq!(*review.hosts.lock().unwrap(), [""; 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_allowed_host_that_resolves_only_to_local_addresses_stays_shut() -> TestResult {
+        let review = Asked::new(true);
+        let resolve = |_: &str, port: u16| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]);
+        let (replies, decisions) = ask(
+            rules(Activity::Implement, Profile::Strict, None),
+            Dial::System(resolve),
+            &review,
+            &["index.crates.io"],
+        )?;
+        assert!(replies[0].starts_with("HTTP/1.1 403"), "{replies:?}");
+        assert_eq!(review.hosts.lock().unwrap().len(), 1);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(rule_of(&decisions[0]), RuleId::EgressLocal);
+        assert_eq!(decisions[0].target_class, Some(HostClass::Local));
+        assert_eq!(decisions[0].reviewed_by, None, "no reviewer refused it");
+        Ok(())
+    }
 }
 
 mod canonical_host {

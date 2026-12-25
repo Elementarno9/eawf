@@ -72,28 +72,44 @@ enum Decided {
     Write(Box<QuestionSetOpened>),
 }
 
-/// Writes the set of `request`, stamped `stamp`, unless a request under
-/// its key already opened one, and answers its keys.
+/// Opens the set of `request`, stamped `stamp`, in the repository its `cwd`
+/// lies in, as [`opened_in`] does.
 ///
 /// # Errors
 ///
-/// Stops with the refusal of the repository lookup, of a set that fails
-/// [`QuestionSet::validate`] or holds a question that is not waiting, of
-/// an idempotency key used for another request, and of the store when the
-/// record is not written.
+/// Stops with the refusal of the repository lookup, and as [`opened_in`]
+/// does.
 pub(crate) async fn opened(
     hub: &Arc<Hub>,
     request: QuestionOpenParams,
     stamp: RequestStamp,
 ) -> Result<QuestionOpenAnswer, Stop> {
     let state = repo_for(hub, &request.cwd).await?;
+    opened_in(&state, request, stamp).await
+}
+
+/// Writes the set of `request`, stamped `stamp`, in the repository `state`,
+/// unless a request under its key already opened one, and answers its keys.
+/// A caller that holds the repository opens its question here also while the
+/// hub drains, when the lookup refuses.
+///
+/// # Errors
+///
+/// Stops with the refusal of a set that fails [`QuestionSet::validate`] or
+/// holds a question that is not waiting, of an idempotency key used for
+/// another request, and of the store when the record is not written.
+pub(crate) async fn opened_in(
+    state: &RepoState,
+    request: QuestionOpenParams,
+    stamp: RequestStamp,
+) -> Result<QuestionOpenAnswer, Stop> {
     let alone = state.mutating().await;
     // The receipts of every mutation are checked, and a Run move may hold
     // one, so the run stream is taken first.
     let runs = state
         .load_runs_locked(&alone)
         .await
-        .map_err(|error| store_refusal(&state, &error))?;
+        .map_err(|error| store_refusal(state, &error))?;
     let decided = state.read(|index| -> Result<Decided, Stop> {
         if let Some(receipt) = prior(index, &stamp, runs)? {
             let opened = index
@@ -124,9 +140,9 @@ pub(crate) async fn opened(
             actor: HUB_ACTOR.to_owned(),
             body: Body::QuestionSet(opened),
         })
-        .map_err(|error| store_refusal(&state, &error))?
+        .map_err(|error| store_refusal(state, &error))?
         .await
-        .map_err(|error| store_refusal(&state, &error))?;
+        .map_err(|error| store_refusal(state, &error))?;
     Ok(answer)
 }
 

@@ -10,7 +10,8 @@
 //! waits for it; a Task whose last Run
 //! failed on infrastructure and never got its retry gets it; each Batch loop
 //! continues after its last journalled step; of two Runs an earlier build
-//! let one Task have at once, one goes on; and one notice tells the
+//! let one Task have at once, one goes on; a reviewer Run is never taken up
+//! again, as the Run it works for asks anew; and one notice tells the
 //! operator what a hub stop without a drain cost. A Run no route takes now
 //! stays QUEUED with a notice that says what to do. The login pauses of the
 //! last hub hold again before any of these Runs is admitted. A drain leaves
@@ -37,11 +38,12 @@ use eawf_store::log::NewRecord;
 use tokio::task::{JoinHandle, JoinSet};
 
 use eawf_store::record::{
-    Activity, BatchStep, BatchStepDone, Body, EntityRow, ErrorSide, LoginPaused, ObjectId, Payload,
-    RunError, RunStatusCause, RunStatusSet, UtcMillis,
+    BatchStep, BatchStepDone, Body, EntityRow, ErrorSide, LoginPaused, ObjectId, Payload, RunError,
+    RunStatusCause, RunStatusSet, UtcMillis,
 };
 
 use crate::index::{CurrentStatus, Index, RunsLoaded, is_terminal};
+use crate::jail::review;
 use crate::journal::{self, Continuation};
 use crate::notice::{self, Cause};
 use crate::ops::dispatch::NoStart;
@@ -222,8 +224,6 @@ struct Facts {
     limited: BTreeSet<String>,
     /// Every journalled Batch step, in log order.
     steps: Vec<BatchStep>,
-    /// The reviewer Runs, which work beside the Run that asked for them.
-    reviewers: BTreeSet<String>,
 }
 
 /// How a Run ended with an exit class.
@@ -316,7 +316,7 @@ async fn recover_from(
     facts: Facts,
 ) -> Result<Recovered, RecoveryError> {
     let mut recovered = Recovered::default();
-    let (mut interrupted, queued, owed) = {
+    let (mut interrupted, queued, owed, reviewers) = {
         let alone = state.mutating().await;
         let runs = state.load_runs_locked(&alone).await?;
         let (running, mut interrupted, queued) = state.read(|index| {
@@ -346,6 +346,14 @@ async fn recover_from(
             recovered.marked.push(run.clone());
             interrupted.push(run);
         }
+        let reviewers: BTreeSet<String> = state.read(|index| {
+            interrupted
+                .iter()
+                .chain(&queued)
+                .filter(|run| review::is_reviewer(index, run, runs))
+                .map(RunKey::to_string)
+                .collect()
+        });
         let created: BTreeMap<String, RunRecord> = state.read(|index| {
             index
                 .created_rows()
@@ -381,7 +389,7 @@ async fn recover_from(
             })
             .collect();
         let owed = state.read(|index| owed_a_retry(index, runs, &facts, &created));
-        (interrupted, queued, owed)
+        (interrupted, queued, owed, reviewers)
     };
     let instance = hub.workers.instance.clone();
     let project = state.project().clone();
@@ -400,44 +408,48 @@ async fn recover_from(
             false
         });
     }
+    // A reviewer Run ends here, before anything is done to the worktree it
+    // read, which is that of the Run it worked for.
+    let is_reviewer = |run: &RunKey| reviewers.contains(run.as_str());
+    let (reviews, interrupted): (Vec<_>, Vec<_>) = interrupted
+        .into_iter()
+        .partition(|one| is_reviewer(&one.run));
+    for one in reviews {
+        if let Err(error) = end_kept(
+            hub,
+            state,
+            &one.run,
+            REVIEW_NOT_RESUMED,
+            not_resumed(&one.run),
+        )
+        .await
+        {
+            tracing::error!(run = one.run.as_str(), %error, "the interrupted reviewer Run was not ended");
+        }
+    }
+    let (reviews, queued): (Vec<_>, Vec<_>) = queued
+        .into_iter()
+        .partition(|(row, _)| is_reviewer(&row.key));
+    for (row, _) in reviews {
+        let message = not_resumed(&row.key);
+        let ended =
+            queue::end_unstarted(hub, state, &row.key, REVIEW_NOT_RESUMED, message, None).await;
+        if let Err(error) = ended {
+            tracing::error!(run = row.key.as_str(), %error, "the queued reviewer Run was not ended");
+        }
+    }
     #[cfg(any(windows, test))]
     if !interrupted.is_empty() || !queued.is_empty() || !owed.is_empty() {
         crate::worker::supervise::check_jail(&hub.workers, state.repo()).await;
     }
     let facts = Arc::new(facts);
-    let (interrupted, mut behind) = one_per_task(hub, state, &facts, interrupted).await;
+    let (interrupted, behind) = one_per_task(hub, state, interrupted).await;
     let mut starts = Vec::new();
     let mut late: Vec<Late> = Vec::new();
     // A save may wait for its whole time limit on a file the Run left, so
     // all of them run at once, under one limit.
     let mut deciding = Vec::new();
-    // The first interrupted Run of each Task, with its Task.
-    let mut firsts: Vec<(RunBinding, RunKey)> = Vec::new();
     for interrupted in interrupted {
-        // A reviewer Run and the Run it works for share a worktree, so the
-        // second is looked at once the first is decided.
-        let task = matches!(interrupted.binding, RunBinding::Task(_));
-        let shared = |(other, _): &(Interrupted, Begun)| other.binding == interrupted.binding;
-        if task && deciding.iter().any(shared) {
-            for (interrupted, begun) in std::mem::take(&mut deciding) {
-                match begun.saved(interrupted).await {
-                    Ok((interrupted, ready)) => starts.extend(
-                        decide(hub, state, &facts, &interrupted, ready, &mut recovered).await,
-                    ),
-                    Err(slow) => late.push(*slow),
-                }
-            }
-        }
-        if task && let Some(late) = late.iter_mut().find(|late| late.works_on(&interrupted)) {
-            late.followers.push(interrupted);
-            continue;
-        }
-        if task {
-            match firsts.iter().find(|(of, _)| *of == interrupted.binding) {
-                Some((_, first)) => behind.push((interrupted.run.clone(), first.clone())),
-                None => firsts.push((interrupted.binding.clone(), interrupted.run.clone())),
-            }
-        }
         let begun = begin(hub, state, &facts, &interrupted).await;
         deciding.push((interrupted, begun));
     }
@@ -519,7 +531,7 @@ fn owed_a_retry(
     let mut last: BTreeMap<&str, (&RunRecord, &TaskKey)> = BTreeMap::new();
     for row in created.values() {
         if let RunBinding::Task(task) = &row.binding
-            && !facts.reviewers.contains(row.key.as_str())
+            && !review::is_reviewer(index, &row.key, runs)
         {
             last.insert(task.as_str(), (row, task));
         }
@@ -556,15 +568,12 @@ fn another_goes_on(task: &TaskKey, other: &RunKey) -> String {
 async fn one_per_task(
     hub: &Hub,
     state: &RepoState,
-    facts: &Facts,
     interrupted: Vec<Interrupted>,
 ) -> (Vec<Interrupted>, Vec<(RunKey, RunKey)>) {
     let mut last: BTreeMap<String, RunKey> = BTreeMap::new();
     let shares = |interrupted: &Interrupted| match &interrupted.binding {
-        RunBinding::Task(task) if !facts.reviewers.contains(interrupted.run.as_str()) => {
-            Some(task.clone())
-        }
-        RunBinding::Task(_) | RunBinding::Job(_) | RunBinding::Helper => None,
+        RunBinding::Task(task) => Some(task.clone()),
+        RunBinding::Job(_) | RunBinding::Helper => None,
     };
     for one in &interrupted {
         if let Some(task) = shares(one) {
@@ -587,7 +596,7 @@ async fn one_per_task(
             kept.push(one);
             continue;
         };
-        if let Err(error) = end_beside(hub, state, &one.run, message).await {
+        if let Err(error) = end_kept(hub, state, &one.run, TASK_HAS_ANOTHER_RUN, message).await {
             tracing::error!(run = one.run.as_str(), %error, "the interrupted Run was not ended");
         }
         behind.push((one.run, last));
@@ -595,18 +604,29 @@ async fn one_per_task(
     (kept, behind)
 }
 
-/// Ends the interrupted Run `run`, beside which another one of its Task goes
-/// on: a `run.error` with code [`TASK_HAS_ANOTHER_RUN`] and `message`, then
-/// FAILED with exit class `hub_restart` and disposition `keep`, its Run home
-/// removed.
+/// The `run.error` code of a reviewer Run a hub start found not ended.
+const REVIEW_NOT_RESUMED: &str = "review_not_resumed";
+
+/// The message of a [`REVIEW_NOT_RESUMED`] error for the reviewer Run `run`.
+fn not_resumed(run: &RunKey) -> String {
+    format!(
+        "{REVIEW_NOT_RESUMED}: the hub that waited for the verdict of {run} is gone; the Run it reviewed for asks again"
+    )
+}
+
+/// Ends the interrupted Run `run`, whose worktree another Run of its Task
+/// has: a `run.error` with `code` and `message`, then FAILED with exit class
+/// `hub_restart` and disposition `keep`, its Run home removed. Nothing is
+/// done to the worktree.
 ///
 /// # Errors
 ///
 /// Returns the store's refusal of a record.
-async fn end_beside(
+async fn end_kept(
     hub: &Hub,
     state: &RepoState,
     run: &RunKey,
+    code: &str,
     message: String,
 ) -> Result<(), StoreError> {
     let mut set = RunStatusSet::moved(run.clone(), RunStatus::Failed, None);
@@ -618,7 +638,7 @@ async fn end_beside(
         state,
         Body::RunError(RunError {
             run: run.clone(),
-            code: TASK_HAS_ANOTHER_RUN.to_owned(),
+            code: code.to_owned(),
             class: ErrorSide::Hub,
             message,
             diagnostic_ref: None,
@@ -640,7 +660,7 @@ async fn take_queued(
     row: RunRecord,
     task: &TaskKey,
 ) -> Option<Start> {
-    let (code, message) = match not_to_start(state, facts, &row.key, task).await {
+    let (code, message) = match not_to_start(state, &row.key, task).await {
         Ok(None) => return requeue(hub, state, facts, &row.key, row.retry_of, task).await,
         Ok(Some(why)) => why,
         Err(error) => {
@@ -667,18 +687,14 @@ async fn take_queued(
 /// Returns the store's error when the run stream cannot be read.
 async fn not_to_start(
     state: &RepoState,
-    facts: &Facts,
     run: &RunKey,
     task: &TaskKey,
 ) -> Result<Option<(&'static str, String)>, StoreError> {
     if !in_work(state, task).await? {
         return Ok(Some(queue::moved_on(task)));
     }
-    if facts.reviewers.contains(run.as_str()) {
-        return Ok(None);
-    }
     let alone = state.mutating().await;
-    let others = others_left(state, &alone, facts, run, task).await?;
+    let others = others_left(state, &alone, run, task).await?;
     Ok(others
         .iter()
         .find(|(other, status)| *status != RunStatus::Queued || other.as_str() < run.as_str())
@@ -695,15 +711,12 @@ async fn not_to_start(
 async fn others_left(
     state: &RepoState,
     alone: &tokio::sync::MutexGuard<'_, ()>,
-    facts: &Facts,
     run: &RunKey,
     task: &TaskKey,
 ) -> Result<Vec<(RunKey, RunStatus)>, StoreError> {
     let runs = state.load_runs_locked(alone).await?;
     let mut others = state.read(|index| crate::ops::dispatch::runs_of(index, runs, task));
-    others.retain(|(other, status)| {
-        other != run && !is_terminal(*status) && !facts.reviewers.contains(other.as_str())
-    });
+    others.retain(|(other, status)| other != run && !is_terminal(*status));
     Ok(others)
 }
 
@@ -874,7 +887,6 @@ impl Begun {
                 task: task.clone(),
                 interrupted,
                 reset,
-                followers: Vec::new(),
                 queued: Vec::new(),
             })),
             (saved, _) => {
@@ -891,19 +903,11 @@ struct Late {
     task: TaskKey,
     interrupted: Interrupted,
     reset: Reset,
-    /// The interrupted Runs after it of the same Task, which work in the
-    /// same worktree.
-    followers: Vec<Interrupted>,
     /// The Runs of the same Task that are QUEUED.
     queued: Vec<(RunRecord, TaskKey)>,
 }
 
 impl Late {
-    /// Whether the interrupted Run `other` works in the same worktree.
-    fn works_on(&self, other: &Interrupted) -> bool {
-        other.binding == self.interrupted.binding
-    }
-
     /// Finishes the reset, decides the Runs of the Task and hands those that
     /// start to the scheduler. A Run a cancel ended meanwhile stays ended. A
     /// hub that stops before the end leaves the Runs INTERRUPTED for the
@@ -912,33 +916,23 @@ impl Late {
         let Self {
             interrupted,
             reset,
-            followers,
             queued,
             ..
         } = self;
         let (hub, state) = (&hub, &state);
         let mut recovered = Recovered::default();
         let mut starts = Vec::new();
-        // The followers left their work in the same worktree, so it is in the
-        // same patch. Nothing is saved or reset after this: a new Run may
-        // work there from here on.
+        // Nothing is saved or reset after this: a new Run may work there from
+        // here on.
         let ended = finished(reset).await;
         if !has_ended(state, &interrupted.run).await {
-            let ready = Ready::Ends(ended.clone());
+            let ready = Ready::Ends(ended);
             starts.extend(decide(hub, state, &facts, &interrupted, ready, &mut recovered).await);
         } else if let Err(unsaved) = &ended
             && let Err(error) = write_unsaved(state, &interrupted, unsaved).await
         {
             // A cancel ended the Run, and its work is still only in the patch.
             tracing::error!(run = interrupted.run.as_str(), %error, "the unfinished reset was not recorded");
-        }
-        for follower in followers {
-            if has_ended(state, &follower.run).await {
-                continue;
-            }
-            work_is_in(state, &follower.run, &interrupted.run).await;
-            let ready = Ready::Ends(ended.clone());
-            starts.extend(decide(hub, state, &facts, &follower, ready, &mut recovered).await);
         }
         for (row, task) in queued {
             starts.extend(take_queued(hub, state, &facts, row, &task).await);
@@ -1190,7 +1184,7 @@ async fn requeue(
 
 /// The text of `no_start` for the operator: what is wrong and what corrects
 /// it.
-fn reason(no_start: NoStart) -> String {
+pub(crate) fn reason(no_start: NoStart) -> String {
     match no_start {
         NoStart::Refused(Refusal::Domain(error)) => {
             format!("{} ({})", error.message, error.remediation)
@@ -1239,7 +1233,7 @@ async fn dispatch_again(
     let opened = {
         // Under one guard, as after a late reset the hub serves dispatches.
         let alone = state.mutating().await;
-        match others_left(state, &alone, facts, failed, task).await {
+        match others_left(state, &alone, failed, task).await {
             Ok(others) if others.is_empty() => {}
             Ok(_) => return None,
             Err(error) => {
@@ -1488,9 +1482,6 @@ async fn read_facts(state: &RepoState) -> Result<Facts, RecoveryError> {
                         .insert(checkpoint.run.to_string(), checkpoint.provider_session);
                 }
                 Body::RunOpen(open) => {
-                    if open.activity == Activity::Review && open.parent_run.is_some() {
-                        facts.reviewers.insert(open.run.to_string());
-                    }
                     facts.providers.insert(open.run.to_string(), open.provider);
                     facts.opened.insert(open.run.to_string(), open.session_ref);
                 }
@@ -4894,45 +4885,123 @@ mod tests {
         Ok(())
     }
 
-    /// The reviewer works for the Run that asked for it, on the same Task.
+    /// Writes the QUEUED reviewer Run `run` for a call of the Run `of`.
+    async fn reviewing(state: &RepoState, run: &str, of: &str) -> Result<RunKey, Box<dyn Error>> {
+        let key: RunKey = run.parse()?;
+        let task: TaskKey = TASK.parse()?;
+        write(
+            state,
+            Body::EntityCreated(EntityCreated {
+                request: crate::jail::review::review_stamp(&key, &task, &of.parse()?)?,
+                entity: EntityRow::Run(RunRecord {
+                    key: key.clone(),
+                    binding: RunBinding::Task(task),
+                    status: RunStatus::Queued,
+                    exit_class: None,
+                    salvaged: false,
+                    retry_of: None,
+                    interrupted_cause: None,
+                    worktree_disposition: None,
+                }),
+            }),
+        )
+        .await?;
+        Ok(key)
+    }
+
+    /// Checks that the reviewer Run `run` ended with `status` as one that is
+    /// not taken up again, and never started here.
+    fn not_taken_up(fixture: &Fixture, run: &RunKey, status: &str) -> TestResult {
+        let moves = statuses(fixture, run.as_str())?;
+        let last = moves.last().ok_or("the reviewer Run did not end")?;
+        assert_eq!(last["status"], status, "{moves:?}");
+        let errors = fixture.of("run.error", run.as_str())?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], "review_not_resumed");
+        assert!(fixture.of("run.launch", run.as_str())?.is_empty());
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_reviewer_run_and_the_run_it_reviews_for_both_go_on() -> TestResult {
+    async fn a_restart_ends_a_reviewer_run_and_the_run_it_reviews_for_goes_on() -> TestResult {
         let fixture = fixture("report").await?;
         let state = state(&fixture).await?;
         let author = launched(&state, "RUN-00000001", TASK).await?;
-        let reviewer = queued(&state, "RUN-00000002", TASK, None).await?;
-        write(
-            &state,
-            Body::RunOpen(Box::new(RunOpen {
-                run: reviewer.clone(),
-                kind: RunKind::Worker,
-                provider: Provider::Claude,
-                harness: None,
-                session_ref: SESSION.to_owned(),
-                task_key: Some(TASK.parse()?),
-                job_key: None,
-                parent_run: Some(author.clone()),
-                retry_of: None,
-                activity: Activity::Review,
-                rules_digest: None,
-                memory_ids: None,
-                memory_digest: None,
-                memory_bytes: None,
-            })),
-        )
-        .await?;
-        status(&state, &reviewer, RunStatus::Running, None).await?;
-        for run in [&author, &reviewer] {
+        let running = reviewing(&state, "RUN-00000002", "RUN-00000001").await?;
+        status(&state, &running, RunStatus::Running, None).await?;
+        let waiting = reviewing(&state, "RUN-00000003", "RUN-00000001").await?;
+        for run in [&author, &running] {
             session(&state, run).await?;
         }
         kill(&fixture, state).await?;
 
         boots(&fixture).await?;
 
-        for run in [&author, &reviewer] {
-            let ended = fixture.ended(run.as_str()).await?;
-            assert_eq!(ended["status"], "COMPLETED", "{ended}");
-        }
+        let ended = fixture.ended(author.as_str()).await?;
+        assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        not_taken_up(&fixture, &running, "FAILED")?;
+        not_taken_up(&fixture, &waiting, "CANCELLED")?;
+        assert_eq!(of_kind(&fixture, "run.launch")?.len(), 1);
+        Ok(())
+    }
+
+    /// The author's work is not committed yet, as a Run that ended leaves it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_leaves_the_worktree_of_a_reviewer_run_as_it_is() -> TestResult {
+        let fixture = fixture("report").await?;
+        let state = state(&fixture).await?;
+        let author = launched(&state, "RUN-00000001", TASK).await?;
+        status(&state, &author, RunStatus::Completed, None).await?;
+        let tree = state.repo().worktree(&TASK.to_lowercase());
+        eawf_git::worktree::ensure(&fixture.main, &tree, &TASK.parse()?)?;
+        fs::write(tree.join("draft"), "work")?;
+        let reviewer = reviewing(&state, "RUN-00000002", "RUN-00000001").await?;
+        status(&state, &reviewer, RunStatus::Running, None).await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        not_taken_up(&fixture, &reviewer, "FAILED")?;
+        let ended = statuses(&fixture, reviewer.as_str())?;
+        let ended = ended.last().ok_or("no ending")?;
+        assert_eq!(ended["worktree_disposition"], "keep", "{ended}");
+        assert_eq!(fs::read_to_string(tree.join("draft"))?, "work");
+        assert!(!state_patch(&fixture.main, reviewer.as_str()).exists());
+        assert_eq!(of_kind(&fixture, "run.launch")?.len(), 0);
+        Ok(())
+    }
+
+    /// A reviewer Run that failed is no last Run of its Task, so the Task is
+    /// owed no retry for it, and one that is left does not hold the Task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reviewer_run_counts_as_no_run_of_its_task() -> TestResult {
+        let fixture = fixture("report").await?;
+        let state = state(&fixture).await?;
+        let author = launched(&state, "RUN-00000001", TASK).await?;
+        status(&state, &author, RunStatus::Completed, None).await?;
+        let reviewer = reviewing(&state, "RUN-00000002", "RUN-00000001").await?;
+        failed(&state, &reviewer, eawf_model::run::RunExitClass::HubRestart).await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+        let state = self::state(&fixture).await?;
+        let runs: Vec<String> = state.read(|index| {
+            index
+                .created_rows()
+                .filter_map(|row| match row {
+                    EntityRow::Run(run) => Some(run.key.to_string()),
+                    EntityRow::Track(_)
+                    | EntityRow::Milestone(_)
+                    | EntityRow::Batch(_)
+                    | EntityRow::Task(_) => None,
+                })
+                .collect()
+        });
+        assert_eq!(runs, ["RUN-00000001", "RUN-00000002"], "it gets no retry");
+
+        reviewing(&state, "RUN-00000003", "RUN-00000001").await?;
+        let answer = fixture.dispatch("next").await?;
+        assert_eq!(answer["run"], "RUN-00000004", "{answer}");
         Ok(())
     }
 
@@ -4952,7 +5021,7 @@ mod tests {
         let retry = super::dispatch_again(hub, &state, &facts, &task, &first, &mut recovered);
         let dispatch = async {
             let alone = state.mutating().await;
-            super::others_left(&state, &alone, &facts, &first, &task).await
+            super::others_left(&state, &alone, &first, &task).await
         };
         // Polled in this order, so they come to the guard in this order.
         let (_, seen, ()) = tokio::join!(retry, dispatch, async { drop(held) });

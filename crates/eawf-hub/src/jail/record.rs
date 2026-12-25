@@ -36,7 +36,7 @@ pub const REFUSAL_FILE: &str = "eawf-refusals.jsonl";
 const HUB_ACTOR: &str = "hub";
 
 /// The class of an egress decision of the proxy.
-const EGRESS: &str = "egress";
+pub(crate) const EGRESS: &str = "egress";
 
 /// The class recorded for a class the worker named that no class has, so
 /// the row never carries what it sent.
@@ -45,7 +45,8 @@ const UNKNOWN: &str = "unknown";
 /// The target class of a proxy request whose host did not canonicalise.
 const NO_HOST_CLASS: &str = "none";
 
-/// The longest target class name a row records.
+/// The longest target class name a row records, and the longest tool name
+/// a reviewer reads.
 const CLASS_MAX: usize = 64;
 
 /// The refusals of a Run whose rows were not written: its report cannot
@@ -177,40 +178,39 @@ impl Decisions {
     }
 
     /// Records the proxy's `decision` as one row.
-    async fn egress(&self, decision: &EgressDecision) {
+    pub(crate) async fn egress(&self, decision: &EgressDecision) {
         let target_class = decision.target_class.map_or(NO_HOST_CLASS, host_class_name);
-        match &decision.verdict {
-            Verdict::Allow(rule) => {
-                self.write(Decided {
-                    verdict: SandboxVerdict::Allow,
-                    rule_id: rule.row().id,
-                    class: EGRESS,
-                    target_class,
-                    refusal: None,
-                    decided_by: DecidedBy::Rule,
-                    scope: Some(GrantScope::Once),
-                })
-                .await;
-            }
-            Verdict::Deny(refusal) => {
-                // The proxy decides alone: it asks no reviewer, also under
-                // a row that sends the host to one.
-                let refusal = Refusal {
+        let refusal = match &decision.verdict {
+            Verdict::Allow(_) => None,
+            // One the hub itself refused is no reviewer's, also under a row
+            // that sends the host to one.
+            Verdict::Deny(refusal) => Some(match decision.reviewed_by {
+                Some(_) => wire_refusal(refusal),
+                None => Refusal {
                     tier: RefusalTier::Rule,
                     ..wire_refusal(refusal)
-                };
-                self.write(Decided {
-                    verdict: SandboxVerdict::Deny,
-                    rule_id: &refusal.rule_id,
-                    class: EGRESS,
-                    target_class,
-                    refusal: Some(&refusal),
-                    decided_by: DecidedBy::Rule,
-                    scope: None,
-                })
-                .await;
-            }
-        }
+                },
+            }),
+        };
+        let (verdict, rule) = match &decision.verdict {
+            Verdict::Allow(rule) => (SandboxVerdict::Allow, *rule),
+            Verdict::Deny(refusal) => (SandboxVerdict::Deny, refusal.rule_id),
+        };
+        let (decided_by, scope) = match &decision.reviewed_by {
+            Some(by) if by.for_run => (DecidedBy::Reviewer(by.run.clone()), GrantScope::Run),
+            Some(by) => (DecidedBy::Reviewer(by.run.clone()), GrantScope::Once),
+            None => (DecidedBy::Rule, GrantScope::Once),
+        };
+        self.write(Decided {
+            verdict,
+            rule_id: rule.row().id,
+            class: EGRESS,
+            target_class,
+            refusal: refusal.as_ref(),
+            decided_by,
+            scope: Some(scope),
+        })
+        .await;
     }
 
     /// Writes the row of `decided` and waits for it, and appends its
@@ -297,7 +297,7 @@ const fn host_class_name(class: HostClass) -> &'static str {
 /// shared rule table, such as `git.write`, or [`EGRESS`], and [`UNKNOWN`]
 /// otherwise. A worker names the class of its own call, so this is where
 /// a host, a URL or a path it sent stops.
-fn class_name(text: &str) -> &str {
+pub(crate) fn class_name(text: &str) -> &str {
     if text == EGRESS || RuleId::parse(text).is_some() {
         text
     } else {
@@ -308,12 +308,24 @@ fn class_name(text: &str) -> &str {
 /// Returns the target class `text` when it is a class name, lowercase
 /// ASCII letters, digits and `_` as in `git_local`, and [`UNKNOWN`]
 /// otherwise; with no `.`, no host name passes either.
-fn target_class_name(text: &str) -> &str {
-    let named = !text.is_empty()
-        && text.len() <= CLASS_MAX
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+pub(crate) fn target_class_name(text: &str) -> &str {
+    name_of(text, |byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+    })
+}
+
+/// Returns the tool name `text` when it is one, ASCII letters, digits, `_`
+/// and `-` as in `mcp__docs__read`, and [`UNKNOWN`] otherwise.
+pub(crate) fn tool_name(text: &str) -> &str {
+    name_of(text, |byte| {
+        byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+    })
+}
+
+/// Returns `text` when it is 1 to [`CLASS_MAX`] bytes that `allowed` takes,
+/// and [`UNKNOWN`] otherwise.
+fn name_of(text: &str, allowed: fn(u8) -> bool) -> &str {
+    let named = !text.is_empty() && text.len() <= CLASS_MAX && text.bytes().all(allowed);
     if named { text } else { UNKNOWN }
 }
 
@@ -454,6 +466,7 @@ mod tests {
             grants: Arc::new(NoGrants),
             quota: Arc::default(),
             sink,
+            review: None,
             dial: Dial::Fixed(SocketAddr::from((Ipv4Addr::LOCALHOST, 9))),
         })?;
         let endpoint = handle.endpoint().clone();
@@ -575,6 +588,7 @@ mod tests {
                     RuleId::EgressReviewDomain,
                     "the research quota is spent",
                 )?),
+                reviewed_by: None,
             })
             .await;
 

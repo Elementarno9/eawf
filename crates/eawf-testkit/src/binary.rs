@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
@@ -18,6 +19,10 @@ const PERF_BIN_DIR_VAR: &str = "EAWF_PERF_BIN_DIR";
 /// binary run where nothing is built, as the Windows jail check on the
 /// operator's PC runs one.
 const TEST_BIN_DIR_VAR: &str = "EAWF_TEST_BIN_DIR";
+
+/// The variable in which nextest gives every test process of one run the
+/// same identifier.
+const RUN_ID_VAR: &str = "NEXTEST_RUN_ID";
 
 /// Returns the path of the `eawfd` binary to run, first match wins:
 ///
@@ -66,15 +71,15 @@ pub fn eawfd() -> io::Result<PathBuf> {
 type Builds = BTreeMap<(String, PathBuf), Result<PathBuf, String>>;
 
 /// Builds the binary `bin` of this workspace into `folder`, the profile
-/// folder of the binary under test, once per process and folder, and
-/// returns its path. When `EAWF_TEST_BIN_DIR` is set, nothing is built:
+/// folder of the binary under test, once per nextest run and folder, and
+/// returns its path; without nextest, once per process. When `EAWF_TEST_BIN_DIR` is set, nothing is built:
 /// the binary is the prebuilt one in the folder it names, and `folder`
 /// is not used.
 ///
 /// # Errors
 ///
 /// Returns the errors of [`prebuilt`] when `EAWF_TEST_BIN_DIR` is set,
-/// otherwise the errors of [`build_in`], as `Other`. A failed build is
+/// otherwise the errors of [`once_per_run`], as `Other`. A failed build is
 /// not retried in the same process.
 pub fn sibling(bin: &str, folder: &Path) -> io::Result<PathBuf> {
     if let Some(dir) = std::env::var_os(TEST_BIN_DIR_VAR) {
@@ -85,11 +90,60 @@ pub fn sibling(bin: &str, folder: &Path) -> io::Result<PathBuf> {
     built
         .entry((bin.to_owned(), folder.to_path_buf()))
         .or_insert_with(|| {
-            build_in(Path::new(env!("CARGO_MANIFEST_DIR")), bin, folder)
-                .map_err(|error| error.to_string())
+            once_per_run(
+                std::env::var(RUN_ID_VAR).ok().as_deref(),
+                bin,
+                folder,
+                || build_in(Path::new(env!("CARGO_MANIFEST_DIR")), bin, folder),
+            )
+            .map_err(|error| error.to_string())
         })
         .clone()
         .map_err(io::Error::other)
+}
+
+/// Returns the executable `bin` in `folder`, built by `build` unless a
+/// process of the same nextest run `run` built it before; `None` always
+/// builds.
+///
+/// On macOS Cargo removes and copies the executable of every build, also
+/// of one that finds it fresh. A build per test process would take the
+/// file away from the tests that start it then, and make a running hub
+/// look older than its executable. The first process holds the lock of the
+/// run's stamp file while it builds, and the others wait for it.
+///
+/// # Errors
+///
+/// Returns the error of opening, locking, reading or writing the stamp
+/// file, and the error of `build`, after which the next process builds.
+fn once_per_run(
+    run: Option<&str>,
+    bin: &str,
+    folder: &Path,
+    build: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
+    let Some(run) = run else {
+        return build();
+    };
+    std::fs::create_dir_all(folder)?;
+    let mut stamp = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join(format!(".{bin}.nextest-run")))?;
+    stamp.lock()?;
+    let mut built_by = String::new();
+    stamp.read_to_string(&mut built_by)?;
+    let path = folder.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+    if built_by == run && path.is_file() {
+        return Ok(path);
+    }
+    let path = build()?;
+    stamp.rewind()?;
+    stamp.set_len(0)?;
+    stamp.write_all(run.as_bytes())?;
+    Ok(path)
 }
 
 /// Returns the path of the prebuilt binary `bin` in `dir`.
@@ -252,7 +306,7 @@ mod tests {
     use std::io;
     use std::path::Path;
 
-    use super::{Destination, destination, prebuilt};
+    use super::{Destination, destination, once_per_run, prebuilt};
 
     const TARGETS: &str =
         "aarch64-apple-darwin\nx86_64-pc-windows-msvc\nx86_64-unknown-linux-gnu\n";
@@ -324,6 +378,51 @@ mod tests {
                 triple: None,
             }
         );
+    }
+
+    #[test]
+    fn a_nextest_run_builds_a_binary_once_and_the_next_run_builds_it_again() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir
+            .path()
+            .join(format!("eawfd{}", std::env::consts::EXE_SUFFIX));
+        let mut builds = 0;
+        let mut ask = |run| {
+            once_per_run(run, "eawfd", dir.path(), || {
+                builds += 1;
+                fs::write(&path, b"")?;
+                Ok(path.clone())
+            })
+        };
+        for run in [Some("run-1"), Some("run-1"), Some("run-2"), None, None] {
+            assert_eq!(ask(run)?, path);
+        }
+        assert_eq!(builds, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_build_or_a_missing_binary_is_built_again_in_the_same_run() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir
+            .path()
+            .join(format!("eawfd{}", std::env::consts::EXE_SUFFIX));
+        let build = || {
+            fs::write(&path, b"")?;
+            Ok(path.clone())
+        };
+        let failed = once_per_run(Some("run-1"), "eawfd", dir.path(), || {
+            Err(io::Error::other("the build failed"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(
+            once_per_run(Some("run-1"), "eawfd", dir.path(), build)?,
+            path
+        );
+        fs::remove_file(&path)?;
+        once_per_run(Some("run-1"), "eawfd", dir.path(), build)?;
+        assert!(path.is_file());
+        Ok(())
     }
 
     #[test]

@@ -75,7 +75,7 @@ const DEFAULT_LIMITS: Limits = Limits {
     tasks_max: 1024,
 };
 
-/// What a Run writes: the folder that is also its working directory.
+/// The folder a Run works in, which is also its working directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Workspace {
     /// A Task or scratch worktree under the main checkout's worktrees
@@ -87,16 +87,26 @@ pub enum Workspace {
         /// `<main checkout>/.git/worktrees/<name>`.
         git_admin: PathBuf,
     },
+    /// A Task worktree with its git admin entry that the Run reads and never
+    /// writes: a reviewer Run works beside the Run whose worktree it is.
+    ReadOnlyWorktree {
+        /// The worktree's folder.
+        path: PathBuf,
+        /// `<main checkout>/.git/worktrees/<name>`.
+        git_admin: PathBuf,
+    },
     /// The output folder of a skill-job Run with no worktree.
     Output(PathBuf),
 }
 
 impl Workspace {
-    /// Returns the folder the Run writes and starts in.
+    /// Returns the folder the Run works and starts in.
     #[must_use]
     pub fn path(&self) -> &Path {
         match self {
-            Self::Worktree { path, .. } | Self::Output(path) => path,
+            Self::Worktree { path, .. }
+            | Self::ReadOnlyWorktree { path, .. }
+            | Self::Output(path) => path,
         }
     }
 }
@@ -123,7 +133,7 @@ pub struct RunJail {
     pub relay: Option<PathBuf>,
     /// The main checkout, visible read-only with its `.ea` folder hidden.
     pub main_checkout: PathBuf,
-    /// The folder the Run writes and starts in.
+    /// The folder the Run works and starts in.
     pub workspace: Workspace,
     /// The toolchain folders found from the pinned `PATH`, visible
     /// read-only at their own paths and put on the Run's `PATH` ahead of
@@ -209,7 +219,11 @@ impl RunJail {
         let ea = ea_dir(&self.main_checkout);
         let workspace = self.workspace.path();
         argv.extend(["--tmpfs".into(), ea.clone().into_os_string()]);
-        bind(&mut argv, "--bind", workspace, workspace);
+        let access = match self.workspace {
+            Workspace::Worktree { .. } | Workspace::Output(_) => "--bind",
+            Workspace::ReadOnlyWorktree { .. } => "--ro-bind",
+        };
+        bind(&mut argv, access, workspace, workspace);
         argv.extend(["--remount-ro".into(), ea.into_os_string()]);
         if let Workspace::Worktree { path, git_admin } = &self.workspace {
             bind(&mut argv, "--bind", git_admin, git_admin);
@@ -223,6 +237,9 @@ impl RunJail {
             ] {
                 bind(&mut argv, "--ro-bind", &file, &file);
             }
+        }
+        if let Workspace::ReadOnlyWorktree { git_admin, .. } = &self.workspace {
+            bind(&mut argv, "--ro-bind", git_admin, git_admin);
         }
         bind(
             &mut argv,
@@ -1312,6 +1329,34 @@ mod tests {
         let argv = self::argv(&output);
         for name in ["commondir", "gitdir", "config.worktree", ".git"] {
             assert!(!argv.iter().any(|arg| arg.ends_with(name)), "{argv:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_workspace_is_read_only_in_every_render() -> TestResult {
+        let writable = jail(api_key())?;
+        let mut review = writable.clone();
+        let (tree, admin) = (path("main/wt"), path("main/.git/worktrees/wt"));
+        review.workspace = Workspace::ReadOnlyWorktree {
+            path: (&tree).into(),
+            git_admin: (&admin).into(),
+        };
+        for (jail, access, other) in [
+            (&review, "--ro-bind", "--bind"),
+            (&writable, "--bind", "--ro-bind"),
+        ] {
+            let argv = argv(jail);
+            let bound = |access: &str, folder: &String| {
+                argv.windows(3)
+                    .any(|w| w[0] == access && w[1] == *folder && w[2] == *folder)
+            };
+            for folder in [&tree, &admin] {
+                assert!(bound(access, folder), "{access} {folder}: {argv:?}");
+                assert!(!bound(other, folder), "{other} {folder}: {argv:?}");
+            }
+            let chdir = argv.iter().position(|arg| arg == "--chdir");
+            assert_eq!(chdir.and_then(|at| argv.get(at + 1)), Some(&tree));
         }
         Ok(())
     }

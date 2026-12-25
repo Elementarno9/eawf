@@ -106,7 +106,7 @@ pub struct Limits {
     pub tasks_max: u32,
 }
 
-/// What a Run writes: the folder that is also its working directory.
+/// The folder a Run works in, which is also its working directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Workspace {
     /// A Task or scratch worktree under the main checkout's worktrees
@@ -118,16 +118,26 @@ pub enum Workspace {
         /// `<main checkout>/.git/worktrees/<name>`.
         git_admin: PathBuf,
     },
+    /// A Task worktree with its git admin entry that the Run reads and never
+    /// writes: a reviewer Run works beside the Run whose worktree it is.
+    ReadOnlyWorktree {
+        /// The worktree's folder.
+        path: PathBuf,
+        /// `<main checkout>/.git/worktrees/<name>`.
+        git_admin: PathBuf,
+    },
     /// The output folder of a skill-job Run with no worktree.
     Output(PathBuf),
 }
 
 impl Workspace {
-    /// Returns the folder the Run writes and starts in.
+    /// Returns the folder the Run works and starts in.
     #[must_use]
     pub fn path(&self) -> &Path {
         match self {
-            Self::Worktree { path, .. } | Self::Output(path) => path,
+            Self::Worktree { path, .. }
+            | Self::ReadOnlyWorktree { path, .. }
+            | Self::Output(path) => path,
         }
     }
 }
@@ -152,7 +162,7 @@ pub struct RunSandbox {
     pub proxy_port: u16,
     /// The main checkout, readable with its `.ea` folder hidden.
     pub main_checkout: PathBuf,
-    /// The folder the Run writes and starts in.
+    /// The folder the Run works and starts in.
     pub workspace: Workspace,
     /// The toolchain folders found from the pinned `PATH`, readable and
     /// put on the Run's `PATH` ahead of the system floor.
@@ -255,11 +265,19 @@ impl RunSandbox {
         rule(&mut profile, READ, "subpath", &self.main_checkout);
         let ea = ea_dir(&self.main_checkout);
         rule(&mut profile, HIDE, "subpath", &ea);
-        section(&mut profile, "Run folders and toolchain cache, read-write");
-        let mut writable = vec![self.workspace.path()];
-        if let Workspace::Worktree { git_admin, .. } = &self.workspace {
-            writable.push(git_admin);
+        if let Workspace::ReadOnlyWorktree { path, git_admin } = &self.workspace {
+            section(&mut profile, "worktree under review, read-only");
+            for dir in [path, git_admin] {
+                rule(&mut profile, READ, "subpath", dir);
+                granted.push(dir);
+            }
         }
+        section(&mut profile, "Run folders and toolchain cache, read-write");
+        let mut writable = match &self.workspace {
+            Workspace::Worktree { path, git_admin } => vec![path.as_path(), git_admin],
+            Workspace::Output(path) => vec![path.as_path()],
+            Workspace::ReadOnlyWorktree { .. } => Vec::new(),
+        };
         writable.extend([
             self.run_home.as_path(),
             &self.run_tmp,
@@ -985,6 +1003,34 @@ mod tests {
         let mut output = sandbox(api_key())?;
         output.workspace = Workspace::Output(root().join("hub home/runs/RUN-00000042/out"));
         assert!(!output.profile().contains("(deny file-write*"));
+        Ok(())
+    }
+
+    #[test]
+    fn review_workspace_is_read_only_in_every_render() -> TestResult {
+        let writable = sandbox(claude())?;
+        let Workspace::Worktree { path, git_admin } = writable.workspace.clone() else {
+            return Err("the sandbox has no worktree".into());
+        };
+        let folders = [path.clone(), git_admin.clone()];
+        let mut review = writable.clone();
+        review.workspace = Workspace::ReadOnlyWorktree { path, git_admin };
+        let hidden = format!(
+            "(deny file-read* file-write* (subpath \"{}\"))",
+            super::ea_dir(&review.main_checkout).display()
+        );
+        let (review, writable) = (review.profile(), writable.profile());
+        for folder in folders.map(|folder| folder.display().to_string()) {
+            let read = format!("(allow file-read* (subpath \"{folder}\"))");
+            let write = format!("(allow file-read* file-write* (subpath \"{folder}\"))");
+            assert!(
+                review.find(&hidden) < review.find(&read),
+                "opened after the hub storage is hidden: {review}"
+            );
+            let writes = |line: &&str| line.contains("file-write") && line.contains(&folder);
+            assert_eq!(review.lines().find(writes), None, "{review}");
+            assert!(writable.contains(&write), "{writable}");
+        }
         Ok(())
     }
 

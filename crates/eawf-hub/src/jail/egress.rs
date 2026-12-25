@@ -12,7 +12,9 @@ use eawf_jail::policy::{JailPolicy, Profile};
 use eawf_jail::provider::Provider;
 use eawf_jail::proxy::host::Host;
 use eawf_jail::proxy::rules::{EgressRules, Grants, ResearchQuota};
-use eawf_jail::proxy::server::{DecisionSink, Dial, Proxy, ProxyHandle, RunEgress, system_resolve};
+use eawf_jail::proxy::server::{
+    DecisionSink, Dial, HostReview, Proxy, ProxyHandle, RunEgress, system_resolve,
+};
 
 /// What the proxies of a Run and of its gate decide with besides the
 /// policy, read from the repository when the Run is dispatched.
@@ -32,7 +34,8 @@ pub struct Egress {
 /// loopback port the system assigns, and serves it until the returned
 /// handle stops: the rules of `policy` for a Run driving `provider`, the
 /// grants and `origin` hosts of `egress`, a research quota of the Run's
-/// own, every decision recorded through `sink`, and allowed tunnels
+/// own, every decision recorded through `sink`, the hosts a rule sends to
+/// review decided by `review`, or refused with none, and allowed tunnels
 /// dialled through the system resolver.
 ///
 /// # Errors
@@ -45,16 +48,18 @@ pub fn serve(
     provider: Provider,
     egress: &Egress,
     sink: Arc<dyn DecisionSink>,
+    review: Option<Arc<dyn HostReview>>,
 ) -> io::Result<ProxyHandle> {
     let rules = EgressRules::new(policy, provider, egress.git_remote.clone());
-    serve_rules(socket, rules, &egress.granted, sink)
+    serve_rules(socket, rules, &egress.granted, sink, review)
 }
 
 /// Binds the proxy of a Run's gate, such as its pre-commit hook, at
 /// `socket` and serves it as [`serve`] does, by a gate's rules under
 /// `profile`: the package registries and the hosts of
 /// `network.allow.gate` are open, no provider's hosts are, and the
-/// `origin` hosts of `egress` are refused.
+/// `origin` hosts of `egress` are refused. A gate runs no agent, so it asks
+/// no reviewer.
 ///
 /// # Errors
 ///
@@ -66,15 +71,17 @@ pub fn serve_gate(
     sink: Arc<dyn DecisionSink>,
 ) -> io::Result<ProxyHandle> {
     let rules = EgressRules::gate(profile, egress.git_remote.clone());
-    serve_rules(socket, rules, &egress.gate_granted, sink)
+    serve_rules(socket, rules, &egress.gate_granted, sink, None)
 }
 
-/// Binds a proxy at `socket` and serves `rules` with the grants `granted`.
+/// Binds a proxy at `socket` and serves `rules` with the grants `granted`
+/// and the reviewer `review`.
 fn serve_rules(
     socket: &Path,
     rules: EgressRules,
     granted: &[HostPattern],
     sink: Arc<dyn DecisionSink>,
+    review: Option<Arc<dyn HostReview>>,
 ) -> io::Result<ProxyHandle> {
     // A hub that stopped while the Run lived left its socket behind, and a
     // resumed Run keeps its Run home; nothing serves that socket now.
@@ -88,6 +95,7 @@ fn serve_rules(
         grants: Arc::new(Allowed(granted.to_vec())),
         quota: Arc::new(ResearchQuota::default()),
         sink,
+        review,
         dial: Dial::System(system_resolve),
     })
 }
