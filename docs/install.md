@@ -2,9 +2,11 @@
 
 Eä is an agent-driven development framework. You install three programs: `eawf`, the command line; `eawfd`, the hub daemon that keeps the project state and runs in the background; and `eawf-hook`, the small program that draws the Claude Code status line and that the Claude Code and Codex plugins call once they ship. On Linux you also get `eawf-jail-relay`, a helper that `eawfd` starts inside the jail of a confined Run and that you never run yourself.
 
-## What 0.1.0-dev.3 does
+## What 0.1.0-dev.4 does
 
-0.1.0-dev.3 is the first pre-release with a working hub. `eawfd` keeps the registry of your repositories and one store per repository. `eawf` creates a project with `eawf init`, imports a repository that eawf 0.7.4 manages with `eawf import`, and reads and changes Tracks, Milestones, Batches, Tasks and Runs through the hub. `eawf-hook` draws the status line; called as a hook, it also guards a managed repository against data-loss commands, but no plugin installs it as a hook yet. This build starts no agent: a Run (one agent working on one Task) can be recorded, not started. There is no `eawf setup` and no plugin. See [Known limitations](limitations.md) for what is missing.
+0.1.0-dev.4 is the first pre-release that starts agents. `eawfd` keeps the registry of your repositories and one store per repository, and runs workers: `eawf run dispatch <TASK>` starts a Run (one agent working on one Task) on a Claude or Codex worker inside the agent jail. `eawf` creates a project with `eawf init`, imports a repository that eawf 0.7.4 manages with `eawf import`, and reads and changes Tracks, Milestones, Batches, Tasks and Runs through the hub. `eawf setup` checks and prepares a machine for worker Runs. `eawf-hook` draws the status line; called as a hook, it also guards a managed repository against data-loss commands, but no plugin installs it as a hook yet.
+
+Worker Runs start on Linux and macOS. On Linux the jail needs bubblewrap (`/usr/bin/bwrap`). On macOS it is `/usr/bin/sandbox-exec`, which macOS ships, and a Run also needs the Command Line Tools for their `git`: install them with `xcode-select --install`. On Windows this build starts no worker. See [Known limitations](limitations.md) for what is missing.
 
 ## Supported platforms
 
@@ -24,19 +26,19 @@ No other platform is supported, including macOS on Intel. Each platform ships on
 | `latest` | the newest stable release, such as `0.1.0` | `latest` |
 | `next` | the newest release, pre-release or stable, so it is never older than `latest` | `next` |
 
-Until 0.1.0 is released there is no stable release, so `latest` finds nothing. Install a pre-release with channel `next` as the commands below show. Replace `<version>` with the version you want, for example `0.1.0-dev.3`.
+Until 0.1.0 is released there is no stable release, so `latest` finds nothing. Install a pre-release with channel `next` as the commands below show. Replace `<version>` with the version you want, for example `0.1.0-dev.4`.
 
 ## Install paths
 
 ### Install script on Linux and macOS
 
 ```sh
-curl -fsSL https://github.com/Elementarno9/eawf/releases/download/v<version>/install.sh | sh -s -- --channel next --no-setup
+curl -fsSL https://github.com/Elementarno9/eawf/releases/download/v<version>/install.sh | sh -s -- --channel next
 ```
 
 From 0.1.0 on, the stable command is `curl -fsSL https://github.com/Elementarno9/eawf/releases/latest/download/install.sh | sh`.
 
-`install.sh` takes `--channel latest|next` (default `latest`), `--version <semver>` (overrides the channel), `--prefix <dir>` (default `~/.local/bin`) and `--no-setup`. It detects the platform, reads `release-manifest.json` to find the tarball of the platform's npm package, downloads the tarball and `SHA256SUMS`, and checks the tarball's SHA-256 sum before it installs anything. A mismatch stops it with `checksum mismatch for <file>; nothing installed`. When the GitHub command line `gh` is on your `PATH`, it also verifies the build attestation; otherwise it prints `build attestation not checked: gh not found`. It then unpacks the tarball with `tar`, moves `eawf`, `eawfd`, `eawf-hook` and, on Linux, `eawf-jail-relay` from its `package/bin/` into the prefix and prints `eawf --version`. When the prefix is not on your `PATH`, it prints the line to add to your shell. Pass `--no-setup` with 0.1.0-dev.3, because `eawf setup` is not part of this build.
+`install.sh` takes `--channel latest|next` (default `latest`), `--version <semver>` (overrides the channel), `--prefix <dir>` (default `~/.local/bin`) and `--no-setup`. It detects the platform, reads `release-manifest.json` to find the tarball of the platform's npm package, downloads the tarball and `SHA256SUMS`, and checks the tarball's SHA-256 sum before it installs anything. A mismatch stops it with `checksum mismatch for <file>; nothing installed`. When the GitHub command line `gh` is on your `PATH`, it also verifies the build attestation; otherwise it prints `build attestation not checked: gh not found`. It then unpacks the tarball with `tar`, moves `eawf`, `eawfd`, `eawf-hook` and, on Linux, `eawf-jail-relay` from its `package/bin/` into the prefix and prints `eawf --version`. When the prefix is not on your `PATH`, it prints the line to add to your shell. Last, it runs `eawf setup` on your terminal, which checks and prepares the machine for worker Runs; without a terminal it prints `next: run eawf setup`. Pass `--no-setup` to skip this step.
 
 ### Install script on Windows
 
@@ -124,13 +126,13 @@ Hub-launched Runs on Windows are on by default. Eä runs each worker in a Window
 - If Smart App Control is on, Windows blocks the unsigned binaries with no exception, and `install.ps1` stops and tells you.
 - `install.ps1` installs into `%LOCALAPPDATA%\Programs\eawf\` and adds that folder to your user `Path`. `eawf setup --uninstall` removes the entry.
 
-### What 0.1.0-dev.3 does on Windows
+### What 0.1.0-dev.4 does on Windows
 
-The limits above describe hub-launched Runs and commands that 0.1.0-dev.3 does not have yet: this build starts no worker, its `eawf doctor` runs only the store checks, and it has no `eawf setup`. What applies to it now is the unsigned-binary notice, Smart App Control and the install folder. The hub listens on a named pipe that only your user can open; [Known limitations](limitations.md) lists what this build does not do on Windows yet. To remove the `Path` entry with this build, follow [Uninstall](#uninstall).
+The limits above describe hub-launched Runs and commands that 0.1.0-dev.4 does not have on Windows yet: this build starts no worker there, its `eawf doctor` does not check variable names, and it has no `eawf setup --uninstall`. What applies to it now is the unsigned-binary notice, Smart App Control and the install folder. The hub listens on a named pipe that only your user can open; [Known limitations](limitations.md) lists what this build does not do on Windows yet. To remove the `Path` entry with this build, follow [Uninstall](#uninstall).
 
 ## Uninstall
 
-0.1.0-dev.3 has no uninstall command. Remove what it wrote in four steps, for each instance you used; `<instance>` is `default` for the published binaries and `dev` for a source build, unless you selected another (see [Instances](#instances)).
+0.1.0-dev.4 has no uninstall command. Remove what it wrote in four steps, for each instance you used; `<instance>` is `default` for the published binaries and `dev` for a source build, unless you selected another (see [Instances](#instances)).
 
 First stop the hub and take it away from the service manager:
 

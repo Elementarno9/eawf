@@ -9,12 +9,15 @@
 //! untrusted: every line is read by the protocol's closed model.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::ffi::OsString;
 use std::fs::DirBuilder;
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Child;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use eawf_config::model::{ClaudeAuth, ClaudeDriver, Provider};
@@ -24,9 +27,11 @@ use eawf_jail::activity::Activity;
 use eawf_jail::credential::Credential;
 use eawf_jail::env::HubEnv;
 use eawf_jail::policy::{JailPolicy, Profile};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use eawf_jail::proxy::server::ProxyHandle;
 use eawf_layout::{Env, Instance, User};
 use eawf_model::error::DomainError;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use eawf_model::error::ErrorCode;
 use eawf_model::keys::{BatchKey, Digest, ProjectCode, RunKey, TaskKey};
 use eawf_model::run::{RunBinding, RunExitClass, WorktreeDisposition};
@@ -43,14 +48,16 @@ use eawf_store::record::{
     UsageSource, WorkerHello,
 };
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, ReadBuf,
+};
 use tokio::process::{ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::index::is_terminal;
 use crate::jail::commit::{GateJail, Reported};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::jail::egress::{self, Egress};
 use crate::jail::judge;
 use crate::jail::record::{Decisions, REFUSAL_FILE};
@@ -90,6 +97,14 @@ const NUDGE: &str = "Continue with the Task, then end with your report.";
 /// after its report, before the hub kills it.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
 
+/// How long the hub reads on after it killed a worker whose output another
+/// process still holds open, for the lines already written.
+const OUTPUT_DRAIN: Duration = Duration::from_secs(2);
+
+/// How long one line to a worker may wait for the worker to read. It
+/// covers a slow start, as the first line can fill the pipe.
+const WRITE_GRACE: Duration = Duration::from_secs(60);
+
 /// How often the hub looks whether a worker whose output ended has exited.
 const EXIT_POLL: Duration = Duration::from_millis(20);
 
@@ -97,8 +112,9 @@ const EXIT_POLL: Duration = Duration::from_millis(20);
 /// status the Run has then.
 const CANCEL_WAIT: Duration = Duration::from_secs(30);
 
-/// The socket the Run's egress proxy listens on, in the Run home.
-#[cfg(target_os = "linux")]
+/// The socket the Run's egress proxy listens on, in the Run home; on macOS
+/// the proxy listens on a loopback port and makes no file.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROXY_SOCKET: &str = "proxy.sock";
 
 /// The relay program's name, shipped beside the hub.
@@ -108,11 +124,15 @@ const RELAY: &str = "eawf-jail-relay";
 /// The memory a worker Run's process tree may use: 4 GiB.
 const MEMORY_MAX_BYTES: u64 = 4 << 30;
 
-/// The process envelope of every worker Run: its memory and 1,024 tasks.
+/// The most processes a worker Run may hold.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TASKS_MAX: u32 = 1024;
+
+/// The process envelope of every worker Run: its memory and its tasks.
 #[cfg(target_os = "linux")]
 const LIMITS: eawf_jail::Limits = eawf_jail::Limits {
     memory_max_bytes: MEMORY_MAX_BYTES,
-    tasks_max: 1024,
+    tasks_max: TASKS_MAX,
 };
 
 /// The code of the error a Run whose Batch is not known records instead of
@@ -211,6 +231,10 @@ pub struct Workers {
     /// checks it is installed.
     #[cfg(target_os = "linux")]
     pub bwrap: PathBuf,
+    /// The `sandbox-exec` a dispatch checks is installed, as a jailed Run
+    /// starts through it.
+    #[cfg(target_os = "macos")]
+    pub sandbox_exec: PathBuf,
     /// The relay a jailed Run starts first in its jail, which forwards the
     /// worker's connections to the Run's egress proxy; a jailed Run whose
     /// relay is not installed ends before its worker starts.
@@ -299,6 +323,8 @@ impl Workers {
             confinement: Confinement::Jail,
             #[cfg(target_os = "linux")]
             bwrap: PathBuf::from(eawf_jail::linux::BWRAP),
+            #[cfg(target_os = "macos")]
+            sandbox_exec: PathBuf::from(eawf_jail::macos::SANDBOX_EXEC),
             // With no executable named, the empty path is never a file, so
             // a jailed Run ends naming the missing relay.
             #[cfg(target_os = "linux")]
@@ -458,6 +484,19 @@ pub(crate) fn prepare(
                 .to_owned(),
         }
     })?;
+    #[cfg(target_os = "macos")]
+    if workers.confinement == Confinement::Jail && !workers.sandbox_exec.is_file() {
+        return Err(DomainError {
+            code: ErrorCode::JailUnavailable,
+            message: format!(
+                "jail_unavailable: {} is not installed",
+                workers.sandbox_exec.display()
+            ),
+            entity_ref: None,
+            guard: None,
+            remediation: "repair macOS, which ships sandbox-exec, then dispatch again".to_owned(),
+        });
+    }
     // `none` comes only with a Codex route: route resolution answers a
     // Claude route without a login first.
     let login = match auth {
@@ -502,7 +541,6 @@ pub(crate) fn prepare(
 /// `home` or a folder above it, links resolved. The program's own folder
 /// counts too: the `cli` driver names it only once the Run home exists.
 fn exposing(program: &WorkerProgram, home: &Path) -> Option<PathBuf> {
-    let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let home = resolved(home);
     let own = Path::new(&program.program);
     program
@@ -512,6 +550,12 @@ fn exposing(program: &WorkerProgram, home: &Path) -> Option<PathBuf> {
         .chain(own.parent().filter(|_| own.is_absolute()))
         .find(|folder| home.starts_with(resolved(folder)))
         .map(Path::to_path_buf)
+}
+
+/// Returns `path` with its links resolved; `path` itself when it does not
+/// exist.
+fn resolved(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Everything a dispatch resolved for one Run before its supervisor
@@ -543,7 +587,7 @@ pub(crate) struct Start {
     /// The provider credential the jail exposes.
     pub credential: Credential,
     /// The `origin` host and granted hosts of the Run's egress proxy.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub egress: Egress,
     /// What the Run starts.
     pub program: WorkerProgram,
@@ -659,8 +703,15 @@ struct RunFolders {
 
 impl RunFolders {
     /// Creates the Run home of `run` under `runs`, readable by the hub's
-    /// user only.
+    /// user only. On macOS the folders are named with links resolved, as
+    /// seatbelt matches resolved paths and the Run's environment and
+    /// settings name the same folders.
     fn create(runs: &Path, run: &RunKey) -> std::io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        let runs = {
+            std::fs::create_dir_all(runs)?;
+            &std::fs::canonicalize(runs)?
+        };
         let dir = runs.join(run.as_str());
         let folders = Self {
             home: dir.join("home"),
@@ -848,17 +899,35 @@ async fn supervise_run(
                         start.profile,
                         Arc::clone(&hub.workers.reviewer),
                     );
-                    let run = RunContext {
-                        workers: &hub.workers,
-                        state,
-                        recorder: &recorder,
-                        start,
-                        folders,
-                        decisions: &decisions,
-                        scheduler: &hub.scheduler,
-                        reviews: &reviews,
-                    };
-                    proxied(&run, launch, retry, &session, &mut controls).await
+                    match serve_proxy(start, folders, Arc::clone(&decisions)) {
+                        Err(message) => (
+                            Ending::refused("jail_unavailable", message),
+                            Left::default(),
+                        ),
+                        Ok(proxy) => {
+                            let run = RunContext {
+                                workers: &hub.workers,
+                                state,
+                                recorder: &recorder,
+                                start,
+                                folders,
+                                decisions: &decisions,
+                                scheduler: &hub.scheduler,
+                                reviews: &reviews,
+                                #[cfg(target_os = "macos")]
+                                proxy_port: loopback_port(&proxy),
+                            };
+                            let worked = work(&run, launch, retry, &session, &mut controls).await;
+                            // The Run's worker is gone; its folder goes
+                            // next. On macOS a process that left the
+                            // worker's group may live on, and its jail
+                            // still opens this proxy's port, which the
+                            // system may give to another Run's proxy or
+                            // to a local service.
+                            proxy.stop();
+                            worked
+                        }
+                    }
                 }
             }
         }
@@ -969,24 +1038,25 @@ struct RunContext<'a> {
     decisions: &'a Arc<Decisions>,
     /// The Run's reviews and their verdict cache.
     reviews: &'a Reviews,
+    /// The loopback port the Run's egress proxy listens on.
+    #[cfg(target_os = "macos")]
+    proxy_port: u16,
 }
 
-/// Serves the egress proxy of `run` at its Run home while [`work`] runs
-/// the Run, and stops it once the Run's last process is gone, before the
-/// Run home goes.
+/// Serves the egress proxy of the Run `start`, whose Run home is
+/// `folders`, recording what it decides in `decisions`. The caller stops
+/// it once the Run's worker is gone, before the Run home goes.
 ///
-/// Returns the Run's ending and what its last worker left; a proxy that
-/// cannot listen ends the Run `jail_unavailable` before anything starts.
-#[cfg(target_os = "linux")]
-async fn proxied(
-    run: &RunContext<'_>,
-    launch: RunLaunch,
-    retry: Option<&Retry>,
-    session_id: &str,
-    controls: &mut mpsc::UnboundedReceiver<Control>,
-) -> (Ending, Left) {
-    let start = run.start;
-    let socket = run.folders.dir.join(PROXY_SOCKET);
+/// # Errors
+///
+/// Returns the `jail_unavailable` message of a proxy that cannot listen.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn serve_proxy(
+    start: &Start,
+    folders: &RunFolders,
+    decisions: Arc<Decisions>,
+) -> Result<ProxyHandle, String> {
+    let socket = folders.dir.join(PROXY_SOCKET);
     let policy = JailPolicy::compile(
         start.profile,
         start.activity,
@@ -996,36 +1066,41 @@ async fn proxied(
         Provider::Claude => eawf_jail::provider::Provider::Claude,
         Provider::Codex => eawf_jail::provider::Provider::Codex,
     };
-    let decisions = Arc::clone(run.decisions);
-    let proxy = match egress::serve(&socket, &policy, provider, &start.egress, decisions) {
-        Ok(proxy) => proxy,
-        Err(error) => {
-            let message = format!(
-                "jail_unavailable: the egress proxy cannot listen on {}: {error}",
-                socket.display()
-            );
-            return (
-                Ending::refused("jail_unavailable", message),
-                Left::default(),
-            );
-        }
-    };
-    let worked = work(run, launch, retry, session_id, controls).await;
-    proxy.stop();
-    worked
+    egress::serve(&socket, &policy, provider, &start.egress, decisions).map_err(|error| {
+        let listens = if cfg!(target_os = "macos") {
+            "a loopback port".to_owned()
+        } else {
+            socket.display().to_string()
+        };
+        format!("jail_unavailable: the egress proxy cannot listen on {listens}: {error}")
+    })
 }
 
-/// Runs the Run with [`work`]: off Linux no egress proxy is served, as
-/// the launcher refuses every Run while its back end is not built.
-#[cfg(not(target_os = "linux"))]
-async fn proxied(
-    run: &RunContext<'_>,
-    launch: RunLaunch,
-    retry: Option<&Retry>,
-    session_id: &str,
-    controls: &mut mpsc::UnboundedReceiver<Control>,
-) -> (Ending, Left) {
-    work(run, launch, retry, session_id, controls).await
+/// The loopback port `proxy` listens on.
+#[cfg(target_os = "macos")]
+fn loopback_port(proxy: &ProxyHandle) -> u16 {
+    let eawf_jail::proxy::server::Endpoint::Loopback(address) = proxy.endpoint();
+    address.port()
+}
+
+/// Stands for the egress proxy on Windows, where none is served, as the
+/// launcher refuses every Run while its back end is not built.
+#[cfg(windows)]
+struct Unserved;
+
+#[cfg(windows)]
+impl Unserved {
+    fn stop(self) {}
+}
+
+/// Serves no proxy: see [`Unserved`].
+#[cfg(windows)]
+fn serve_proxy(
+    _start: &Start,
+    _folders: &RunFolders,
+    _decisions: Arc<Decisions>,
+) -> Result<Unserved, String> {
+    Ok(Unserved)
 }
 
 /// Makes the Run's worktree, starts its worker with the provider session
@@ -1193,16 +1268,19 @@ async fn attempt(
             }
         },
     };
-    if start.route.provider == Provider::Codex
-        && let Err(error) = codex::session::write_home(&run.folders.home)
-    {
-        return (
-            Ending::refused(
-                "run_home_unavailable",
-                format!("cannot write the private Codex home: {error}"),
-            ),
-            Left::default(),
-        );
+    if start.route.provider == Provider::Codex {
+        let written = codex::session::write_home(&run.folders.home);
+        #[cfg(target_os = "macos")]
+        let written = written.and_then(|()| link_codex_login(&run.folders.home, &start.credential));
+        if let Err(error) = written {
+            return (
+                Ending::refused(
+                    "run_home_unavailable",
+                    format!("cannot write the private Codex home: {error}"),
+                ),
+                Left::default(),
+            );
+        }
     }
     // claude -p names the Run settings file and the provider session on
     // its command line, so its command is built once the Run home exists.
@@ -1211,8 +1289,7 @@ async fn attempt(
             let (program, home) = (&start.program.program, &run.folders.home);
             let session_id = &turn.session_id;
             let env = &run.workers.env;
-            let seen =
-                cli::adapter::seen_home(run.workers.confinement, home, &run.workers.operator_home);
+            let (seen, _) = cli_run_paths(run.workers, run.folders);
             let kind = match (turn.salvage, turn.resume) {
                 (true, _) => cli::argv::TurnKind::Salvage,
                 (false, true) => cli::argv::TurnKind::Resumed,
@@ -1233,8 +1310,11 @@ async fn attempt(
     let program = cli
         .as_ref()
         .map_or(&start.program, |launch| &launch.program);
-    let mut child = match start_process(run.workers, main, run.folders, tree, start, program) {
-        Ok(child) => child,
+    let mut worker = match start_process(run, main, tree, program) {
+        Ok(child) => WorkerProcess {
+            child,
+            exited: None,
+        },
         Err(error) => {
             return (
                 Ending::refused("jail_unavailable", error.to_string()),
@@ -1243,9 +1323,9 @@ async fn attempt(
         }
     };
     run.recorder.phase(RunPhaseName::Spawned, None).await;
-    let streams = (child.stdin.take(), child.stdout.take());
+    let streams = (worker.child.stdin.take(), worker.child.stdout.take());
     let (Some(stdin), Some(stdout)) = streams else {
-        kill(&mut child).await;
+        worker.kill().await;
         return (
             Ending::refused(
                 "jail_unavailable",
@@ -1257,13 +1337,18 @@ async fn attempt(
     let (stdin, stdout) = match (ChildStdin::from_std(stdin), ChildStdout::from_std(stdout)) {
         (Ok(stdin), Ok(stdout)) => (stdin, stdout),
         (Err(error), _) | (_, Err(error)) => {
-            kill(&mut child).await;
+            worker.kill().await;
             return (
                 Ending::refused("jail_unavailable", error.to_string()),
                 Left::default(),
             );
         }
     };
+    // A driver's session reads and writes the pipes on a task of its own,
+    // which the cut ends too.
+    let (stdin, input) = cuttable(stdin);
+    let (stdout, output) = cuttable(stdout);
+    let mut pipes = Some((input, output));
     // The Codex app-server speaks JSON-RPC, so its session speaks the
     // worker protocol in its place.
     let (stdin, stdout): (WorkerInput, WorkerOutput) = match start.route.provider {
@@ -1272,17 +1357,16 @@ async fn attempt(
             // claude -p speaks stream-json, so its session speaks the
             // worker protocol in its place.
             Some(launch) => {
+                let (home, tmp) = cli_run_paths(run.workers, run.folders);
                 let cli_run = cli::adapter::CliRun {
                     login: launch.login,
                     effort: start.route.effort.clone(),
                     prompt: start.prompt.clone(),
-                    pid: child.id(),
+                    pid: worker.child.id(),
                     run: start.run.clone(),
                     cwd: tree.path.clone(),
-                    // The Linux jail shows the Run home at the operator's
-                    // home and the Run's temporary folder at /tmp.
-                    home: run.workers.operator_home.clone(),
-                    tmp: PathBuf::from("/tmp"),
+                    home: home.to_path_buf(),
+                    tmp: tmp.to_path_buf(),
                 };
                 let (output, input) = cli::adapter::attach(cli_run, stdout, stdin);
                 (Box::new(input), Box::new(output))
@@ -1333,22 +1417,76 @@ async fn attempt(
     if let Some(line) = contract {
         session.write_line(&line).await;
     }
-    session.read(stdout, controls, &mut child).await;
-    let exited = wait(&mut child).await;
+    session
+        .read(stdout, controls, &mut worker, &mut pipes)
+        .await;
+    let exited = worker.wait().await;
+    // A process the worker left may hold the pipes; the hub does not.
+    drop(pipes);
     session.ending(exited)
 }
 
-/// Starts `program`, the worker program of `start`, in its jail on Linux,
+/// Links `auth.json` in the private Codex home `home` to the operator's
+/// login file `credential` names, as a seatbelt jail cannot bind the file
+/// there. The link names the file with its links resolved, the one path
+/// the profile lets the Run read. The file itself is never opened; a
+/// credential other than a Codex login makes no link.
+///
+/// A later worker of the same Run finds the link made and keeps it.
+/// Anything else at that path is the Run's own doing and is left alone.
+///
+/// # Errors
+///
+/// Returns the I/O error of making the link, and `AlreadyExists` when
+/// something other than this link is in its place.
+// Built for the Linux tests too.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn link_codex_login(home: &Path, credential: &Credential) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    let Credential::Codex { file } = credential else {
+        return Ok(());
+    };
+    let (link, file) = (home.join("auth.json"), resolved(file));
+    match std::os::unix::fs::symlink(&file, &link) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            if std::fs::read_link(&link).is_ok_and(|target| target == file) {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("{} is not the link to the Codex login", link.display()),
+                ))
+            }
+        }
+        made => made,
+    }
+}
+
+/// Returns the home and the temporary folder of the Run home `folders` as
+/// the program of a `cli` Run of `workers` sees them. The Linux jail shows
+/// them at the operator's home and at `/tmp`; without that jail, and on
+/// macOS and Windows, the program uses the Run's own folders.
+fn cli_run_paths<'a>(workers: &'a Workers, folders: &'a RunFolders) -> (&'a Path, &'a Path) {
+    let home = cli::adapter::seen_home(workers.confinement, &folders.home, &workers.operator_home);
+    let tmp = if cfg!(target_os = "linux") && workers.confinement == Confinement::Jail {
+        Path::new("/tmp")
+    } else {
+        &folders.tmp
+    };
+    (home, tmp)
+}
+
+/// Starts `program`, a worker program of `run`, in its jail on Linux,
 /// working in the Task worktree `tree` of the main checkout `main`.
 #[cfg(target_os = "linux")]
 fn start_process(
-    workers: &Workers,
+    run: &RunContext<'_>,
     main: &Path,
-    folders: &RunFolders,
     tree: &TaskWorktree,
-    start: &Start,
     program: &WorkerProgram,
 ) -> Result<Child, eawf_jail::LaunchError> {
+    let (workers, folders, start) = (run.workers, run.folders, run.start);
     let relay = if workers.confinement == Confinement::Jail {
         crate::jail::relay_ready(&workers.relay)?;
         Some(workers.relay.clone())
@@ -1417,8 +1555,8 @@ fn gate_jail(
     }
 }
 
-/// Returns the gate jail off Linux, where the jail launcher refuses every
-/// hook run while its back end is not built.
+/// Returns the gate jail off Linux, where the jail launcher starts no
+/// hook, as it starts nothing outside a worker Run.
 #[cfg(not(target_os = "linux"))]
 fn gate_jail(
     _workers: &Workers,
@@ -1440,32 +1578,104 @@ fn launch_stamp() -> u64 {
         })
 }
 
-/// Starts `program`, the worker program of a Run, in its jail off Linux,
-/// whose launcher refuses every Run while its back end is not built. A
-/// test build with `Confinement::Off` starts it with no jail in the Task
-/// worktree `tree`, so the hub's scheduling tests get a live worker; a
-/// release build has no such path.
-#[cfg(not(target_os = "linux"))]
+/// Starts `program`, a worker program of `run`, in its seatbelt jail,
+/// working in the Task worktree `tree` of the main checkout `main`.
+#[cfg(target_os = "macos")]
+fn start_process(
+    run: &RunContext<'_>,
+    main: &Path,
+    tree: &TaskWorktree,
+    program: &WorkerProgram,
+) -> Result<Child, eawf_jail::LaunchError> {
+    let workers = run.workers;
+    let sandbox = run_sandbox(
+        workers,
+        main,
+        run.folders,
+        tree,
+        run.start,
+        program,
+        run.proxy_port,
+    );
+    eawf_jail::macos::launch_run(
+        &sandbox,
+        &workers.env,
+        &program.program,
+        &program.args,
+        workers.confinement,
+    )
+}
+
+/// Returns the seatbelt jail of one process of the Run `start`, working in
+/// the Task worktree `tree` of the main checkout `main` with the toolchain
+/// folders of `program`, its one route out the egress proxy on the
+/// loopback port `proxy_port`. Seatbelt matches resolved paths, so every
+/// path it matches is named with its links resolved.
+// Built for the Linux tests too, which check what it renders.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn run_sandbox(
+    workers: &Workers,
+    main: &Path,
+    folders: &RunFolders,
+    tree: &TaskWorktree,
+    start: &Start,
+    program: &WorkerProgram,
+    proxy_port: u16,
+) -> eawf_jail::macos::RunSandbox {
+    eawf_jail::macos::RunSandbox {
+        run: start.run.clone(),
+        operator_home: resolved(&workers.operator_home),
+        run_home: resolved(&folders.home),
+        run_tmp: resolved(&folders.tmp),
+        proxy_port,
+        main_checkout: resolved(main),
+        workspace: eawf_jail::macos::Workspace::Worktree {
+            path: resolved(&tree.path),
+            git_admin: resolved(&tree.git_dir),
+        },
+        toolchain_dirs: program
+            .folders
+            .iter()
+            .map(|folder| resolved(folder))
+            .collect(),
+        toolchain_cache: resolved(&folders.cache),
+        credential: match &start.credential {
+            Credential::Codex { file } => Credential::Codex {
+                file: resolved(file),
+            },
+            // The Claude login is read from the keychain, and its folder
+            // is only named to the program.
+            Credential::Claude { .. } | Credential::ApiKey(_) => start.credential.clone(),
+        },
+        limits: eawf_jail::macos::Limits {
+            tasks_max: TASKS_MAX,
+        },
+    }
+}
+
+/// Refuses `program` through the Windows launcher, whose back end is not
+/// built. A test build with `Confinement::Off` starts it with no jail in
+/// the Task worktree `tree`, so the hub's scheduling tests get a live
+/// worker; a release build has no such path.
+#[cfg(windows)]
 fn start_process(
     #[cfg_attr(
         not(test),
         expect(unused_variables, reason = "only a test build turns the jail off")
     )]
-    workers: &Workers,
+    run: &RunContext<'_>,
     _main: &Path,
-    _folders: &RunFolders,
     #[cfg_attr(
         not(test),
         expect(unused_variables, reason = "only a test build turns the jail off")
     )]
     tree: &TaskWorktree,
-    _start: &Start,
     program: &WorkerProgram,
 ) -> Result<Child, eawf_jail::LaunchError> {
     let mut command = eawf_layout::process::command(&program.program);
     command.args(&program.args);
     #[cfg(test)]
-    if workers.confinement != Confinement::Jail {
+    if run.workers.confinement != Confinement::Jail {
         use std::process::Stdio;
         return command
             .current_dir(&tree.path)
@@ -1489,6 +1699,10 @@ type WorkerInput = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// The output the hub reads a worker's protocol from.
 type WorkerOutput = Box<dyn AsyncRead + Send + Unpin>;
+
+/// The senders whose drop cuts a worker's input and output pipe: see
+/// [`Cuttable`].
+type Pipes = (oneshot::Sender<Infallible>, oneshot::Sender<Infallible>);
 
 /// The hub's reading of one worker's protocol.
 struct Session<'a, 'r> {
@@ -1536,18 +1750,25 @@ struct Session<'a, 'r> {
 
 impl Session<'_, '_> {
     /// Reads `stdout` and passes `controls` on until the worker's output
-    /// ends or the hub stops the worker, killing `child` when it outlives
-    /// a closed input by [`EXIT_GRACE`].
+    /// ends or the hub stops the worker, killing `worker` when it outlives
+    /// a closed input by [`EXIT_GRACE`]. A process that left the worker's
+    /// tree can hold the output open after that kill, so the hub reads on
+    /// for [`OUTPUT_DRAIN`], then cuts `pipes` and gives a driver's session
+    /// as long again to hand over what it read.
     async fn read(
         &mut self,
         stdout: impl AsyncRead + Unpin,
         controls: &mut mpsc::UnboundedReceiver<Control>,
-        child: &mut Child,
+        worker: &mut WorkerProcess,
+        pipes: &mut Option<Pipes>,
     ) {
         let mut lines = BufReader::new(stdout).lines();
         let mut kill_at: Option<Instant> = None;
+        let mut drain_until: Option<Instant> = None;
         let mut controls_open = true;
         loop {
+            // A worker whose input broke is still cancelled and watched.
+            let working = kill_at.is_none() && drain_until.is_none();
             tokio::select! {
                 line = lines.next_line() => {
                     let Ok(Some(line)) = line else { break };
@@ -1556,17 +1777,18 @@ impl Session<'_, '_> {
                     self.line(&line).await;
                     if !greeted && self.hello.is_some() {
                         // The worker runs in its own scope by its hello.
-                        self.oom = OomWatch::start(child.id());
+                        self.oom = OomWatch::start(worker.child.id());
                     }
                     if self.stop.is_some() {
-                        kill(child).await;
+                        worker.kill().await;
                         break;
                     }
-                    if self.report.is_some() && self.stdin.take().is_some() {
+                    if self.report.is_some() && working {
+                        self.stdin = None;
                         kill_at = Some(Instant::now() + EXIT_GRACE);
                     }
                 }
-                control = controls.recv(), if controls_open && self.stdin.is_some() => {
+                control = controls.recv(), if controls_open && working => {
                     match control {
                         Some(Control::Send(message)) => {
                             self.send(&HubToWorker::Control(message)).await;
@@ -1581,11 +1803,18 @@ impl Session<'_, '_> {
                     }
                 }
                 () = sleep_until(kill_at), if kill_at.is_some() => {
-                    kill(child).await;
+                    worker.kill().await;
                     kill_at = None;
+                    drain_until = Some(Instant::now() + OUTPUT_DRAIN);
                 }
-                () = tokio::time::sleep_until(self.stall.due()), if self.stdin.is_some() => {
-                    if self.stalled(child).await {
+                () = sleep_until(drain_until), if drain_until.is_some() => {
+                    if pipes.take().is_none() {
+                        break;
+                    }
+                    drain_until = Some(Instant::now() + OUTPUT_DRAIN);
+                }
+                () = tokio::time::sleep_until(self.stall.due()), if working => {
+                    if self.stalled(worker).await {
                         break;
                     }
                 }
@@ -1599,7 +1828,7 @@ impl Session<'_, '_> {
     /// pause; any other is stopped as cancelled.
     ///
     /// Returns whether the worker was killed.
-    async fn stalled(&mut self, child: &mut Child) -> bool {
+    async fn stalled(&mut self, worker: &mut WorkerProcess) -> bool {
         let logins = &self.scheduler.logins;
         let until = logins.rate_limited_until(self.provider, self.auth);
         match self.stall.fire(self.recorder.state, until).await {
@@ -1616,7 +1845,7 @@ impl Session<'_, '_> {
                     let message = "stall_wall_time: the Run sent no event until its wall time";
                     self.stopped(Stop::Cancelled, "stall_wall_time", message.to_owned());
                 }
-                kill(child).await;
+                worker.kill().await;
                 true
             }
         }
@@ -1857,16 +2086,17 @@ impl Session<'_, '_> {
     }
 
     /// Writes `line`, newline included, to the worker; a worker whose
-    /// input is gone gets nothing more.
+    /// input is gone, or that left it unread for [`WRITE_GRACE`], gets
+    /// nothing more.
     async fn write_line(&mut self, line: &[u8]) {
         let Some(stdin) = self.stdin.as_mut() else {
             return;
         };
-        let sent = match stdin.write_all(line).await {
-            Ok(()) => stdin.flush().await,
-            Err(error) => Err(error),
-        };
-        if sent.is_err() {
+        let sent = tokio::time::timeout(WRITE_GRACE, async {
+            stdin.write_all(line).await?;
+            stdin.flush().await
+        });
+        if !matches!(sent.await, Ok(Ok(()))) {
             self.stdin = None;
         }
     }
@@ -1921,27 +2151,164 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
-/// Kills `child` and waits for it.
-async fn kill(child: &mut Child) {
-    // A worker that already exited cannot be killed; the wait reaps it.
-    let _ = child.kill();
-    wait(child).await;
+/// The process of one worker and, once the hub reaped it, how it exited.
+struct WorkerProcess {
+    child: Child,
+    /// Whether it exited with success; `None` until it is reaped.
+    exited: Option<bool>,
 }
 
-/// Waits for `child` to exit, killing it when it outlives [`EXIT_GRACE`].
-///
-/// Returns whether it exited with success.
-async fn wait(child: &mut Child) -> bool {
-    let deadline = Instant::now() + EXIT_GRACE;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => tokio::time::sleep(EXIT_POLL).await,
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                return child.wait().is_ok_and(|status| status.success());
+impl WorkerProcess {
+    /// Kills the worker with its process tree and reaps it, unless it is
+    /// reaped already. The Linux jail ends every process inside it with
+    /// its first one. A seatbelt jail holds no process tree, so on macOS
+    /// the whole process group the worker leads is killed.
+    async fn kill(&mut self) {
+        if self.exited.is_some() {
+            return;
+        }
+        // The worker is not reaped, so its id still names its own group.
+        #[cfg(target_os = "macos")]
+        kill_group(self.child.id()).await;
+        // A worker that already exited cannot be killed; the loop reaps it.
+        let _ = self.child.kill();
+        while self.exited.is_none() {
+            match self.child.try_wait() {
+                Ok(Some(status)) => self.reaped(status.success()).await,
+                Ok(None) => tokio::time::sleep(EXIT_POLL).await,
+                Err(_) => self.exited = Some(false),
             }
         }
+    }
+
+    /// Records that the worker, reaped this moment, exited with `success`,
+    /// and on macOS kills what is left of its group: what it left behind
+    /// when it ended by itself, or a process forked while a kill was
+    /// signalling the group.
+    // Only macOS awaits here.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(clippy::unused_async, reason = "only macOS signals the group")
+    )]
+    async fn reaped(&mut self, success: bool) {
+        self.exited = Some(success);
+        #[cfg(target_os = "macos")]
+        kill_group(self.child.id()).await;
+    }
+
+    /// Waits for the worker to exit, killing it when it outlives
+    /// [`EXIT_GRACE`]. On macOS the processes a worker left behind in its
+    /// group end with it, as they do in the Linux jail.
+    ///
+    /// Returns whether it exited with success.
+    async fn wait(&mut self) -> bool {
+        let deadline = Instant::now() + EXIT_GRACE;
+        loop {
+            if let Some(success) = self.exited {
+                return success;
+            }
+            match self.child.try_wait() {
+                Ok(Some(status)) => self.reaped(status.success()).await,
+                Ok(None) if Instant::now() < deadline => tokio::time::sleep(EXIT_POLL).await,
+                Ok(None) | Err(_) => self.kill().await,
+            }
+        }
+    }
+}
+
+/// Sends SIGKILL to the process group `leader` leads, `leader` being the
+/// process id of a worker the launcher started as the leader of a group of
+/// its own: never 0, and never the hub's group, whose id no new process is
+/// given while the hub lives.
+///
+/// Call it before the worker is reaped, or right after and never later.
+/// While the group holds a process, its id is given to no other. Once the
+/// worker is reaped and its group is empty, the id is free: `kill` then
+/// finds no such group, and only a new group given that id between the two
+/// calls could be hit, which a later call would make likelier.
+#[cfg(target_os = "macos")]
+async fn kill_group(leader: u32) {
+    use std::process::Stdio;
+
+    let mut kill = tokio::process::Command::from(eawf_layout::process::command("/bin/kill"));
+    kill.args(["-KILL", "--"])
+        .arg(format!("-{leader}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Err(error) = kill.status().await {
+        tracing::warn!(leader, %error, "SIGKILL was not sent to the Run's process group");
+    }
+}
+
+/// The hub's end of a worker's pipe, which the hub can close while another
+/// process still holds the worker's end. Dropping the sender [`cuttable`]
+/// returned cuts it: a read then takes what the pipe already holds and
+/// ends, and a write that cannot go on fails, in whichever task it waits.
+struct Cuttable<T> {
+    pipe: T,
+    sender_gone: oneshot::Receiver<Infallible>,
+    cut: bool,
+}
+
+/// Returns `pipe` with the sender whose drop cuts it.
+fn cuttable<T>(pipe: T) -> (Cuttable<T>, oneshot::Sender<Infallible>) {
+    let (sender, sender_gone) = oneshot::channel();
+    let cuttable = Cuttable {
+        pipe,
+        sender_gone,
+        cut: false,
+    };
+    (cuttable, sender)
+}
+
+impl<T> Cuttable<T> {
+    /// Returns whether the pipe is cut, and wakes `context` when it is.
+    fn poll_cut(&mut self, context: &mut Context<'_>) -> bool {
+        self.cut = self.cut || Pin::new(&mut self.sender_gone).poll(context).is_ready();
+        self.cut
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Cuttable<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let read = Pin::new(&mut self.pipe).poll_read(context, buffer);
+        if read.is_pending() && self.poll_cut(context) {
+            return Poll::Ready(Ok(()));
+        }
+        read
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Cuttable<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let written = Pin::new(&mut self.pipe).poll_write(context, bytes);
+        if written.is_pending() && self.poll_cut(context) {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        written
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_shutdown(context)
     }
 }
 
@@ -2043,7 +2410,10 @@ pub(crate) mod tests {
     use eawf_store::log::NewRecord;
     use eawf_store::record::{Body, EntityCreated, EntityRow, RequestStamp};
 
-    use super::{Launcher, WorkerProgram, Workers};
+    use super::{
+        Launcher, RunFolders, WorkerProgram, Workers, cli_run_paths, cuttable, link_codex_login,
+        run_sandbox,
+    };
     use crate::ops::Call;
     use crate::registry::{Identity, REGISTRY_FILE, RegistryTask};
     use crate::repo_state::{Repos, Settings};
@@ -2650,6 +3020,292 @@ pub(crate) mod tests {
             !fixture.hub.workers.runs.exists()
                 || fs::read_dir(&fixture.hub.workers.runs)?.next().is_none(),
             "no Run home was made"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_sandbox_renders_the_run_folders_worktree_credential_and_proxy_port() -> TestResult
+    {
+        use eawf_jail::credential::Credential;
+        use eawf_jail::macos::{Limits, Workspace};
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::with(scenario("report")?, ON_CODEX, |workers| {
+            let store = workers.operator_home.join(".codex");
+            fs::create_dir_all(&store).unwrap();
+            fs::write(store.join("auth.json"), "{}").unwrap();
+        })
+        .await?;
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let run: RunKey = "RUN-00000001".parse()?;
+        let mut start =
+            crate::ops::dispatch::start_for(&fixture.hub, &state, &TASK.parse()?, run.clone())
+                .map_err(|no_start| format!("{no_start:?}"))?;
+        let workers = &fixture.hub.workers;
+        let folders = RunFolders::create(&workers.runs, &run)?;
+        let tree = eawf_git::worktree::ensure(
+            &fixture.main,
+            &repo_at(&fixture.main).worktree("abc-0001"),
+            &start.task,
+        )?;
+        // A toolchain folder and the login file named through a link, as
+        // macOS names its temporary folder.
+        let base = fixture.main.parent().ok_or("no parent")?;
+        let link = base.join("link");
+        symlink(base, &link)?;
+        fs::create_dir_all(base.join("tools"))?;
+        let mut program = start.program.clone();
+        program.folders = vec![link.join("tools")];
+        let login = workers.operator_home.join(".codex/auth.json");
+        start.credential = Credential::Codex {
+            file: link.join("operator/.codex/auth.json"),
+        };
+
+        let sandbox = run_sandbox(
+            workers,
+            &link.join("ABC"),
+            &folders,
+            &tree,
+            &start,
+            &program,
+            49_152,
+        );
+
+        let run_dir = workers.runs.join(run.as_str());
+        assert_eq!(sandbox.run, run);
+        assert_eq!(sandbox.operator_home, workers.operator_home);
+        assert_eq!(sandbox.run_home, run_dir.join("home"));
+        assert_eq!(sandbox.run_tmp, run_dir.join("tmp"));
+        assert_eq!(sandbox.toolchain_cache, run_dir.join("cache"));
+        assert_eq!(sandbox.main_checkout, fixture.main);
+        assert_eq!(
+            sandbox.workspace,
+            Workspace::Worktree {
+                path: repo_at(&fixture.main).worktree("abc-0001"),
+                git_admin: fixture.main.join(".git/worktrees/abc-0001"),
+            }
+        );
+        assert_eq!(sandbox.toolchain_dirs, [base.join("tools")]);
+        assert_eq!(sandbox.credential, Credential::Codex { file: login });
+        assert_eq!(sandbox.limits, Limits { tasks_max: 1024 });
+        assert_eq!(sandbox.proxy_port, 49_152);
+
+        let profile = sandbox.profile();
+        let network: Vec<&str> = profile
+            .lines()
+            .filter(|line| line.contains("(allow network"))
+            .collect();
+        assert_eq!(
+            network,
+            ["(allow network-outbound (remote ip \"localhost:49152\"))"]
+        );
+        let env = sandbox.env(&workers.env)?;
+        for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+            assert_eq!(
+                env.get(std::ffi::OsStr::new(name))
+                    .and_then(|url| url.to_str()),
+                Some("http://127.0.0.1:49152"),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_login_is_linked_once_and_nothing_in_its_place_is_replaced() -> TestResult {
+        use eawf_jail::credential::{Credential, Provider};
+        use std::io::ErrorKind;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir()?;
+        let root = fs::canonicalize(root.path())?;
+        let (home, store) = (root.join("home"), root.join("store"));
+        fs::create_dir_all(&home)?;
+        fs::create_dir_all(&store)?;
+        let login = store.join("login.json");
+        fs::write(&login, "the login")?;
+        // The operator's own auth.json is a link too.
+        let named = root.join("auth.json");
+        symlink(&login, &named)?;
+        let credential = Credential::Codex { file: named };
+        let link = home.join("auth.json");
+
+        link_codex_login(&home, &Credential::ApiKey(Provider::Codex))?;
+        assert!(!link.exists(), "an API key login makes no link");
+
+        for worker in ["first", "second"] {
+            link_codex_login(&home, &credential)?;
+            assert_eq!(fs::read_link(&link)?, login, "the {worker} worker");
+        }
+        assert_eq!(fs::read_to_string(&link)?, "the login");
+
+        fs::remove_file(&link)?;
+        fs::write(&link, "the Run's own file")?;
+        let refused = link_codex_login(&home, &credential).map_err(|error| error.kind());
+        assert_eq!(refused, Err(ErrorKind::AlreadyExists));
+        assert_eq!(fs::read_to_string(&link)?, "the Run's own file");
+
+        fs::remove_file(&link)?;
+        symlink(&store, &link)?;
+        let refused = link_codex_login(&home, &credential).map_err(|error| error.kind());
+        assert_eq!(refused, Err(ErrorKind::AlreadyExists));
+        assert_eq!(fs::read_link(&link)?, store, "another link stays");
+
+        let missing = link_codex_login(&root.join("none"), &credential);
+        assert_eq!(
+            missing.map_err(|error| error.kind()),
+            Err(ErrorKind::NotFound)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cut_pipe_gives_what_it_holds_then_ends_and_refuses_a_stuck_write() -> TestResult {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (hub, mut worker) = tokio::io::duplex(16);
+        let (mut hub, sender) = cuttable(hub);
+        worker.write_all(b"last line\n").await?;
+        hub.write_all(&[b'x'; 16]).await?;
+        let stuck = tokio::time::timeout(Duration::from_millis(50), hub.write_all(b"x")).await;
+        assert!(stuck.is_err(), "a write waits while the pipe is full");
+
+        drop(sender);
+
+        let mut read = String::new();
+        hub.read_to_string(&mut read).await?;
+        assert_eq!(read, "last line\n");
+        assert_eq!(hub.read(&mut [0; 1]).await?, 0, "it stays ended");
+        let refused = hub.write_all(b"x").await.map_err(|error| error.kind());
+        assert_eq!(refused, Err(std::io::ErrorKind::BrokenPipe));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cut_pipes_end_the_task_of_a_driver_session() -> TestResult {
+        use tokio::io::AsyncReadExt as _;
+
+        let (output, mut program_out) = tokio::io::duplex(64);
+        let (input, mut program_in) = tokio::io::duplex(64);
+        let ((output, output_cut), (input, input_cut)) = (cuttable(output), cuttable(input));
+        let run = crate::worker::codex::session::CodexRun {
+            run: "RUN-00000001".parse()?,
+            model: "gpt-6.1-sol".to_owned(),
+            effort: "high".to_owned(),
+            cwd: PathBuf::from("tree"),
+            prompt: "work".to_owned(),
+            developer_instructions: String::new(),
+        };
+        let (mut hub_out, hub_in) = crate::worker::codex::session::attach(run, output, input);
+
+        drop((output_cut, input_cut));
+
+        let ended = Duration::from_secs(10);
+        tokio::time::timeout(ended, hub_out.read_to_end(&mut Vec::new())).await??;
+        // The program sees both its pipes closed, so no task holds them.
+        tokio::time::timeout(ended, program_in.read_to_end(&mut Vec::new())).await??;
+        let closed = tokio::time::timeout(ended, async {
+            while tokio::io::AsyncWriteExt::write(&mut program_out, b"x")
+                .await
+                .is_ok()
+            {}
+        });
+        assert!(closed.await.is_ok());
+        drop(hub_in);
+        Ok(())
+    }
+
+    /// A worker that is the shell script `script`, whose `$0` is the fake
+    /// worker.
+    fn shell_worker(script: &str) -> Result<Launcher, Box<dyn Error>> {
+        Ok(Launcher::Program(WorkerProgram {
+            program: "sh".into(),
+            args: vec!["-c".into(), script.into(), fake_worker()?.into_os_string()],
+            folders: Vec::new(),
+            contract: None,
+        }))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_ends_while_a_process_outside_its_group_holds_its_output() -> TestResult {
+        let launcher = shell_worker(r#"setsid sleep 45 & exec "$0" report"#)?;
+        let fixture = Fixture::new(launcher, SUBSCRIPTION).await?;
+        let started = tokio::time::Instant::now();
+        let run = fixture.run().await?;
+
+        let ended = fixture.ended(&run).await?;
+
+        assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        assert_eq!(fixture.of("run.report", &run)?.len(), 1);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(30), "the Run took {took:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_ends_while_a_process_it_left_never_stops_writing() -> TestResult {
+        // The worker reports and exits; the process it leaves fills the
+        // output with lines of the protocol, so the pipe is never empty.
+        let launcher = shell_worker(
+            r#""$0" report; setsid yes '{"kind":"event","payload":{"type":"noise"}}' &"#,
+        )?;
+        let fixture = Fixture::new(launcher, SUBSCRIPTION).await?;
+        let started = tokio::time::Instant::now();
+        let run = fixture.run().await?;
+
+        let ended = fixture.ended(&run).await?;
+
+        assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(20), "the Run took {took:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_ends_a_worker_that_closed_its_input() -> TestResult {
+        let launcher = shell_worker(r#"exec < /dev/null; "$0" no_report; exec sleep 45"#)?;
+        let fixture = Fixture::new(launcher, SUBSCRIPTION).await?;
+        let run = fixture.run().await?;
+        fixture
+            .wait_for("run.phase", &run, |data| data["phase"] == "first_event")
+            .await?;
+        fixture
+            .control(&run, json!({"control": "interrupt"}), "interrupt")
+            .await?;
+
+        let cancel = fixture
+            .control(&run, json!({"control": "cancel"}), "cancel")
+            .await?;
+
+        assert_eq!(cancel["status"], "CANCELLED", "{cancel}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_run_paths_follow_seen_home() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let folders = RunFolders::create(&root.path().join("runs"), &"RUN-00000001".parse()?)?;
+        let mut confined = Vec::new();
+        for confinement in [Confinement::Jail, Confinement::Off] {
+            let mut operator = PathBuf::new();
+            let fixture = Fixture::with(scenario("report")?, SUBSCRIPTION, |workers| {
+                workers.confinement = confinement;
+                operator.clone_from(&workers.operator_home);
+            })
+            .await?;
+            let (home, tmp) = cli_run_paths(&fixture.hub.workers, &folders);
+            confined.push((home == operator, home.to_path_buf(), tmp.to_path_buf()));
+        }
+        assert!(confined[0].0, "the jail shows the operator's home");
+        assert_eq!(confined[0].2, Path::new("/tmp"));
+        let run_dir = root.path().join("runs/RUN-00000001");
+        assert_eq!(
+            confined[1],
+            (false, run_dir.join("home"), run_dir.join("tmp")),
+            "with no jail the program uses the Run's own folders"
         );
         Ok(())
     }

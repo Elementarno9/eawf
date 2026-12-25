@@ -22,7 +22,7 @@ use eawf_config::model::{
 use eawf_jail::activity::Activity;
 use eawf_jail::credential::{self, Credential, CredentialError, Login};
 use eawf_jail::policy::Profile;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use eawf_jail::proxy::host::Host;
 use eawf_layout::Repo;
 use eawf_model::error::ErrorCode;
@@ -44,7 +44,7 @@ use super::domain::{refusal, refused, stamped};
 use super::{Call, Method, Reply, result};
 use crate::idempotency::prior;
 use crate::index::{CurrentStatus, EntityKind, Index, RunsLoaded};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::jail::egress::Egress;
 use crate::registry::Refusal;
 use crate::repo_state::RepoState;
@@ -393,7 +393,7 @@ pub(crate) fn start_for(
             JailProfile::Trusting => Profile::Trusting,
         },
         credential,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         egress: egress(&effective, state.repo(), task)?,
         program,
         prompt,
@@ -696,7 +696,7 @@ pub(crate) fn logins(effective: &Effective) -> Result<Logins, String> {
 /// Refuses a `network.allow.run` that is not a list of host patterns with
 /// `schema_validation_failed`, and answers [`Refusal::Internal`] when git
 /// cannot be started.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn egress(effective: &Effective, repo: &Repo, task: &TaskKey) -> Result<Egress, Refusal> {
     let granted = setting(effective, "network.allow.run")
         .map_err(|message| {

@@ -3,7 +3,7 @@
 //! and committing a Run's changes.
 
 pub mod commit;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod egress;
 pub mod judge;
 pub mod record;

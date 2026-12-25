@@ -9,11 +9,13 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 
 use eawf_layout::Repo;
 use eawf_model::keys::RunKey;
 
+#[cfg(target_os = "macos")]
+use crate::Confinement;
 use crate::credential::{Credential, Provider};
 use crate::env::{HubEnv, RunEnv, jail_env};
 #[cfg(any(all(test, unix), target_os = "macos"))]
@@ -59,6 +61,10 @@ const SYSTEM_ROOTS: [&str; 8] = [
     "/private/etc",
     "/opt",
 ];
+
+/// Where macOS mounts the volume that holds the operator's files, a second
+/// path to every one of them below the `/System` a Run reads.
+const DATA_VOLUME: &str = "/System/Volumes/Data";
 
 /// The devices a Run reads only.
 const DEVICES_READ: [&str; 2] = ["/dev/random", "/dev/urandom"];
@@ -219,6 +225,15 @@ impl RunSandbox {
             rule(&mut profile, READ, "subpath", root);
             granted.push(root);
         }
+        // Closed in case seatbelt matches a file by the path the Run named
+        // and not by the one it lies at.
+        section(&mut profile, "the data volume mounted below a system root");
+        rule(
+            &mut profile,
+            "deny file-read*",
+            "subpath",
+            Path::new(DATA_VOLUME),
+        );
         section(&mut profile, "standard devices");
         for device in DEVICES_READ.map(Path::new) {
             rule(&mut profile, READ, "literal", device);
@@ -250,22 +265,40 @@ impl RunSandbox {
             &self.run_tmp,
             &self.toolchain_cache,
         ]);
-        for dir in writable {
+        for dir in &writable {
             rule(&mut profile, READ_WRITE, "subpath", dir);
             granted.push(dir);
+        }
+        // A folder's own path is part of its subpath. A Run that moved one
+        // of these folders into another could change its files where no
+        // rule below names them and move it back, or leave a link in its
+        // place for the hub to follow.
+        section(
+            &mut profile,
+            "those folders themselves, never moved, removed or replaced",
+        );
+        for dir in &writable {
+            rule(&mut profile, KEEP, "literal", dir);
         }
         if let Workspace::Worktree { path, git_admin } = &self.workspace {
             // Seatbelt applies the last matching rule, so these deny
             // writes inside the read-write workspace and admin entry: the
             // Run cannot steer the git the hub runs on the worktree.
             section(&mut profile, "worktree pointer files, read-only");
-            for file in [
+            let pointers = [
                 path.join(".git"),
                 git_admin.join("commondir"),
                 git_admin.join("gitdir"),
                 git_admin.join("config.worktree"),
-            ] {
-                rule(&mut profile, "deny file-write*", "literal", &file);
+            ];
+            for file in &pointers {
+                rule(&mut profile, "deny file-write*", "literal", file);
+            }
+            // A write through a second name of the file would pass the
+            // path rules above, so no second name can be made.
+            section(&mut profile, "worktree pointer files, no hard link");
+            for file in &pointers {
+                rule(&mut profile, "deny file-link", "literal", file);
             }
         }
         let keychains = self.operator_home.join("Library/Keychains");
@@ -384,24 +417,100 @@ impl RunSandbox {
         program: &OsStr,
         args: &[OsString],
     ) -> Result<Command, LaunchError> {
+        require_command_line_tools(Path::exists)?;
+        let mut command = self.in_run_folders(hub, LIMIT_SHELL.as_ref())?;
+        command.args(self.argv(program, args).into_iter().skip(1));
+        Ok(command)
+    }
+
+    /// Returns the command that starts `program` with `args` with no jail
+    /// around it: the Run's folders, environment and process group, and the
+    /// hub's `LLVM_PROFILE_FILE` when it has one, but no `sandbox-exec`.
+    /// Only the hub's tests and the escape rows' red runs build it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaunchError::JailUnavailable`] when a toolchain folder
+    /// cannot be put on `PATH`.
+    #[cfg(all(target_os = "macos", feature = "jail-off"))]
+    pub fn unjailed_command(
+        &self,
+        hub: &HubEnv,
+        program: &OsStr,
+        args: &[OsString],
+    ) -> Result<Command, LaunchError> {
+        let mut command = self.in_run_folders(hub, program)?;
+        command.args(args);
+        // A coverage build's program started without its profile pattern
+        // writes the profile into the workspace, which the tests read.
+        if let Some(profile) = hub.get(OsStr::new("LLVM_PROFILE_FILE")) {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        Ok(command)
+    }
+
+    /// Returns the command that starts `program` in the workspace, in a
+    /// process group of its own, with the Run's environment and nothing of
+    /// the hub's.
+    #[cfg(target_os = "macos")]
+    fn in_run_folders(&self, hub: &HubEnv, program: &OsStr) -> Result<Command, LaunchError> {
         use std::os::unix::process::CommandExt as _;
 
-        require_command_line_tools(Path::exists)?;
         let env = self
             .env(hub)
             .map_err(|error| LaunchError::JailUnavailable {
                 backend: Backend::Seatbelt,
                 reason: format!("a toolchain folder cannot be put on PATH: {error}"),
             })?;
-        let mut command = eawf_layout::process::command(LIMIT_SHELL);
+        let mut command = eawf_layout::process::command(program);
         command
-            .args(self.argv(program, args).into_iter().skip(1))
             .current_dir(self.workspace.path())
             .env_clear()
             .envs(env)
             .process_group(0);
         Ok(command)
     }
+}
+
+/// Starts `program` with `args` as the Run `sandbox` describes: under
+/// `sandbox-exec` with its seatbelt profile, or, with
+/// [`Confinement::Off`], with the Run's folders and environment and no
+/// jail. The process leads a process group of its own. Standard input and
+/// output are piped, as the worker protocol runs over them; standard error
+/// is discarded.
+///
+/// `hub` is the hub's own environment, read by name only.
+///
+/// # Errors
+///
+/// Returns [`LaunchError::JailUnavailable`] when the Command Line Tools
+/// are not installed, a toolchain folder cannot be put on `PATH` or the
+/// launcher cannot be started; no process starts then.
+#[cfg(target_os = "macos")]
+pub fn launch_run(
+    sandbox: &RunSandbox,
+    hub: &HubEnv,
+    program: &OsStr,
+    args: &[OsString],
+    confinement: Confinement,
+) -> Result<Child, LaunchError> {
+    let mut command = match confinement {
+        Confinement::Jail => sandbox.command(hub, program, args)?,
+        #[cfg(feature = "jail-off")]
+        Confinement::Off => sandbox.unjailed_command(hub, program, args)?,
+    };
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| LaunchError::JailUnavailable {
+            backend: Backend::Seatbelt,
+            reason: format!(
+                "cannot start {}: {error}",
+                command.get_program().to_string_lossy()
+            ),
+        })
 }
 
 /// Checks that the Command Line Tools' `git` is installed, `exists`
@@ -433,6 +542,11 @@ const READ: &str = "allow file-read*";
 
 /// The operations of a read-write rule.
 const READ_WRITE: &str = "allow file-read* file-write*";
+
+/// The operations of a rule that keeps a folder at its path: moving or
+/// removing it unlinks the path, and moving another file or folder there,
+/// or exchanging the two, creates it.
+const KEEP: &str = "deny file-write-unlink file-write-create";
 
 /// The operations of a rule that hides a folder inside a visible one.
 const HIDE: &str = "deny file-read* file-write*";
@@ -469,18 +583,17 @@ fn quote(path: &Path) -> String {
     quoted
 }
 
-/// Starts `command` under `sandbox-exec` with the Run's seatbelt profile.
+/// Refuses `command`: a bare command carries none of the Run folders the
+/// seatbelt profile is rendered from; [`launch_run`] starts a Run.
 ///
 /// # Errors
 ///
-/// Returns [`LaunchError::JailUnavailable`]: a bare command carries none
-/// of the Run folders the profile is rendered from, so no process starts;
-/// [`RunSandbox::command`] builds the jailed command.
+/// Always returns [`LaunchError::JailUnavailable`]; no process starts.
 #[cfg(target_os = "macos")]
 pub fn launch(_command: &Command) -> Result<Child, LaunchError> {
     Err(LaunchError::JailUnavailable {
         backend: Backend::Seatbelt,
-        reason: "the seatbelt jail is not built in this release".to_owned(),
+        reason: "a command outside a worker Run has no seatbelt jail in this release".to_owned(),
     })
 }
 
@@ -626,6 +739,27 @@ mod tests {
                 .position(|line| *line == "(allow file-read-data (literal \"/\"))")
                 .ok_or("no root folder rule")?;
             assert_eq!(rules.get(root + 1), Some(&etc[0]), "{profile}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_closes_the_data_volume_below_the_system_root() -> TestResult {
+        for credential in [claude(), codex(), api_key()] {
+            let profile = sandbox(credential)?.profile();
+            let rules = lines(&profile);
+            let at = |wanted: &str| rules.iter().position(|line| *line == wanted);
+            let system = at("(allow file-read* (subpath \"/System\"))");
+            let data = at("(deny file-read* (subpath \"/System/Volumes/Data\"))");
+            assert!(system.is_some() && data > system, "{profile}");
+            assert_eq!(
+                rules
+                    .iter()
+                    .filter(|line| line.contains("\"/System"))
+                    .count(),
+                2,
+                "no later rule opens it again: {profile}"
+            );
         }
         Ok(())
     }
@@ -793,6 +927,99 @@ mod tests {
         let mut output = sandbox(api_key())?;
         output.workspace = Workspace::Output(root().join("hub home/runs/RUN-00000042/out"));
         assert!(!output.profile().contains("(deny file-write*"));
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_denies_hard_links_to_the_pointer_files() -> TestResult {
+        let worktree = format!("/r/main/{}", Repo::WORKTREES_DIR_REL.trim_end_matches('/'));
+        let denied = [
+            format!("{worktree}/wt/.git"),
+            "/r/main/.git/worktrees/wt/commondir".to_owned(),
+            "/r/main/.git/worktrees/wt/gitdir".to_owned(),
+            "/r/main/.git/worktrees/wt/config.worktree".to_owned(),
+        ]
+        .map(|file| format!("(deny file-link (literal \"{file}\"))"));
+        for credential in [claude(), codex(), api_key()] {
+            let profile = sandbox(credential)?.profile();
+            let rules = lines(&profile);
+            let links: Vec<_> = rules
+                .iter()
+                .filter(|line| line.contains("file-link"))
+                .copied()
+                .collect();
+            assert_eq!(links, denied, "{profile}");
+            let last_read_write = rules
+                .iter()
+                .rposition(|line| line.starts_with("(allow file-read* file-write* (subpath "))
+                .ok_or("no read-write subpath rule")?;
+            let first = rules.iter().position(|line| *line == denied[0]);
+            assert!(first > Some(last_read_write), "{profile}");
+        }
+
+        let mut output = sandbox(api_key())?;
+        output.workspace = Workspace::Output(root().join("hub home/runs/RUN-00000042/out"));
+        assert!(!output.profile().contains("file-link"));
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_profile_keeps_every_writable_folder_at_its_path() -> TestResult {
+        let run = "/r/hub home/runs/RUN-00000042";
+        let worktree = format!(
+            "/r/main/{}/wt",
+            Repo::WORKTREES_DIR_REL.trim_end_matches('/')
+        );
+        let output = format!("{run}/out");
+        let own = [
+            format!("{run}/home"),
+            format!("{run}/tmp"),
+            "/r/cache/toolchains/repo".to_owned(),
+        ];
+        let admin = "/r/main/.git/worktrees/wt".to_owned();
+        for credential in [claude(), codex(), api_key()] {
+            let in_worktree = sandbox(credential)?;
+            let mut in_output = in_worktree.clone();
+            in_output.workspace = Workspace::Output(output.clone().into());
+            for (sandbox, workspace) in [
+                (in_worktree, vec![worktree.clone(), admin.clone()]),
+                (in_output, vec![output.clone()]),
+            ] {
+                let folders = [workspace, own.to_vec()].concat();
+                let profile = sandbox.profile();
+                let rules = lines(&profile);
+                let kept: Vec<_> = rules
+                    .iter()
+                    .filter(|line| line.contains("file-write-unlink"))
+                    .copied()
+                    .collect();
+                let want: Vec<_> = folders
+                    .iter()
+                    .map(|dir| {
+                        format!("(deny file-write-unlink file-write-create (literal \"{dir}\"))")
+                    })
+                    .collect();
+                assert_eq!(kept, want, "{profile}");
+                let last_write = rules
+                    .iter()
+                    .rposition(|line| line.starts_with("(allow") && line.contains("file-write"));
+                let first = rules.iter().position(|line| *line == want[0]);
+                assert!(first > last_write, "{profile}");
+                // A protected file lies directly in a kept folder, so no
+                // folder between the two can be moved.
+                for line in rules
+                    .iter()
+                    .filter(|line| line.starts_with("(deny file-write* (literal "))
+                {
+                    let file = line.split('"').nth(1).ok_or("no path")?;
+                    let parent = Path::new(file).parent().and_then(Path::to_str);
+                    assert!(
+                        folders.iter().any(|dir| parent == Some(dir.as_str())),
+                        "{line}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

@@ -72,23 +72,47 @@ fn check(_context: &Context) -> Check {
     }
 }
 
-/// The fix of a platform whose jail starts no worker Run in this build.
-#[cfg(not(target_os = "linux"))]
-const NO_JAIL_FIX: &str = "none in this build: jailed worker Runs need Linux with /usr/bin/bwrap";
+/// Ok when `/usr/bin/sandbox-exec`, which starts every worker Run on macOS,
+/// runs a no-op program under a profile that allows everything; missing
+/// with how it failed otherwise.
+#[cfg(target_os = "macos")]
+fn check(_context: &Context) -> Check {
+    use std::process::Stdio;
+
+    use eawf_jail::macos::SANDBOX_EXEC;
+
+    let ran = eawf_layout::process::command(SANDBOX_EXEC)
+        .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match ran {
+        Ok(status) if status.success() => ok(format!("{SANDBOX_EXEC} runs a no-op profile")),
+        // macOS applies no profile inside another one, so a sandboxed
+        // terminal or agent makes sandbox-exec fail.
+        Ok(status) => missing(
+            format!("{SANDBOX_EXEC} ended a no-op profile with {status}"),
+            "run eawf setup again from a terminal that is not itself in a sandbox",
+        ),
+        Err(error) => missing(
+            format!("{SANDBOX_EXEC} did not start: {error}"),
+            format!("repair macOS, which ships {SANDBOX_EXEC}, then run eawf setup again"),
+        ),
+    }
+}
+
+/// The fix on Windows, whose jail starts no worker Run in this build.
+#[cfg(windows)]
+const NO_JAIL_FIX: &str = "none in this build: jailed worker Runs need Linux or macOS";
 
 /// Starts a no-op process the way the hub starts a worker Run: ok when
 /// the jail starts it and it exits 0; missing with the launcher's refusal
 /// otherwise, which on this platform names why no jailed Run starts.
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 fn check(_context: &Context) -> Check {
-    #[cfg(target_os = "macos")]
-    let no_op = eawf_layout::process::command("/usr/bin/true");
-    #[cfg(windows)]
-    let no_op = {
-        let mut no_op = eawf_layout::process::command("cmd.exe");
-        no_op.args(["/d", "/c", "exit 0"]);
-        no_op
-    };
+    let mut no_op = eawf_layout::process::command("cmd.exe");
+    no_op.args(["/d", "/c", "exit 0"]);
     match eawf_jail::launch(&no_op).map(|mut child| child.wait()) {
         Ok(Ok(status)) if status.success() => ok("the jail ran a no-op process"),
         Ok(Ok(status)) => missing(

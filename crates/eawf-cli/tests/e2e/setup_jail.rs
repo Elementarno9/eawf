@@ -146,7 +146,25 @@ mod linux {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod macos {
+    use eawf_model::setup::SetupStatus;
+
+    use super::{TestResult, row, setup};
+
+    #[test]
+    fn setup_jail_row_ok_when_sandbox_exec_runs_a_no_op_profile() -> TestResult {
+        let output = setup(None)?;
+        let jail = row(&output, "jail")?;
+        assert_eq!(jail.status, SetupStatus::Ok, "{jail:?}");
+        assert_eq!(jail.detail, "/usr/bin/sandbox-exec runs a no-op profile");
+        assert_eq!(jail.fix, None);
+        assert_eq!(jail.question, None);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn setup_jail_row_missing_where_this_build_starts_no_jail() -> TestResult {
     let jail = row(&setup(None)?, "jail")?;
@@ -154,7 +172,7 @@ fn setup_jail_row_missing_where_this_build_starts_no_jail() -> TestResult {
     assert!(!jail.detail.is_empty(), "{jail:?}");
     assert_eq!(
         jail.fix.as_deref(),
-        Some("none in this build: jailed worker Runs need Linux with /usr/bin/bwrap")
+        Some("none in this build: jailed worker Runs need Linux or macOS")
     );
     Ok(())
 }

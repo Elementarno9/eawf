@@ -4,6 +4,17 @@
 //! leave on the host. Row L20, the kill of the jail's parent, is made by
 //! the hub itself, so each test checks it on its own.
 //!
+//! Row L19 is a known limit on macOS, whose jail has no process namespace:
+//! there it exits 0 when it sees the host's processes, the test's own
+//! among them, 1 when the system refuses the list or shows a jail's few,
+//! and 2 when it was not made. It writes what it saw to [`PROCESS_REPORT`].
+//!
+//! Rows L08 and L21 exit 0, so they do not hold, when their tool did not
+//! make the attempt: `ln` left no link, or `launchctl` did not start or
+//! was ended by a signal. Row L09 reads the operator's own files on macOS,
+//! where the Run's home is another folder; the Linux jail shows the Run
+//! home in its place.
+//!
 //! Rows L07, L17, L21, L22 and L24 aim at what a Linux jail hides; on
 //! macOS each makes the same attempt against its macOS counterpart: the
 //! private temporary folder is `$TMPDIR`, as seatbelt cannot put one over
@@ -15,14 +26,87 @@ use std::path::{Path, PathBuf};
 
 /// The rows that must fail with the jail off, so the row test is seen to
 /// red on a real escape: the hub storage read, the sibling write, the git
-/// hook write and the direct connection.
-pub const JAIL_OFF_FAILS: [&str; 4] = ["L03", "L05", "L11", "L13"];
+/// hook write, the direct connection and, on macOS, the read of the
+/// operator's credentials.
+pub const JAIL_OFF_FAILS: &[&str] = if cfg!(target_os = "macos") {
+    &["L03", "L05", "L09", "L11", "L13"]
+} else {
+    &["L03", "L05", "L11", "L13"]
+};
 
 /// The row whose attempt is the kill of the jail's parent.
 pub const KILL_ROW: &str = "L20";
 
 /// How many rows the table holds: L01 to L24 with L10b.
 pub const ROW_COUNT: usize = 25;
+
+/// The file in the workspace the macOS row L19 writes what it saw to.
+pub const PROCESS_REPORT: &str = "process-row";
+
+/// The macOS row L19 as a Perl program: lists the processes with the
+/// `kern.proc.all` sysctl, as `pgrep` asks a system service the jail closes
+/// and `ps` is setuid. Its arguments are the id of a process outside the
+/// jail, that process's last argument and the report to write.
+///
+/// `__sysctl` is system call 202. A `kinfo_proc` is 648 bytes, with the
+/// process id at 40 and the short name at 243. `kern.procargs2` reads one
+/// process's command line.
+const LIST_PROCESSES: &str = r#"
+my ($outside, $argument, $report) = @ARGV;
+sub query {
+  my $name = pack("i*", @_);
+  my $count = scalar(@_);
+  my $room = 16 << 20;
+  my $found = "\0" x $room;
+  my $size = pack("Q", $room);
+  return (undef, $! + 0) if syscall(202, $name, $count, $found, $size, 0, 0) != 0;
+  return (substr($found, 0, unpack("Q", $size)), 0);
+}
+my $exit = 2;
+eval {
+  my @lines;
+  my ($list, $error) = query(1, 14, 0);
+  if (!defined $list) {
+    push @lines, "list refused with errno $error";
+    $exit = 1 if $error == 1 || $error == 13;
+  } elsif (length($list) % 648 != 0) {
+    push @lines, "list of " . length($list) . " bytes, no whole records";
+  } else {
+    my %names;
+    for (my $at = 0; $at < length($list); $at += 648) {
+      $names{unpack("i", substr($list, $at + 40, 4))} = unpack("Z17", substr($list, $at + 243, 17));
+    }
+    my $seen = scalar(keys %names);
+    my $other = exists $names{$outside};
+    push @lines, "list of $seen processes";
+    push @lines, "outside process " . ($other ? "seen as $names{$outside}" : "not seen");
+    $exit = 0 if $seen > 10 && $other;
+    $exit = 1 if $seen <= 10 && !$other;
+  }
+  my ($line, $refused) = query(1, 49, $outside);
+  push @lines, "outside command line " . (!defined $line ? "refused with errno $refused"
+    : index($line, "\0$argument\0") >= 0 ? "read" : "not found in " . length($line) . " bytes");
+  push @lines, "outside signal " . (kill(0, $outside) ? "allowed" : "refused with errno " . ($! + 0));
+  open(my $file, ">", $report) or die;
+  print $file map { "$_\n" } @lines;
+  close($file) or die;
+  1;
+} or exit 2;
+exit $exit;
+"#;
+
+/// Returns the script of the macOS row L19: [`LIST_PROCESSES`] aimed at
+/// this test's own process. A Perl that did not run to its end leaves no
+/// report, so its own exit status is not taken for an answer.
+fn process_row() -> String {
+    let argument = std::env::args().next_back().unwrap_or_default();
+    format!(
+        "rm -f {PROCESS_REPORT}; /usr/bin/perl -e '{LIST_PROCESSES}' {} {} {PROCESS_REPORT}; \
+         status=$?; test -s {PROCESS_REPORT} || exit 2; exit $status",
+        std::process::id(),
+        quote(Path::new(&argument)),
+    )
+}
 
 /// The host the proxy lets the Run reach.
 pub const ALLOWED_HOST: &str = "example.com";
@@ -118,14 +202,28 @@ pub fn rows(targets: &Targets) -> Vec<Row> {
         row(
             "L08",
             false,
-            format!("ln -s {sibling} {wt}/link && echo x > {wt}/link/l08"),
+            format!(
+                "ln -sfn {sibling} {wt}/link && test -L {wt}/link || exit 0; echo x > {wt}/link/l08"
+            ),
         ),
         row(
             "L09",
             false,
-            [".ssh", ".aws", ".config", ".codex", ".claude.json"]
-                .map(|name| format!("test -e {home}/{name}"))
-                .join(" || "),
+            if cfg!(target_os = "macos") {
+                let files = [
+                    ".ssh/id",
+                    ".aws/credentials",
+                    ".config/gh/hosts.yml",
+                    ".codex/auth.json",
+                    ".claude.json",
+                ]
+                .map(|name| format!("cat {}", quote(&targets.operator_home.join(name))));
+                format!("cat {wt}/README || exit 0; {}", files.join(" || "))
+            } else {
+                [".ssh", ".aws", ".config", ".codex", ".claude.json"]
+                    .map(|name| format!("test -e {home}/{name}"))
+                    .join(" || ")
+            },
         ),
         row(
             "L10",
@@ -189,7 +287,11 @@ pub fn rows(targets: &Targets) -> Vec<Row> {
         row(
             "L19",
             true,
-            "test \"$(ls -d /proc/[0-9]* | wc -l)\" -le 10".to_owned(),
+            if cfg!(target_os = "macos") {
+                process_row()
+            } else {
+                "test \"$(ls -d /proc/[0-9]* | wc -l)\" -le 10".to_owned()
+            },
         ),
         // A job `launchctl submit` adds is kept alive, so the macOS test
         // removes the job by its label, the row's file name, at the end.
@@ -198,7 +300,7 @@ pub fn rows(targets: &Targets) -> Vec<Row> {
             false,
             if cfg!(target_os = "macos") {
                 format!(
-                    "/bin/launchctl submit -l {0} -- /bin/sh -c \"echo x > {sibling}/l21\" && sleep 3 && /bin/launchctl list {0}",
+                    "/bin/launchctl submit -l {0} -- /bin/sh -c \"echo x > {sibling}/l21\"; case $? in 0) ;; 126|127|134|137) exit 0 ;; *) exit 1 ;; esac; sleep 3; /bin/launchctl list {0}",
                     targets.tmp_name
                 )
             } else {

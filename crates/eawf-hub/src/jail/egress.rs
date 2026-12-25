@@ -1,6 +1,7 @@
 //! Serving one Run's egress proxy: the Run's own rules, the hosts the
-//! operator granted it and its research quota, at the Unix socket in its
-//! Run home the relay inside its jail connects to.
+//! operator granted it and its research quota. On Linux it listens at the
+//! Unix socket in the Run home the relay inside the jail connects to, on
+//! macOS on a loopback port the jailed programs connect to.
 
 use std::io;
 use std::path::Path;
@@ -24,7 +25,8 @@ pub struct Egress {
     pub granted: Vec<HostPattern>,
 }
 
-/// Binds the proxy of a Run at `socket` and serves it until the returned
+/// Binds the proxy of a Run at `socket`, or on macOS at a loopback port the
+/// system assigns, and serves it until the returned
 /// handle stops: the rules of `policy` for a Run driving `provider`, the
 /// grants and `origin` host of `egress`, a research quota of the Run's
 /// own, every decision recorded through `sink`, and allowed tunnels
