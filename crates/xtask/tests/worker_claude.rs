@@ -538,7 +538,7 @@ fn worker_claude_judge_sends_guard_judge_and_obeys_the_hub_or_its_timeout() -> R
         "judge",
         &[("WORKER_CLAUDE_LINES", &lines)],
     )?;
-    assert_tap(&tap, 7);
+    assert_tap(&tap, 9);
 
     // The canUseTool test's session: three crossing calls, one tier 0 call.
     let messages = worker_lines(&lines)?;
@@ -586,7 +586,7 @@ fn worker_claude_steer_queues_steering_interrupts_and_forwards_eawf_tools() -> R
         "steer",
         &[("WORKER_CLAUDE_LINES", &lines)],
     )?;
-    assert_tap(&tap, 2);
+    assert_tap(&tap, 17);
 
     let messages = worker_lines(&lines)?;
     let calls: Vec<_> = messages

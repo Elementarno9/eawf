@@ -69,7 +69,7 @@ export function cacheTtl(reply: SDKAssistantMessage): CacheTtl {
 export interface HelloFacts {
   /** The account of the initialize answer. */
   account: AccountInfo;
-  /** The Claude Code version of the initialize answer. */
+  /** The Claude Code version of the session's `system/init` message. */
   cliVersion: string;
   /** The model of the session's `system/init` message. */
   model: string;
@@ -110,6 +110,19 @@ export function event(message: SDKMessage): WorkerToHub {
   return { kind: "event", payload: message as unknown as Record<string, unknown> };
 }
 
+/** A session result that carries the structured output a report needs. */
+type ReportingResult = Extract<SDKResultMessage, { subtype: "success" }>;
+
+/**
+ * Tells whether a result carries the structured output a report needs.
+ *
+ * @param result The result message.
+ * @returns Whether `report` can build the report from it.
+ */
+export function hasReport(result: SDKResultMessage): result is ReportingResult {
+  return result.subtype === "success" && result.structured_output !== undefined;
+}
+
 /**
  * Builds the `report` message from the session's result. The structured
  * output is forwarded as Claude Code returned it: the hub parses the
@@ -122,7 +135,7 @@ export function event(message: SDKMessage): WorkerToHub {
  *   structured output, naming the result's subtype.
  */
 export function report(result: SDKResultMessage): WorkerToHub {
-  if (result.subtype !== "success" || result.structured_output === undefined) {
+  if (!hasReport(result)) {
     throw new NoReportError(
       `the session ended without a structured report (result ${result.subtype})`,
     );

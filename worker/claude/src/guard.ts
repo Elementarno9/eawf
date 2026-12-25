@@ -58,6 +58,23 @@ const WRITE_TOOLS: ReadonlySet<string> = new Set(["Edit", "MultiEdit", "Write", 
 /** Tools whose `command` input is a shell line. */
 const SHELL_TOOLS: ReadonlySet<string> = new Set(["Bash", "PowerShell"]);
 
+/** The shells whose `-c` script is classed as the command it runs. */
+const SHELLS: ReadonlySet<string> = new Set(["bash", "dash", "sh", "zsh"]);
+
+/**
+ * The programs that run the command after their own options, each with the
+ * options that take the next word as their value.
+ */
+const WRAPPERS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["command", []],
+  ["env", ["-u", "--unset", "-C", "--chdir"]],
+  ["exec", ["-a"]],
+  ["nohup", []],
+]);
+
+/** The git options before the subcommand that take the next word as their value. */
+const GIT_VALUE_OPTIONS: readonly string[] = ["-C", "-c", "--git-dir", "--work-tree", "--namespace"];
+
 /** The git subcommands that write an object or a ref. */
 const GIT_WRITES: ReadonlySet<string> = new Set([
   "add",
@@ -91,8 +108,37 @@ function insideAny(path: string, cwd: string, roots: readonly string[]): boolean
 }
 
 /**
+ * Returns `words` from the first that is no option; an option in
+ * `valued` takes the next word with it.
+ */
+function afterOptions(words: readonly string[], valued: readonly string[]): readonly string[] {
+  let at = 0;
+  while (words[at]?.startsWith("-")) {
+    at += valued.includes(words[at] ?? "") ? 2 : 1;
+  }
+  return words.slice(at);
+}
+
+/**
+ * Returns the words of the script a shell's arguments give with `-c`,
+ * alone or among other flags as in `-lc`; none when they name no script.
+ */
+function shellScript(args: readonly string[]): readonly string[] {
+  let at = 0;
+  let script = false;
+  for (let word = args[at]; word?.startsWith("-"); word = args[at]) {
+    const flags = word.startsWith("--") ? "" : word;
+    script ||= flags.includes("c");
+    // `-o` takes an option's name, as in `-euo pipefail`.
+    at += flags.endsWith("o") ? 2 : 1;
+  }
+  return script ? args.slice(at) : [];
+}
+
+/**
  * Classifies one simple command, its words already split, by its program
- * and first argument.
+ * and first argument. A wrapper such as `env`, and a shell's `-c` script,
+ * is classified as the command it runs.
  */
 function classifyCommand(words: readonly string[]): Crossing | undefined {
   let at = 0;
@@ -101,6 +147,17 @@ function classifyCommand(words: readonly string[]): Crossing | undefined {
   }
   const program = basename(words[at] ?? "");
   const args = words.slice(at + 1);
+  const valued = WRAPPERS.get(program);
+  if (valued !== undefined) {
+    // `command -v` and `-V` name the program and do not run it.
+    if (program === "command" && /^-p?[vV]$/.test(args[0] ?? "")) {
+      return undefined;
+    }
+    return classifyCommand(afterOptions(args, valued));
+  }
+  if (SHELLS.has(program)) {
+    return classifyCommand(shellScript(args));
+  }
   if (PRIVILEGE_TOOLS.has(program)) {
     return { class: "proc.privilege", target_class: "system" };
   }
@@ -113,12 +170,7 @@ function classifyCommand(words: readonly string[]): Crossing | undefined {
   if (program !== "git") {
     return undefined;
   }
-  let sub = 0;
-  while (sub < args.length && (args[sub] === "-C" || args[sub] === "-c")) {
-    sub += 2;
-  }
-  const subcommand = args[sub] ?? "";
-  const rest = args.slice(sub + 1);
+  const [subcommand = "", ...rest] = afterOptions(args, GIT_VALUE_OPTIONS);
   const noVerify = rest.includes("--no-verify") || (subcommand === "commit" && rest.includes("-n"));
   if (GIT_HOOKED.has(subcommand) && noVerify) {
     return { class: "guard.hook_bypass", target_class: "git_local" };
@@ -209,9 +261,10 @@ type Outcome = { allow: string } | { deny: Refusal };
  * @param tool The tool's name.
  * @param crossing The call's class.
  * @param input The call's input.
- * @param signal Aborted when the SDK drops the call, which ends the wait.
+ * @param signal Aborted when the SDK drops the call, which ends the wait;
+ *   a call dropped already is not sent.
  * @returns The outcome; `JUDGE_TIMEOUT_REFUSAL` when no judgement came
- *   within `JUDGE_TIMEOUT_MS`.
+ *   within `JUDGE_TIMEOUT_MS` or the call was dropped.
  */
 function judge(
   link: HubLink,
@@ -221,6 +274,10 @@ function judge(
   input: Record<string, unknown>,
   signal: AbortSignal,
 ): Promise<Outcome> {
+  // An aborted signal fires no more events, so the wait would never end.
+  if (signal.aborted) {
+    return Promise.resolve({ deny: JUDGE_TIMEOUT_REFUSAL });
+  }
   return new Promise((settle) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (outcome: Outcome): void => {

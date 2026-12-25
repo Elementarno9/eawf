@@ -17,14 +17,13 @@ import { parseArgs } from "node:util";
 
 import type { Query, SDKMessage, SDKResultMessage, SDKSystemMessage } from "@anthropic-ai/claude-agent-sdk";
 
-import type { HubToWorker } from "./generated/HubToWorker.js";
 import type { WorkerToHub } from "./generated/WorkerToHub.js";
 import { guard } from "./guard.js";
 import { HubLink } from "./hub.js";
 import { ContractError, parseContract, sessionOptions, type RunContract } from "./options.js";
 import { NoReportError, cacheTtl, event, hello, report, type CacheTtl } from "./report.js";
 import { loadSdk, type Sdk } from "./sdk.js";
-import { Steering, openStream, userMessage } from "./steer.js";
+import { Steering, openStream, parseHubLine, userMessage } from "./steer.js";
 import { SERVER, eawfServer } from "./tools.js";
 
 const USAGE = "usage: worker-claude --sdk-dir <folder>";
@@ -43,12 +42,15 @@ const lines = input[Symbol.asyncIterator]();
 
 /**
  * Passes each hub line after the contract to the session until standard
- * input closes or the reader is closed.
+ * input closes or the reader is closed. A line that is no hub message is
+ * reported on stderr and ignored.
  */
 async function readHub(link: HubLink, steering: Steering): Promise<void> {
   for (let next = await lines.next(); next.done !== true; next = await lines.next()) {
-    const message = JSON.parse(next.value) as HubToWorker;
-    if ("answer" in message) {
+    const message = parseHubLine(next.value);
+    if (message === undefined) {
+      process.stderr.write("worker-claude: ignored a hub line that is no control message or answer\n");
+    } else if ("answer" in message) {
       link.answer(message);
     } else {
       steering.control(message).catch((error: unknown) => {
@@ -128,7 +130,6 @@ async function relay(
   const held: SDKMessage[] = [];
   let init: SDKSystemMessage | undefined;
   let helloSent = false;
-  let result: SDKResultMessage | undefined;
   for await (const message of session) {
     if (message.type === "system" && message.subtype === "init") {
       init = message;
@@ -163,15 +164,25 @@ async function relay(
       link.open();
     }
     write(event(message));
-    if (message.type === "result" && !steering.takeInterrupted()) {
-      result = message;
-      break;
+    if (message.type === "result" && !steering.wasCut(message)) {
+      // Leaving the loop waits for the session to clean up, which a late
+      // hub message may disturb, so the report goes out before that.
+      steering.close();
+      return writeReport(message);
     }
   }
-  if (result === undefined) {
-    process.stderr.write("worker-claude: the session ended without a result\n");
-    return 1;
-  }
+  process.stderr.write("worker-claude: the session ended without a result\n");
+  return 1;
+}
+
+/**
+ * Writes the `report` of the Run's last result, or says on stderr why it
+ * holds none.
+ *
+ * @param result The result.
+ * @returns The exit status of `runSession`.
+ */
+function writeReport(result: SDKResultMessage): number {
   try {
     write(report(result));
   } catch (error) {

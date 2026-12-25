@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -169,9 +169,10 @@ function contract(dir) {
   };
 }
 
-// Runs the worker against the fake playing `steps`. `hub(message, answer)`
-// is the stub hub: it sees each line the worker writes and may write lines
-// back with `answer`. Resolves once the worker exits.
+// Runs the worker against the fake playing `steps`. `hub(message, answer,
+// writeLine)` is the stub hub: it sees each line the worker writes and may
+// write messages back with `answer`, or any text with `writeLine`. Resolves
+// once the worker exits.
 function worker(t, steps, hub) {
   const dir = stage(t);
   const { prefix, rest } = transcript();
@@ -185,7 +186,8 @@ function worker(t, steps, hub) {
     },
   });
   t.after(() => child.kill());
-  const answer = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
+  const writeLine = (line) => child.stdin.write(`${line}\n`);
+  const answer = (message) => writeLine(JSON.stringify(message));
   answer(contract(dir));
   const lines = [];
   let stdout = "";
@@ -197,7 +199,7 @@ function worker(t, steps, hub) {
     stdout += `${line}\n`;
     const message = JSON.parse(line);
     lines.push(message);
-    hub(message, answer);
+    hub(message, answer, writeLine);
   });
   return new Promise((resolve) => {
     child.on("close", (status) => {
@@ -252,6 +254,9 @@ function judgeHub(decisions) {
   return { hub, judged, release };
 }
 
+// The report of a hub line the worker's parser refused.
+const IGNORED = /^worker-claude: ignored a hub line/m;
+
 function canUseTool(command) {
   return { subtype: "can_use_tool", tool_name: "Bash", input: { command }, tool_use_id: "toolu_1" };
 }
@@ -290,6 +295,7 @@ test("judge: canUseTool sends guard.judge and obeys allow, deny and review", { t
   const run = await worker(t, steps, watch);
   keepLines(run);
   assert.equal(run.status, 0, run.stderr);
+  assert.doesNotMatch(run.stderr, IGNORED, "every judgement, review too, is a hub message");
   assert.equal(run.lines[0].kind, "hello", "the hub refuses any line before hello");
   assert.deepEqual(
     judged.map(({ kind, run: key, tool, class: cls, target_class }) => [kind, key, tool, cls, target_class]),
@@ -478,6 +484,98 @@ test("judge: classifies tier 0 calls as inside and sends nothing for them", asyn
   }
 });
 
+// Shell lines and the crossing each is judged under; `null` is tier 0. The
+// hub's own classifier of the other workers is held to the same table, in
+// the tests of crates/eawf-hub/src/worker/guard.rs: change both together.
+const PUSH = ["git.publish", "git_remote"];
+const SHELL_LINES = [
+  ["git --no-pager push", PUSH],
+  ["git -P push", PUSH],
+  ["git --git-dir=.git push", PUSH],
+  ["git -C sub push", PUSH],
+  ['bash -c "git push"', PUSH],
+  ["sh -lc 'git push origin main'", PUSH],
+  ["env git push", PUSH],
+  ["env -i A=1 git push", PUSH],
+  ["command git push", PUSH],
+  ["exec git push", PUSH],
+  ["nohup git push", PUSH],
+  ["git --git-dir .git --work-tree . --namespace n -c a=b push", PUSH],
+  ["env -u HOME -C sub A=1 git push", PUSH],
+  ["exec -a name git push", PUSH],
+  ["command -p nohup env zsh -c 'cd sub && git push'", PUSH],
+  ["env --chdir sub git push", PUSH],
+  ["env --unset HOME git push", PUSH],
+  ["bash -ec 'git push'", PUSH],
+  ["bash -x -c 'git push'", PUSH],
+  ["bash --login -c 'git push'", PUSH],
+  ["bash -euo pipefail -c 'git push'", PUSH],
+  ["bash -c -e 'git push'", PUSH],
+  ["bash -co pipefail 'git push'", PUSH],
+  ["env FOO=1 npm publish", ["git.publish", "registry"]],
+  ["nohup sudo true", ["proc.privilege", "system"]],
+  ["git --no-pager commit --no-verify -m x", ["guard.hook_bypass", "git_local"]],
+  ["git --no-pager stash push", ["git.write", "git_local"]],
+  ["git --no-pager log", null],
+  ["git log --grep push", null],
+  ["git -C push status", null],
+  ["git --namespace push log", null],
+  ["git", null],
+  ["git -C", null],
+  ["env FOO=1 cargo test", null],
+  ["env", null],
+  ["env -u", null],
+  ["command -v git", null],
+  ["command -v sudo", null],
+  ["command -pv git", null],
+  ["command -pv sudo", null],
+  ["command -pV sudo", null],
+  ["command -V sudo", null],
+  ["bash -x git push", null],
+  ["bash --norc git push", null],
+  ["bash -o pipefail git push", null],
+  ["bash -ec", null],
+  ["bash -euo", null],
+  ["bash -c", null],
+  ["bash -c 'echo git push'", null],
+  ["bash push.sh", null],
+  ["echo git push", null],
+];
+
+test("judge: guard classes every git push form", async (t) => {
+  const { module, requests, link } = await guardModule(t);
+  const { canUseTool } = module.guard(link, RUN, PACKAGE);
+  const signal = new AbortController().signal;
+  for (const [command, expected] of SHELL_LINES) {
+    requests.length = 0;
+    const call = canUseTool("Bash", { command }, { signal });
+    assert.deepEqual(
+      requests.map(({ request }) => [request.kind, request.class, request.target_class]),
+      expected === null ? [] : [["guard.judge", ...expected]],
+      command,
+    );
+    requests[0]?.onReply({ judgement: { decision: "allow", rule_id: "git.publish" } });
+    assert.deepEqual(await call, { behavior: "allow" }, command);
+  }
+});
+
+test("judge: an aborted call settles at once", async (t) => {
+  const { module, requests, link } = await guardModule(t);
+  // The clock stands still, so only a call that waits for nothing settles.
+  mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => mock.timers.reset());
+  const { canUseTool, preToolUse } = module.guard(link, RUN, PACKAGE);
+  const signal = AbortSignal.abort();
+  const call = canUseTool("Bash", { command: "git push" }, { signal });
+  assert.equal(await settled(call), true, "the permission prompt settles");
+  assert.deepEqual(await call, { behavior: "deny", message: JSON.stringify(TIMEOUT) });
+  const input = { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "git push" } };
+  const hook = preToolUse.hooks[0](input, "toolu_1", { signal });
+  assert.equal(await settled(hook), true, "the hook settles");
+  assert.equal((await hook).hookSpecificOutput.permissionDecision, "deny");
+  assert.equal(requests.length, 0, "the hub is not asked");
+});
+
 test("judge: holds guard requests until hello is written", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "worker-claude-hub-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -629,4 +727,365 @@ test("steer: answers an eawf tool call the hub refuses as a tool error", { timeo
   const result = run.log().find((record) => record.step === 1).answer.response.mcp_response.result;
   assert.equal(result.isError, true);
   assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify(REFUSAL) }]);
+});
+
+// The uuids of the results the worker relayed, in order.
+function results(run) {
+  return run.lines
+    .filter((message) => message.kind === "event" && message.payload.type === "result")
+    .map((message) => message.payload.uuid);
+}
+
+// Runs `steps` with a stub hub that calls `replies[uuid]` once the worker
+// relays the session message `uuid`.
+function steered(t, steps, replies) {
+  return worker(t, steps, (message, answer, writeLine) => {
+    if (message.kind === "event") {
+      replies[message.payload.uuid]?.(answer, writeLine);
+    }
+  });
+}
+
+const FIRST_REPLY = transcript().prefix.at(-1).uuid;
+const LAST_RESULT = transcript().rest.at(-1).uuid;
+
+// The last result with `uuid` and no report, as an agent that never calls
+// StructuredOutput leaves it.
+function unreported(uuid) {
+  const { structured_output: _, ...result } = transcript().rest.at(-1);
+  return { ...result, uuid };
+}
+
+// Asserts that the Run ended with the report of its last result, after the
+// results `cut` were relayed and skipped.
+function assertReported(run, cut) {
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(results(run), [...cut, LAST_RESULT]);
+  assert.deepEqual(run.lines.at(-1), { kind: "report", report: REPORT });
+}
+
+test("steer: an interrupt mid turn skips its result", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  const steps = [{ wait: "interrupt", then: [interrupted("cut")] }, { wait: "user" }];
+  const run = await steered(t, steps, {
+    [FIRST_REPLY]: (answer) => answer({ kind: "interrupt" }),
+    cut: (answer) => answer({ kind: "steer", priority: "next", text: "Report." }),
+  });
+  assertReported(run, ["cut"]);
+});
+
+test("steer: two interrupts in one turn skip one result", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  const steps = [{ wait: "interrupt" }, { wait: "interrupt", then: [interrupted("cut")] }, { wait: "user" }];
+  const run = await steered(t, steps, {
+    [FIRST_REPLY]: (answer) => {
+      answer({ kind: "interrupt" });
+      answer({ kind: "interrupt" });
+    },
+    cut: (answer) => answer({ kind: "steer", priority: "next", text: "Report." }),
+  });
+  assertReported(run, ["cut"]);
+});
+
+test("steer: a late interrupt after a relayed result ends the run at its result", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  const steps = [
+    { wait: "interrupt", then: [interrupted("cut")] },
+    { wait: "interrupt" },
+    { wait: "user" },
+  ];
+  const run = await steered(t, steps, {
+    [FIRST_REPLY]: (answer) => answer({ kind: "interrupt" }),
+    // The worker has relayed the turn's result, and no turn runs until the
+    // steer after the interrupt reaches the session.
+    cut: (answer) => {
+      answer({ kind: "interrupt" });
+      answer({ kind: "steer", priority: "next", text: "Report." });
+    },
+  });
+  assertReported(run, ["cut"]);
+});
+
+// Claude Code may fold a steer into the turn in progress, so that the two
+// user messages end in one result, as c5-steer-priority-next.jsonl shows.
+const FOLDED_STEER = { wait: "user", then: [marker("folded")] };
+
+test("steer: a late interrupt after a folded steer ends the run at its result", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  const steps = [
+    FOLDED_STEER,
+    { wait: "interrupt", then: [interrupted("cut")] },
+    { wait: "interrupt" },
+    { wait: "user" },
+  ];
+  const run = await steered(t, steps, {
+    [FIRST_REPLY]: (answer) => answer({ kind: "steer", priority: "next", text: "Also lint." }),
+    folded: (answer) => answer({ kind: "interrupt" }),
+    cut: (answer) => {
+      answer({ kind: "interrupt" });
+      answer({ kind: "steer", priority: "next", text: "Report." });
+    },
+  });
+  assertReported(run, ["cut"]);
+});
+
+test("steer: two interrupts after a folded steer skip one result", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  const steps = [
+    FOLDED_STEER,
+    { wait: "interrupt" },
+    { wait: "interrupt", then: [interrupted("cut")] },
+    { wait: "user" },
+  ];
+  const run = await steered(t, steps, {
+    [FIRST_REPLY]: (answer) => answer({ kind: "steer", priority: "next", text: "Also lint." }),
+    folded: (answer) => {
+      answer({ kind: "interrupt" });
+      answer({ kind: "interrupt" });
+    },
+    cut: (answer) => answer({ kind: "steer", priority: "next", text: "Report." }),
+  });
+  assertReported(run, ["cut"]);
+});
+
+test("steer: two interrupts that cut two turns skip both results", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  const steps = [
+    { wait: "user" },
+    { wait: "interrupt" },
+    {
+      wait: "interrupt",
+      then: [interrupted("cut"), { ...interrupted("cut-queued"), terminal_reason: "aborted_streaming" }],
+    },
+    { wait: "user" },
+  ];
+  const run = await steered(t, steps, {
+    [FIRST_REPLY]: (answer) => {
+      answer({ kind: "steer", priority: "next", text: "Also lint." });
+      answer({ kind: "interrupt" });
+      answer({ kind: "interrupt" });
+    },
+    "cut-queued": (answer) => answer({ kind: "steer", priority: "next", text: "Report." }),
+  });
+  assertReported(run, ["cut", "cut-queued"]);
+});
+
+test("steer: a turn that reports as the interrupt lands ends the run", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  // The interrupt lands after the turn's end, or once its report is given.
+  const aborted = { ...transcript().rest.at(-1), terminal_reason: "aborted_tools" };
+  for (const then of [[], [aborted]]) {
+    const run = await steered(t, [{ wait: "interrupt", then }], {
+      [FIRST_REPLY]: (answer) => answer({ kind: "interrupt" }),
+    });
+    assertReported(run, []);
+  }
+});
+
+test("steer: a result without a report ends the run unless an interrupt cut its turn", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  const uncut = await steered(t, [{ wait: "user", then: [interrupted("cut-by-none")] }], {
+    [FIRST_REPLY]: (answer) => answer({ kind: "steer", priority: "next", text: "Report." }),
+  });
+  assert.equal(uncut.status, 1, uncut.stderr);
+  assert.match(uncut.stderr, /ended without a structured report/);
+  const steps = [
+    { wait: "interrupt", then: [interrupted("cut")] },
+    { wait: "interrupt" },
+    { wait: "user", then: [unreported("unreported")] },
+  ];
+  const stale = await steered(t, steps, {
+    [FIRST_REPLY]: (answer) => answer({ kind: "interrupt" }),
+    cut: (answer) => {
+      answer({ kind: "interrupt" });
+      answer({ kind: "steer", priority: "next", text: "Report." });
+    },
+  });
+  assert.equal(stale.status, 1, stale.stderr);
+  assert.match(stale.stderr, /ended without a structured report/);
+  assert.deepEqual(results(stale), ["cut", "unreported"]);
+});
+
+test("steer: an interrupt during the stop hooks skips the result", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  // Claude Code ends such a turn as a success, with the agent's last text.
+  const cut = { ...unreported("cut"), terminal_reason: "stop_hook_prevented" };
+  const run = await steered(t, [{ wait: "interrupt", then: [cut] }, { wait: "user" }], {
+    [FIRST_REPLY]: (answer) => answer({ kind: "interrupt" }),
+    cut: (answer) => answer({ kind: "steer", priority: "next", text: "Report." }),
+  });
+  assertReported(run, ["cut"]);
+});
+
+test("steer: cancel closes the session", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  // The fake waits for a message that never comes, so only the close ends it.
+  const run = await steered(t, [{ wait: "user" }], {
+    [FIRST_REPLY]: (answer) => answer({ kind: "cancel" }),
+  });
+  assert.equal(run.status, 1, run.stderr);
+  assert.doesNotMatch(run.stderr, IGNORED);
+  assert.deepEqual(results(run), []);
+  assert.ok(run.lines.every((message) => message.kind !== "report"));
+});
+
+// Runs the worker with a stand-in Agent SDK, for orders the real SDK leaves
+// to chance. `session` is the source of the object `query` returns, less
+// its account; there `prompt` is the session's input and `messages` the
+// recorded transcript. `hub` is the stub hub, as in `worker`, and writes
+// `opening` right after the contract.
+async function standIn(t, session, hub, opening = []) {
+  const dir = stage(t);
+  const sdk = join(dir, "node_modules", "@anthropic-ai", "claude-agent-sdk");
+  mkdirSync(sdk, { recursive: true });
+  const { prefix, rest } = transcript();
+  writeFileSync(
+    join(sdk, "sdk.mjs"),
+    `
+export const tool = () => ({});
+export const createSdkMcpServer = () => ({});
+const messages = ${JSON.stringify([...prefix, ...rest])};
+const cut = ${JSON.stringify(interrupted("cut"))};
+function gate() {
+  let open;
+  const opened = new Promise((resolve) => {
+    open = resolve;
+  });
+  return { open, opened };
+}
+export function query({ prompt }) {
+  const session = (() => {${session}})();
+  return {
+    close: () => undefined,
+    accountInfo: async () => ({ subscriptionType: "<plan>", apiProvider: "firstParty" }),
+    ...session,
+  };
+}
+`,
+  );
+  writeFileSync(join(sdk, "package.json"), JSON.stringify({ version: "0.0.0" }));
+  const child = spawn(process.execPath, [BUNDLE, "--sdk-dir", dir], { env: { ...process.env, EAWF_RUN: RUN } });
+  t.after(() => child.kill());
+  const answer = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
+  // A line for a worker that has ended is lost, as it is for the real hub.
+  child.stdin.on("error", () => undefined);
+  const lines = [];
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    lines.push(JSON.parse(line));
+    hub(lines.at(-1), answer);
+  });
+  const closed = new Promise((resolve) => child.on("close", resolve));
+  [contract(dir), ...opening].forEach(answer);
+  return { status: await closed, lines, stderr };
+}
+
+test("steer: a late interrupt before the first message ends the run at its result", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  const session = `
+    const interrupt = gate();
+    return {
+      streamInput: async (stream) => { for await (const _ of stream); },
+      interrupt: async () => interrupt.open(),
+      async *[Symbol.asyncIterator]() {
+        await interrupt.opened;
+        await prompt[Symbol.asyncIterator]().next();
+        yield* messages;
+      },
+    };`;
+  const run = await standIn(t, session, () => undefined, [{ kind: "interrupt" }]);
+  assertReported(run, []);
+});
+
+test("steer: a result ahead of the interrupt's answer is still skipped", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  const session = `
+    const interrupt = gate();
+    const answer = gate();
+    return {
+      streamInput: async (stream) => { for await (const _ of stream); },
+      interrupt: async () => {
+        interrupt.open();
+        await answer.opened;
+      },
+      async *[Symbol.asyncIterator]() {
+        await interrupt.opened;
+        yield* messages.slice(0, -1);
+        yield cut;
+        // The worker asks for the next message once it is done with this one.
+        answer.open();
+        yield messages.at(-1);
+      },
+    };`;
+  const run = await standIn(t, session, () => undefined, [{ kind: "interrupt" }]);
+  assertReported(run, ["cut"]);
+});
+
+test("steer: a steer as the last result is relayed leaves the report", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  // The session cleans up until its steer stream is read or ended, and
+  // refuses the stream either way. `cleaned` marks the cleanup's end.
+  const session = `
+    const stream = gate();
+    return {
+      streamInput: async (steers) => {
+        await steers.next();
+        stream.open();
+        throw new Error("the session is closed");
+      },
+      interrupt: async () => undefined,
+      async *[Symbol.asyncIterator]() {
+        try {
+          yield* messages;
+        } finally {
+          await stream.opened;
+          // Node reports an unhandled rejection before this resolves.
+          await new Promise((resolve) => setImmediate(resolve));
+          process.stdout.write('{"kind":"cleaned"}\\n');
+        }
+      },
+    };`;
+  const run = await standIn(t, session, (message, answer) => {
+    if (message.kind === "event" && message.payload.uuid === LAST_RESULT) {
+      answer({ kind: "steer", priority: "next", text: "Too late." });
+    }
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(run.lines.slice(-2), [{ kind: "report", report: REPORT }, { kind: "cleaned" }]);
+  assert.equal(run.stderr, "", "a refusal after the Run's end is expected");
+});
+
+test("steer: a steer stream refused while the run goes on is reported", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  const session = `
+    return {
+      streamInput: async () => {
+        throw new Error("no more input");
+      },
+      interrupt: async () => undefined,
+      async *[Symbol.asyncIterator]() {
+        yield* messages;
+      },
+    };`;
+  const run = await standIn(t, session, () => undefined);
+  assertReported(run, []);
+  assert.match(run.stderr, /^worker-claude: steering failed: no more input$/m);
+});
+
+test("steer: ignores a malformed hub line", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+  const refusal = { ...REFUSAL, tier: "1" };
+  const malformed = [
+    "not json",
+    "null",
+    JSON.stringify({ kind: "pause" }),
+    JSON.stringify({ kind: "interrupt", now: true }),
+    JSON.stringify({ kind: "cancel", now: true }),
+    JSON.stringify({ kind: "steer", priority: "later", text: "Wait." }),
+    JSON.stringify({ kind: "steer", priority: "next" }),
+    JSON.stringify({ answer: 1 }),
+    JSON.stringify({ answer: 1, reply: {} }),
+    JSON.stringify({ answer: 1, reply: { judgement: { decision: "maybe", rule_id: "x" } } }),
+    JSON.stringify({ answer: 1, reply: { refusal } }),
+  ];
+  const run = await steered(t, [{ wait: "user" }], {
+    [FIRST_REPLY]: (answer, writeLine) => {
+      malformed.forEach(writeLine);
+      answer({ kind: "steer", priority: "next", text: "Report." });
+    },
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const reported = run.stderr.split("\n").filter((line) => line.startsWith("worker-claude: ignored a hub line"));
+  assert.equal(reported.length, malformed.length, run.stderr);
+  const users = run.log().filter((record) => record.stdin?.type === "user");
+  assert.equal(users.length, 2, "only the well-formed steer reaches the session");
+  assert.deepEqual(run.lines.at(-1), { kind: "report", report: REPORT });
 });
