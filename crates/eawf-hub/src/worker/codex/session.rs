@@ -37,6 +37,7 @@ use crate::worker::codex::types::{
     ServerMessage, TextUserInput, ThreadItem, ThreadStartParams, ThreadStartResponse,
     TurnCompletedNotification, TurnStartParams, TurnStartResponse, TurnStatus, UserInput, method,
 };
+use crate::worker::report_schema;
 use crate::worker::supervise::{DriverNotCertified, WorkerProgram};
 
 /// The name `driver_not_certified` gives this driver.
@@ -472,7 +473,7 @@ where
                 text_elements: None,
             }))],
             effort: Some(run.effort.clone()),
-            output_schema: Some(report_schema()),
+            output_schema: Some(report_schema::codex()),
             sandbox_policy: Some(sandbox_policy()?),
             ..TurnStartParams::default()
         };
@@ -673,14 +674,6 @@ fn auth_source(answer: &Value, auth: LoginAuth) -> Result<AuthSource, SessionErr
     })
 }
 
-/// The JSON Schema of the `AgentReport` the turn's final message must
-/// match.
-fn report_schema() -> Value {
-    eawf_model::schema::schemas()["AgentReport"]
-        .as_value()
-        .clone()
-}
-
 /// The jail's `sandboxPolicy`, in the app-server's model.
 fn sandbox_policy() -> Result<SandboxPolicy, SessionError> {
     closed(&json!(CODEX_SETTINGS.sandbox_policy))
@@ -714,6 +707,8 @@ pub(crate) mod tests {
 
     use eawf_jail::env::HubEnv;
     use eawf_store::record::LoginAuth;
+
+    use crate::worker::report_schema;
 
     use super::{
         CONFIG_FILE, CodexRun, PROGRAM, SessionError, auth_source, drive, launch, write_home,
@@ -1017,11 +1012,7 @@ pub(crate) mod tests {
             turn["sandboxPolicy"],
             json!({"type": "externalSandbox", "networkAccess": "enabled"})
         );
-        let schema = eawf_model::schema::render(&eawf_model::schema::schemas()["AgentReport"]);
-        assert_eq!(
-            turn["outputSchema"],
-            serde_json::from_str::<Value>(&schema).unwrap()
-        );
+        assert_eq!(turn["outputSchema"], report_schema::codex());
     }
 
     #[tokio::test]

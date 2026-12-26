@@ -7,5 +7,6 @@ pub mod codex;
 pub mod exit;
 pub mod guard;
 pub mod login;
+pub(crate) mod report_schema;
 pub mod sdk_folder;
 pub mod supervise;

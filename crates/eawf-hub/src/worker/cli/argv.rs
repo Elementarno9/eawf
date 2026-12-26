@@ -484,9 +484,7 @@ mod tests {
 
     #[test]
     fn argv_fits_the_agent_report_schema_under_the_windows_limit() -> TestResult {
-        let schemas = eawf_model::schema::schemas();
-        let report = schemas.get("AgentReport").ok_or("no AgentReport schema")?;
-        let schema = serde_json::to_value(report)?;
+        let schema = crate::worker::report_schema::claude();
         let route = launch(Some(40))?;
         let program = argv(&invocation(&route, Backend::Mxc, &schema))?;
         assert_eq!(

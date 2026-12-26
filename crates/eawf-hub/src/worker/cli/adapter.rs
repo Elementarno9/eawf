@@ -37,6 +37,7 @@ use crate::route::Launch;
 use crate::worker::cli::argv::{self, CommandLineTooLong, Invocation, TurnKind};
 use crate::worker::cli::certify;
 use crate::worker::cli::permission::{self, Asked, Permissions};
+use crate::worker::report_schema;
 use crate::worker::supervise::{DriverNotCertified, WorkerProgram};
 
 /// The name `providers.claude.driver` gives this driver.
@@ -54,9 +55,6 @@ const WORKER_PROTOCOL: &str = "1.0";
 
 /// The bytes the pipe between a session and the supervisor buffers.
 const PIPE_BYTES: usize = 64 << 10;
-
-/// The schema the `result` line's structured output must match.
-const REPORT_SCHEMA: &str = "AgentReport";
 
 /// How long `claude auth status` may take before the launch is refused.
 const STATUS_WAIT: Duration = Duration::from_secs(10);
@@ -178,9 +176,6 @@ pub fn command(
     let backend = Backend::for_host();
     argv::write_settings(home, backend).map_err(CommandError::Settings)?;
     let settings = seen_home.join(argv::SETTINGS_FILE);
-    let report_schema = eawf_model::schema::schemas()[REPORT_SCHEMA]
-        .as_value()
-        .clone();
     Ok(argv::argv(&Invocation {
         claude: Path::new(claude),
         route,
@@ -188,7 +183,7 @@ pub fn command(
         turn,
         settings: &settings,
         backend,
-        report_schema: &report_schema,
+        report_schema: &report_schema::claude(),
     })?)
 }
 
@@ -1719,9 +1714,7 @@ mod tests {
         let settings = home.join("claude-settings.json");
         assert_eq!(after("--settings"), settings.to_str());
         assert!(settings.is_file(), "the Run settings file is written");
-        let schema = eawf_model::schema::schemas()["AgentReport"]
-            .as_value()
-            .to_string();
+        let schema = crate::worker::report_schema::claude().to_string();
         assert_eq!(after("--json-schema"), Some(schema.as_str()));
         assert_eq!(
             program.folders,

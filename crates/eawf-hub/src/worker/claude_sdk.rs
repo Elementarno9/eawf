@@ -18,6 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::route::Launch;
+use crate::worker::report_schema;
 use crate::worker::sdk_folder::{self, SdkMissing};
 use crate::worker::supervise::WorkerProgram;
 
@@ -32,9 +33,6 @@ const NODE: &str = "node";
 
 /// The folder of the SDK's per-platform packages, in an SDK folder.
 const PLATFORM_PACKAGES: [&str; 2] = ["node_modules", "@anthropic-ai"];
-
-/// The schema the session's structured output must match.
-const REPORT_SCHEMA: &str = "AgentReport";
 
 /// Where a Claude worker is installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,9 +90,6 @@ impl Contract {
         cwd: &Path,
         session_id: &str,
     ) -> Result<Vec<u8>, serde_json::Error> {
-        let output_schema = eawf_model::schema::schemas()[REPORT_SCHEMA]
-            .as_value()
-            .clone();
         let mut line = serde_json::to_vec(&RunContract {
             prompt,
             cwd,
@@ -102,7 +97,7 @@ impl Contract {
             model: &self.model,
             effort: &self.effort,
             system_prompt_append: "",
-            output_schema,
+            output_schema: report_schema::claude(),
             claude_executable: &self.claude_executable,
             jail: claude_settings(Backend::for_host()).options,
         })?;
@@ -452,11 +447,6 @@ for await (const line of createInterface({ input: process.stdin })) {
         assert_eq!(value["effort"], "high");
         assert_eq!(value["system_prompt_append"], "");
         assert_eq!(value["claude_executable"], json!(fake.claude()));
-        let schema = eawf_model::schema::schemas()
-            .get("AgentReport")
-            .map(|schema| schema.as_value().clone())
-            .ok_or("no AgentReport schema")?;
-        assert_eq!(value["output_schema"], schema);
         assert!(value["output_schema"].is_object());
         Ok(())
     }
@@ -470,11 +460,10 @@ for await (const line of createInterface({ input: process.stdin })) {
         let line = contract.line("Do the work", Path::new("/w/abc-0001"), "session-1")?;
 
         let value: Value = serde_json::from_slice(&line)?;
-        let committed = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../schemas")
-            .join("AgentReport.json");
-        let committed: Value = serde_json::from_slice(&fs::read(committed)?)?;
-        assert_eq!(value["output_schema"], committed);
+        assert_eq!(
+            value["output_schema"],
+            crate::worker::report_schema::claude()
+        );
         Ok(())
     }
 
