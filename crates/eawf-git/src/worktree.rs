@@ -14,7 +14,6 @@ use eawf_platform::read;
 
 use crate::closed;
 use crate::hold;
-use crate::repo;
 use crate::run::{self, GitError};
 
 /// The call printing the branch a tree has checked out, by its full name; it
@@ -416,12 +415,13 @@ fn ensure_within(
             task_branch(base, task)
         }
     };
-    if exists {
-        // The first git call on the worktree opens these files.
-        if let Some(git_dir) = own_git_dir(main, path)? {
-            regular_files(&git_dir)?;
-            head_on(&Repo::without_verbatim_prefix(git_dir), &branch)?;
-        }
+    let git_dir = if exists {
+        // Before anything is written there, and before any git runs in the
+        // worktree, whose files a Run may have written.
+        let git_dir = listed_git_dir(main, path)?;
+        regular_files(&git_dir)?;
+        head_on(&git_dir, &branch)?;
+        git_dir
     } else {
         // git fails on a worktree another git has made so far that its
         // `commondir` is there and still empty.
@@ -433,17 +433,13 @@ fn ensure_within(
         let started = start(main, task, &branch)?;
         let made = add(main, path, task, &branch, started.as_deref(), limit, adding);
         made?;
-    }
-    let location = repo::locate(path)?
-        .filter(repo::Location::linked)
-        .ok_or_else(|| WorktreeError::NotAWorktree {
-            path: path.to_path_buf(),
-        })?;
+        listed_git_dir(main, path)?
+    };
     // The jail binds every pointer file read-only, so each must exist; git
     // reads an empty per-worktree configuration as none.
     // One that exists is not opened, as it may be anything by now;
     // `verify_pointers` looks at it.
-    let config = location.git_dir.join(CONFIG_WORKTREE);
+    let config = git_dir.join(CONFIG_WORKTREE);
     if let Err(error) = fs::File::create_new(&config)
         && error.kind() != io::ErrorKind::AlreadyExists
     {
@@ -455,7 +451,7 @@ fn ensure_within(
     let tree = TaskWorktree {
         path: path.to_path_buf(),
         branch,
-        git_dir: location.git_dir,
+        git_dir,
     };
     verify_pointers(&tree, main)?;
     if !exists {
@@ -648,8 +644,9 @@ fn remove_unfinished(
     // one half removed would fail it as one half made does.
     let _adding = Alone::with(main, ADDING);
     for entry in linked_entries(main) {
-        // A Run can write the lock of its own worktree, and no `gitdir`.
-        if !is_locked(&entry, task) || !is_of(&entry, path) {
+        // The Run of another Task may have written the lock and the `gitdir`
+        // of its own entry, whose name it cannot change.
+        if !is_locked(&entry, task) || !is_of(&entry, path) || !is_named_for(&entry, path) {
             continue;
         }
         let named = own_git_dir(main, path).ok().flatten();
@@ -679,16 +676,34 @@ fn remove_unfinished(
 /// at `path`, or git was stopped before it wrote whose it is, which it does
 /// right after the lock.
 fn is_of(entry: &Path, path: &Path) -> bool {
-    let gitdir = entry.join(GITDIR);
-    if is_missing(&gitdir) {
+    if is_missing(&entry.join(GITDIR)) {
         return fs::read_dir(entry).is_ok_and(|files| files.count() == 1);
     }
-    pointer(&gitdir, REGULAR).is_ok_and(|named| {
+    lists(entry, path)
+}
+
+/// Whether `entry`, the git directory of a worktree, names the worktree at
+/// `path` as its own.
+fn lists(entry: &Path, path: &Path) -> bool {
+    pointer(&entry.join(GITDIR), REGULAR).is_ok_and(|named| {
         entry
             .join(named)
             .parent()
             .is_some_and(|tree| resolved(tree) == resolved(path))
     })
+}
+
+/// Whether git gave `entry`, the git directory of a worktree, its name for a
+/// worktree at `path`: the name of that folder, with a number after it where
+/// the name was taken.
+fn is_named_for(entry: &Path, path: &Path) -> bool {
+    let name = |path: &Path| path.file_name()?.to_str().map(str::to_owned);
+    let (Some(entry), Some(folder)) = (name(entry), name(path)) else {
+        return false;
+    };
+    entry
+        .strip_prefix(&folder)
+        .is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// Returns `path` with the links in it resolved as far as it exists.
@@ -763,6 +778,46 @@ fn own_git_dir(main: &Path, path: &Path) -> Result<Option<PathBuf>, WorktreeErro
         .and_then(|named| fs::canonicalize(path.join(named.trim_end())).ok());
     let worktrees = fs::canonicalize(linked(main)).ok();
     Ok(git_dir.filter(|git_dir| git_dir.parent() == worktrees.as_deref()))
+}
+
+/// Returns the git directory of the worktree at `path`, links resolved, as
+/// the list git keeps in the main checkout `main` has it, once the `.git`
+/// file of the worktree names the same one. Runs no git and writes nothing.
+///
+/// The Run of another Task may have its own entry name `path` too, so the
+/// `.git` file picks among those that do, those [`is_named_for`] it if any.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::NotAWorktree`] when the list has no worktree at
+/// `path`, and [`WorktreeError::Redirected`] naming the `.git` file when it
+/// names anything else, or the `gitdir` of the entry it names when that file
+/// does not name the worktree back.
+fn listed_git_dir(main: &Path, path: &Path) -> Result<PathBuf, WorktreeError> {
+    let dot_git = path.join(".git");
+    let named = own_git_dir(main, path)?;
+    let mut listed: Vec<PathBuf> = linked_entries(main)
+        .filter(|entry| lists(entry, path))
+        .map(|entry| resolved(&entry))
+        .collect();
+    if listed.iter().any(|entry| is_named_for(entry, path)) {
+        listed.retain(|entry| is_named_for(entry, path));
+    }
+    let picked = listed.iter().find(|entry| named.as_ref() == Some(entry));
+    let Some(entry) = picked.or(listed.first()) else {
+        if let Some(named) = named {
+            let named = Repo::without_verbatim_prefix(named);
+            let gitdir = named.join(GITDIR);
+            let back = pointer(&gitdir, REGULAR)?;
+            resolves_to(&gitdir, &named, &back, &dot_git)?;
+        }
+        return Err(WorktreeError::NotAWorktree {
+            path: path.to_path_buf(),
+        });
+    };
+    let git_dir = Repo::without_verbatim_prefix(entry.clone());
+    names_git_dir(&dot_git, path, &git_dir)?;
+    Ok(git_dir)
 }
 
 /// The folder of the git directories of the linked worktrees of `main`.
@@ -1144,12 +1199,7 @@ pub fn verify_pointers(tree: &TaskWorktree, main: &Path) -> Result<(), WorktreeE
     regular_files(&tree.git_dir)?;
     regular_in_root(&tree.path)?;
     let dot_git = tree.path.join(".git");
-    let git_dir = tree.git_dir.display().to_string();
-    let named = pointer(&dot_git, &git_dir)?;
-    let named = named
-        .strip_prefix("gitdir: ")
-        .ok_or_else(|| redirected(&dot_git, &git_dir, &named))?;
-    resolves_to(&dot_git, &tree.path, named, &tree.git_dir)?;
+    names_git_dir(&dot_git, &tree.path, &tree.git_dir)?;
     let commondir = tree.git_dir.join(COMMONDIR);
     points_at(&commondir, &tree.git_dir, &main.join(".git"))?;
     let gitdir = tree.git_dir.join(GITDIR);
@@ -1164,6 +1214,22 @@ pub fn verify_pointers(tree: &TaskWorktree, main: &Path) -> Result<(), WorktreeE
         return Err(redirected(&config, "an empty file", &found));
     }
     head_on(&tree.git_dir, &tree.branch)
+}
+
+/// Checks that `dot_git`, the `.git` file of the worktree at `path`, names
+/// `git_dir`.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::Redirected`] naming `dot_git` when it does not or
+/// is no regular file.
+fn names_git_dir(dot_git: &Path, path: &Path, git_dir: &Path) -> Result<(), WorktreeError> {
+    let expected = git_dir.display().to_string();
+    let named = pointer(dot_git, &expected)?;
+    let named = named
+        .strip_prefix("gitdir: ")
+        .ok_or_else(|| redirected(dot_git, &expected, &named))?;
+    resolves_to(dot_git, path, named, git_dir)
 }
 
 /// Checks that the HEAD in `git_dir`, the git directory of a worktree, names
@@ -1461,6 +1527,187 @@ mod tests {
             matches!(&again, Err(WorktreeError::Redirected { file, .. }) if *file == head),
             "{again:?}"
         );
+        Ok(())
+    }
+
+    /// Copies the git directory of `tree` to `copy`, as a Run could make one
+    /// that git takes for the worktree's own.
+    fn copy_entry(tree: &TaskWorktree, main: &Path, copy: &Path) -> TestResult {
+        fs::create_dir_all(copy)?;
+        for name in ["HEAD", "index"] {
+            fs::copy(tree.git_dir.join(name), copy.join(name))?;
+        }
+        // No Run can write the one of an entry in the list.
+        if !copy.join("gitdir").exists() {
+            fs::copy(tree.git_dir.join("gitdir"), copy.join("gitdir"))?;
+        }
+        let common = main.join(".git");
+        fs::write(copy.join("commondir"), format!("{}\n", common.display()))?;
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_refuses_a_dot_git_file_that_names_another_entry_and_writes_nothing() -> TestResult {
+        for in_the_list in [true, false] {
+            let (root, main, tree, other) = trees()?;
+            let entry = if in_the_list {
+                copy_entry(&tree, &main, &other.git_dir)?;
+                other.git_dir
+            } else {
+                let entry = plain_root(&root)?.join("entry");
+                copy_entry(&tree, &main, &entry)?;
+                entry
+            };
+            let own = tree.git_dir.join("config.worktree");
+            let named = entry.join("config.worktree");
+            for config in [&own, &named] {
+                let _ = fs::remove_file(config);
+            }
+            let dot_git = tree.path.join(".git");
+            fs::write(&dot_git, format!("gitdir: {}\n", entry.display()))?;
+
+            let again = ensure(&main, &tree.path, &"ABC-0001".parse()?);
+
+            assert!(
+                matches!(&again, Err(WorktreeError::Redirected { file, .. }) if *file == dot_git),
+                "{in_the_list}: {again:?}"
+            );
+            assert!(!named.exists() && !own.exists(), "{in_the_list}");
+        }
+        Ok(())
+    }
+
+    /// git would wait for ever on the FIFO, and then fail otherwise.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_refuses_a_dot_git_file_that_names_another_entry_before_git_runs() -> TestResult {
+        let (root, main, tree, _other) = trees()?;
+        let entry = plain_root(&root)?.join("entry");
+        copy_entry(&tree, &main, &entry)?;
+        fifo(&entry.join("commondir"))?;
+        let dot_git = tree.path.join(".git");
+        fs::write(&dot_git, format!("gitdir: {}\n", entry.display()))?;
+
+        let again = ensure(&main, &tree.path, &"ABC-0001".parse()?);
+
+        assert!(
+            matches!(&again, Err(WorktreeError::Redirected { file, .. }) if *file == dot_git),
+            "{again:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_refuses_a_worktree_whose_dot_git_is_a_folder_or_gone() -> TestResult {
+        for a_folder in [true, false] {
+            let (_root, main, tree, _other) = trees()?;
+            let dot_git = tree.path.join(".git");
+            fs::remove_file(&dot_git)?;
+            if a_folder {
+                git(&tree.path, &["init", "--quiet"])?;
+            }
+
+            let again = ensure(&main, &tree.path, &"ABC-0001".parse()?);
+
+            assert!(
+                matches!(&again, Err(WorktreeError::Redirected { file, .. }) if *file == dot_git),
+                "{a_folder}: {again:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_refuses_an_entry_whose_gitdir_names_another_worktree() -> TestResult {
+        let (_root, main, tree, other) = trees()?;
+        let gitdir = tree.git_dir.join("gitdir");
+        fs::write(&gitdir, format!("{}\n", other.path.join(".git").display()))?;
+
+        let again = ensure(&main, &tree.path, &"ABC-0001".parse()?);
+
+        assert!(
+            matches!(&again, Err(WorktreeError::Redirected { file, .. }) if *file == gitdir),
+            "{again:?}"
+        );
+        Ok(())
+    }
+
+    /// Has the git directory of `from` name the worktree `to` as its own.
+    fn claims(from: &TaskWorktree, to: &TaskWorktree) -> TestResult {
+        let named = to.path.join(".git");
+        fs::write(
+            from.git_dir.join("gitdir"),
+            format!("{}\n", named.display()),
+        )?;
+        Ok(())
+    }
+
+    /// Each of the two entries claims the other's worktree once, so in one of
+    /// the cases git's list names the claiming one first.
+    #[test]
+    fn an_entry_of_another_task_that_claims_a_worktree_does_not_block_it() -> TestResult {
+        for swapped in [false, true] {
+            let (_root, main, one, two) = trees()?;
+            let (one, two) = ((one, "ABC-0001"), (two, "ABC-0002"));
+            let (kept, claiming) = if swapped { (two, one) } else { (one, two) };
+            claims(&claiming.0, &kept.0)?;
+
+            assert_eq!(ensure(&main, &kept.0.path, &kept.1.parse()?)?, kept.0);
+
+            let gitdir = claiming.0.git_dir.join("gitdir");
+            let refused = ensure(&main, &claiming.0.path, &claiming.1.parse()?);
+            assert!(
+                matches!(&refused, Err(WorktreeError::Redirected { file, .. }) if *file == gitdir),
+                "{swapped}: {refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Two Runs worked together: a reset would go to the wrong entry.
+    #[test]
+    fn ensure_refuses_an_entry_of_another_task_both_pointers_name() -> TestResult {
+        for swapped in [false, true] {
+            let (_root, main, one, two) = trees()?;
+            let (one, two) = ((one, "ABC-0001"), (two, "ABC-0002"));
+            let (tree, other) = if swapped { (two, one) } else { (one, two) };
+            claims(&other.0, &tree.0)?;
+            fs::copy(tree.0.git_dir.join("HEAD"), other.0.git_dir.join("HEAD"))?;
+            let dot_git = tree.0.path.join(".git");
+            fs::write(&dot_git, format!("gitdir: {}\n", other.0.git_dir.display()))?;
+
+            let refused = ensure(&main, &tree.0.path, &tree.1.parse()?);
+
+            let own = tree.0.git_dir.display().to_string();
+            assert!(
+                matches!(&refused, Err(WorktreeError::Redirected { file, expected, .. })
+                    if *file == dot_git && *expected == own),
+                "{swapped}: {refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_that_claims_a_half_made_worktree_is_not_removed_with_it() -> TestResult {
+        let (_root, main, tree, other) = trees()?;
+        half_made(&main, &tree)?;
+        fs::copy(tree.git_dir.join("locked"), other.git_dir.join("locked"))?;
+        claims(&other, &tree)?;
+        fs::write(other.path.join("work"), "kept\n")?;
+
+        let ensured = ensure(&main, &tree.path, &"ABC-0001".parse()?);
+
+        // git refuses a worktree at a path another entry names. On Windows
+        // it takes the claim, spelled with backslashes, for another path.
+        match &ensured {
+            Err(WorktreeError::Git(_)) => {
+                assert!(!tree.git_dir.exists(), "the half-made entry goes");
+            }
+            made => assert_eq!(made.as_ref().ok(), Some(&tree), "{ensured:?}"),
+        }
+        assert!(other.git_dir.join("HEAD").is_file());
+        assert!(other.path.join("work").is_file());
         Ok(())
     }
 

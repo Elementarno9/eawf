@@ -430,6 +430,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn two_waits_in_one_silence_are_left_out_for_the_review_limit_in_total() -> TestResult {
+        let stalls = Stalls::default();
+        let mut watch = StallWatch::with(&stalls, "ABC".parse()?, keys()?, STALL, WALL);
+        let heard = tokio::time::Instant::now();
+        for _ in 0..2 {
+            watch.awaits_review(true);
+            tokio::time::advance(Duration::from_secs(200)).await;
+            watch.awaits_review(false);
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+        assert_eq!(watch.due(), heard + STALL + REVIEW_LIMIT);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_steered_silence_keeps_its_wall_time_when_a_request_waits() -> TestResult {
         let stalls = Stalls::default();
         let mut watch = StallWatch::with(&stalls, "ABC".parse()?, keys()?, STALL, WALL);

@@ -14,6 +14,7 @@ pub mod pipe;
 #[cfg(unix)]
 pub mod process;
 pub mod read;
+pub mod replace;
 pub mod sid;
 pub mod supervisor;
 pub mod tree;

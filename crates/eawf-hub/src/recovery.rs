@@ -4400,6 +4400,46 @@ mod tests {
         stepped.is_reset()
     }
 
+    /// Worktrees are added until git's list names another one first, so that
+    /// the entry that claims the Task's worktree comes before its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_entry_of_another_task_that_claims_the_worktree_does_not_stop_its_reset()
+    -> TestResult {
+        let fixture = fixture("report").await?;
+        let state = state(&fixture).await?;
+        let stepped = Stepped::new(&fixture, &state)?;
+        let main = &fixture.main;
+        let own = &stepped.tree.git_dir;
+        let mut first = own.clone();
+        for number in 2..40 {
+            let key = format!("ABC-{number:04}");
+            let path = state.repo().worktree(&key.to_lowercase());
+            eawf_git::worktree::ensure(main, &path, &key.parse()?)?;
+            let entries = own.parent().ok_or("no parent")?;
+            first = fs::read_dir(entries)?.next().ok_or("no entry")??.path();
+            if first.file_name() != own.file_name() {
+                break;
+            }
+        }
+        assert_ne!(first.file_name(), own.file_name());
+        fs::copy(own.join("gitdir"), first.join("gitdir"))?;
+        let head = fs::read(first.join("HEAD"))?;
+
+        stepped
+            .save(main, &main.with_file_name("saved.patch"))
+            .map_err(|error| error.to_string())?;
+
+        stepped.is_reset()?;
+        let path = &stepped.tree.path;
+        assert!(!path.with_file_name("abc-0001.left").exists());
+        assert_eq!(
+            eawf_git::worktree::ensure(main, path, &TASK.parse()?)?,
+            stepped.tree
+        );
+        assert_eq!(fs::read(first.join("HEAD"))?, head);
+        Ok(())
+    }
+
     /// One the Run made must not earn it a retry at each restart.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fifo_git_reads_in_any_folder_counts_as_a_redirected_worktree() -> TestResult {

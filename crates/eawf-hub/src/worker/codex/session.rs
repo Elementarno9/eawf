@@ -21,6 +21,7 @@ use eawf_model::worker::{
     AgentReport, AuthSource, CacheTtl, Hello, HubControl, HubToWorker, ReportMessage, WorkerEvent,
     WorkerToHub,
 };
+use eawf_platform::replace::put_in_place;
 use eawf_store::record::LoginAuth;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -64,6 +65,9 @@ const CLIENT_NAME: &str = "eawf";
 
 /// The file Codex reads its configuration from in its home.
 pub const CONFIG_FILE: &str = "config.toml";
+
+/// The name [`CONFIG_FILE`] has until it is whole.
+const STAGED_CONFIG: &str = "config.toml.new";
 
 /// The configuration of a Run's private Codex home. The worktree's
 /// `AGENTS.md` is not read, because the Run gets its rules as developer
@@ -239,14 +243,17 @@ where
 /// Writes the configuration of the private Codex home `home`, the private
 /// home of a Run on the login `auth`, which the jail names `CODEX_HOME`,
 /// again for each worker of the Run. The login the jail
-/// binds into the home is neither read nor written.
+/// binds into the home is neither read nor written. A new file is renamed
+/// into place, so a link or a pipe the Run put there is replaced.
 ///
 /// # Errors
 ///
 /// Returns the I/O error of writing `<home>/config.toml`.
 pub fn write_home(home: &Path, auth: LoginAuth) -> io::Result<()> {
-    let mut file = crate::worker::supervise::fresh_file(home, CONFIG_FILE)?;
-    io::Write::write_all(&mut file, config(auth).as_bytes())
+    let mut file = crate::worker::supervise::fresh_file(home, STAGED_CONFIG)?;
+    io::Write::write_all(&mut file, config(auth).as_bytes())?;
+    drop(file);
+    put_in_place(&home.join(STAGED_CONFIG), &home.join(CONFIG_FILE))
 }
 
 /// What a Codex session takes from its Run.
@@ -1298,6 +1305,74 @@ pub(crate) mod tests {
                     || (line.starts_with("features.") && line.ends_with(" = false"))),
             "{settings:?}"
         );
+    }
+
+    /// Puts a link, then a named pipe, in place of the file, as a Run may.
+    #[cfg(unix)]
+    #[test]
+    fn run_home_file_config_replaces_a_link_and_a_pipe() {
+        let root = tempfile::tempdir().unwrap();
+        let (home, target) = (root.path().join("home"), root.path().join("target"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(&target, "kept").unwrap();
+        let file = home.join(CONFIG_FILE);
+        for pipe in [false, true] {
+            if pipe {
+                std::fs::remove_file(&file).unwrap();
+                let made = std::process::Command::new("mkfifo")
+                    .arg(&file)
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+            } else {
+                std::os::unix::fs::symlink(&target, &file).unwrap();
+            }
+            let (done, written) = std::sync::mpsc::channel();
+            let folder = home.clone();
+            std::thread::spawn(move || done.send(write_home(&folder, LoginAuth::ApiKey)));
+
+            // A write that opened the pipe would wait for a reader.
+            written
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+
+            assert!(
+                std::fs::symlink_metadata(&file).unwrap().is_file(),
+                "{pipe}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept", "{pipe}");
+            assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1, "{pipe}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_home_file_config_is_whole_while_it_is_written_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path();
+        write_home(folder, LoginAuth::ApiKey).unwrap();
+        let file = folder.join(CONFIG_FILE);
+        let whole = std::fs::read(&file).unwrap();
+        let over = AtomicBool::new(false);
+        let torn = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut torn = 0;
+                while !over.load(Ordering::SeqCst) {
+                    torn += u32::from(std::fs::read(&file).ok().as_ref() != Some(&whole));
+                }
+                torn
+            });
+            let written: Vec<_> = (0..500)
+                .map(|_| write_home(folder, LoginAuth::ApiKey))
+                .collect();
+            over.store(true, Ordering::SeqCst);
+            assert!(written.iter().all(Result::is_ok), "{written:?}");
+            reader.join()
+        });
+        assert_eq!(torn.ok(), Some(0));
     }
 
     #[test]

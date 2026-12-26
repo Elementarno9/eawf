@@ -1382,7 +1382,14 @@ const APP_DATA: [&str; 3] = ["AppData", r"AppData\Roaming", r"AppData\Local"];
 /// creating the file.
 pub(crate) fn fresh_file(home: &Path, name: &str) -> std::io::Result<std::fs::File> {
     let path = home.join(name);
-    match std::fs::remove_file(&path) {
+    let removed = std::fs::remove_file(&path);
+    // Windows removes a link to a folder as a folder.
+    #[cfg(windows)]
+    let removed = match std::fs::symlink_metadata(&path) {
+        Ok(found) if found.is_symlink() => std::fs::remove_dir(&path),
+        _ => removed,
+    };
+    match removed {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
@@ -9774,6 +9781,28 @@ mod windows_tests {
             );
             assert_eq!(fs::read_dir(&target)?.count(), 0, "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_junction_in_place_of_a_file_the_hub_makes_is_removed_and_not_followed()
+    -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let (home, target) = (root.path().join("home"), root.path().join("operator"));
+        fs::create_dir_all(&home)?;
+        fs::create_dir_all(&target)?;
+        file(&target.join("kept"))?;
+        let made = eawf_layout::process::command("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&home.join("config.toml.new"), &target])
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        assert!(made.status.success(), "{made:?}");
+
+        drop(super::fresh_file(&home, "config.toml.new")?);
+
+        assert!(fs::symlink_metadata(home.join("config.toml.new"))?.is_file());
+        assert!(target.join("kept").is_file());
         Ok(())
     }
 

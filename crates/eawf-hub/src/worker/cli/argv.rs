@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use eawf_jail::Backend;
 use eawf_jail::provider::{ClaudeSandbox, claude_settings};
+use eawf_platform::replace::put_in_place;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -29,6 +30,9 @@ const MIN_TURNS: i64 = 2;
 
 /// The name of the Run settings file in the private home.
 pub const SETTINGS_FILE: &str = "claude-settings.json";
+
+/// The name [`SETTINGS_FILE`] has until it is whole.
+const STAGED_SETTINGS: &str = "claude-settings.json.new";
 
 /// The built-in tools of a Run's agent on Linux and macOS. Left out are
 /// the question tool, as a Run asks through its report; the plan-mode
@@ -231,7 +235,8 @@ pub fn argv(invocation: &Invocation<'_>) -> Result<WorkerProgram, CommandLineToo
 /// Claude Code's sandbox as the jail on `backend` sets it.
 ///
 /// A later turn of the same Run, such as its salvage turn, replaces the
-/// file with one of the same content.
+/// file with one of the same content. A new file is renamed into place, so a
+/// link or a pipe the Run put there is replaced.
 ///
 /// Returns the file's path as the hub sees it; the program finds the file
 /// under [`SETTINGS_FILE`] in the home folder it sees.
@@ -246,9 +251,12 @@ pub fn write_settings(home: &Path, backend: Backend) -> io::Result<PathBuf> {
         disable_claude_ai_connectors: true,
         sandbox: claude_settings(backend).options.sandbox,
     };
-    let mut file = crate::worker::supervise::fresh_file(home, SETTINGS_FILE)?;
+    let mut file = crate::worker::supervise::fresh_file(home, STAGED_SETTINGS)?;
     file.write_all(&serde_json::to_vec(&settings)?)?;
-    Ok(home.join(SETTINGS_FILE))
+    drop(file);
+    let path = home.join(SETTINGS_FILE);
+    put_in_place(&home.join(STAGED_SETTINGS), &path)?;
+    Ok(path)
 }
 
 /// Returns the length of the command line Windows builds from `program`
@@ -559,6 +567,67 @@ mod tests {
             first,
             "a later turn writes the same content"
         );
+        Ok(())
+    }
+
+    /// Puts a link, then a named pipe, in place of the file, as a Run may.
+    #[cfg(unix)]
+    #[test]
+    fn run_home_file_settings_replaces_a_link_and_a_pipe() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (home, target) = (root.path().join("home"), root.path().join("target"));
+        std::fs::create_dir(&home)?;
+        std::fs::write(&target, "kept")?;
+        let file = home.join("claude-settings.json");
+        for pipe in [false, true] {
+            if pipe {
+                std::fs::remove_file(&file)?;
+                let made = std::process::Command::new("mkfifo").arg(&file).status()?;
+                assert!(made.success());
+            } else {
+                std::os::unix::fs::symlink(&target, &file)?;
+            }
+            let (done, written) = std::sync::mpsc::channel();
+            let folder = home.clone();
+            std::thread::spawn(move || done.send(write_settings(&folder, Backend::Bwrap)));
+
+            // A write that opened the pipe would wait for a reader.
+            written.recv_timeout(std::time::Duration::from_secs(10))??;
+
+            assert!(std::fs::symlink_metadata(&file)?.is_file(), "{pipe}");
+            assert_eq!(std::fs::read_to_string(&target)?, "kept", "{pipe}");
+            assert_eq!(std::fs::read_dir(&home)?.count(), 1, "{pipe}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_home_file_settings_is_whole_while_it_is_written_again() -> TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let home = tempfile::tempdir()?;
+        let folder = home.path();
+        write_settings(folder, Backend::Bwrap)?;
+        let file = folder.join("claude-settings.json");
+        let whole = std::fs::read(&file)?;
+        let over = AtomicBool::new(false);
+        let torn = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut torn = 0;
+                while !over.load(Ordering::SeqCst) {
+                    torn += u32::from(std::fs::read(&file).ok().as_ref() != Some(&whole));
+                }
+                torn
+            });
+            let written: Vec<_> = (0..500)
+                .map(|_| write_settings(folder, Backend::Bwrap))
+                .collect();
+            over.store(true, Ordering::SeqCst);
+            assert!(written.iter().all(Result::is_ok), "{written:?}");
+            reader.join()
+        });
+        assert_eq!(torn.ok(), Some(0));
         Ok(())
     }
 
