@@ -19,7 +19,7 @@ use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use eawf_config::model::{ClaudeAuth, ClaudeDriver, Provider};
 use eawf_git::worktree::{self, TaskWorktree};
@@ -1736,6 +1736,7 @@ pub(crate) async fn supervise(
                 .await;
         }
     }
+    let launched = SystemTime::now();
     let (ending, mut left) = supervise_run(hub, state, &start, controls, status).await;
     if let Some(review) = start.review {
         let ran = left.auth.is_some() && gave_up(ending.exit_class);
@@ -1810,7 +1811,11 @@ pub(crate) async fn supervise(
             if !hub.workers.hand_over_home(project, &ended, &run).await {
                 left.session = None;
             }
-            crate::scheduler::login::before_retry(hub, state, &start, class).await;
+            // A login that expired in a Run launched before the last sign-in
+            // is not the one the retry gets.
+            if !crate::scheduler::login::signed_in_since(hub, start.auth, launched) {
+                crate::scheduler::login::before_retry(hub, state, &start, class).await;
+            }
             let retry = Retry {
                 of: ended,
                 class,

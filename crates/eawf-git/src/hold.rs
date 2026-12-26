@@ -21,7 +21,6 @@ use std::collections::BTreeSet;
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -116,9 +115,9 @@ fn locked(worktree: &Path) -> io::Result<File> {
 ///
 /// As [`hold`].
 #[cfg(unix)]
-pub(crate) fn input(worktree: &Path) -> Result<Stdio, GitError> {
+pub(crate) fn input(worktree: &Path) -> Result<Option<File>, GitError> {
     locked(worktree)
-        .map(Stdio::from)
+        .map(Some)
         .map_err(|error| refused(worktree, &error))
 }
 
@@ -128,8 +127,8 @@ pub(crate) fn input(worktree: &Path) -> Result<Stdio, GitError> {
     clippy::unnecessary_wraps,
     reason = "the Unix function of this name can fail"
 )]
-pub(crate) fn input(_worktree: &Path) -> Result<Stdio, GitError> {
-    Ok(Stdio::null())
+pub(crate) fn input(_worktree: &Path) -> Result<Option<File>, GitError> {
+    Ok(None)
 }
 
 /// Returns whether no process of an [`input`] and no [`Hold`] of `worktree`

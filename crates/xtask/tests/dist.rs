@@ -75,6 +75,20 @@ fn build_triple(platform: &Platform, name: &str) -> String {
     }
 }
 
+/// The files of the Claude worker bundle, by their path in a platform's
+/// folder, each with its path in the checkout after `just worker-build`.
+#[cfg(unix)]
+const BUNDLE: [(&str, &str); 2] = [
+    (
+        "worker-claude/worker-claude.mjs",
+        "worker/claude/dist/worker-claude.mjs",
+    ),
+    (
+        "worker-claude/package-lock.json",
+        "worker/claude/package-lock.json",
+    ),
+];
+
 /// Distinct per platform and binary, and not valid UTF-8, so a mix-up or a
 /// text conversion shows.
 #[cfg(unix)]
@@ -106,8 +120,9 @@ fn recipe_lines(head: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// A cargo target folder holding the release binaries of every platform,
-/// leaving out the binary `omit` names for its triple.
+/// A checkout holding the built worker bundle and a cargo target folder
+/// with the release binaries of every platform, leaving out the binary
+/// `omit` names for its triple.
 #[cfg(unix)]
 struct TargetDir {
     dir: TempDir,
@@ -136,6 +151,10 @@ impl TargetDir {
             let release = dir.path().join("target").join(platform.triple);
             fs::write(release.join("release").join(RELAY), "dynamic relay")?;
         }
+        fs::create_dir_all(dir.path().join("worker/claude/dist"))?;
+        for (name, source) in BUNDLE {
+            fs::write(dir.path().join(source), name)?;
+        }
         Ok(Self { dir })
     }
 
@@ -153,6 +172,7 @@ impl TargetDir {
                 .args(["-cu", &line, "dist-binaries", triple])
                 .arg(self.out())
                 .env("CARGO_TARGET_DIR", self.dir.path().join("target"))
+                .current_dir(self.dir.path())
                 .output()
                 .context("run sh")?;
             let failed = !output.status.success();
@@ -176,7 +196,13 @@ fn dist_binaries_recipe_copies_the_binaries_of_each_platform() -> Result<()> {
         let copied: BTreeSet<String> = fs::read_dir(&folder)?
             .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
             .collect::<Result<_>>()?;
-        assert_eq!(copied, binary_names(platform).into_iter().collect());
+        let mut expected: BTreeSet<String> = binary_names(platform).into_iter().collect();
+        expected.insert("worker-claude".to_owned());
+        assert_eq!(copied, expected);
+        assert_eq!(fs::read_dir(folder.join("worker-claude"))?.count(), 2);
+        for (name, _) in BUNDLE {
+            assert_eq!(fs::read_to_string(folder.join(name))?, name);
+        }
         for name in binary_names(platform) {
             let bytes = fs::read(folder.join(&name))?;
             assert_eq!(bytes, binary_bytes(platform, &name), "{}", platform.triple);
@@ -220,6 +246,10 @@ fn dist_binaries_recipe_feeds_npm_stage() -> Result<()> {
                 "{folder} {name}"
             );
         }
+        for (name, _) in BUNDLE {
+            let staged_text = fs::read_to_string(staged.join(folder).join("bin").join(name))?;
+            assert_eq!(staged_text, name, "{folder}");
+        }
     }
     Ok(())
 }
@@ -235,6 +265,164 @@ fn dist_binaries_recipe_fails_on_a_missing_binary() -> Result<()> {
             assert!(stderr(&output).contains(&name), "{}", stderr(&output));
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dist_binaries_recipe_fails_on_a_missing_worker_bundle_file() -> Result<()> {
+    for platform in &PLATFORMS {
+        for (_, source) in BUNDLE {
+            let target = TargetDir::new(None)?;
+            fs::remove_file(target.dir.path().join(source))?;
+            let output = target.binaries(platform.triple)?;
+            assert_ne!(
+                output.status.code(),
+                Some(0),
+                "{} {source}",
+                platform.triple
+            );
+            assert!(stderr(&output).contains(source), "{}", stderr(&output));
+        }
+    }
+    Ok(())
+}
+
+// The worker-build recipe
+
+/// The line of the `worker-build` recipe that holds `part`.
+#[cfg(unix)]
+fn worker_build_line(part: &str) -> Result<String> {
+    recipe_lines("worker-build:")?
+        .into_iter()
+        .find(|line| line.contains(part))
+        .with_context(|| format!("worker-build has a line with {part}"))
+}
+
+/// Runs the recipe line `line` in the checkout `root`.
+#[cfg(unix)]
+fn run_line(line: &str, root: &Path) -> Result<Output> {
+    Command::new("sh")
+        .args(["-cu", line])
+        .current_dir(root)
+        .output()
+        .context("run sh")
+}
+
+/// The part of the `worker-build` recipe that adds the licences.
+#[cfg(unix)]
+const LICENCES: &str = "LICENSE";
+
+#[cfg(unix)]
+#[test]
+fn worker_build_recipe_adds_the_licence_of_each_package_the_metafile_lists() -> Result<()> {
+    let line = worker_build_line(LICENCES)?;
+    let dir = tempfile::tempdir()?;
+    let package = dir.path().join("worker/claude");
+    let file = package.join("dist/worker-claude.mjs");
+    fs::create_dir_all(package.join("dist"))?;
+    // In the order the notices must have, which is not that of the metafile.
+    let packages = [
+        "node_modules/@scope/two",
+        "node_modules/one",
+        "node_modules/one/node_modules/three",
+    ];
+    for name in packages.iter().chain(&["node_modules/not-bundled"]) {
+        fs::create_dir_all(package.join(name))?;
+        let text = format!("licence of {name}\r\nsecond line\r\n");
+        fs::write(package.join(name).join("LICENSE"), text)?;
+    }
+    // Written as text, as serde_json would sort the keys.
+    let metafile = r#"{
+        "inputs": {"node_modules/not-bundled/x.js": {}},
+        "outputs": {"dist/worker-claude.mjs": {"inputs": {
+            "node_modules/one/node_modules/three/d.js": {},
+            "node_modules/one/lib/b.js": {},
+            "node_modules/one/a.js": {},
+            "node_modules/@scope/two/c.js": {},
+            "src/main.ts": {}
+        }}}
+    }"#;
+    fs::write(
+        package.join("node_modules/worker-claude.meta.json"),
+        metafile,
+    )?;
+    fs::write(&file, "main();\n")?;
+    let output = run_line(&line, dir.path())?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let notices: String = packages
+        .iter()
+        .map(|name| format!("\n/* {name}\n\nlicence of {name}\nsecond line\n*/\n"))
+        .collect();
+    assert_eq!(
+        fs::read_to_string(&file)?,
+        format!("main();\n{notices}"),
+        "each bundled package once, sorted, with LF line ends"
+    );
+    Ok(())
+}
+
+/// Copies the worker package from `from` to `to` without its installed
+/// packages and build output.
+#[cfg(unix)]
+fn copy_worker(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (path, name) = (entry.path(), entry.file_name());
+        if name == "node_modules" || name == "dist" {
+            continue;
+        }
+        if path.is_dir() {
+            copy_worker(&path, &to.join(name))?;
+        } else {
+            fs::copy(&path, to.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_build_recipe_ends_the_real_bundle_with_the_zod_licence_or_fails() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let package = dir.path().join("worker/claude");
+    copy_worker(&workspace_root()?.join("worker/claude"), &package)?;
+    let bundle = package.join("dist/worker-claude.mjs");
+    let lines = recipe_lines("worker-build:")?;
+    let (_, build) = lines[0]
+        .split_once("--ignore-scripts && ")
+        .context("the recipe installs, then builds")?;
+    // The second build reuses the installed packages.
+    let again = format!("cd worker/claude && {build}");
+    let mut built = Vec::new();
+    for build in [&lines[0], &again] {
+        for line in [build, &lines[1]] {
+            let output = run_line(line, dir.path())?;
+            assert_eq!(output.status.code(), Some(0), "{line}: {}", stderr(&output));
+        }
+        built.push(fs::read_to_string(&bundle)?);
+    }
+    assert_eq!(built[0], built[1], "two builds give the same bytes");
+    let (_, notices) = built[0]
+        .split_once("\n/* node_modules/")
+        .context("the bundle ends with notices")?;
+    assert!(notices.starts_with("zod\n"), "{notices}");
+    assert!(
+        notices.contains("Copyright (c) 2025 Colin McDonnell"),
+        "{notices}"
+    );
+    assert!(!notices.contains("claude-agent-sdk"), "{notices}");
+    assert!(!built[0].contains('\r'));
+
+    fs::remove_file(package.join("node_modules/zod/LICENSE"))?;
+    let output = run_line(&worker_build_line(LICENCES)?, dir.path())?;
+    assert_ne!(output.status.code(), Some(0));
+    assert!(
+        stderr(&output).contains("node_modules/zod/LICENSE"),
+        "{}",
+        stderr(&output)
+    );
     Ok(())
 }
 

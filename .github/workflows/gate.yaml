@@ -576,8 +576,43 @@ jobs:
 
   # Release build of one platform's binaries. dist below packs them into
   # the npm platform packages, then sums and attests the set.
-  dist-build:
+  # The Claude worker bundle is the same file on every platform, so one job
+  # builds it and every dist-build job packs that copy.
+  worker-bundle:
     needs: plan
+    if: >-
+      needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true'
+      && needs.plan.outputs.own == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      # No npm cache: what a release ships is built from the registry's
+      # packages, which npm checks against the lockfile.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+          package-manager-cache: false
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: just
+          fallback: none
+      - name: worker
+        run: just worker-build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: worker-bundle-${{ needs.plan.outputs.sha }}
+          path: worker/claude/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  dist-build:
+    needs: [plan, worker-bundle]
     if: >-
       needs.plan.outputs.run == 'true' && needs.plan.outputs.reuse != 'true'
       && needs.plan.outputs.own == 'true'
@@ -620,6 +655,10 @@ jobs:
           fallback: none
       - name: build
         run: just build-release "$TARGET"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: worker-bundle-${{ needs.plan.outputs.sha }}
+          path: worker/claude/dist/
       - name: binaries
         run: just dist-binaries "$TARGET" out
       # A static executable has loadable segments and neither an
@@ -692,6 +731,24 @@ jobs:
           for package in "$RUNNER_TEMP"/npm/*/; do
             npm pack "$package" --ignore-scripts --pack-destination dist
           done
+      # Read from the tarballs themselves, as npm leaves some files out of a
+      # package by rules of its own. The attestation below covers a tarball
+      # whole, so a bundle found here is an attested one.
+      - name: worker bundle
+        run: |
+          set -euo pipefail
+          count=0
+          for tarball in dist/elementarno-eawf-{linux,darwin,win32}-*.tgz; do
+            for file in worker-claude.mjs package-lock.json; do
+              if ! tar -xzOf "$tarball" "package/bin/worker-claude/$file" \
+                | cmp - "build/x86_64-unknown-linux-gnu/worker-claude/$file"; then
+                echo "::error::$tarball does not hold the $file every platform ships"
+                exit 1
+              fi
+            done
+            count=$((count + 1))
+          done
+          [ "$count" -eq 4 ] || { echo "::error::$count platform tarballs, expected 4"; exit 1; }
       # The installers are release assets, so a release's installer is the
       # one of the gated commit and is attested with the npm tarballs.
       - name: installers

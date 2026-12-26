@@ -1,5 +1,6 @@
 #!/bin/sh
-# Installs the eawf binaries for Linux and macOS from a GitHub Release.
+# Installs the eawf binaries and the Claude worker bundle for Linux and macOS
+# from a GitHub Release.
 #
 #   install.sh [--channel latest|next] [--version <semver>] [--prefix <dir>] [--no-setup]
 #
@@ -121,6 +122,8 @@ package=@elementarno/eawf-$platform
 bins='eawf eawfd eawf-hook'
 # A jailed Run on Linux starts the relay beside eawfd; macOS needs none.
 [ "$os" != Linux ] || bins="$bins eawf-jail-relay"
+# eawfd starts Claude workers from this folder beside it.
+bundle=worker-claude
 
 command -v curl >/dev/null 2>&1 || die "curl not found; install curl and run the installer again"
 if command -v sha256sum >/dev/null 2>&1; then
@@ -133,7 +136,15 @@ fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/eawf-install.XXXXXX")
 stage=
-trap 'rm -rf "$work" ${stage:+"$stage"}' EXIT
+# The older worker bundle waits in the stage while the new one takes its
+# place; an install cut off in between puts it back.
+cleanup() {
+    if [ -n "$stage" ] && [ -d "$stage/old-$bundle" ] && [ ! -e "$prefix/$bundle" ]; then
+        mv "$stage/old-$bundle" "$prefix/$bundle"
+    fi
+    rm -rf "$work" ${stage:+"$stage"}
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 # The release JSON is read with text tools, as no JSON parser can be
@@ -205,9 +216,16 @@ mkdir -p "$prefix"
 stage=$(mktemp -d "$prefix/.eawf-install.XXXXXX")
 tar -xzf "$work/$tarball" -C "$stage"
 folder=$stage/package/bin
-for bin in $bins; do
-    [ -f "$folder/$bin" ] || die "tarball $tarball has no package/bin/$bin; nothing installed"
+for file in $bins "$bundle/worker-claude.mjs" "$bundle/package-lock.json"; do
+    [ -f "$folder/$file" ] || die "tarball $tarball has no package/bin/$file; nothing installed"
 done
+# The bundle is swapped as one folder, so its two files are always of one
+# release. For the moment between the moves there is none, and eawfd then
+# refuses a Claude Run with worker_sdk_missing.
+if [ -e "$prefix/$bundle" ]; then
+    mv "$prefix/$bundle" "$stage/old-$bundle"
+fi
+mv "$folder/$bundle" "$prefix/$bundle"
 for bin in $bins; do
     mv -f "$folder/$bin" "$prefix/$bin"
 done

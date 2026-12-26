@@ -5,7 +5,8 @@
 //! optional dependency per platform; npm installs the one whose `os` and
 //! `cpu` match the machine. Each platform package carries the release
 //! binaries of its target triple under `bin/`, the Linux ones the jail
-//! relay too. The static fields come from the templates under `npm/`; the
+//! relay too, and beside them the Claude worker bundle, where eawfd looks
+//! for it. The static fields come from the templates under `npm/`; the
 //! names, `os`, `cpu` and every version come from the platform map and
 //! `--version`, so one release cannot publish mismatched packages.
 
@@ -24,13 +25,21 @@ const BINARIES: [&str; 3] = ["eawf", "eawfd", "eawf-hook"];
 /// Windows reaches the proxy on a loopback port with no relay.
 const LINUX_RELAY: &str = "eawf-jail-relay";
 
+/// The folder of the Claude worker bundle, which every platform package
+/// carries beside its binaries.
+const BUNDLE_DIR: &str = "worker-claude";
+
+/// The files of the worker bundle: the bundled program and the lockfile
+/// `eawf setup` installs its Agent SDK from.
+const BUNDLE: [&str; 2] = ["worker-claude.mjs", "package-lock.json"];
+
 /// Arguments of `cargo xtask npm-stage`.
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// The release version every package gets, for example `0.1.0-dev.1`.
     #[arg(long)]
     pub version: ReleaseVersion,
-    /// The folder holding each platform's release binaries under `<triple>/`, with `.exe` on Windows.
+    /// The folder holding each platform's release binaries, with `.exe` on Windows, and its `worker-claude` folder under `<triple>/`.
     #[arg(long)]
     pub binaries: PathBuf,
     /// The folder the package folders are written into; none of them may exist yet.
@@ -44,10 +53,10 @@ pub struct Args {
 ///
 /// # Returns
 ///
-/// Exit status 0 when all five folders are written, and 1 when a binary is
-/// missing or a file or folder cannot be written (the reason goes to
-/// standard error). Every binary is found before any folder is written, so
-/// a missing one leaves nothing staged.
+/// Exit status 0 when all five folders are written, and 1 when a binary or
+/// a worker bundle file is missing or a file or folder cannot be written
+/// (the reason goes to standard error). Every one of them is found before
+/// any folder is written, so a missing one leaves nothing staged.
 pub fn run(args: Args) -> ExitCode {
     match stage(&args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -62,7 +71,13 @@ fn stage(args: &Args) -> Result<()> {
     let templates = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../npm");
     let binaries = PLATFORMS
         .iter()
-        .map(|platform| Ok((platform, find_binaries(&args.binaries, platform)?)))
+        .map(|platform| {
+            Ok((
+                platform,
+                find_binaries(&args.binaries, platform)?,
+                find_bundle(&args.binaries, platform)?,
+            ))
+        })
         .collect::<Result<Vec<_>>>()?;
     fs::create_dir_all(&args.out)
         .with_context(|| format!("create the folder {}", args.out.display()))?;
@@ -87,7 +102,7 @@ fn stage(args: &Args) -> Result<()> {
     fs::copy(templates.join("eawf/bin/eawf.js"), launcher.join("eawf.js"))
         .with_context(|| format!("copy the launcher into {}", launcher.display()))?;
 
-    for (platform, files) in binaries {
+    for (platform, files, bundle) in binaries {
         let folder = platform
             .package
             .rsplit_once('/')
@@ -112,6 +127,14 @@ fn stage(args: &Args) -> Result<()> {
             if platform.os != "win32" {
                 make_executable(&path)?;
             }
+        }
+        let worker = bin.join(BUNDLE_DIR);
+        fs::create_dir(&worker)
+            .with_context(|| format!("create the folder {}", worker.display()))?;
+        for (name, source) in bundle {
+            let path = worker.join(name);
+            fs::copy(&source, &path)
+                .with_context(|| format!("copy {} to {}", source.display(), path.display()))?;
         }
     }
     Ok(())
@@ -139,6 +162,31 @@ fn find_binaries(binaries: &Path, platform: &Platform) -> Result<Vec<(String, Pa
             let path = dir.join(&name);
             if !path.is_file() {
                 bail!("the binary {} is missing", path.display());
+            }
+            Ok((name, path))
+        })
+        .collect()
+}
+
+/// Finds the worker bundle of `platform` in
+/// `<binaries>/<triple>/worker-claude/`.
+///
+/// # Returns
+///
+/// Each bundle file's name and path, in the order of [`BUNDLE`].
+///
+/// # Errors
+///
+/// Returns an error naming the path of the first of them that is not a
+/// file.
+fn find_bundle(binaries: &Path, platform: &Platform) -> Result<Vec<(&'static str, PathBuf)>> {
+    let dir = binaries.join(platform.triple).join(BUNDLE_DIR);
+    BUNDLE
+        .into_iter()
+        .map(|name| {
+            let path = dir.join(name);
+            if !path.is_file() {
+                bail!("the worker bundle file {} is missing", path.display());
             }
             Ok((name, path))
         })

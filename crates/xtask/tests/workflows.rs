@@ -877,7 +877,7 @@ fn workflow_gate_lane_suite_fails_unless_all_three_succeeded() -> Result<()> {
 fn workflow_gate_lane_keeps_the_dist_build_and_dist_jobs() -> Result<()> {
     let gate = workflow("gate.yaml")?;
     let build = job(&gate, "dist-build")?;
-    assert_eq!(needs(build), ["plan"]);
+    assert_eq!(needs(build), ["plan", "worker-bundle"]);
     let targets: Vec<&str> = build
         .as_mapping_get("strategy")
         .and_then(|strategy| strategy.as_mapping_get("matrix"))
@@ -914,6 +914,7 @@ fn workflow_dist_build_ships_a_static_relay_on_linux() -> Result<()> {
     );
     let check = step(build, "static relay")?;
     assert_eq!(text(check, "if"), Some("runner.os == 'Linux'"));
+    assert!(!continues_on_error(check) && !continues_on_error(build));
     let order = [
         "toolchain",
         "relay target",
@@ -957,6 +958,149 @@ fn workflow_dist_build_ships_a_static_relay_on_linux() -> Result<()> {
     Ok(())
 }
 
+/// The one step of `job` that uses `action` on the artifact `name`.
+fn artifact_step<'a>(job: &'a YamlOwned, action: &str, name: &str) -> Result<&'a YamlOwned> {
+    let mut found = uses(job, action)?.into_iter().filter(|step| {
+        step.as_mapping_get("with")
+            .and_then(|with| text(with, "name"))
+            == Some(name)
+    });
+    let step = found
+        .next()
+        .with_context(|| format!("a {action} step for {name}"))?;
+    anyhow::ensure!(found.next().is_none(), "{action} takes {name} twice");
+    Ok(step)
+}
+
+#[test]
+fn workflow_dist_build_packs_the_worker_bundle_one_job_built() -> Result<()> {
+    const ARTIFACT: &str = "worker-bundle-${{ needs.plan.outputs.sha }}";
+    let gate = workflow("gate.yaml")?;
+    let bundle = job(&gate, "worker-bundle")?;
+    let build = job(&gate, "dist-build")?;
+    assert_eq!(needs(bundle), ["plan"]);
+    assert_eq!(text(bundle, "if"), text(build, "if"));
+    let permissions = bundle
+        .as_mapping_get("permissions")
+        .and_then(YamlOwned::as_mapping)
+        .context("worker-bundle limits its permissions")?;
+    assert_eq!(permissions.len(), 1);
+    assert_eq!(
+        bundle
+            .as_mapping_get("permissions")
+            .and_then(|scopes| text(scopes, "contents")),
+        Some("read")
+    );
+    let node = uses(bundle, "actions/setup-node")?;
+    let version = node
+        .first()
+        .and_then(|step| step.as_mapping_get("with"))
+        .and_then(|with| text(with, "node-version"));
+    assert_eq!(version, Some(worker_node_floor()?.as_str()));
+    assert!(scripts(bundle)?.contains(&"just worker-build"));
+
+    let upload = artifact_step(bundle, "actions/upload-artifact", ARTIFACT)?;
+    let download = artifact_step(build, "actions/download-artifact", ARTIFACT)?;
+    for step in [upload, download] {
+        let path = step
+            .as_mapping_get("with")
+            .and_then(|with| text(with, "path"));
+        assert_eq!(path, Some("worker/claude/dist/"));
+    }
+    let downloaded = steps(build)?
+        .iter()
+        .position(|step| step == download)
+        .context("dist-build downloads the bundle")?;
+    assert!(downloaded < step_index(build, "binaries")?);
+    assert_eq!(
+        text(step(build, "binaries")?, "run"),
+        Some("just dist-binaries \"$TARGET\" out")
+    );
+    for script in scripts(build)? {
+        assert!(!script.contains("worker-build"), "a second build: {script}");
+    }
+    for name in ["worker-bundle", "dist-build", "dist"] {
+        let job = job(&gate, name)?;
+        assert!(!continues_on_error(job), "{name}");
+        for step in steps(job)? {
+            assert!(!continues_on_error(step), "{name}: {step:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A gzipped tarball holding `files` by path.
+#[cfg(target_os = "linux")]
+fn tarball(files: &[(&str, &str)]) -> Result<Vec<u8>> {
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gzip);
+    for (path, content) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(u64::try_from(content.len())?);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, path, content.as_bytes())?;
+    }
+    Ok(tar.into_inner()?.finish()?)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_dist_checks_the_worker_bundle_inside_each_platform_tarball() -> Result<()> {
+    const BUNDLE: &str = "package/bin/worker-claude/worker-claude.mjs";
+    const LOCK: &str = "package/bin/worker-claude/package-lock.json";
+    const PLATFORMS: [&str; 4] = ["darwin-arm64", "linux-arm64", "linux-x64", "win32-x64"];
+    let gate = workflow("gate.yaml")?;
+    let dist = job(&gate, "dist")?;
+    let check = step(dist, "worker bundle")?;
+    let order = ["npm packages", "worker bundle", "manifest", "sums"]
+        .iter()
+        .map(|key| step_index(dist, key))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(order.is_sorted(), "{order:?}");
+
+    let whole: &[(&str, &str)] = &[(BUNDLE, "bundle"), (LOCK, "lock")];
+    // The case, the platform whose tarball differs, and what it holds; no
+    // files means no tarball.
+    let mut cases = vec![("whole".to_owned(), "linux-x64", whole, true)];
+    for platform in PLATFORMS {
+        let broken: [(&str, &[(&str, &str)]); 5] = [
+            ("no tarball", &[]),
+            ("no bundle", &[(LOCK, "lock")]),
+            ("no lockfile", &[(BUNDLE, "bundle")]),
+            ("another bundle", &[(BUNDLE, "other"), (LOCK, "lock")]),
+            ("another lockfile", &[(BUNDLE, "bundle"), (LOCK, "other")]),
+        ];
+        for (case, files) in broken {
+            cases.push((format!("{platform}: {case}"), platform, files, false));
+        }
+    }
+    for (case, odd, files, passes) in cases {
+        let scratch = tempfile::tempdir()?;
+        let built = scratch
+            .path()
+            .join("build/x86_64-unknown-linux-gnu/worker-claude");
+        fs::create_dir_all(&built)?;
+        fs::write(built.join("worker-claude.mjs"), "bundle")?;
+        fs::write(built.join("package-lock.json"), "lock")?;
+        let folder = scratch.path().join("dist");
+        fs::create_dir(&folder)?;
+        fs::write(
+            folder.join("elementarno-eawf-0.1.0-dev.4.tgz"),
+            tarball(&[("package/bin/eawf.js", "launcher")])?,
+        )?;
+        for platform in PLATFORMS {
+            let files = if platform == odd { files } else { whole };
+            if !files.is_empty() {
+                let name = format!("elementarno-eawf-{platform}-0.1.0-dev.4.tgz");
+                fs::write(folder.join(name), tarball(files)?)?;
+            }
+        }
+        let ran = run_step(check, scratch.path(), &[])?;
+        assert_eq!(ran.code == Some(0), passes, "{case}: {ran:?}");
+    }
+    Ok(())
+}
+
 /// A minimal x86_64 ELF executable with one empty program header of each
 /// type in `segments`.
 #[cfg(target_os = "linux")]
@@ -980,6 +1124,32 @@ fn elf(segments: &[u32]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// A minimal x86_64 ELF file that needs a shared library and names no
+/// interpreter, as a shared object does: one loadable segment over the
+/// file and a dynamic section of one needed library.
+#[cfg(target_os = "linux")]
+fn elf_with_needed_library() -> Result<Vec<u8>> {
+    const LOAD: u32 = 1;
+    const DYNAMIC: u32 = 2;
+    const NEEDED: u64 = 1;
+    let mut bytes = elf(&[LOAD, DYNAMIC])?;
+    let offset = u64::try_from(bytes.len())?;
+    let entries = [NEEDED, 0, 0, 0];
+    let size = u64::try_from(size_of_val(&entries))?;
+    for (header, offset, size) in [(64, 0, offset + size), (64 + 56, offset, size)] {
+        // The file offset, the two addresses and the two sizes follow the
+        // type and the flags.
+        for (at, value) in [offset, offset, offset, size, size].into_iter().enumerate() {
+            let at = header + 8 + at * 8;
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    for entry in entries {
+        bytes.extend(entry.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn workflow_dist_build_static_relay_check_refuses_anything_but_a_static_executable() -> Result<()> {
@@ -997,6 +1167,12 @@ fn workflow_dist_build_static_relay_check_refuses_anything_but_a_static_executab
         ("an interpreter", Some(elf(&[LOAD, INTERP])?), 0o755, false),
         ("no loadable segment", Some(elf(&[])?), 0o755, false),
         ("dynamic", Some(dynamic), 0o755, false),
+        (
+            "a needed library and no interpreter",
+            Some(elf_with_needed_library()?),
+            0o755,
+            false,
+        ),
         ("a script", Some(b"#!/bin/sh\n".to_vec()), 0o755, false),
         ("missing", None, 0o755, false),
     ] {

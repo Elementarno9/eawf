@@ -47,11 +47,12 @@ build-release target: (build-eawf-jail-relay target)
     EAWF_BUILD_INSTANCE=default MXC_TELEMETRY_COMPONENT_PATH= cargo build --locked --release --bins --target "$1"
     if [ "${1%-windows-msvc}" != "$1" ]; then e=$(cat "${CARGO_TARGET_DIR:-target}/$1"/release/build/mxc-sdk/*/run/stdout | sed -n 's/^cargo::rustc-env=MXC_BUILD_REQUIRED_COLLECTION_ELIGIBLE=//p' | sort -u); [ "$e" = 0 ] || { echo "build-release: mxc-sdk reports MXC_BUILD_REQUIRED_COLLECTION_ELIGIBLE=[$e], expected 0" >&2; exit 1; }; fi
 
-# Copy the release binaries of one target triple into <out>/<triple>/, e.g. `just dist-binaries x86_64-unknown-linux-gnu out`.
+# Copy the release binaries of one target triple and the worker bundle `just worker-build` made into <out>/<triple>/, e.g. `just dist-binaries x86_64-unknown-linux-gnu out`.
 dist-binaries target out:
     mkdir -p "$2/$1"
     if [ "${1%-windows-msvc}" != "$1" ]; then s=.exe; else s=; fi; r="${CARGO_TARGET_DIR:-target}/$1/release"; cp "$r/eawf$s" "$r/eawfd$s" "$r/eawf-hook$s" "$2/$1/"
     case "$1" in *-linux-gnu) cp "${CARGO_TARGET_DIR:-target}/${1%-gnu}-musl/release/eawf-jail-relay" "$2/$1/" ;; esac
+    mkdir -p "$2/$1/worker-claude" && cp worker/claude/dist/worker-claude.mjs worker/claude/package-lock.json "$2/$1/worker-claude/"
 
 # Run jail row tests one at a time, ignored ones included: every test of the Windows jail row binary (none off Windows) and each test target or name filter given, e.g. `just jail-rows --test linux_jail_escape` or `just jail-rows --target x86_64-pc-windows-msvc`.
 jail-rows *args:
@@ -121,9 +122,10 @@ import-shadow tree:
 perf *args:
     cargo xtask perf "$@"
 
-# Install the Claude worker's locked packages, without the platform packages and with no package script run, and bundle the worker into worker/claude/dist/worker-claude.mjs.
+# Install the Claude worker's locked packages, without the platform packages and with no package script run, and bundle the worker into worker/claude/dist/worker-claude.mjs, with the licence of each package that esbuild's metafile lists in the bundle at its end.
 worker-build:
-    cd worker/claude && npm ci --omit=optional --ignore-scripts && npm run build
+    cd worker/claude && npm ci --omit=optional --ignore-scripts && npm run build -- --metafile=node_modules/worker-claude.meta.json
+    cd worker/claude && node -e 'const fs = require("fs"), out = "dist/worker-claude.mjs", meta = JSON.parse(fs.readFileSync("node_modules/worker-claude.meta.json", "utf8")); const dirs = Object.keys(meta.outputs[out].inputs).flatMap((file) => /^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(file)?.[1] ?? []); for (const dir of [...new Set(dirs)].sort()) fs.appendFileSync(out, `\n/* ${dir}\n\n${fs.readFileSync(`${dir}/LICENSE`, "utf8").replaceAll("\r\n", "\n").trim()}\n*/\n`);'
 
 # Type-check the Claude worker and run its node tests against a fresh bundle.
 worker-test:

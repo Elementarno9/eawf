@@ -183,7 +183,7 @@ fn check_checksum(text: &str) -> Result<()> {
     for line in body[..checked].lines() {
         let writes = [
             "New-Item",
-            "Move-Item",
+            "Move-Noted",
             "Remove-Item",
             "& $TarExe",
             "Copy-Item",
@@ -313,7 +313,7 @@ fn check_smart_app_control(text: &str) -> Result<()> {
         ],
     )?;
     let guard = once(body, "switch (Get-SmartAppControlState) {")?;
-    for step in ["Read-Api ", "Save-Url ", "New-Item", "Move-Item"] {
+    for step in ["Read-Api ", "Save-Url ", "New-Item", "Move-Noted"] {
         if let Some(at) = body.find(step) {
             ensure!(at > guard, "{step} runs before the Smart App Control check");
         }
@@ -321,19 +321,100 @@ fn check_smart_app_control(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Checks that each program is renamed to a unique name before its successor
+/// takes its place, that every rename is a noted one, and that the older
+/// programs are deleted only once all are replaced.
 fn check_rename(text: &str) -> Result<()> {
     once(text, "$Binaries = @('eawf', 'eawfd', 'eawf-hook')")?;
+    in_order(
+        install_body(text)?,
+        &[
+            "$target = Join-Path $Prefix \"$bin.exe\"",
+            "if (Test-Path -LiteralPath $target) {",
+            "Move-Noted $target \"$target.$([guid]::NewGuid().ToString('N')).old\" $target $moves",
+            "Move-Noted (Join-Path $folder \"$bin.exe\") $target $target $moves",
+            "$replaced = $true",
+            "Get-ChildItem -LiteralPath $Prefix -Filter \"$bin.exe*.old\" -File",
+            "Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue",
+        ],
+    )
+}
+
+/// Checks that the worker bundle is looked for with the programs, before
+/// anything moves, and is swapped as one folder before any program is
+/// replaced.
+fn check_bundle(text: &str) -> Result<()> {
+    once(
+        text,
+        "$BundleFiles = @('worker-claude.mjs', 'package-lock.json')",
+    )?;
     let body = install_body(text)?;
+    let refusal =
+        "throw \"tarball $tarball has no package\\bin\\worker-claude\\$file; nothing installed\"";
     in_order(
         body,
         &[
-            "Get-ChildItem -LiteralPath $Prefix -Filter '*.exe.old' -File",
-            "Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue",
-            "foreach ($bin in $Binaries) {",
-            "$target = Join-Path $Prefix \"$bin.exe\"",
-            "if (Test-Path -LiteralPath $target) {",
-            "Move-Item -LiteralPath $target -Destination \"$target.old\" -Force",
-            "Move-Item -LiteralPath (Join-Path $folder \"$bin.exe\") -Destination $target",
+            "$folder = Join-Path $stage 'package\\bin'",
+            "foreach ($file in $BundleFiles) {",
+            "if (-not (Test-Path -LiteralPath (Join-Path $folder \"worker-claude\\$file\") -PathType Leaf)) {",
+            refusal,
+            "$bundle = Join-Path $Prefix 'worker-claude'",
+            "if (Test-Path -LiteralPath $bundle) {",
+            "Move-Noted $bundle (Join-Path $stage 'old-worker-claude') $bundle $moves",
+            "Move-Noted (Join-Path $folder 'worker-claude') $bundle $bundle $moves",
+            "Move-Noted $target ",
+        ],
+    )?;
+    let checked = once(body, refusal)?;
+    ensure!(
+        body.find("Move-Noted").is_some_and(|first| first > checked),
+        "a file moves before the bundle is looked for"
+    );
+    Ok(())
+}
+
+/// Checks that a failed or cut-off replacement is taken back: every rename
+/// is noted before it runs, a failed one undoes them all, the last first,
+/// and names its file, and the folder that holds the older bundle goes only
+/// when nothing is left in it. `Move-Item` is refused everywhere, as it
+/// copies and deletes a folder file by file when a program holds a file of
+/// it open.
+fn check_put_back(text: &str) -> Result<()> {
+    ensure!(
+        !text
+            .lines()
+            .any(|line| !line.trim_start().starts_with('#') && line.contains("Move-Item")),
+        "Move-Item moves a file"
+    );
+    in_order(
+        function_text(text, "Undo-Moves")?,
+        &[
+            "for ($i = $Moves.Count - 1; $i -ge 0; $i--) {",
+            "if (Test-Path -LiteralPath $move.To) {",
+            "[System.IO.Directory]::Move($move.To, $move.From)",
+            "$Moves.RemoveAt($i)",
+            "\"$($move.From) is now $($move.To)\"",
+        ],
+    )?;
+    in_order(
+        function_text(text, "Move-Noted")?,
+        &[
+            "$Moves.Add(@{ From = $From; To = $To })",
+            "[System.IO.Directory]::Move($From, $To)",
+            "$stuck = @(Undo-Moves $Moves)",
+            "throw \"cannot replace ${Target}: $reason The earlier install could not be put back whole: $($stuck -join '; ')\"",
+            "throw \"cannot replace ${Target}: $reason A running program may hold it open; nothing installed\"",
+        ],
+    )?;
+    in_order(
+        install_body(text)?,
+        &[
+            "$replaced = $false",
+            "$replaced = $true",
+            "} finally {",
+            "if (-not $replaced) { $stuck = @(Undo-Moves $moves) }",
+            "if ($stage -and -not $stuck) {",
+            "Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue",
         ],
     )
 }
@@ -354,7 +435,7 @@ fn check_user_path(text: &str) -> Result<()> {
     in_order(
         body,
         &[
-            "Move-Item -LiteralPath (Join-Path $folder \"$bin.exe\") -Destination $target",
+            "Move-Noted (Join-Path $folder \"$bin.exe\") $target $target $moves",
             "Add-UserPath $Prefix",
             "if (-not $NoSetup) {",
         ],
@@ -411,6 +492,7 @@ fn install_ps1_contract_check_refuses_an_empty_script() {
     assert!(check_checksum("").is_err());
     assert!(check_smart_app_control("").is_err());
     assert!(check_tar("").is_err());
+    assert!(check_bundle("").is_err());
 }
 
 #[test]
@@ -618,9 +700,73 @@ fn install_ps1_smart_app_control_renames_a_present_binary_before_the_move() -> R
 
 #[test]
 fn install_ps1_smart_app_control_check_refuses_a_move_before_the_rename() -> Result<()> {
-    let rename = "Move-Item -LiteralPath $target -Destination \"$target.old\" -Force";
-    let result = on_defect(check_rename, |text| text.replacen(rename, "", 1))?;
+    let unique = "$target.$([guid]::NewGuid().ToString('N')).old";
+    let rename = format!("Move-Noted $target \"{unique}\" $target $moves");
+    let result = on_defect(check_rename, |text| text.replacen(&rename, "", 1))?;
     ensure!(result.is_err(), "a move with no rename passed");
+    let result = on_defect(check_rename, |text| text.replacen(unique, "$target.old", 1))?;
+    ensure!(result.is_err(), "a name an older hub may hold passed");
+    Ok(())
+}
+
+#[test]
+fn install_ps1_worker_bundle_is_swapped_as_one_folder_before_the_programs() -> Result<()> {
+    check_bundle(&script()?)
+}
+
+#[test]
+fn install_ps1_worker_bundle_check_refuses_a_partial_or_unguarded_swap() -> Result<()> {
+    for (from, to) in [
+        (
+            "@('worker-claude.mjs', 'package-lock.json')",
+            "@('worker-claude.mjs')",
+        ),
+        (
+            "throw \"tarball $tarball has no package\\bin\\worker-claude\\$file; nothing installed\"",
+            "Write-Host \"no $file\"",
+        ),
+        (
+            "Move-Noted $bundle (Join-Path $stage 'old-worker-claude') $bundle $moves",
+            "Remove-Item -LiteralPath $bundle -Recurse -Force",
+        ),
+        (
+            "        foreach ($file in $BundleFiles) {",
+            "        Move-Noted $folder $Prefix $Prefix $moves\n        foreach ($file in $BundleFiles) {",
+        ),
+    ] {
+        let result = on_defect(check_bundle, |text| text.replacen(from, to, 1))?;
+        ensure!(result.is_err(), "the check passed {to:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn install_ps1_puts_the_earlier_install_back_when_a_move_fails() -> Result<()> {
+    check_put_back(&script()?)
+}
+
+#[test]
+fn install_ps1_put_back_check_refuses_a_failure_that_leaves_a_mix() -> Result<()> {
+    for (from, to) in [
+        (
+            "[System.IO.Directory]::Move($From, $To)",
+            "Move-Item -LiteralPath $From -Destination $To",
+        ),
+        (
+            "        $stuck = @(Undo-Moves $Moves)\n",
+            "        $stuck = @()\n",
+        ),
+        (
+            "for ($i = $Moves.Count - 1; $i -ge 0; $i--) {",
+            "for ($i = 0; $i -lt $Moves.Count; $i++) {",
+        ),
+        ("if (-not $replaced) { $stuck = @(Undo-Moves $moves) }", ""),
+        ("            $Moves.RemoveAt($i)\n", ""),
+        ("if ($stage -and -not $stuck) {", "if ($stage) {"),
+    ] {
+        let result = on_defect(check_put_back, |text| text.replacen(from, to, 1))?;
+        ensure!(result.is_err(), "the check passed {to:?}");
+    }
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 {
-  "description": "The eawf, eawfd and eawf-hook binaries of one platform, installed through @elementarno/eawf",
+  "description": "The programs eawf, eawfd and eawf-hook of one platform, on Linux also eawf-jail-relay, with the Claude worker bundle worker-claude; installed through @elementarno/eawf",
   "license": "MIT",
   "repository": {
     "type": "git",

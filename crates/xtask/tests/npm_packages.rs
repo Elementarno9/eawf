@@ -39,16 +39,23 @@ fn binary_names(platform: &Platform) -> &'static [&'static str] {
     }
 }
 
-/// Writes each platform's release binaries into `dir/<triple>/`, as the
-/// gate's dist job downloads them, leaving out the binary `omit` names for
-/// its triple. Each folder also holds a file npm-stage must not pick up,
+/// The files of the Claude worker bundle in every platform package, by
+/// their path under `bin/`.
+const BUNDLE: [&str; 2] = [
+    "worker-claude/worker-claude.mjs",
+    "worker-claude/package-lock.json",
+];
+
+/// Writes each platform's release binaries and worker bundle into
+/// `dir/<triple>/`, as the gate's dist job downloads them, leaving out the
+/// file `omit` names for its triple. Each folder also holds a file npm-stage must not pick up,
 /// and on Unix every binary lacks the executable bit, as artifact downloads
 /// leave it.
 fn write_binaries(dir: &Path, omit: Option<(&str, &str)>) -> Result<()> {
     for platform in &PLATFORMS {
         let folder = dir.join(platform.triple);
-        fs::create_dir(&folder)?;
-        for name in binary_names(platform) {
+        fs::create_dir_all(folder.join("worker-claude"))?;
+        for name in binary_names(platform).iter().chain(&BUNDLE) {
             if omit != Some((platform.triple, *name)) {
                 let path = folder.join(name);
                 fs::write(&path, binary_bytes(platform, name))?;
@@ -158,6 +165,11 @@ fn npm_stage_packages_writes_five_folders_with_the_pinned_fields() -> Result<()>
         assert_eq!(package["license"], "MIT");
         assert_eq!(package["repository"]["url"], REPOSITORY_URL);
         assert_eq!(package["files"], json!(["bin/"]));
+        let description = package["description"].as_str().unwrap_or_default();
+        for name in binary_names(platform).iter().chain(&["worker-claude"]) {
+            let name = name.trim_end_matches(".exe");
+            assert!(description.contains(name), "{description} lacks {name}");
+        }
         assert_eq!(
             keys(&package),
             BTreeSet::from([
@@ -230,13 +242,11 @@ fn npm_stage_binaries_are_byte_identical_to_the_built_binaries() -> Result<()> {
     assert_eq!(staging.stage(VERSION)?.status.code(), Some(0));
     for platform in &PLATFORMS {
         let bin = staging.out.join(package_folder(platform)).join("bin");
-        let listed: BTreeSet<String> = fs::read_dir(&bin)?
-            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-            .collect::<Result<_>>()?;
         assert_eq!(
-            listed,
+            names_in(&bin)?,
             binary_names(platform)
                 .iter()
+                .chain(&["worker-claude"])
                 .map(|name| (*name).to_owned())
                 .collect::<BTreeSet<_>>()
         );
@@ -249,6 +259,98 @@ fn npm_stage_binaries_are_byte_identical_to_the_built_binaries() -> Result<()> {
                 let mode = fs::metadata(&path)?.permissions().mode();
                 assert_eq!(mode & 0o111, 0o111, "{} is executable", path.display());
             }
+        }
+    }
+    Ok(())
+}
+
+/// The names in the folder `dir`.
+fn names_in(dir: &Path) -> Result<BTreeSet<String>> {
+    fs::read_dir(dir)
+        .with_context(|| format!("list {}", dir.display()))?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect()
+}
+
+#[test]
+fn npm_stage_puts_the_worker_bundle_in_every_platform_package() -> Result<()> {
+    let staging = Staging::new(None)?;
+    let output = staging.stage(VERSION)?;
+    assert_eq!(output.status.code(), Some(0));
+    for platform in &PLATFORMS {
+        let bin = staging.out.join(package_folder(platform)).join("bin");
+        assert_eq!(
+            names_in(&bin.join("worker-claude"))?,
+            BTreeSet::from([
+                "package-lock.json".to_owned(),
+                "worker-claude.mjs".to_owned()
+            ])
+        );
+        for name in BUNDLE {
+            assert_eq!(
+                fs::read(bin.join(name))?,
+                binary_bytes(platform, name),
+                "{} {name}",
+                platform.triple
+            );
+        }
+    }
+    assert!(!staging.out.join("eawf/bin/worker-claude").exists());
+    Ok(())
+}
+
+#[test]
+fn npm_stage_refuses_a_missing_worker_bundle_file_and_stages_nothing() -> Result<()> {
+    for platform in &PLATFORMS {
+        for name in BUNDLE {
+            let staging = Staging::new(Some((platform.triple, name)))?;
+            let output = staging.stage(VERSION)?;
+            assert_eq!(output.status.code(), Some(1), "{} {name}", platform.triple);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let missing = staging
+                .binaries
+                .join(platform.triple)
+                .join("worker-claude")
+                .join(name.trim_start_matches("worker-claude/"));
+            assert!(
+                stderr.contains(&format!("{} is missing", missing.display())),
+                "{stderr}"
+            );
+            assert!(staging.folders()?.is_empty(), "nothing is staged");
+        }
+    }
+    Ok(())
+}
+
+/// npm leaves a lockfile at a package's root out of its tarball, so the
+/// tarball itself is read.
+#[test]
+fn npm_pack_keeps_the_worker_bundle_of_a_staged_platform_package() -> Result<()> {
+    let staging = Staging::new(None)?;
+    assert_eq!(staging.stage(VERSION)?.status.code(), Some(0));
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    for platform in &PLATFORMS {
+        let output = Command::new(npm)
+            .args(["pack", "--ignore-scripts", "--dry-run", "--json"])
+            .current_dir(staging.out.join(package_folder(platform)))
+            .output()
+            .context("run npm, a test prerequisite")?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let packed: Value = serde_json::from_slice(&output.stdout)?;
+        let files: BTreeSet<&str> = packed[0]["files"]
+            .as_array()
+            .context("npm pack lists the files")?
+            .iter()
+            .filter_map(|file| file["path"].as_str())
+            .collect();
+        for name in BUNDLE {
+            let path = format!("bin/{name}");
+            assert!(files.contains(path.as_str()), "{files:?} lacks {path}");
         }
     }
     Ok(())

@@ -460,6 +460,27 @@ fn release_yaml_smoke_installs_on_four_hosted_images() -> Result<()> {
 }
 
 #[test]
+fn release_yaml_smoke_starts_the_installed_relay_on_linux() -> Result<()> {
+    let workflow = release()?;
+    let smoke = job(&workflow, "smoke")?;
+    ensure!(
+        text(step(smoke, "relay")?, "if") == Some("runner.os == 'Linux'"),
+        "the relay ships on Linux only"
+    );
+    ensure!(
+        step_index(smoke, "relay")? > step_index(smoke, "install script")?,
+        "the relay starts before its install"
+    );
+    for step in steps(smoke)? {
+        ensure!(
+            step.as_mapping_get("continue-on-error").is_none(),
+            "a smoke step may fail"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn release_yaml_smoke_windows_runs_check_b2_with_install_ps1() -> Result<()> {
     let workflow = release()?;
     let check = step(job(&workflow, "smoke")?, "B-2")?;
@@ -476,6 +497,9 @@ fn release_yaml_smoke_windows_runs_check_b2_with_install_ps1() -> Result<()> {
         .split_once(' ')
         .context("the notice has words")?;
     for needle in [
+        "@('worker-claude.mjs', 'package-lock.json')",
+        "(Join-Path $prefix \"worker-claude\\$file\") -PathType Leaf",
+        "Fail \"the prefix holds no worker-claude\\$file\"",
         "'--pattern', 'install.ps1'",
         "-NoSetup",
         &format!(" {notice_tail}"),
@@ -746,6 +770,7 @@ for arg in "$@"; do
 done
 case "$1" in
   --version) echo 11.6.2 ;;
+  root) echo "$FAKE_BIN/../node_modules" ;;
   view)
     case "$3" in
       dist.integrity)
@@ -767,6 +792,9 @@ case "$1" in
     [ "$count" -gt "${FAKE_NPM_INSTALL_FAILS:-0}" ] || { echo "npm error code E404" >&2; exit 1; }
     printf '#!/bin/sh\necho "eawf %s"\n' "$FAKE_EAWF_VERSION" > "$FAKE_BIN/eawf"
     chmod +x "$FAKE_BIN/eawf"
+    bundle="$FAKE_BIN/../node_modules/@elementarno/eawf/node_modules/@elementarno/eawf-linux-x64/bin/worker-claude"
+    mkdir -p "$bundle"
+    for file in ${FAKE_BUNDLE-worker-claude.mjs package-lock.json}; do echo x > "$bundle/$file"; done
     ;;
   *) echo "fake npm: unexpected call: $*" >&2; exit 2 ;;
 esac
@@ -777,7 +805,8 @@ printf '%s %s\n' "$(basename "$0")" "$*" >> "$FAKE_LOG"
 "#;
 
     /// An install.sh that installs a stand-in eawf printing
-    /// `eawf $FAKE_EAWF_VERSION`.
+    /// `eawf $FAKE_EAWF_VERSION` and the worker bundle files
+    /// `$FAKE_BUNDLE` names, both when it is unset.
     pub(super) const FAKE_INSTALL_SH: &str = r#"#!/bin/sh
 prefix=""
 while [ $# -gt 0 ]; do
@@ -787,6 +816,8 @@ done
 mkdir -p "$prefix"
 printf '#!/bin/sh\necho "eawf %s"\n' "$FAKE_EAWF_VERSION" > "$prefix/eawf"
 chmod +x "$prefix/eawf"
+mkdir "$prefix/worker-claude"
+for file in ${FAKE_BUNDLE-worker-claude.mjs package-lock.json}; do echo x > "$prefix/worker-claude/$file"; done
 "#;
 
     /// A step script that ran.
@@ -1632,6 +1663,85 @@ mod smoke {
             ensure!(
                 ran.code == Some(code),
                 "installed {installed}: {}{}",
+                ran.stdout,
+                ran.stderr
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_yaml_smoke_install_script_and_npm_find_the_worker_bundle() -> Result<()> {
+        let workflow = release()?;
+        let smoke = job(&workflow, "smoke")?;
+        let served = tempfile::tempdir()?;
+        fs::write(served.path().join("install.sh"), FAKE_INSTALL_SH)?;
+        let served = served.path().to_str().context("a UTF-8 path")?;
+        for name in ["install script", "npm"] {
+            for (bundle, code) in [
+                ("worker-claude.mjs package-lock.json", 0),
+                ("worker-claude.mjs", 1),
+                ("package-lock.json", 1),
+                ("", 1),
+            ] {
+                let runner = Runner::new()?;
+                let cwd = tempfile::tempdir()?;
+                let ran = runner.run(
+                    smoke,
+                    name,
+                    cwd.path(),
+                    &[
+                        ("GH_TOKEN", "t"),
+                        ("VERSION", "0.1.0-dev.1"),
+                        ("FAKE_GH_FILES", served),
+                        ("FAKE_EAWF_VERSION", "0.1.0-dev.1"),
+                        ("FAKE_BUNDLE", bundle),
+                    ],
+                )?;
+                ensure!(
+                    ran.code == Some(code),
+                    "{name} with {bundle:?}: {}{}",
+                    ran.stdout,
+                    ran.stderr
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_yaml_smoke_relay_step_wants_the_usage_line_and_exit_2() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workflow = release()?;
+        let smoke = job(&workflow, "smoke")?;
+        let usage = "echo 'usage: eawf-jail-relay <proxy-socket> <listen-address>' >&2";
+        for (relay, code) in [
+            (Some(format!("{usage}; exit 2")), 0),
+            (Some(format!("{usage}; exit 0")), 1),
+            (Some("exit 2".to_owned()), 1),
+            (Some("echo 'cannot execute' >&2; exit 126".to_owned()), 1),
+            (None, 1),
+        ] {
+            let runner = Runner::new()?;
+            let cwd = tempfile::tempdir()?;
+            let prefix = runner.temp().join("eawf-bin");
+            fs::create_dir(&prefix)?;
+            if let Some(body) = &relay {
+                let path = prefix.join("eawf-jail-relay");
+                fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            }
+            let ran = runner.run(
+                smoke,
+                "relay",
+                cwd.path(),
+                &[("GH_TOKEN", "t"), ("VERSION", "0.1.0-dev.1")],
+            )?;
+            ensure!(
+                ran.code == Some(code),
+                "{relay:?}: {:?} {}{}",
+                ran.code,
                 ran.stdout,
                 ran.stderr
             );

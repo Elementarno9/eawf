@@ -11,9 +11,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::Output;
 use std::time::Duration;
 
 use crate::hold;
@@ -100,7 +100,7 @@ impl Drivers {
     /// configuration, and as [`run::within`].
     fn read(dir: &Path, limit: Duration) -> Result<Self, GitError> {
         let args = ["config", "--null", "--get-regexp", r"^(filter|hook)\."];
-        let found = run::decoded(&run::within(dir, &args, limit, Stdio::null())?);
+        let found = run::decoded(&run::within(dir, &args, limit, None)?);
         // git exits 1 when no setting matches.
         if !matches!(found.status, Some(0 | 1)) {
             return Err(run::failed(&args, &found));
@@ -198,8 +198,8 @@ fn linked(dir: &Path) -> Option<&Path> {
 /// # Errors
 ///
 /// As [`hold::input`].
-fn input(worktree: Option<&Path>) -> Result<Stdio, GitError> {
-    worktree.map_or_else(|| Ok(Stdio::null()), hold::input)
+fn input(worktree: Option<&Path>) -> Result<Option<File>, GitError> {
+    worktree.map_or(Ok(None), hold::input)
 }
 
 /// [`closed`], where a call that may write does so in `worktree`: it holds
@@ -223,7 +223,7 @@ fn closed_on<S: AsRef<OsStr>>(
         .map(|arg| arg.as_ref().to_string_lossy().into_owned())
         .unwrap_or_default();
     if READS.contains(&subcommand.as_str()) {
-        return run::within(dir, args, limit, Stdio::null());
+        return run::within(dir, args, limit, None);
     }
     if !CLOSABLE.contains(&subcommand.as_str()) {
         return Err(GitError::Program {
@@ -244,7 +244,7 @@ fn closed_call<S: AsRef<OsStr>>(
     subcommand: &str,
     (before, after): (&[S], &[S]),
     limit: Duration,
-    input: Stdio,
+    input: Option<File>,
 ) -> Result<Output, GitError> {
     let mut all = Drivers::read(dir, limit)?.off();
     if subcommand == "diff" {
@@ -260,7 +260,7 @@ fn closed_call<S: AsRef<OsStr>>(
         .into_iter()
         .filter(|lock| fs::symlink_metadata(lock).is_err())
         .collect();
-    run::within(dir, &all, limit, input).map_err(|error| {
+    run::within(dir, &all, limit, input.as_ref()).map_err(|error| {
         unlock(&error, &free);
         match error {
             // The caller knows the call without the options added here.
@@ -1051,6 +1051,31 @@ mod tests {
             matches!(&refused, Err(GitError::Program { what }) if what == "filter.a=b"),
             "{refused:?}"
         );
+        Ok(())
+    }
+
+    /// git warns of a file it cannot open and prints what the others hold,
+    /// so a filter would stay on. A folder in its place cannot be read.
+    #[test]
+    fn closed_refuses_to_run_when_the_filters_cannot_all_be_read() -> TestResult {
+        for lost in ["config", "config.worktree"] {
+            let (_root, dir, _marker) = fixture()?;
+            git(&dir, &["config", "filter.mark.clean", "cat"])?;
+            git(&dir, &["config", "extensions.worktreeConfig", "true"])?;
+            let file = dir.join(".git").join(lost);
+            if file.exists() {
+                fs::remove_file(&file)?;
+            }
+            fs::create_dir(&file)?;
+
+            let read = super::Drivers::read(&dir, CALL_LIMIT).map(|read| read.filters);
+
+            assert!(
+                matches!(&read, Err(GitError::Failed { stderr, .. }) if stderr.contains(lost)),
+                "{lost}: {read:?}"
+            );
+            assert!(closed(&dir, &["ls-files"], CALL_LIMIT).is_err(), "{lost}");
+        }
         Ok(())
     }
 

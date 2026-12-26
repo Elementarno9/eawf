@@ -307,6 +307,34 @@ mod tests {
         Ok(())
     }
 
+    /// git warns of a file it cannot open, as a folder in its place, and
+    /// answers from the others.
+    #[test]
+    fn origin_hosts_fails_when_a_configuration_file_cannot_be_read() -> TestResult {
+        for lost in ["config", "config.worktree"] {
+            let root = tempfile::tempdir()?;
+            let dir = root.path();
+            git(dir, &["init", "--quiet"])?;
+            git(dir, &["remote", "add", "origin", "https://a.example/r"])?;
+            git(dir, &["config", "extensions.worktreeConfig", "true"])?;
+            let file = dir.join(".git").join(lost);
+            if file.exists() {
+                std::fs::remove_file(&file)?;
+            }
+            std::fs::create_dir(&file)?;
+
+            let read = origin_hosts(dir);
+
+            // The first read of the configuration already fails.
+            assert!(
+                matches!(&read, Err(GitError::Failed { command, stderr, .. })
+                    if command.ends_with("remote.origin.url") && stderr.contains(lost)),
+                "{lost}: {read:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn origin_hosts_fails_with_gits_text_when_git_does() -> TestResult {
         let root = tempfile::tempdir()?;

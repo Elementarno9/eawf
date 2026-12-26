@@ -216,6 +216,8 @@ struct Facts {
     providers: BTreeMap<String, eawf_store::record::Provider>,
     /// The provider session each Run's `run.open` names.
     opened: BTreeMap<String, String>,
+    /// When each Run was last launched.
+    launches: BTreeMap<String, UtcMillis>,
     /// How each Run that ended did, from its `run.status`.
     endings: BTreeMap<String, Ending>,
     /// Every login pause with its record's time, in log order.
@@ -1134,7 +1136,8 @@ async fn resume(
 /// session it named there. A retry of `retry_of` stays its Task's one retry
 /// and starts a new session; when an expired login ended the Run it retries
 /// and the last hub stopped before it asked for a new one, admission on the
-/// login pauses and the question is raised first.
+/// login pauses and the question is raised first, unless the login was
+/// renewed since that Run was launched.
 ///
 /// Returns the start; `None` when no route can take the Run now, or only
 /// another provider than its opening names, which leaves it QUEUED with a
@@ -1169,6 +1172,13 @@ async fn requeue(
         let class = facts.class(&of);
         if let Some(ending) = facts.endings.get(of.as_str())
             && class == RunExitClass::LoginExpired
+            // The hub goes on when a launch record is not written, so its
+            // Run may have none.
+            && !login::renewed_since(
+                hub,
+                start.auth,
+                facts.launches.get(of.as_str()).unwrap_or(&ending.at),
+            )
             && !login::asked_since(hub, &ending.at).await
         {
             login::before_retry(hub, state, &start, class).await;
@@ -1485,6 +1495,9 @@ async fn read_facts(state: &RepoState) -> Result<Facts, RecoveryError> {
                     facts.providers.insert(open.run.to_string(), open.provider);
                     facts.opened.insert(open.run.to_string(), open.session_ref);
                 }
+                Body::RunLaunch(launch) => {
+                    facts.launches.insert(launch.run.to_string(), at);
+                }
                 Body::RunError(error) => {
                     if error.code == "known_limit" {
                         facts.limited.insert(error.run.to_string());
@@ -1515,7 +1528,6 @@ async fn read_facts(state: &RepoState) -> Result<Facts, RecoveryError> {
                 | Body::PlanSubmitted(_)
                 | Body::RecordAppended(_)
                 | Body::EvidenceRecorded(_)
-                | Body::RunLaunch(_)
                 | Body::RunPhase(_)
                 | Body::Usage(_)
                 | Body::RateLimit(_)
@@ -5715,6 +5727,111 @@ mod tests {
             resumes(&fixture).await?;
             assert_eq!(fixture.ended(retry.as_str()).await?["status"], "COMPLETED");
         }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_after_a_sign_in_while_the_hub_was_down_starts_at_boot() -> TestResult {
+        let fixture = fixture("report").await?;
+        let state = state(&fixture).await?;
+        // The question of an earlier expiry still waits, so this one opened
+        // none of its own.
+        crate::worker::login::raise(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        failed(&state, &run, eawf_model::run::RunExitClass::LoginExpired).await?;
+        let retry = queued(&state, "RUN-00000002", TASK, Some(&run)).await?;
+        paused(&state, None, eawf_store::record::PauseCause::LoginExpired).await?;
+        kill(&fixture, state).await?;
+        let login = fixture
+            .hub
+            .workers
+            .operator_home
+            .join(".claude/.credentials.json");
+        fs::File::options()
+            .write(true)
+            .open(login)?
+            .set_modified(std::time::SystemTime::now())?;
+
+        boots(&fixture).await?;
+
+        assert_eq!(fixture.ended(retry.as_str()).await?["status"], "COMPLETED");
+        assert_eq!(of_kind(&fixture, "login.paused")?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_at_boot_pauses_only_for_a_run_launched_after_the_sign_in() -> TestResult {
+        use std::time::{Duration, SystemTime};
+
+        for launched_after in [false, true] {
+            let fixture = fixture("report").await?;
+            let state = state(&fixture).await?;
+            let run = launched(&state, "RUN-00000001", TASK).await?;
+            let digest = format!("sha256:{}", "0".repeat(64));
+            let launch = json!({
+                "run": run.as_str(), "selector": "*", "provider": "claude", "driver": "sdk",
+                "model": "m", "effort_requested": "high", "max_turns": null, "fallback": null,
+                "auth": "subscription", "rules_digest": digest, "rules_bytes": 0,
+                "memory_ids": [], "memory_digest": digest, "memory_bytes": 0,
+                "policy_digest": digest,
+            });
+            write(&state, Body::RunLaunch(serde_json::from_value(launch)?)).await?;
+            let second = Duration::from_secs(1);
+            let signed_in = if launched_after {
+                SystemTime::now() - second
+            } else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                SystemTime::now()
+            };
+            let login = fixture
+                .hub
+                .workers
+                .operator_home
+                .join(".claude/.credentials.json");
+            fs::File::options()
+                .write(true)
+                .open(login)?
+                .set_modified(signed_in)?;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            failed(&state, &run, eawf_model::run::RunExitClass::LoginExpired).await?;
+            let retry = queued(&state, "RUN-00000002", TASK, Some(&run)).await?;
+            kill(&fixture, state).await?;
+
+            boots(&fixture).await?;
+
+            assert_eq!(holds(&fixture), launched_after);
+            if !launched_after {
+                assert_eq!(fixture.ended(retry.as_str()).await?["status"], "COMPLETED");
+                assert!(of_kind(&fixture, "question.set")?.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_on_an_api_key_starts_at_boot_without_a_new_pause() -> TestResult {
+        let fixture = fixture("report").await?;
+        fs::write(
+            &fixture.hub.workers.user_config,
+            "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"api_key\"\n",
+        )?;
+        let state = state(&fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        failed(&state, &run, eawf_model::run::RunExitClass::LoginExpired).await?;
+        let retry = queued(&state, "RUN-00000002", TASK, Some(&run)).await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        // The fake worker names a plan login, which ends the Run it plays as
+        // a mismatch; a paused retry would not have started one.
+        fixture.ended(retry.as_str()).await?;
+        assert_eq!(fixture.of("run.launch", retry.as_str())?.len(), 1);
+        assert!(of_kind(&fixture, "login.paused")?.is_empty());
+        assert!(of_kind(&fixture, "question.set")?.is_empty());
         Ok(())
     }
 

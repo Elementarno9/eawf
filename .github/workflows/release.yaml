@@ -312,10 +312,26 @@ jobs:
           if [ "$printed" != "eawf $VERSION" ]; then
             echo "::error::eawf --version printed '$printed', expected 'eawf $VERSION'"; exit 1
           fi
+          for file in worker-claude.mjs package-lock.json; do
+            if [ ! -f "$prefix/worker-claude/$file" ]; then
+              echo "::error::the prefix holds no worker-claude/$file"; exit 1
+            fi
+          done
+      # With no arguments the relay prints its usage line and exits 2, which
+      # shows that the installed program starts on this machine.
+      - name: relay
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          status=0
+          printed=$("$RUNNER_TEMP/eawf-bin/eawf-jail-relay" 2>&1) || status=$?
+          if [ "$status" -ne 2 ] || [[ "$printed" != "usage: eawf-jail-relay "* ]]; then
+            echo "::error::eawf-jail-relay exited $status and printed '$printed', expected 2 and its usage"; exit 1
+          fi
       # Windows check B-2: install.ps1 prints the unsigned-binary notice,
-      # installs the three binaries, adds the prefix to the user Path once
-      # over two installs, and refuses a tampered win32-x64 platform
-      # tarball with exit 1 and the prefix untouched.
+      # installs the three binaries and the worker bundle, adds the prefix
+      # to the user Path once over two installs, and refuses a tampered
+      # win32-x64 platform tarball with exit 1 and the prefix untouched.
       - name: B-2
         if: runner.os == 'Windows'
         shell: pwsh
@@ -374,6 +390,9 @@ jobs:
           foreach ($name in @('eawf.exe', 'eawfd.exe', 'eawf-hook.exe')) {
               if (-not (Test-Path -LiteralPath (Join-Path $prefix $name) -PathType Leaf)) { Fail "the prefix holds no $name" }
           }
+          foreach ($file in @('worker-claude.mjs', 'package-lock.json')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $prefix "worker-claude\$file") -PathType Leaf)) { Fail "the prefix holds no worker-claude\$file" }
+          }
           $printed = Invoke-Native (Join-Path $prefix 'eawf.exe') @('--version')
           if ($printed.Code -ne 0 -or $printed.Output.Trim() -ne "eawf $version") { Fail "eawf.exe --version printed '$($printed.Output.Trim())', expected 'eawf $version'" }
           $added = Get-PrefixEntries
@@ -428,6 +447,12 @@ jobs:
           if [ "$printed" != "eawf $VERSION" ]; then
             echo "::error::eawf --version printed '$printed', expected 'eawf $VERSION'"; exit 1
           fi
+          packages=$(npm root --global)/@elementarno
+          for file in worker-claude.mjs package-lock.json; do
+            if [ -z "$(find "$packages" -type f -path "*/bin/worker-claude/$file")" ]; then
+              echo "::error::the npm package holds no worker-claude/$file"; exit 1
+            fi
+          done
 
   # The Claude plugin travels inside @elementarno/eawf, which the Claude
   # marketplace file names as an npm source. The Codex marketplace file
