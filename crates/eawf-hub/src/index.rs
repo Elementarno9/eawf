@@ -18,7 +18,8 @@ use eawf_model::status::{
 };
 use eawf_store::record::{
     AliasKind, Body, CriterionEvidence, EntityEdit, EntityRow, Kind, LegacyDecisionRecord,
-    LegacyRef, MilestoneSealed, Payload, Record, RequestStamp, StatusMove, StreamName,
+    LegacyRef, MilestoneSealed, Notice, Payload, QuestionSetOpened, Record, RequestStamp,
+    StatusMove, StreamName,
 };
 
 use serde_json::Value;
@@ -165,12 +166,17 @@ pub struct Index {
     /// The digest of each committed request and its receipt, under its
     /// idempotency key.
     answered: BTreeMap<String, (Digest, Receipt)>,
+    /// Each question set the hub opened under its key.
+    question_sets: BTreeMap<String, QuestionSetOpened>,
+    /// Each notice not cleared under its key, the last filed.
+    notices: BTreeMap<String, Notice>,
 }
 
 impl Index {
     /// Projects one record, given in log order: a later record of the same
-    /// entity replaces the earlier one.
-    pub fn apply(&mut self, record: &Record) {
+    /// entity replaces the earlier one. The index keeps the record's body
+    /// rather than a copy of it.
+    pub fn apply(&mut self, record: Record) {
         let kind = record.payload.kind();
         let stream = match &record.payload {
             Payload::Inline(Body::SegmentOpen(open)) => Some(open.stream),
@@ -189,9 +195,13 @@ impl Index {
             None => {}
         }
         *self.counts.entry(kind.as_str()).or_default() += 1;
+        let Record {
+            seq, at, payload, ..
+        } = record;
+        let at = at.as_str();
         // A body over the inline cap sits in the blob store; the index
         // counts it and leaves it to a reader that needs it.
-        let Payload::Inline(body) = &record.payload else {
+        let Payload::Inline(body) = payload else {
             return;
         };
         match body {
@@ -199,69 +209,102 @@ impl Index {
             Body::SegmentOpen(_) => {}
             Body::MilestoneSealed(sealed) => {
                 self.sealed
-                    .insert(sealed.milestone.as_str().to_owned(), sealed.clone());
+                    .insert(sealed.milestone.as_str().to_owned(), sealed);
             }
             Body::CriterionEvidence(evidence) => {
                 self.evidence
                     .entry(evidence.task.as_str().to_owned())
                     .or_default()
-                    .push(evidence.clone());
+                    .push(evidence);
             }
             Body::TaskStatus(set) => {
                 let key = set.task.to_string();
                 let status = EntityStatus::Task(set.status);
-                self.status_set(record, set.request.as_ref(), EntityKind::Task, key, status);
+                self.status_set(seq, at, set.request.as_ref(), EntityKind::Task, key, status);
             }
             Body::RunStatus(set) => {
                 let key = set.run.to_string();
                 let status = EntityStatus::Run(set.status);
-                self.status_set(record, set.request.as_ref(), EntityKind::Run, key, status);
+                self.status_set(seq, at, set.request.as_ref(), EntityKind::Run, key, status);
             }
-            Body::EntityCreated(created) => self.created(record, &created.request, &created.entity),
-            Body::EntityEdited(edited) => self.edited(record, &edited.request, &edited.edit),
-            Body::EntityStatus(set) => self.moved(record, &set.request, &set.entity),
+            Body::EntityCreated(created) => self.created(seq, at, &created.request, created.entity),
+            Body::EntityEdited(edited) => self.edited(seq, at, &edited.request, &edited.edit),
+            Body::EntityStatus(set) => self.moved(seq, at, &set.request, &set.entity),
             Body::PlanSubmitted(plan) => {
                 let key = plan.proposal.key.to_string();
                 let milestone = plan.proposal.body.milestone.key.to_string();
                 let (before, after) = self.bump(EntityKind::PlanRevision, &key, 1);
                 self.plans.insert(key.clone(), (milestone, plan.status));
-                self.answer(record, &plan.request, key, before, Some(after));
+                self.answer(seq, at, &plan.request, key, before, Some(after));
             }
             Body::RecordAppended(appended) => {
-                let entity_ref = format!("{}@{}", appended.kind.as_str(), record.seq);
-                self.answer(record, &appended.request, entity_ref, None, None);
+                let entity_ref = format!("{}@{seq}", appended.kind.as_str());
+                self.answer(seq, at, &appended.request, entity_ref, None, None);
             }
             Body::EvidenceRecorded(evidence) => {
                 self.evidence_rows += 1;
                 let entity_ref = format!("EVD-{:04}", self.evidence_rows);
-                self.answer(record, &evidence.request, entity_ref, None, None);
+                self.answer(seq, at, &evidence.request, entity_ref, None, None);
             }
             Body::ImportAlias(alias) => {
                 self.aliases
-                    .insert((alias.kind, alias.old_key.clone()), alias.new_key.clone());
+                    .insert((alias.kind, alias.old_key), alias.new_key);
             }
-            Body::LegacyEntity(entity) => {
+            Body::LegacyEntity(mut entity) => {
+                shrink(&mut entity.row);
                 if let Some(kind) = EntityKind::of_collection(&entity.collection) {
                     self.bump(kind, &entity.key, legacy_revision(&entity.row));
                 }
                 self.entities
-                    .entry(entity.collection.clone())
+                    .entry(entity.collection)
                     .or_default()
-                    .insert(entity.key.clone(), entity.row.clone());
+                    .insert(entity.key, entity.row);
             }
             Body::LegacyDecision(decision) => {
-                self.legacy_decisions
-                    .insert(decision.key.clone(), decision.clone());
+                self.legacy_decisions.insert(decision.key.clone(), decision);
             }
             Body::LegacyRef(legacy) => {
                 self.refs
                     .entry((legacy.collection.clone(), legacy.key.clone()))
                     .or_default()
-                    .push(legacy.clone());
+                    .push(legacy);
             }
-            Body::MemoryNote(note) => {
-                self.memory.insert(note.key.clone(), note.row.clone());
+            Body::MemoryNote(mut note) => {
+                shrink(&mut note.row);
+                self.memory.insert(note.key, note.row);
             }
+            Body::QuestionSet(opened) => {
+                let key = opened.set.key.to_string();
+                let revision = u64::from(opened.set.revision.get());
+                self.answer(seq, at, &opened.request, key.clone(), None, Some(revision));
+                self.question_sets.insert(key, *opened);
+            }
+            Body::Notice(notice) => {
+                if notice.cleared {
+                    self.notices.remove(&notice.key);
+                } else {
+                    self.notices.insert(notice.key.clone(), notice);
+                }
+            }
+            // Runtime and jail records project into no entity this index
+            // serves; they are counted above.
+            Body::RunOpen(_)
+            | Body::RunLaunch(_)
+            | Body::RunPhase(_)
+            | Body::RunSession(_)
+            | Body::RunCheckpoint(_)
+            | Body::RunReport(_)
+            | Body::BatchStep(_)
+            | Body::LoginPaused(_)
+            | Body::Usage(_)
+            | Body::RateLimit(_)
+            | Body::RunStall(_)
+            | Body::BudgetCrossing(_)
+            | Body::RunError(_)
+            | Body::CommitIntent(_)
+            | Body::CommitDone(_)
+            | Body::SandboxDecision(_)
+            | Body::JailPcCheck(_) => {}
         }
     }
 
@@ -291,11 +334,12 @@ impl Index {
         self.statuses.insert((kind, key), status);
     }
 
-    /// Files the receipt of the mutation `record` answers under its
-    /// request's idempotency key.
+    /// Files the receipt of the mutation the record of `seq`, written at
+    /// `at`, answers under its request's idempotency key.
     fn answer(
         &mut self,
-        record: &Record,
+        seq: u64,
+        at: &str,
         request: &RequestStamp,
         entity_ref: String,
         revision_before: Option<u64>,
@@ -306,8 +350,8 @@ impl Index {
             entity_ref,
             revision_before,
             revision_after,
-            seq: record.seq,
-            at: record.at.as_str().to_owned(),
+            seq,
+            at: at.to_owned(),
             idempotency_key: request.idempotency_key.clone(),
         };
         self.answered.insert(
@@ -316,8 +360,8 @@ impl Index {
         );
     }
 
-    fn created(&mut self, record: &Record, request: &RequestStamp, row: &EntityRow) {
-        let (kind, key, status) = match row {
+    fn created(&mut self, seq: u64, at: &str, request: &RequestStamp, row: EntityRow) {
+        let (kind, key, status) = match &row {
             EntityRow::Track(row) => (
                 EntityKind::Track,
                 row.key.to_string(),
@@ -346,13 +390,13 @@ impl Index {
         };
         let (before, after) = self.bump(kind, &key, 1);
         self.set_status(kind, key.clone(), status);
-        self.rows.insert((kind, key.clone()), row.clone());
-        self.answer(record, request, key, before, Some(after));
+        self.rows.insert((kind, key.clone()), row);
+        self.answer(seq, at, request, key, before, Some(after));
     }
 
     /// Applies an edit to the created row, or to the legacy row of an
     /// imported entity, whose 0.7.4 Track calls its name `title`.
-    fn edited(&mut self, record: &Record, request: &RequestStamp, edit: &EntityEdit) {
+    fn edited(&mut self, seq: u64, at: &str, request: &RequestStamp, edit: &EntityEdit) {
         let (kind, key, fields) = match edit {
             EntityEdit::Milestone(set) => (
                 EntityKind::Milestone,
@@ -392,10 +436,10 @@ impl Index {
             }
         }
         let (before, after) = self.bump(kind, &key, 0);
-        self.answer(record, request, key, before, Some(after));
+        self.answer(seq, at, request, key, before, Some(after));
     }
 
-    fn moved(&mut self, record: &Record, request: &RequestStamp, status_move: &StatusMove) {
+    fn moved(&mut self, seq: u64, at: &str, request: &RequestStamp, status_move: &StatusMove) {
         let (kind, key, status) = match status_move {
             StatusMove::Track(moved) => (
                 EntityKind::Track,
@@ -413,14 +457,15 @@ impl Index {
                 EntityStatus::Batch(moved.to),
             ),
         };
-        self.status_set(record, Some(request), kind, key, status);
+        self.status_set(seq, at, Some(request), kind, key, status);
     }
 
     /// Moves an entity to `status`, one revision up, and files the receipt
     /// of the request that moved it, when a request did.
     fn status_set(
         &mut self,
-        record: &Record,
+        seq: u64,
+        at: &str,
         request: Option<&RequestStamp>,
         kind: EntityKind,
         key: String,
@@ -429,7 +474,7 @@ impl Index {
         let (before, after) = self.bump(kind, &key, 0);
         self.set_status(kind, key.clone(), status);
         if let Some(request) = request {
-            self.answer(record, request, key, before, Some(after));
+            self.answer(seq, at, request, key, before, Some(after));
         }
     }
 
@@ -540,6 +585,19 @@ impl Index {
             .map(|(digest, receipt)| (digest, receipt))
     }
 
+    /// Returns each question set the hub opened, under its key.
+    #[must_use]
+    pub const fn question_sets(&self) -> &BTreeMap<String, QuestionSetOpened> {
+        &self.question_sets
+    }
+
+    /// Returns each notice not cleared, under its key, as last filed.
+    /// `_runs` proves the `run` stream that holds them is applied.
+    #[must_use]
+    pub const fn notices(&self, _runs: RunsLoaded) -> &BTreeMap<String, Notice> {
+        &self.notices
+    }
+
     /// Leaves the `run` stream on disk: `run` records are not applied until
     /// [`Index::load_runs`] takes the stream. Recovery defers it, so it
     /// reads no `run` segment in full.
@@ -565,7 +623,7 @@ impl Index {
     /// Returns the proof the Run accessors take.
     pub fn load_runs(&mut self, records: Vec<Record>) -> RunsLoaded {
         self.runs_deferred = false;
-        for record in &records {
+        for record in records {
             self.apply(record);
         }
         RunsLoaded(())
@@ -732,6 +790,21 @@ impl Index {
     }
 }
 
+/// Drops the spare capacity of every array and string in `value`. A parsed
+/// array keeps the room it grew into while it was read, and the index
+/// keeps its rows for the life of the hub.
+fn shrink(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            items.shrink_to_fit();
+            items.iter_mut().for_each(shrink);
+        }
+        Value::Object(fields) => fields.values_mut().for_each(shrink),
+        Value::String(text) => text.shrink_to_fit(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 /// Returns the revision an imported row starts at: its own positive one,
 /// on the row or on the `record` it nests when it carries no `urn`, else
 /// one plus each continuation move it made, as the entity reads count it.
@@ -824,7 +897,7 @@ mod tests {
     fn index_revisions_start_at_the_legacy_revision_and_count_each_change() {
         let mut index = Index::default();
         let task: EntityRef = EntityRef::Task("ABC-0001".parse().unwrap());
-        index.apply(&record(
+        index.apply(record(
             0,
             legacy(
                 "task",
@@ -832,7 +905,7 @@ mod tests {
                 json!({"status": "PLANNED", "revision": 7}),
             ),
         ));
-        index.apply(&record(
+        index.apply(record(
             1,
             legacy("task", "ABC-0002", json!({"status": "LEGACY_ONLY"})),
         ));
@@ -850,7 +923,7 @@ mod tests {
             Some(CurrentStatus::Legacy("LEGACY_ONLY".to_owned()))
         );
 
-        index.apply(&record(
+        index.apply(record(
             2,
             Body::TaskStatus(TaskStatusSet {
                 task: "ABC-0001".parse().unwrap(),
@@ -862,7 +935,7 @@ mod tests {
             index.answered("move", RUNS).is_none(),
             "no request, no receipt"
         );
-        index.apply(&record(
+        index.apply(record(
             3,
             Body::TaskStatus(TaskStatusSet {
                 task: "ABC-0001".parse().unwrap(),
@@ -899,9 +972,10 @@ mod tests {
             intent: "i".to_owned(),
             criteria: Vec::new(),
             write_claims: Vec::new(),
+            effort_bucket: None,
             status: TaskStatus::Draft,
         };
-        index.apply(&record(
+        index.apply(record(
             5,
             Body::EntityCreated(EntityCreated {
                 request: stamp("create"),
@@ -929,8 +1003,8 @@ mod tests {
         let mut index = Index::default();
         let nested = json!({"status": "PLANNED", "record": {"revision": 4}});
         let moved = json!({"status": "PLANNED", "continuation": [{}, {}]});
-        index.apply(&record(0, legacy("milestone", "MLS-0001", nested)));
-        index.apply(&record(1, legacy("milestone", "MLS-0002", moved)));
+        index.apply(record(0, legacy("milestone", "MLS-0001", nested)));
+        index.apply(record(1, legacy("milestone", "MLS-0002", moved)));
         assert_eq!(
             index.revision(EntityKind::Milestone, "MLS-0001", RUNS),
             Some(4)
@@ -940,7 +1014,7 @@ mod tests {
             Some(3)
         );
 
-        index.apply(&record(
+        index.apply(record(
             2,
             Body::EntityStatus(EntityStatusSet {
                 request: stamp("activate"),
@@ -970,11 +1044,11 @@ mod tests {
         let mut index = Index::default();
         let plan = |status: &str| json!({"converted": {"status": status, "milestone": "MLS-0001"}});
         assert_eq!(index.milestone_plan("MLS-0001"), None);
-        index.apply(&record(
+        index.apply(record(
             0,
             legacy("plan_revision", "PRV-0001", plan("VALIDATED")),
         ));
-        index.apply(&record(
+        index.apply(record(
             1,
             legacy("plan_revision", "PRV-0002", plan("SUPERSEDED")),
         ));
@@ -982,7 +1056,7 @@ mod tests {
             index.milestone_plan("MLS-0001"),
             Some(PlanRevisionStatus::Superseded)
         );
-        index.apply(&record(
+        index.apply(record(
             2,
             legacy("plan_revision", "PRV-0000", plan("APPLIED")),
         ));

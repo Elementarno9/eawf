@@ -3,13 +3,14 @@
 //! The hook reads its payload from standard input before it knows the
 //! repository, so the owner's hook cannot inherit it: on every system the
 //! hook starts the owner's hook, writes the payload to it, waits and exits
-//! 0, as every hook does whatever its child exits with.
+//! 0, as every hook does whatever its child exits with; a failing child
+//! leaves a health row.
 
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{ExitCode, Stdio};
+use std::process::{ExitCode, ExitStatus, Stdio};
 
 use eawf_layout::{Env, Hop, INSTANCE_FILE, Installed, Owner, Repo, Route};
 use serde_json::Value;
@@ -48,10 +49,10 @@ pub fn split_instance(mut args: Vec<OsString>) -> (Option<String>, Vec<OsString>
 /// from standard input; `health` the log a refusal appends to.
 ///
 /// Returns `None` when this hook serves the call, else the status to exit
-/// with: success once the owner's hook ran, whatever it exited with, or
-/// success after one `owner_instance_missing` row per session when the
-/// owner is not installed, its hook cannot be started or `owner.json` is
-/// unreadable.
+/// with: success once the owner's hook ran, after one `owner_hook_failed`
+/// row per session when it failed, or success after one
+/// `owner_instance_missing` row per session when the owner is not
+/// installed, its hook cannot be started or `owner.json` is unreadable.
 pub fn route(
     repo: &Repo,
     target: &Target,
@@ -69,7 +70,17 @@ pub fn route(
     let detail = match route {
         Route::Here => return None,
         Route::Owner(hop) => match hand_over(&hop, target, args, payload) {
-            Ok(()) => return Some(ExitCode::SUCCESS),
+            Ok(status) => {
+                if !status.success() {
+                    health.report_once(&Failure {
+                        hook: "route",
+                        code: Code::OwnerHookFailed,
+                        error: Code::OwnerHookFailed.as_str().to_owned(),
+                        detail: format!("the owner's hook ended with {status}"),
+                    });
+                }
+                return Some(ExitCode::SUCCESS);
+            }
             Err(error) => format!("cannot start {}: {error}", hop.binary.display()),
         },
         Route::Missing(owner) => format!("owned by instance {owner}, which is not installed"),
@@ -85,15 +96,20 @@ pub fn route(
 }
 
 /// Runs the owner's hook with `payload` on its standard input and the
-/// other streams inherited, and waits for it. Its exit status is dropped:
-/// a hook never blocks its host by its exit, and a panic would reach the
-/// host as a failure.
+/// other streams inherited, and waits for it. Returns its exit status,
+/// which the caller keeps from the host: a hook never blocks its host by
+/// its exit, and a panic would reach the host as a failure.
 ///
 /// # Errors
 ///
 /// Returns the operating system error of a hook that cannot be started
 /// or waited for.
-fn hand_over(hop: &Hop, target: &Target, args: &[OsString], payload: &[u8]) -> std::io::Result<()> {
+fn hand_over(
+    hop: &Hop,
+    target: &Target,
+    args: &[OsString],
+    payload: &[u8],
+) -> std::io::Result<ExitStatus> {
     let mut child = hop
         .command(&target.instance, args)
         .stdin(Stdio::piped())
@@ -103,8 +119,7 @@ fn hand_over(hop: &Hop, target: &Target, args: &[OsString], payload: &[u8]) -> s
         // its status reported.
         let _ = stdin.write_all(payload);
     }
-    child.wait()?;
-    Ok(())
+    child.wait()
 }
 
 /// Reads and parses the `owner.json` of `repo`; a file that cannot be read

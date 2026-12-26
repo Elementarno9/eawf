@@ -53,6 +53,7 @@ fn refused<T>(verb: &str, error: DomainError) -> Outcome<T> {
             operation: format!("config {verb}"),
             exit: ExitCode::ValidationError,
             errors: vec![error],
+            message: None,
             correlation_id: None,
         }),
     }

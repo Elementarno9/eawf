@@ -1,6 +1,9 @@
 //! The closed record envelope and payloads, their byte-identical round
 //! trip, the record id and the refusal of path traversal.
 
+use std::fs;
+use std::path::Path;
+
 use eawf_layout::Instance;
 use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_model::keys::{CriterionKey, Digest, MilestoneKey, ProjectCode, RunKey, TaskKey};
@@ -415,11 +418,7 @@ fn run_status() -> impl Strategy<Value = Payload> {
         key::<RunKey>("RUN-[0-9]{8}"),
         select(RunStatus::ALL.to_vec()),
     )
-        .prop_map(|(run, status)| RunStatusSet {
-            run,
-            status,
-            request: None,
-        });
+        .prop_map(|(run, status)| RunStatusSet::moved(run, status, None));
     inline(body, Body::RunStatus)
 }
 
@@ -632,4 +631,248 @@ fn relpath_traversal_refused_for_a_blob_outside_the_digest_form() {
     }
     let data = json!({"blob": digest(), "bytes": 1});
     parse(&envelope("criterion.evidence", data)).unwrap();
+}
+
+/// The kinds the runtime, the jail and setup write, each with one
+/// committed line under `tests/fixtures/run-records/<kind>.jsonl`.
+const RUNTIME_KINDS: [Kind; 20] = [
+    Kind::RunOpen,
+    Kind::RunLaunch,
+    Kind::RunPhase,
+    Kind::RunStatus,
+    Kind::RunSession,
+    Kind::RunCheckpoint,
+    Kind::RunReport,
+    Kind::BatchStep,
+    Kind::LoginPaused,
+    Kind::Usage,
+    Kind::RateLimit,
+    Kind::RunStall,
+    Kind::BudgetCrossing,
+    Kind::RunError,
+    Kind::CommitIntent,
+    Kind::CommitDone,
+    Kind::SandboxDecision,
+    Kind::Notice,
+    Kind::QuestionSet,
+    Kind::JailPcCheck,
+];
+
+/// The fixture line of `kind`, without its newline.
+#[expect(
+    clippy::unwrap_used,
+    reason = "a missing fixture or one without its newline fails the test"
+)]
+fn fixture(kind: Kind) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/run-records")
+        .join(format!("{kind}.jsonl"));
+    let text = fs::read_to_string(&path).unwrap();
+    text.strip_suffix('\n').unwrap().to_owned()
+}
+
+#[test]
+fn run_record_kinds_parse_their_fixture_and_round_trip_byte_for_byte() {
+    for kind in RUNTIME_KINDS {
+        let line = fixture(kind);
+        let parsed = Record::parse_line(&line);
+        assert!(parsed.is_ok(), "{kind}: {parsed:?}");
+        let record = parsed.unwrap();
+        assert_eq!(record.payload.kind(), kind);
+        assert_eq!(record.to_line().unwrap(), line, "{kind}");
+        let stream = if matches!(
+            kind,
+            Kind::QuestionSet | Kind::JailPcCheck | Kind::RunReport
+        ) {
+            StreamName::State
+        } else {
+            StreamName::Run
+        };
+        assert_eq!(kind.stream(), Some(stream), "{kind}");
+    }
+}
+
+#[test]
+fn run_record_kinds_refuse_their_fixture_with_one_extra_field() {
+    for kind in RUNTIME_KINDS {
+        let mut value: Value = serde_json::from_str(&fixture(kind)).unwrap();
+        value["data"]["extra"] = json!(1);
+        assert_refused(parse(&value), Some(7), Some("data.extra"));
+    }
+    for (kind, object, field) in [
+        (Kind::RunPhase, "/data/hello", "data.hello.extra"),
+        (Kind::QuestionSet, "/data/set", "data.set.extra"),
+        (Kind::BatchStep, "/data/ref", "data.ref"),
+    ] {
+        let mut value: Value = serde_json::from_str(&fixture(kind)).unwrap();
+        value
+            .pointer_mut(object)
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("extra".to_owned(), json!(1));
+        assert_refused(parse(&value), Some(7), Some(field));
+    }
+}
+
+#[test]
+fn run_record_kinds_refuse_values_outside_their_forms() {
+    let short = "4a1f0c3e9b2d7a6c5e8f1b0a3d2c4e6f8a9b0c1";
+    let upper = "4A1F0C3E9B2D7A6C5E8F1B0A3D2C4E6F8A9B0C1D";
+    let cases = [
+        (
+            Kind::RunCheckpoint,
+            "/data/worktree_head",
+            json!(short),
+            "data.worktree_head",
+        ),
+        (
+            Kind::RunCheckpoint,
+            "/data/worktree_head",
+            json!(upper),
+            "data.worktree_head",
+        ),
+        (
+            Kind::RunReport,
+            "/data/report/verdict",
+            json!("done"),
+            "data.report.verdict",
+        ),
+        (Kind::CommitDone, "/data/oid", json!(""), "data.oid"),
+        (
+            Kind::CommitIntent,
+            "/data/worktree",
+            json!("../outside"),
+            "data.worktree",
+        ),
+        (Kind::SandboxDecision, "/data/tier", json!(0), "data.tier"),
+        (Kind::SandboxDecision, "/data/tier", json!(4), "data.tier"),
+        (
+            Kind::SandboxDecision,
+            "/data/decided_by",
+            json!("reviewer:RUN-1"),
+            "data.decided_by",
+        ),
+        (
+            Kind::SandboxDecision,
+            "/data/decided_by",
+            json!("reviewer"),
+            "data.decided_by",
+        ),
+        (
+            Kind::SandboxDecision,
+            "/data/scope",
+            json!("forever"),
+            "data.scope",
+        ),
+        (
+            Kind::RunPhase,
+            "/data/hello/cache_ttl",
+            json!("2h"),
+            "data.hello.cache_ttl",
+        ),
+        (
+            Kind::RunStatus,
+            "/data/cause",
+            json!("drained"),
+            "data.cause",
+        ),
+        (
+            Kind::RunStatus,
+            "/data/tier0",
+            json!({"inside": -1}),
+            "data.tier0.inside",
+        ),
+        (
+            Kind::RunStall,
+            "/data/started_at",
+            json!("2027-01-14T09:10:00Z"),
+            "data.started_at",
+        ),
+        (
+            Kind::RateLimit,
+            "/data/used_percent",
+            json!(256),
+            "data.used_percent",
+        ),
+        (
+            Kind::RunOpen,
+            "/data/harness",
+            json!("claude_code"),
+            "data.harness",
+        ),
+        (
+            Kind::RunOpen,
+            "/data/activity",
+            json!("ship"),
+            "data.activity",
+        ),
+    ];
+    for (kind, pointer, bad, field) in cases {
+        let mut value: Value = serde_json::from_str(&fixture(kind)).unwrap();
+        *value.pointer_mut(pointer).unwrap() = bad;
+        assert_refused(parse(&value), Some(7), Some(field));
+    }
+}
+
+#[test]
+fn run_record_kinds_refuse_a_present_null_field_left_out() {
+    for (kind, field) in [
+        (Kind::RunOpen, "harness"),
+        (Kind::RunPhase, "hello"),
+        (Kind::BatchStep, "task"),
+        (Kind::LoginPaused, "until"),
+        (Kind::SandboxDecision, "scope"),
+        (Kind::Notice, "subject"),
+    ] {
+        let mut value: Value = serde_json::from_str(&fixture(kind)).unwrap();
+        value["data"].as_object_mut().unwrap().remove(field);
+        assert_refused(parse(&value), Some(7), Some(&format!("data.{field}")));
+    }
+}
+
+#[test]
+fn run_record_kinds_refuse_a_batch_step_whose_ref_is_another_steps() {
+    let mut value: Value = serde_json::from_str(&fixture(Kind::BatchStep)).unwrap();
+    value["data"]["step"] = json!("landed");
+    assert_refused(parse(&value), Some(7), Some("data"));
+    value["data"]["ref"] = json!({"sha": "4a1f0c3e9b2d7a6c5e8f1b0a3d2c4e6f8a9b0c1d"});
+    let record = parse(&value).unwrap();
+    assert_eq!(
+        Record::parse_line(&record.to_line().unwrap()).unwrap(),
+        record
+    );
+}
+
+#[test]
+fn run_record_kinds_keep_a_run_status_line_written_before_the_wider_fields() {
+    let line = concat!(
+        r#"{"seq":7,"prev":null,"at":"2027-01-14T09:12:40.118Z","kind":"run.status","#,
+        r#""actor":"hub","repo":"ABC","data":{"run":"RUN-00000042","status":"RUNNING"}}"#
+    );
+    let record = Record::parse_line(line).unwrap();
+    let expected = RunStatusSet::moved("RUN-00000042".parse().unwrap(), RunStatus::Running, None);
+    assert_eq!(record.payload, Payload::Inline(Body::RunStatus(expected)));
+    assert_eq!(record.to_line().unwrap(), line);
+}
+
+#[test]
+fn run_record_kinds_drop_unset_run_status_fields_on_write() {
+    let mut value: Value = serde_json::from_str(&fixture(Kind::RunStatus)).unwrap();
+    let data = value["data"].as_object_mut().unwrap();
+    for field in [
+        "cause",
+        "exit_class",
+        "ended_by",
+        "worktree_disposition",
+        "tier0",
+    ] {
+        data.insert(field.to_owned(), Value::Null);
+    }
+    data.insert("salvaged".to_owned(), json!(false));
+    let record = parse(&value).unwrap();
+    let text = record.to_line().unwrap();
+    assert!(
+        text.ends_with(r#""data":{"run":"RUN-00000042","status":"COMPLETED"}}"#),
+        "{text}"
+    );
 }

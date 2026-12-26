@@ -165,11 +165,11 @@ fn imported(home: &TestHome, parent: &Path) -> TestResult<(PathBuf, String)> {
     };
     Log::open(&repo, code.parse()?, writer(home)?, |_| {})?.append(NewRecord {
         actor: "hub".to_owned(),
-        body: Body::RunStatus(RunStatusSet {
-            run: RUN.parse::<RunKey>()?,
-            status: RunStatus::Running,
-            request: None,
-        }),
+        body: Body::RunStatus(RunStatusSet::moved(
+            RUN.parse::<RunKey>()?,
+            RunStatus::Running,
+            None,
+        )),
     })?;
     commit_all(&root)?;
     Ok((root, code))
@@ -666,7 +666,7 @@ fn read_verbs_refuse_an_unbuilt_flag_or_argument_as_not_built() -> TestResult {
         assert_eq!(
             error["remediation"],
             format!(
-                "not built in {}; planned for 0.1.0-dev.4",
+                "not built in {}; planned for 0.1.0-dev.5",
                 env!("CARGO_PKG_VERSION")
             ),
             "{args:?}"

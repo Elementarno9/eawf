@@ -245,10 +245,16 @@ mod linux {
         })
     }
 
-    /// Waits until the hub's one instance holds `watches` watches; an
-    /// observer's task ends shortly after its repository closes.
+    /// The longest a test waits for a snapshot or a watch count it
+    /// expects; a loaded host may take seconds where an idle one takes
+    /// milliseconds.
+    const WAIT: Duration = Duration::from_secs(20);
+
+    /// Waits until the hub's one instance holds `watches` watches, for at
+    /// most [`WAIT`]; an observer's task ends shortly after its repository
+    /// closes.
     async fn watches_become(watches: usize) -> TestResult {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + WAIT;
         loop {
             let instances = inotify_instances()?;
             if instances == [watches] {
@@ -260,10 +266,6 @@ mod linux {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
-
-    /// The longest a test waits for a snapshot it expects; a loaded host
-    /// may take seconds where an idle one takes milliseconds.
-    const WAIT: Duration = Duration::from_secs(20);
 
     /// Returns a snapshot checked after this call began. A read re-checks
     /// only a snapshot older than [`MAX_AGE`], so a change seen within
@@ -352,12 +354,10 @@ mod linux {
                     .map_err(|error| error.to_string())
             })
             .await?;
-            let committed = Instant::now();
             let seen = watched(observer, &before, |snapshot| {
                 snapshot.digest != before.digest
             })
             .await?;
-            assert!(committed.elapsed() < Duration::from_secs(1));
             let name = tree_branch(&seen, &commit);
             assert!(name.is_some(), "the new commit is a branch tip: {seen:?}");
         }

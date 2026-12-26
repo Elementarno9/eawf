@@ -24,7 +24,7 @@ use eawf_config::edit::{self, Change, EditError};
 use eawf_config::load::{self, LayerInputs, LayerText};
 use eawf_config::merge;
 use eawf_config::verbs;
-use eawf_layout::{CommittedWriter, Repo, User};
+use eawf_layout::{CommittedWriter, Repo, User, slash};
 use eawf_model::error::{DomainError, ErrorCode};
 use eawf_model::hub_control::{
     ConfigProposal, ConfigProposeAnswer, ProposalLayer, ProposalOp, ProposeOutcome,
@@ -33,7 +33,6 @@ use eawf_store::committed;
 use eawf_store::record::RequestStamp;
 use serde::{Deserialize, Serialize};
 
-use super::repo::slashed;
 use super::{Call, Method, Reply, params, result};
 use crate::idempotency;
 use crate::jsonrpc::RpcError;
@@ -585,9 +584,17 @@ fn read(path: &Path, label: String) -> Result<Layer, RpcError> {
 /// repository file: a sibling temporary file is written and synced, then
 /// renamed over `path`, then the folder is synced so the new entry lasts.
 /// The temporary file is removed when a step fails.
+///
+/// On Windows the folder, the user configuration root, gets the owner-only
+/// access list on every write: the proposal's lock file has created it
+/// already, and the lock's folder may also be `.ea/local/`, which keeps
+/// the parent's entries.
 fn replace(path: &Path, text: &str) -> Result<(), RpcError> {
     let folder = path.parent().unwrap_or(path);
     fs::create_dir_all(folder).map_err(|error| failed("create", folder, &error))?;
+    #[cfg(windows)]
+    eawf_platform::windows::acl::make_private(folder)
+        .map_err(|error| failed("make private", folder, &error))?;
     let mut staged = path.as_os_str().to_owned();
     staged.push(".eawf-new");
     let staged = PathBuf::from(staged);
@@ -626,18 +633,17 @@ fn local_file(repo: &Repo) -> PathBuf {
 /// `/` separators on every platform.
 fn repo_label(repo: &Repo, path: &Path) -> String {
     path.strip_prefix(&repo.main_root)
-        .map_or_else(|_| path.display().to_string(), slashed)
+        .ok()
+        .and_then(|below| slash(below).ok())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// Labels the user file under `~`, with `/` separators, when it lies
 /// below the home folder.
 fn user_label(path: &Path) -> String {
     std::env::home_dir()
-        .and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf))
-        .map_or_else(
-            || path.display().to_string(),
-            |below| format!("~/{}", slashed(&below)),
-        )
+        .and_then(|home| slash(path.strip_prefix(home).ok()?).ok())
+        .map_or_else(|| path.display().to_string(), |below| format!("~/{below}"))
 }
 
 fn no_repo() -> RpcError {

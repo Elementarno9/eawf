@@ -1,0 +1,68 @@
+{
+  "$defs": {
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    },
+    "RunStall": {
+      "additionalProperties": false,
+      "description": "One standing stall.",
+      "properties": {
+        "run": {
+          "$ref": "#/$defs/RunKey",
+          "description": "The stalled Run."
+        },
+        "since": {
+          "$ref": "#/$defs/UtcTimestamp",
+          "description": "When its last event arrived."
+        },
+        "task": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Task it works; `None` for a Run not bound to a Task."
+        }
+      },
+      "required": [
+        "run",
+        "since"
+      ],
+      "type": "object"
+    },
+    "TaskKey": {
+      "description": "A Task key, `<PROJECT>-<NNNN>`, prefixed by its project's code.",
+      "type": "string"
+    },
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `runtime.run.stalls.read`: every live Run that has sent\nno event for its provider's stall time.",
+  "properties": {
+    "read_at": {
+      "$ref": "#/$defs/UtcTimestamp",
+      "description": "When the hub answered, from which a reader ages each stall."
+    },
+    "stalls": {
+      "description": "One entry per stalled Run, in key order.",
+      "items": {
+        "$ref": "#/$defs/RunStall"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "stalls",
+    "read_at"
+  ],
+  "title": "RunStallsAnswer",
+  "type": "object"
+}

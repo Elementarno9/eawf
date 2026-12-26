@@ -13,7 +13,7 @@ use std::process::{Child, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eawf_layout::{GITIGNORE_BLOCK, Repo};
+use eawf_layout::{GITIGNORE_BLOCK, Repo, SOCKET_PATH_LIMIT};
 use eawf_model::format::{FORMAT_READ_MIN, FORMAT_WRITE};
 use eawf_model::keys::{ProjectCode, RunKey};
 use eawf_model::urn::{EntityKey, Urn, UrnTarget};
@@ -22,9 +22,6 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-
-/// The longest socket path a home here may give, as in the test kit.
-const SOCKET_PATH_MAX: usize = 100;
 
 /// How long a hub may take to answer ping ready.
 const READY_WAIT: Duration = Duration::from_secs(10);
@@ -38,8 +35,8 @@ const REGISTRY_FILE: &str = "registry.json";
 // ------------------------------------------------------------- fixtures
 
 /// A temporary folder holding the hub homes `t1` and `t2`, their
-/// `instances.json` and the repositories, short enough for a socket path
-/// below it.
+/// `instances.json` and the repositories, short enough that eawf-layout
+/// keeps each hub's socket in its home.
 struct Scratch {
     dir: TempDir,
 }
@@ -47,7 +44,10 @@ struct Scratch {
 impl Scratch {
     fn new() -> TestResult<Self> {
         let mut dir = tempfile::Builder::new().prefix("eawf-rv-").tempdir()?;
-        if dir.path().as_os_str().len() + 40 > SOCKET_PATH_MAX {
+        // Measured on the canonical path the homes are given: on macOS
+        // that of the temporary folder gains `/private`.
+        let socket = fs::canonicalize(dir.path())?.join("t1/run/hub.sock");
+        if socket.as_os_str().len() >= SOCKET_PATH_LIMIT {
             dir = tempfile::Builder::new()
                 .prefix("eawf-rv-")
                 .tempdir_in("/tmp")?;

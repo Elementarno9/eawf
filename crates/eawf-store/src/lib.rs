@@ -2,7 +2,7 @@
 //! database and the importer. The only crate that writes under a state home.
 
 pub mod bench;
-mod blob;
+pub mod blob;
 pub mod committed;
 pub mod doctor;
 pub mod error;

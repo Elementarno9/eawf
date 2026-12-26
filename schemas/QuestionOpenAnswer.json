@@ -1,0 +1,54 @@
+{
+  "$defs": {
+    "OpenOutcome": {
+      "description": "What `question.open` did with a set.",
+      "oneOf": [
+        {
+          "const": "asked",
+          "description": "The set is open and waits for the operator.",
+          "type": "string"
+        }
+      ]
+    },
+    "QuestionKey": {
+      "description": "A question key, `ACT-<NNNN>`.",
+      "type": "string"
+    },
+    "QuestionSetKey": {
+      "description": "A question set key, `QSET-<NNNN>`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `question.open`.",
+  "properties": {
+    "outcome": {
+      "$ref": "#/$defs/OpenOutcome",
+      "description": "What the hub did with the set."
+    },
+    "questions": {
+      "description": "The keys the hub gave its questions, in the set's order.",
+      "items": {
+        "$ref": "#/$defs/QuestionKey"
+      },
+      "type": "array"
+    },
+    "replayed": {
+      "description": "Whether this answer repeats the first answer to the same key.",
+      "type": "boolean"
+    },
+    "set_key": {
+      "$ref": "#/$defs/QuestionSetKey",
+      "description": "The key the hub gave the set."
+    }
+  },
+  "required": [
+    "set_key",
+    "questions",
+    "outcome",
+    "replayed"
+  ],
+  "title": "QuestionOpenAnswer",
+  "type": "object"
+}

@@ -1,8 +1,9 @@
-# Paths whose change sets the jail output of the plan job of gate.yaml,
-# and makes release preflight P11 ask for a new PC run. One git pathspec
-# per line.
+# Paths whose change makes the windows-jail job of gate.yaml due, and
+# makes release preflight P11 ask for a new PC run. One git pathspec per
+# line.
 crates/eawf-jail/
 crates/eawf-jail-probe/
+crates/eawf-jail-relay/
 crates/eawf-hub/tests/windows_jail_escape.rs
 crates/eawf-hub/src/worker/
 crates/eawf-platform/src/windows/

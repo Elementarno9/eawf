@@ -8,7 +8,9 @@ mod release_notes;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use xtask::{affected, buildenv, deps, ledger, perf, quarantine, release_facts, scan, size};
+use xtask::{
+    affected, buildenv, codex_types, deps, ledger, perf, quarantine, release_facts, scan, size,
+};
 
 /// Repository tasks, run as `cargo xtask <verb>`.
 #[derive(Debug, Parser)]
@@ -44,6 +46,8 @@ enum Command {
     DistManifest(dist::ManifestArgs),
     /// Print the release notes of one version from CHANGELOG.md and its release manifest.
     ReleaseNotes(release_notes::Args),
+    /// Generate the hub's Codex app-server types from the committed schema.
+    CodexTypes(codex_types::Args),
 }
 
 fn main() -> ExitCode {
@@ -60,5 +64,6 @@ fn main() -> ExitCode {
         Command::NpmStage(args) => npm::run(args),
         Command::DistManifest(args) => dist::run_manifest(args),
         Command::ReleaseNotes(args) => release_notes::run(args),
+        Command::CodexTypes(args) => codex_types::run(args),
     }
 }

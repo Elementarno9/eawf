@@ -7,7 +7,7 @@
 //! acknowledged: it is cut and nothing is written in its place.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read as _, Seek as _, SeekFrom};
+use std::io::{self, BufRead as _, BufReader, ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
 use eawf_model::keys::Digest;
@@ -66,19 +66,27 @@ pub(crate) fn repair_ends(log_dir: &Path) -> Result<(Tail, Tail), StoreError> {
 /// a repeat and [`ChainDefect::Unreadable`] for a line that fails its
 /// record shape, each naming the line's segment and `seq`, and
 /// [`StoreError::Io`] when the file cannot be read.
-pub(crate) fn replay_state(log_dir: &Path, mut sink: impl FnMut(Record)) -> Result<(), StoreError> {
+pub fn replay_state(log_dir: &Path, mut sink: impl FnMut(Record)) -> Result<(), StoreError> {
     let path = log_dir.join(STATE_FILE);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
+    let file = match File::open(&path) {
+        Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(StoreError::io(&path, &e)),
     };
-    let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
-        return Ok(());
-    };
-    let body = &bytes[..end];
+    // One line is held at a time, so a reader's heap does not grow with
+    // the stream.
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
     let mut segment: Option<String> = None;
-    for (expected, raw) in (0_u64..).zip(body.split(|byte| *byte == b'\n')) {
+    for expected in 0_u64.. {
+        line.clear();
+        reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| StoreError::io(&path, &e))?;
+        // The end of the file, or a last line still without its LF.
+        let Some(raw) = line.strip_suffix(b"\n") else {
+            break;
+        };
         let fail = |segment: &Option<String>, seq: u64, defect| StoreError::Chain {
             file: STATE_FILE.to_owned(),
             segment: segment.clone(),
@@ -339,11 +347,11 @@ mod tests {
         })?;
         let run = log.append(NewRecord {
             actor: "hub".to_owned(),
-            body: Body::RunStatus(RunStatusSet {
-                run: "RUN-00000001".parse::<RunKey>()?,
-                status: RunStatus::ALL[0],
-                request: None,
-            }),
+            body: Body::RunStatus(RunStatusSet::moved(
+                "RUN-00000001".parse::<RunKey>()?,
+                RunStatus::ALL[0],
+                None,
+            )),
         })?;
         drop(log);
         let log_dir = repo.runtime(RuntimeKind::Log)?;

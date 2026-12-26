@@ -1,4 +1,5 @@
-# Installs the eawf binaries for Windows x86_64 from a GitHub Release.
+# Installs the eawf binaries and the Claude worker bundle for Windows x86_64
+# from a GitHub Release.
 #
 #   install.ps1 [-Channel latest|next] [-Version <semver>] [-Prefix <dir>] [-NoSetup]
 #
@@ -8,8 +9,9 @@
 #
 # It installs the npm platform tarball of Windows x86_64, the file npm
 # installs, which is checked against the release's SHA256SUMS before
-# anything is written to the prefix, so a failed run leaves the prefix as
-# it was.
+# anything is written to the prefix. A run that fails while it replaces the
+# earlier install puts that install back, so it is replaced whole or not at
+# all.
 # Exit 1 on a usage, platform, download or checksum failure, or when Smart
 # App Control is on; 0 on success.
 #
@@ -43,6 +45,8 @@ $Package = '@elementarno/eawf-win32-x64'
 # C: of a Windows path as a remote host name.
 $TarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
 $Binaries = @('eawf', 'eawfd', 'eawf-hook')
+# eawfd starts Claude workers from the folder worker-claude beside it.
+$BundleFiles = @('worker-claude.mjs', 'package-lock.json')
 $Brand = "E$([char]0x00E4)"
 $SemVer = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
 
@@ -186,6 +190,50 @@ function Add-UserPath {
     Write-Host "added $Dir to your user Path; open a new terminal"
 }
 
+# Takes back the moves of $Moves, the last one first, and drops each from
+# $Moves once it is taken back or found not to have happened. A second call
+# so tries only the rest again: the place a dropped move had filled holds
+# the earlier file by then, which must stay.
+#
+# Returns one line for each move that cannot be taken back.
+function Undo-Moves {
+    param([System.Collections.Generic.List[object]]$Moves)
+    for ($i = $Moves.Count - 1; $i -ge 0; $i--) {
+        $move = $Moves[$i]
+        try {
+            if (Test-Path -LiteralPath $move.To) {
+                [System.IO.Directory]::Move($move.To, $move.From)
+            }
+            $Moves.RemoveAt($i)
+        } catch {
+            "$($move.From) is now $($move.To)"
+        }
+    }
+}
+
+# Renames the file or folder $From to $To and notes it in $Moves, so that
+# $Target ends up replaced. Directory.Move renames either kind or fails;
+# Move-Item copies and deletes a folder file by file when a program holds a
+# file of it open, which would tear it.
+#
+# Throws a message naming $Target when the rename fails, after it took back
+# every move of $Moves.
+function Move-Noted {
+    param([string]$From, [string]$To, [string]$Target, [System.Collections.Generic.List[object]]$Moves)
+    # Noted first, so an install cut off right after the rename knows of it.
+    $Moves.Add(@{ From = $From; To = $To })
+    try {
+        [System.IO.Directory]::Move($From, $To)
+    } catch {
+        $reason = $_.Exception.InnerException.Message
+        $stuck = @(Undo-Moves $Moves)
+        if ($stuck) {
+            throw "cannot replace ${Target}: $reason The earlier install could not be put back whole: $($stuck -join '; ')"
+        }
+        throw "cannot replace ${Target}: $reason A running program may hold it open; nothing installed"
+    }
+}
+
 # Runs the install steps. Every failure throws the message to print.
 function Install-Eawf {
     param([string]$Channel, [string]$Version, [string]$Prefix, [bool]$NoSetup)
@@ -216,6 +264,8 @@ function Install-Eawf {
     $Prefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix)
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ('eawf-install.' + [guid]::NewGuid().ToString('N'))
     $stage = $null
+    $moves = New-Object 'System.Collections.Generic.List[object]'
+    $replaced = $false
     New-Item -ItemType Directory -Path $work | Out-Null
     try {
         if (-not $Version) {
@@ -289,20 +339,40 @@ function Install-Eawf {
                 throw "tarball $tarball has no package\bin\$name.exe; nothing installed"
             }
         }
-
-        # A file a running process still holds cannot be deleted; a later
-        # run deletes it once that process has ended.
-        foreach ($old in Get-ChildItem -LiteralPath $Prefix -Filter '*.exe.old' -File) {
-            Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
+        foreach ($file in $BundleFiles) {
+            if (-not (Test-Path -LiteralPath (Join-Path $folder "worker-claude\$file") -PathType Leaf)) {
+                throw "tarball $tarball has no package\bin\worker-claude\$file; nothing installed"
+            }
         }
+
+        # The bundle is swapped as one folder, so its two files are always of
+        # one release. For the moment between the moves there is none, and
+        # eawfd then refuses a Claude Run with worker_sdk_missing.
+        $bundle = Join-Path $Prefix 'worker-claude'
+        if (Test-Path -LiteralPath $bundle) {
+            Move-Noted $bundle (Join-Path $stage 'old-worker-claude') $bundle $moves
+        }
+        Move-Noted (Join-Path $folder 'worker-claude') $bundle $bundle $moves
+
         # Windows refuses to replace the image of a running program but
-        # allows its rename, so a running hub does not block the upgrade.
+        # allows its rename, so a running hub does not block the upgrade. The
+        # new name is unique, because a hub two upgrades old may still run
+        # from the name an earlier install gave it.
         foreach ($bin in $Binaries) {
             $target = Join-Path $Prefix "$bin.exe"
             if (Test-Path -LiteralPath $target) {
-                Move-Item -LiteralPath $target -Destination "$target.old" -Force
+                Move-Noted $target "$target.$([guid]::NewGuid().ToString('N')).old" $target $moves
             }
-            Move-Item -LiteralPath (Join-Path $folder "$bin.exe") -Destination $target
+            Move-Noted (Join-Path $folder "$bin.exe") $target $target $moves
+        }
+        $replaced = $true
+
+        # A file a running process still holds cannot be deleted; a later
+        # run deletes it once that process has ended.
+        foreach ($bin in $Binaries) {
+            foreach ($old in Get-ChildItem -LiteralPath $Prefix -Filter "$bin.exe*.old" -File) {
+                Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
+            }
         }
 
         $eawf = Join-Path $Prefix 'eawf.exe'
@@ -322,8 +392,13 @@ function Install-Eawf {
             }
         }
     } finally {
+        # Ctrl+C runs this block and no catch, so the moves of an install
+        # that was cut off are taken back here.
+        $stuck = @()
+        if (-not $replaced) { $stuck = @(Undo-Moves $moves) }
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
-        if ($stage) {
+        # What could not be put back may be in this folder.
+        if ($stage -and -not $stuck) {
             Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
         }
     }

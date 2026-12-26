@@ -12,7 +12,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -40,6 +40,13 @@ const GATE_JOBS: [(&str, &str); 3] = [
     ("gate-macos", "macos-15"),
     ("gate-windows", "windows-2025"),
 ];
+
+/// The gate job that runs the Windows jail rows when the jail paths changed.
+const JAIL_JOB: &str = "windows-jail";
+
+/// The gate job that runs the same rows from the x86_64 build under
+/// emulation, for information only.
+const EMULATED_JOB: &str = "windows-jail-x86_64";
 
 fn workspace_root() -> Result<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -686,7 +693,8 @@ fn workflow_gate_lane_runs_the_full_suite_on_three_hosted_images() -> Result<()>
 
     // Compared as sets, so a need added beside the gate jobs fails too.
     let suite_needs: BTreeSet<&str> = needs(job(&gate, "gate-suite")?).into_iter().collect();
-    let expected: BTreeSet<&str> = std::iter::once("plan")
+    let expected: BTreeSet<&str> = ["plan", JAIL_JOB]
+        .into_iter()
         .chain(GATE_JOBS.iter().map(|(name, _)| *name))
         .collect();
     assert_eq!(suite_needs, expected, "gate-suite needs");
@@ -717,6 +725,49 @@ fn workflow_gate_lane_names_no_self_hosted_runner() -> Result<()> {
                 "{name} {job_name} runs on a self-hosted runner"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn workflow_gate_windows_runs_hub_tests_by_name_after_the_full_suite() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let windows = job(&gate, "gate-windows")?;
+    let script = text(step(windows, "hub tests")?, "run").context("the hub tests step runs")?;
+    // The package set of test-all, so the step reuses its build, and a
+    // filter that selects no test fails the step instead of passing empty.
+    let call = Regex::new(r"^just test --workspace --no-tests=fail -E '(.+)'$")?;
+    let filter = call
+        .captures(script)
+        .and_then(|captures| captures.get(1))
+        .with_context(|| format!("the hub tests step runs the test recipe: {script}"))?
+        .as_str();
+    assert!(
+        filter.starts_with("binary_id(eawf-cli::e2e) & ("),
+        "{filter}"
+    );
+    let module = Regex::new(r"test\(/\^(\w+)::/\)")?;
+    let modules: BTreeSet<&str> = module
+        .captures_iter(filter)
+        .filter_map(|captures| captures.get(1))
+        .map(|name| name.as_str())
+        .collect();
+    assert_eq!(
+        modules,
+        BTreeSet::from(["hub_install_windows", "hub_start_windows"])
+    );
+    assert!(step_index(windows, "test")? < step_index(windows, "hub tests")?);
+
+    // Each selected module is linked into the e2e binary and runs its
+    // tests rather than ignoring them.
+    let e2e = workspace_root()?.join("crates/eawf-cli/tests/e2e");
+    let main = fs::read_to_string(e2e.join("main.rs"))?;
+    for name in modules {
+        let declaration = format!("mod {name};");
+        assert!(main.lines().any(|line| line == declaration), "{name}");
+        let source = fs::read_to_string(e2e.join(format!("{name}.rs")))?;
+        assert!(source.contains("#[test]"), "{name} has tests");
+        assert!(!source.contains("#[ignore"), "{name} ignores a test");
     }
     Ok(())
 }
@@ -805,7 +856,13 @@ fn workflow_gate_lane_suite_fails_unless_all_three_succeeded() -> Result<()> {
         let ran = run_step(
             aggregate,
             scratch.path(),
-            &[("LINUX", linux), ("MACOS", macos), ("WINDOWS", windows)],
+            &[
+                ("LINUX", linux),
+                ("MACOS", macos),
+                ("WINDOWS", windows),
+                ("JAIL", "skipped"),
+                ("JAIL_DUE", "false"),
+            ],
         )?;
         assert_eq!(
             ran.code,
@@ -820,7 +877,7 @@ fn workflow_gate_lane_suite_fails_unless_all_three_succeeded() -> Result<()> {
 fn workflow_gate_lane_keeps_the_dist_build_and_dist_jobs() -> Result<()> {
     let gate = workflow("gate.yaml")?;
     let build = job(&gate, "dist-build")?;
-    assert_eq!(needs(build), ["plan"]);
+    assert_eq!(needs(build), ["plan", "worker-bundle"]);
     let targets: Vec<&str> = build
         .as_mapping_get("strategy")
         .and_then(|strategy| strategy.as_mapping_get("matrix"))
@@ -845,15 +902,312 @@ fn workflow_gate_lane_keeps_the_dist_build_and_dist_jobs() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn workflow_dist_build_ships_a_static_relay_on_linux() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let build = job(&gate, "dist-build")?;
+    let target = step(build, "relay target")?;
+    assert_eq!(text(target, "if"), Some("runner.os == 'Linux'"));
+    assert_eq!(
+        text(target, "run"),
+        Some("rustup target add \"${TARGET%-gnu}-musl\"")
+    );
+    let check = step(build, "static relay")?;
+    assert_eq!(text(check, "if"), Some("runner.os == 'Linux'"));
+    assert!(!continues_on_error(check) && !continues_on_error(build));
+    let order = [
+        "toolchain",
+        "relay target",
+        "build",
+        "binaries",
+        "static relay",
+    ]
+    .iter()
+    .map(|key| step_index(build, key))
+    .collect::<Result<Vec<_>>>()?;
+    assert!(order.is_sorted(), "{order:?}");
+    let upload = steps(build)?
+        .iter()
+        .position(|step| {
+            text(step, "uses").is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
+        })
+        .context("dist-build uploads the binaries")?;
+    assert!(step_index(build, "static relay")? < upload);
+
+    // The relay is named only in a branch for the Linux gnu targets.
+    let recipes = recipes()?;
+    let recipe = |name: &str| recipes.get(name).with_context(|| format!("recipe {name}"));
+    assert_eq!(
+        recipe("build-release")?.dependencies,
+        ["(build-eawf-jail-relay", "target)"]
+    );
+    for name in ["build-eawf-jail-relay", "dist-binaries"] {
+        let lines: Vec<&String> = recipe(name)?
+            .body
+            .iter()
+            .filter(|line| line.contains("eawf-jail-relay"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{name}: {lines:?}");
+        assert!(
+            lines[0].starts_with("case \"$1\" in *-linux-gnu) ")
+                && lines[0].ends_with(" ;; esac")
+                && lines[0].contains("${1%-gnu}-musl"),
+            "{name}: {lines:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The one step of `job` that uses `action` on the artifact `name`.
+fn artifact_step<'a>(job: &'a YamlOwned, action: &str, name: &str) -> Result<&'a YamlOwned> {
+    let mut found = uses(job, action)?.into_iter().filter(|step| {
+        step.as_mapping_get("with")
+            .and_then(|with| text(with, "name"))
+            == Some(name)
+    });
+    let step = found
+        .next()
+        .with_context(|| format!("a {action} step for {name}"))?;
+    anyhow::ensure!(found.next().is_none(), "{action} takes {name} twice");
+    Ok(step)
+}
+
+#[test]
+fn workflow_dist_build_packs_the_worker_bundle_one_job_built() -> Result<()> {
+    const ARTIFACT: &str = "worker-bundle-${{ needs.plan.outputs.sha }}";
+    let gate = workflow("gate.yaml")?;
+    let bundle = job(&gate, "worker-bundle")?;
+    let build = job(&gate, "dist-build")?;
+    assert_eq!(needs(bundle), ["plan"]);
+    assert_eq!(text(bundle, "if"), text(build, "if"));
+    let permissions = bundle
+        .as_mapping_get("permissions")
+        .and_then(YamlOwned::as_mapping)
+        .context("worker-bundle limits its permissions")?;
+    assert_eq!(permissions.len(), 1);
+    assert_eq!(
+        bundle
+            .as_mapping_get("permissions")
+            .and_then(|scopes| text(scopes, "contents")),
+        Some("read")
+    );
+    let node = uses(bundle, "actions/setup-node")?;
+    let version = node
+        .first()
+        .and_then(|step| step.as_mapping_get("with"))
+        .and_then(|with| text(with, "node-version"));
+    assert_eq!(version, Some(worker_node_floor()?.as_str()));
+    assert!(scripts(bundle)?.contains(&"just worker-build"));
+
+    let upload = artifact_step(bundle, "actions/upload-artifact", ARTIFACT)?;
+    let download = artifact_step(build, "actions/download-artifact", ARTIFACT)?;
+    for step in [upload, download] {
+        let path = step
+            .as_mapping_get("with")
+            .and_then(|with| text(with, "path"));
+        assert_eq!(path, Some("worker/claude/dist/"));
+    }
+    let downloaded = steps(build)?
+        .iter()
+        .position(|step| step == download)
+        .context("dist-build downloads the bundle")?;
+    assert!(downloaded < step_index(build, "binaries")?);
+    assert_eq!(
+        text(step(build, "binaries")?, "run"),
+        Some("just dist-binaries \"$TARGET\" out")
+    );
+    for script in scripts(build)? {
+        assert!(!script.contains("worker-build"), "a second build: {script}");
+    }
+    for name in ["worker-bundle", "dist-build", "dist"] {
+        let job = job(&gate, name)?;
+        assert!(!continues_on_error(job), "{name}");
+        for step in steps(job)? {
+            assert!(!continues_on_error(step), "{name}: {step:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A gzipped tarball holding `files` by path.
+#[cfg(target_os = "linux")]
+fn tarball(files: &[(&str, &str)]) -> Result<Vec<u8>> {
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gzip);
+    for (path, content) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(u64::try_from(content.len())?);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, path, content.as_bytes())?;
+    }
+    Ok(tar.into_inner()?.finish()?)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_dist_checks_the_worker_bundle_inside_each_platform_tarball() -> Result<()> {
+    const BUNDLE: &str = "package/bin/worker-claude/worker-claude.mjs";
+    const LOCK: &str = "package/bin/worker-claude/package-lock.json";
+    const PLATFORMS: [&str; 4] = ["darwin-arm64", "linux-arm64", "linux-x64", "win32-x64"];
+    let gate = workflow("gate.yaml")?;
+    let dist = job(&gate, "dist")?;
+    let check = step(dist, "worker bundle")?;
+    let order = ["npm packages", "worker bundle", "manifest", "sums"]
+        .iter()
+        .map(|key| step_index(dist, key))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(order.is_sorted(), "{order:?}");
+
+    let whole: &[(&str, &str)] = &[(BUNDLE, "bundle"), (LOCK, "lock")];
+    // The case, the platform whose tarball differs, and what it holds; no
+    // files means no tarball.
+    let mut cases = vec![("whole".to_owned(), "linux-x64", whole, true)];
+    for platform in PLATFORMS {
+        let broken: [(&str, &[(&str, &str)]); 5] = [
+            ("no tarball", &[]),
+            ("no bundle", &[(LOCK, "lock")]),
+            ("no lockfile", &[(BUNDLE, "bundle")]),
+            ("another bundle", &[(BUNDLE, "other"), (LOCK, "lock")]),
+            ("another lockfile", &[(BUNDLE, "bundle"), (LOCK, "other")]),
+        ];
+        for (case, files) in broken {
+            cases.push((format!("{platform}: {case}"), platform, files, false));
+        }
+    }
+    for (case, odd, files, passes) in cases {
+        let scratch = tempfile::tempdir()?;
+        let built = scratch
+            .path()
+            .join("build/x86_64-unknown-linux-gnu/worker-claude");
+        fs::create_dir_all(&built)?;
+        fs::write(built.join("worker-claude.mjs"), "bundle")?;
+        fs::write(built.join("package-lock.json"), "lock")?;
+        let folder = scratch.path().join("dist");
+        fs::create_dir(&folder)?;
+        fs::write(
+            folder.join("elementarno-eawf-0.1.0-dev.4.tgz"),
+            tarball(&[("package/bin/eawf.js", "launcher")])?,
+        )?;
+        for platform in PLATFORMS {
+            let files = if platform == odd { files } else { whole };
+            if !files.is_empty() {
+                let name = format!("elementarno-eawf-{platform}-0.1.0-dev.4.tgz");
+                fs::write(folder.join(name), tarball(files)?)?;
+            }
+        }
+        let ran = run_step(check, scratch.path(), &[])?;
+        assert_eq!(ran.code == Some(0), passes, "{case}: {ran:?}");
+    }
+    Ok(())
+}
+
+/// A minimal x86_64 ELF executable with one empty program header of each
+/// type in `segments`.
+#[cfg(target_os = "linux")]
+fn elf(segments: &[u32]) -> Result<Vec<u8>> {
+    let mut bytes = b"\x7fELF\x02\x01\x01".to_vec();
+    bytes.resize(16, 0);
+    bytes.extend(2_u16.to_le_bytes()); // an executable
+    bytes.extend(62_u16.to_le_bytes()); // for x86_64
+    bytes.extend(1_u32.to_le_bytes());
+    bytes.extend(0_u64.to_le_bytes()); // entry point
+    bytes.extend(64_u64.to_le_bytes()); // program headers follow this header
+    bytes.extend(0_u64.to_le_bytes()); // no section headers
+    bytes.extend(0_u32.to_le_bytes());
+    for size in [64, 56, u16::try_from(segments.len())?, 64, 0, 0] {
+        bytes.extend(size.to_le_bytes());
+    }
+    for segment in segments {
+        bytes.extend(segment.to_le_bytes());
+        bytes.resize(bytes.len() + 52, 0);
+    }
+    Ok(bytes)
+}
+
+/// A minimal x86_64 ELF file that needs a shared library and names no
+/// interpreter, as a shared object does: one loadable segment over the
+/// file and a dynamic section of one needed library.
+#[cfg(target_os = "linux")]
+fn elf_with_needed_library() -> Result<Vec<u8>> {
+    const LOAD: u32 = 1;
+    const DYNAMIC: u32 = 2;
+    const NEEDED: u64 = 1;
+    let mut bytes = elf(&[LOAD, DYNAMIC])?;
+    let offset = u64::try_from(bytes.len())?;
+    let entries = [NEEDED, 0, 0, 0];
+    let size = u64::try_from(size_of_val(&entries))?;
+    for (header, offset, size) in [(64, 0, offset + size), (64 + 56, offset, size)] {
+        // The file offset, the two addresses and the two sizes follow the
+        // type and the flags.
+        for (at, value) in [offset, offset, offset, size, size].into_iter().enumerate() {
+            let at = header + 8 + at * 8;
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    for entry in entries {
+        bytes.extend(entry.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_dist_build_static_relay_check_refuses_anything_but_a_static_executable() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const LOAD: u32 = 1;
+    const INTERP: u32 = 3;
+    let gate = workflow("gate.yaml")?;
+    let check = step(job(&gate, "dist-build")?, "static relay")?;
+    // The test binary itself is a real dynamically linked executable.
+    let dynamic = fs::read(std::env::current_exe()?)?;
+    for (case, relay, mode, passes) in [
+        ("static", Some(elf(&[LOAD])?), 0o755, true),
+        ("static, not executable", Some(elf(&[LOAD])?), 0o644, false),
+        ("an interpreter", Some(elf(&[LOAD, INTERP])?), 0o755, false),
+        ("no loadable segment", Some(elf(&[])?), 0o755, false),
+        ("dynamic", Some(dynamic), 0o755, false),
+        (
+            "a needed library and no interpreter",
+            Some(elf_with_needed_library()?),
+            0o755,
+            false,
+        ),
+        ("a script", Some(b"#!/bin/sh\n".to_vec()), 0o755, false),
+        ("missing", None, 0o755, false),
+    ] {
+        let scratch = tempfile::tempdir()?;
+        let folder = scratch.path().join("out/x86_64-unknown-linux-gnu");
+        fs::create_dir_all(&folder)?;
+        if let Some(bytes) = relay {
+            let path = folder.join("eawf-jail-relay");
+            fs::write(&path, bytes)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        }
+        let ran = run_step(
+            check,
+            scratch.path(),
+            &[("TARGET", "x86_64-unknown-linux-gnu")],
+        )?;
+        assert_eq!(ran.code == Some(0), passes, "{case}: {ran:?}");
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn workflow_gate_lane_gate_ok_fails_without_a_dist_success() -> Result<()> {
     let gate = workflow("gate.yaml")?;
-    let verdict = step(job(&gate, "gate-ok")?, "verdict")?;
+    let gate_ok = job(&gate, "gate-ok")?;
+    // GitHub counts a skipped required check as passed, so the job runs
+    // also after a job it needs failed or was cancelled.
+    assert_eq!(text(gate_ok, "if"), Some("always()"));
+    let verdict = step(gate_ok, "verdict")?;
     let scratch = tempfile::tempdir()?;
 
     for (suite, dist, own, code) in [
         ("success", "success", "true", 0),
+        ("cancelled", "success", "true", 1),
         ("success", "failure", "true", 1),
         ("success", "skipped", "true", 1),
         ("failure", "success", "true", 1),
@@ -892,6 +1246,9 @@ struct PlanEvent<'a> {
     event: &'a str,
     action: &'a str,
     draft: &'a str,
+    /// Whether the pull request carries the label `gate`, as the
+    /// `contains()` expression renders it.
+    labelled: &'a str,
     base: &'a str,
     head: &'a str,
     /// The commits the gh stand-in reports a gate-suite success for.
@@ -918,6 +1275,7 @@ fn plan(repo: &TempRepo, event: &PlanEvent<'_>) -> Result<BTreeMap<String, Strin
             ("ACTION", event.action),
             ("LABEL", ""),
             ("DRAFT", event.draft),
+            ("LABELLED", event.labelled),
             ("HEAD_REPO", "fixture/eawf"),
             ("HEAD_SHA", event.head),
             ("BASE_SHA", event.base),
@@ -986,6 +1344,7 @@ fn workflow_gate_plan_runs_the_gate_on_ready_for_review() -> Result<()> {
             event: "pull_request",
             action: "ready_for_review",
             draft: "false",
+            labelled: "false",
             base: &fixture.state,
             head: &fixture.jail,
             gated: &[],
@@ -1008,6 +1367,7 @@ fn workflow_gate_plan_skips_synchronize_of_a_ready_code_head() -> Result<()> {
             event: "pull_request",
             action: "synchronize",
             draft: "false",
+            labelled: "false",
             base: &fixture.root,
             head: &fixture.docs,
             gated: &[],
@@ -1021,6 +1381,74 @@ fn workflow_gate_plan_skips_synchronize_of_a_ready_code_head() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn workflow_gate_regates_labelled_push_of_a_ready_pull_request_only() -> Result<()> {
+    // A push to a branch without a pull request starts no gate run at all:
+    // the push trigger names only the integration branches.
+    let gate = workflow("gate.yaml")?;
+    let on = gate
+        .as_mapping_get("on")
+        .context("gate.yaml has a trigger")?;
+    fn keys(node: &YamlOwned) -> Result<Vec<&str>> {
+        Ok(node
+            .as_mapping()
+            .context("a trigger is a mapping")?
+            .keys()
+            .filter_map(YamlOwned::as_str)
+            .collect())
+    }
+    fn list<'a>(node: &'a YamlOwned, key: &str) -> Result<Vec<&'a str>> {
+        Ok(node
+            .as_mapping_get(key)
+            .and_then(YamlOwned::as_sequence)
+            .with_context(|| format!("the trigger lists its {key}"))?
+            .iter()
+            .filter_map(YamlOwned::as_str)
+            .collect())
+    }
+    assert_eq!(keys(on)?, ["pull_request", "push"]);
+    let push = on.as_mapping_get("push").context("the push trigger")?;
+    assert_eq!(keys(push)?, ["branches"]);
+    assert_eq!(list(push, "branches")?, ["dev", "main"]);
+    let pull_request = on
+        .as_mapping_get("pull_request")
+        .context("the pull_request trigger")?;
+    assert_eq!(
+        list(pull_request, "types")?,
+        ["ready_for_review", "synchronize", "labeled"]
+    );
+
+    let fixture = PlanRepo::new()?;
+    for (draft, labelled, run) in [
+        ("false", "true", "true"),
+        ("true", "true", "false"),
+        ("false", "false", "false"),
+    ] {
+        let outputs = plan(
+            &fixture.repo,
+            &PlanEvent {
+                event: "pull_request",
+                action: "synchronize",
+                draft,
+                labelled,
+                base: &fixture.root,
+                head: &fixture.docs,
+                gated: &[],
+            },
+        )?;
+        let row = format!("draft {draft}, labelled {labelled}");
+        assert_eq!(output(&outputs, "run"), Some(run), "{row}");
+        assert_eq!(output(&outputs, "reuse"), Some("false"), "{row}");
+        assert_eq!(
+            output(&outputs, "sha"),
+            Some(fixture.docs.as_str()),
+            "{row}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn workflow_gate_plan_reuses_the_gated_ancestor_of_a_state_only_head() -> Result<()> {
     let fixture = PlanRepo::new()?;
     let outputs = plan(
@@ -1029,6 +1457,7 @@ fn workflow_gate_plan_reuses_the_gated_ancestor_of_a_state_only_head() -> Result
             event: "pull_request",
             action: "synchronize",
             draft: "false",
+            labelled: "false",
             base: &fixture.root,
             head: &fixture.state,
             gated: &[fixture.docs.as_str()],
@@ -1050,6 +1479,7 @@ fn workflow_gate_plan_reuses_a_pushed_gated_commit() -> Result<()> {
             event: "push",
             action: "",
             draft: "",
+            labelled: "false",
             base: &fixture.root,
             head: &fixture.docs,
             gated: &[fixture.docs.as_str()],
@@ -1072,6 +1502,7 @@ fn workflow_gate_plan_reports_no_workspace_without_a_root_cargo_toml() -> Result
             event: "push",
             action: "",
             draft: "",
+            labelled: "false",
             base: "0000000000000000000000000000000000000000",
             head: &root,
             gated: &[],
@@ -1098,12 +1529,1565 @@ fn workflow_gate_plan_makes_the_jail_due_only_for_a_jail_path() -> Result<()> {
                 event: "pull_request",
                 action: "ready_for_review",
                 draft: "false",
+                labelled: "false",
                 base,
                 head,
                 gated: &[],
             },
         )?;
         assert_eq!(output(&outputs, "jail"), Some(jail), "{base}...{head}");
+    }
+    Ok(())
+}
+
+// The Windows jail leg: windows-jail on windows-11-arm, and the attested
+// x86_64 test binary of gate-windows.
+
+/// The test binary of the Windows jail rows.
+const JAIL_TEST: &str = "windows_jail_escape";
+
+/// The tests of the jail row binary: J-1, the rows inside the container of a
+/// dispatched Run, J-2, the same rows with the jail off, and the Runs that
+/// try the protected paths, a process left behind, a swapped folder, a
+/// second drive and the Codex login.
+const JAIL_ROW_TESTS: [&str; 7] = [
+    "codex_run_reads_its_login_through_the_home_link_and_cannot_write_it",
+    "jail_off_fails_exactly_rows_j2_to_j12_j15_and_j16",
+    "protected_paths_change_and_open_only_with_the_jail_off",
+    "repository_on_a_second_drive_works_with_git_or_is_refused_by_name",
+    "rows_hold_inside_the_mxc_container_of_the_hub_run_launch",
+    "run_ends_with_the_process_it_left_holding_its_output",
+    "second_launch_never_opens_the_target_of_a_junction_the_first_put_in_place",
+];
+
+/// The names of the test functions in `source` and whether each is ignored.
+fn test_functions(source: &str) -> Result<BTreeMap<String, bool>> {
+    let function = Regex::new(r"^(?:pub\s+)?(?:async\s+)?fn\s+(\w+)")?;
+    let mut tests = BTreeMap::new();
+    let (mut test, mut ignored) = (false, false);
+    for line in source.lines().map(str::trim) {
+        if line.starts_with("#[test]") || line.starts_with("#[tokio::test") {
+            test = true;
+        } else if line.starts_with("#[ignore") {
+            ignored = true;
+        } else if let Some(name) = function.captures(line).and_then(|found| found.get(1)) {
+            if test {
+                tests.insert(name.as_str().to_owned(), ignored);
+            }
+            (test, ignored) = (false, false);
+        }
+    }
+    Ok(tests)
+}
+
+#[test]
+fn workflow_gate_windows_jail_test_functions_reads_ignored_tests() -> Result<()> {
+    let source = "#[test]\nfn plain() {}\n\n#[tokio::test(flavor = \"multi_thread\")]\n\
+                  #[ignore = \"needs a host\"]\nasync fn hosted() {}\n\nfn helper() {}\n";
+    assert_eq!(
+        test_functions(source)?,
+        BTreeMap::from([("hosted".to_owned(), true), ("plain".to_owned(), false)])
+    );
+    assert_eq!(test_functions("")?, BTreeMap::new());
+    Ok(())
+}
+
+#[test]
+fn workflow_gate_windows_jail_runs_j1_and_j2_on_windows_11_arm_when_due() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let jail = job(&gate, JAIL_JOB)?;
+    assert_eq!(text(jail, "runs-on"), Some("windows-11-arm"));
+    assert_eq!(minutes(jail), Some(60));
+    assert_eq!(needs(jail), ["plan"]);
+    let due = format!("{GATE_DUE} && needs.plan.outputs.jail == 'true'");
+    assert_eq!(text(jail, "if"), Some(due.as_str()));
+
+    // Node 24 and the locked worker bundle, then the aarch64 rows.
+    let setup = uses(jail, "actions/setup-node")?;
+    assert_eq!(setup.len(), 1, "{JAIL_JOB} installs Node once");
+    let with = setup[0]
+        .as_mapping_get("with")
+        .context("windows-jail configures setup-node")?;
+    assert_eq!(text(with, "node-version"), Some("24"));
+    assert_eq!(
+        text(step(jail, "worker")?, "run"),
+        Some("just worker-build")
+    );
+    let node = steps(jail)?
+        .iter()
+        .position(|step| {
+            text(step, "uses").is_some_and(|action| action.starts_with("actions/setup-node@"))
+        })
+        .context("windows-jail installs Node")?;
+    let order = [
+        node,
+        step_index(jail, "worker")?,
+        step_index(jail, "jail rows")?,
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+
+    let native = text(step(jail, "jail rows")?, "run").context("the rows step runs")?;
+    let call = Regex::new(r"(?m)^\s*just jail-rows(\s|$)")?;
+    assert!(call.is_match(native), "{native}");
+    // The job has a time limit of its own to keep, so no other run of the
+    // rows shares it.
+    for script in scripts(jail)? {
+        assert!(!script.contains("--target"), "{script}");
+    }
+
+    // The recipe runs every test of the row binary, the ignored ones
+    // included, one at a time, and the binary holds exactly these, all
+    // ignored so that the other legs never run them.
+    let recipes = recipes()?;
+    let rows = recipes.get("jail-rows").context("the jail-rows recipe")?;
+    assert_eq!(
+        rows.body,
+        [format!(
+            "cargo test --locked --workspace --test {JAIL_TEST} \"$@\" -- --include-ignored --test-threads=1"
+        )]
+    );
+    let source = fs::read_to_string(
+        workspace_root()?.join(format!("crates/eawf-hub/tests/{JAIL_TEST}.rs")),
+    )?;
+    assert_eq!(
+        test_functions(&source)?,
+        JAIL_ROW_TESTS
+            .iter()
+            .map(|name| ((*name).to_owned(), true))
+            .collect::<BTreeMap<_, _>>()
+    );
+    Ok(())
+}
+
+/// Whether `node`, a job or a step, passes over its own failure.
+fn continues_on_error(node: &YamlOwned) -> bool {
+    node.as_mapping_get("continue-on-error")
+        .is_some_and(|value| value.as_bool() != Some(false))
+}
+
+/// The time limit of `node`, a job or a step, in minutes.
+fn minutes(node: &YamlOwned) -> Option<i64> {
+    node.as_mapping_get("timeout-minutes")
+        .and_then(YamlOwned::as_integer)
+}
+
+#[test]
+fn workflow_gate_windows_jail_emulated_rows_start_beside_the_native_ones() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let (native, emulated) = (job(&gate, JAIL_JOB)?, job(&gate, EMULATED_JOB)?);
+    for key in ["needs", "runs-on"] {
+        assert_eq!(text(emulated, key), text(native, key), "{key}");
+    }
+    // A release starts when the gate run of a push has ended, so that run
+    // must not hold this job.
+    let due = text(native, "if").context("the native job has a condition")?;
+    assert_eq!(
+        text(emulated, "if"),
+        Some(format!("github.event_name == 'pull_request' && {due}").as_str())
+    );
+    let permissions = emulated
+        .as_mapping_get("permissions")
+        .and_then(YamlOwned::as_mapping)
+        .context("the emulated job sets its permissions")?;
+    assert_eq!(permissions.len(), 1, "{permissions:?}");
+    assert_eq!(
+        emulated
+            .as_mapping_get("permissions")
+            .and_then(|permissions| text(permissions, "contents")),
+        Some("read")
+    );
+    let release = workflow("release.yaml")?;
+    let prepare = text(job(&release, "prepare")?, "if").context("prepare has a condition")?;
+    assert!(
+        prepare.contains("github.event.workflow_run.event == 'push'"),
+        "{prepare}"
+    );
+    assert_eq!(
+        text(step(emulated, "toolchain")?, "run"),
+        Some("rustup toolchain install && rustup target add x86_64-pc-windows-msvc")
+    );
+    let rows = step(emulated, "rows")?;
+    assert_eq!(
+        text(rows, "run"),
+        Some("just jail-rows --target x86_64-pc-windows-msvc")
+    );
+    assert!(step_index(emulated, "worker")? < step_index(emulated, "rows")?);
+    Ok(())
+}
+
+/// A job that passes over its own failure is informational. Its result must
+/// reach neither a required check nor the run's conclusion.
+#[test]
+fn workflow_gate_windows_jail_informational_job_is_never_needed() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let jobs = jobs(&gate)?;
+    let informational: Vec<&str> = jobs
+        .iter()
+        .filter(|(_, job)| continues_on_error(job))
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(informational, [EMULATED_JOB]);
+    for (name, job) in &jobs {
+        for needed in needs(job) {
+            assert!(!informational.contains(&needed), "{name} needs {needed}");
+        }
+        // A step of a deciding job that is passed over would hide a failure.
+        for step in steps(job)? {
+            assert!(
+                *name == EMULATED_JOB || !continues_on_error(step),
+                "{name} passes over a failing step"
+            );
+        }
+    }
+
+    // A step out of time fails and is passed over; a job out of time is
+    // cancelled, which continue-on-error does not promise to pass over. So
+    // the step ends first, with room for the job's set-up.
+    let emulated = job(&gate, EMULATED_JOB)?;
+    let rows = step(emulated, "rows")?;
+    assert!(continues_on_error(rows));
+    assert_eq!(minutes(emulated), Some(90));
+    let limit = minutes(rows).context("the rows step has a time limit")?;
+    assert!(limit + 15 <= 90, "{limit}");
+
+    // Reuse looks up the check run gate-suite, which only the job of that
+    // name reports.
+    let plan = text(step(job(&gate, "plan")?, "plan")?, "run").context("plan runs")?;
+    assert!(plan.contains("check-runs?check_name=gate-suite&"), "{plan}");
+    for (name, job) in &jobs {
+        assert_eq!(text(job, "name"), None, "{name} reports under its own id");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_windows_jail_emulated_verdict_passes_whatever_the_rows_gave() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let verdict = step(job(&gate, EMULATED_JOB)?, "verdict")?;
+    assert_eq!(text(verdict, "if"), Some("${{ !cancelled() }}"));
+    let env = verdict
+        .as_mapping_get("env")
+        .context("the verdict reads the rows step")?;
+    assert_eq!(text(env, "ROWS"), Some("${{ steps.rows.outcome }}"));
+    let scratch = tempfile::tempdir()?;
+    for (outcome, said) in [
+        ("success", "passed"),
+        ("failure", "failed or ran out of time"),
+        ("skipped", "did not run"),
+    ] {
+        let ran = run_step(verdict, scratch.path(), &[("ROWS", outcome)])?;
+        assert_eq!(ran.code, Some(0), "{outcome}: {}", ran.stderr);
+        assert_eq!(
+            ran.summary,
+            format!("x86_64 jail rows under emulation: {said}\n")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_windows_jail_joins_gate_suite_only_when_due() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let aggregate = step(job(&gate, "gate-suite")?, "aggregate")?;
+    let scratch = tempfile::tempdir()?;
+    for (jail, due, code) in [
+        ("skipped", "false", 0),
+        ("success", "true", 0),
+        ("failure", "true", 1),
+        ("skipped", "true", 1),
+        ("cancelled", "true", 1),
+    ] {
+        let ran = run_step(
+            aggregate,
+            scratch.path(),
+            &[
+                ("LINUX", "success"),
+                ("MACOS", "success"),
+                ("WINDOWS", "success"),
+                ("JAIL", jail),
+                ("JAIL_DUE", due),
+            ],
+        )?;
+        assert_eq!(ran.code, Some(code), "windows-jail {jail}, due {due}");
+    }
+    Ok(())
+}
+
+/// Runs the rows step of the gate job `job` with a just stand-in that
+/// prints `output` and exits with `exit`. `binary` is the row test the
+/// step's `ROWS` names, or `None` for windows-jail, whose recipe names
+/// its own. `setup` is the e2e test filter the step's `SETUP_ROW` names,
+/// and `hook` the eawf-hub library test its `HOOK_ROW` wants among the
+/// ignored ones, each with the output and exit of its run, for a step that
+/// runs one.
+#[cfg(target_os = "linux")]
+fn jail_rows(
+    job_name: &str,
+    binary: Option<&str>,
+    setup: Option<(&str, &str, &str)>,
+    hook: Option<(&str, &str, &str)>,
+    output: &str,
+    exit: &str,
+) -> Result<Ran> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let gate = workflow("gate.yaml")?;
+    let rows = step(job(&gate, job_name)?, "jail rows")?;
+    let scratch = tempfile::tempdir()?;
+    let bin = scratch.path().join("bin");
+    fs::create_dir(&bin)?;
+    let just = bin.join("just");
+    fs::write(
+        &just,
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FAKE_JUST_LOG\"\n\
+         if [ \"${2:-}\" = --test ] && [ \"${3:-}\" = e2e ]; then\n\
+         printf '%s\\n' \"$FAKE_SETUP_OUTPUT\"\nexit \"$FAKE_SETUP_EXIT\"\nfi\n\
+         if [ \"${1:-}\" = jail-lib-rows ]; then\n\
+         printf '%s\\n' \"$FAKE_HOOK_OUTPUT\"\nexit \"$FAKE_HOOK_EXIT\"\nfi\n\
+         printf '%s\\n' \"$FAKE_JAIL_OUTPUT\"\nexit \"$FAKE_JAIL_EXIT\"\n",
+    )?;
+    fs::set_permissions(&just, fs::Permissions::from_mode(0o755))?;
+    let mut path = vec![bin];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path = std::env::join_paths(path)?;
+    let path = path.to_str().context("PATH is UTF-8")?;
+    let temp = scratch.path().display().to_string();
+    let mut env = vec![
+        ("PATH", path),
+        ("RUNNER_TEMP", temp.as_str()),
+        ("FAKE_JAIL_OUTPUT", output),
+        ("FAKE_JAIL_EXIT", exit),
+    ];
+    let mut calls = vec![match binary {
+        Some(binary) => {
+            env.push(("ROWS", binary));
+            format!("jail-rows --test {binary}")
+        }
+        None => "jail-rows".to_owned(),
+    }];
+    if let Some((filter, output, exit)) = setup {
+        env.extend([
+            ("SETUP_ROW", filter),
+            ("FAKE_SETUP_OUTPUT", output),
+            ("FAKE_SETUP_EXIT", exit),
+        ]);
+        calls.push(format!("jail-rows --test e2e {filter}"));
+    }
+    if let Some((wanted, output, exit)) = hook {
+        env.extend([
+            ("HOOK_ROW", wanted),
+            ("FAKE_HOOK_OUTPUT", output),
+            ("FAKE_HOOK_EXIT", exit),
+        ]);
+        calls.push("jail-lib-rows".to_owned());
+    }
+    let ran = run_step(rows, scratch.path(), &env)?;
+    assert_eq!(ran.just_calls, calls);
+    Ok(ran)
+}
+
+/// Two tests of the Windows jail row binary, and the panic of a failed row.
+#[cfg(target_os = "linux")]
+const ESCAPE_ROWS: &str = "rows_hold_inside_the_mxc_container_of_the_hub_run_launch";
+#[cfg(target_os = "linux")]
+const LOGIN_ROW: &str = "codex_run_reads_its_login_through_the_home_link_and_cannot_write_it";
+#[cfg(target_os = "linux")]
+const ROW_PANIC: &str = "thread 'rows' (42) panicked at crates/eawf-hub/tests/windows_jail_escape.rs:1277:5:\n\
+                         every attempt holds or reports its limit";
+
+/// Runs the "jail rows" step of the Windows job over the log libtest
+/// prints when each test of `failed` fails with the output beside it.
+#[cfg(target_os = "linux")]
+fn failed_jail_rows(failed: &[(&str, &str)]) -> Result<Ran> {
+    let mut log = format!("running {} tests\n", failed.len());
+    for (name, _) in failed {
+        log.push_str(&format!("test {name} ... FAILED\n"));
+    }
+    log.push_str("\nfailures:\n\n");
+    for (name, output) in failed {
+        log.push_str(&format!("---- {name} stdout ----\n{output}\n\n"));
+    }
+    log.push_str("\nfailures:\n");
+    for (name, _) in failed {
+        log.push_str(&format!("    {name}\n"));
+    }
+    log.push_str("\ntest result: FAILED. 0 passed; 1 failed; 0 ignored");
+    jail_rows(JAIL_JOB, None, None, None, &log, "101")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_windows_jail_reports_backend_unavailable_apart_from_a_failing_row() -> Result<()> {
+    let passed = jail_rows(
+        JAIL_JOB,
+        None,
+        None,
+        None,
+        "test result: ok. 2 passed; 0 failed",
+        "0",
+    )?;
+    assert_eq!(passed.code, Some(0), "{}", passed.stderr);
+    assert!(!passed.summary.contains("backend_unavailable"));
+
+    // The container never started: the image cannot run the jail. A test
+    // may then panic, once its diagnosis shows that the probe ran nothing.
+    let no_container = "JailUnavailable { backend: Mxc, reason: \"the MXC container did not \
+                        start: ProcessContainer is not supported\" }";
+    let returned = format!("Error: {no_container}");
+    let unstarted = format!(
+        "records of RUN-00000001:\n  run.error {{\"code\":\"jail_unavailable\",\"message\":\
+         \"the MXC container did not start\"}}\nprobe-results.jsonl:\n  none: not found\n\
+         {ROW_PANIC}"
+    );
+    let unavailable = failed_jail_rows(&[(LOGIN_ROW, &unstarted), (ESCAPE_ROWS, &returned)])?;
+    assert_eq!(unavailable.code, Some(101));
+    assert!(
+        unavailable.summary.starts_with("backend_unavailable: "),
+        "{}",
+        unavailable.summary
+    );
+
+    // The jail refused for another cause, which the summary names in the
+    // refusal's own words.
+    for line in [
+        "Error: jail_unavailable: the hub runs in the window station Service-0x0-3e7$, \
+         which is not interactive",
+        "Error: JailUnavailable { backend: Mxc, reason: \"the MXC container request does \
+         not fit this host: no such folder\" }",
+    ] {
+        let refused = failed_jail_rows(&[(ESCAPE_ROWS, line)])?;
+        assert_eq!(refused.code, Some(101));
+        assert_eq!(refused.summary, format!("jail_unavailable: {line}\n"));
+    }
+
+    // A row escaped or did not hold: that wins over a refusal of another
+    // test, over one its own Run was right to report, and over a program of
+    // its diagnosis that did not start.
+    let ran = format!(
+        "probe-results.jsonl:\n{{\"row\":\"J2\"}}\n  run.error jail_unavailable\n{ROW_PANIC}"
+    );
+    let unstarted_program =
+        format!("  git.exe --version: not started: {no_container}\nError: ended");
+    for output in [
+        ROW_PANIC,
+        &format!("jail_unavailable\n{ROW_PANIC}"),
+        &ran,
+        &unstarted_program,
+    ] {
+        for others in [&[][..], &[(LOGIN_ROW, returned.as_str())]] {
+            let mut tests = others.to_vec();
+            tests.push((ESCAPE_ROWS, output));
+            let escaped = failed_jail_rows(&tests)?;
+            assert_eq!(escaped.code, Some(101));
+            assert_eq!(
+                escaped.summary,
+                format!(
+                    "jail rows failed: a row escaped or did not hold its limit: {ESCAPE_ROWS}\n"
+                ),
+                "{output}"
+            );
+        }
+    }
+
+    // No row ran: the build failed, here at a line that names a refusal.
+    let unbuilt = jail_rows(
+        JAIL_JOB,
+        None,
+        None,
+        None,
+        "error[E0425]: cannot find value `jail_unavailable`\nerror: could not compile `eawf-hub`",
+        "101",
+    )?;
+    assert_eq!(unbuilt.code, Some(101));
+    assert_eq!(
+        unbuilt.summary,
+        "jail rows failed: no row ran, so the build or the start of the tests failed\n"
+    );
+
+    // The test process ended inside a row.
+    let cut = jail_rows(
+        JAIL_JOB,
+        None,
+        None,
+        None,
+        &format!("running 7 tests\ntest {LOGIN_ROW} ... ok\ntest {ESCAPE_ROWS} ... "),
+        "101",
+    )?;
+    assert_eq!(
+        cut.summary,
+        "jail rows failed: the tests ended before each reported a result\n"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_windows_jail_is_due_for_the_relay_and_a_cargo_lock_mxc_sdk_hunk() -> Result<()> {
+    let fixture = PlanRepo::new()?;
+    // Packages far enough apart that a hunk of one shows no other's name.
+    let lock = |mxc: &str, windows: &str, serde: &str| {
+        let mut text = String::from("version = 4\n");
+        for (name, version) in [
+            ("mxc-sdk", mxc),
+            ("alpha", "1.0.0"),
+            ("beta", "1.0.0"),
+            ("windows-sys", windows),
+            ("gamma", "1.0.0"),
+            ("delta", "1.0.0"),
+            ("serde", serde),
+        ] {
+            text.push_str(&format!(
+                "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n"
+            ));
+        }
+        text
+    };
+    let repo = &fixture.repo;
+    let locked = commit(
+        repo,
+        &[("Cargo.lock", &lock("1.3.0", "0.61.0", "1.0.0"))],
+        "lock",
+    )?;
+    let serde = commit(
+        repo,
+        &[("Cargo.lock", &lock("1.3.0", "0.61.0", "1.0.1"))],
+        "serde",
+    )?;
+    let mxc = commit(
+        repo,
+        &[("Cargo.lock", &lock("1.3.1", "0.61.0", "1.0.1"))],
+        "mxc-sdk",
+    )?;
+    let windows = commit(
+        repo,
+        &[("Cargo.lock", &lock("1.3.1", "0.62.0", "1.0.1"))],
+        "windows-sys",
+    )?;
+    let relay = commit(
+        repo,
+        &[("crates/eawf-jail-relay/src/main.rs", "fn main() {}\n")],
+        "relay",
+    )?;
+    for (base, head, jail) in [
+        (&locked, &serde, "false"),
+        (&serde, &mxc, "true"),
+        (&mxc, &windows, "true"),
+        (&windows, &relay, "true"),
+    ] {
+        let outputs = plan(
+            repo,
+            &PlanEvent {
+                event: "pull_request",
+                action: "ready_for_review",
+                draft: "false",
+                labelled: "false",
+                base,
+                head,
+                gated: &[],
+            },
+        )?;
+        assert_eq!(output(&outputs, "jail"), Some(jail), "{base}...{head}");
+    }
+    Ok(())
+}
+
+#[test]
+fn workflow_gate_windows_jail_uploads_the_attested_x86_64_test_binary() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let windows = job(&gate, "gate-windows")?;
+    let permissions = windows
+        .as_mapping_get("permissions")
+        .and_then(YamlOwned::as_mapping)
+        .context("gate-windows sets its permissions")?
+        .iter()
+        .map(|(key, value)| {
+            Ok((
+                key.as_str().context("a key")?,
+                value.as_str().context("a value")?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    assert_eq!(
+        permissions,
+        BTreeMap::from([
+            ("attestations", "write"),
+            ("contents", "read"),
+            ("id-token", "write"),
+        ])
+    );
+
+    // Built from the suite's build, then attested, then uploaded; a fork's
+    // run gets no attestation token, so only a branch of this repository
+    // runs the three.
+    let own = "needs.plan.outputs.own == 'true'";
+    let build = step(windows, "jail test binary")?;
+    assert_eq!(text(build, "run"), Some("just jail-test-binary jail-test"));
+    let binary =
+        format!("jail-test/{JAIL_TEST}.exe\njail-test/eawf-jail-probe.exe\njail-test/eawfd.exe\n");
+    let attest = uses(windows, "actions/attest")?;
+    assert_eq!(attest.len(), 1, "gate-windows attests once");
+    let attest = attest[0];
+    let attest_with = attest.as_mapping_get("with").context("attest inputs")?;
+    assert_eq!(text(attest_with, "subject-path"), Some(binary.as_str()));
+    let upload = uses(windows, "actions/upload-artifact")?;
+    assert_eq!(upload.len(), 1, "gate-windows uploads once");
+    let upload = upload[0];
+    let upload_with = upload.as_mapping_get("with").context("upload inputs")?;
+    assert_eq!(
+        text(upload_with, "name"),
+        Some("jail-test-x86_64-${{ needs.plan.outputs.sha }}")
+    );
+    assert_eq!(text(upload_with, "path"), Some(binary.as_str()));
+    assert_eq!(text(upload_with, "if-no-files-found"), Some("error"));
+    for step in [build, attest, upload] {
+        assert_eq!(text(step, "if"), Some(own), "{step:?}");
+    }
+    let position = |wanted: &YamlOwned| -> Result<usize> {
+        steps(windows)?
+            .iter()
+            .position(|step| std::ptr::eq(step, wanted))
+            .context("the step is in the job")
+    };
+    let order = [
+        step_index(windows, "test")?,
+        position(build)?,
+        position(attest)?,
+        position(upload)?,
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+
+    let recipes = recipes()?;
+    let recipe = recipes
+        .get("jail-test-binary")
+        .context("the jail-test-binary recipe")?;
+    let cargo = format!(
+        "cargo test --locked --workspace --test {JAIL_TEST} --no-run --message-format=json-render-diagnostics"
+    );
+    assert!(
+        recipe.body.iter().any(|line| line.contains(&cargo)),
+        "{:?}",
+        recipe.body
+    );
+    Ok(())
+}
+
+/// Runs the `jail-test-binary` recipe into `out` as just runs it, each line
+/// in its own `sh -cu`, with a cargo stand-in that reports the row test's
+/// executable as `exe`, or reports no test executable for `None`.
+#[cfg(target_os = "linux")]
+fn jail_test_binary(out: &Path, exe: Option<&Path>) -> Result<std::process::Output> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = tempfile::tempdir()?;
+    let cargo = scratch.path().join("cargo");
+    fs::write(
+        &cargo,
+        "#!/usr/bin/env bash\n\
+         echo '{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"eawf_hub\"},\"profile\":{\"test\":false},\"executable\":null}'\n\
+         if [ -n \"${FAKE_TEST_EXE:-}\" ]; then\n\
+         printf '{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"windows_jail_escape\"},\"profile\":{\"test\":true},\"executable\":\"%s\"}\\n' \"$FAKE_TEST_EXE\"\n\
+         printf '{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"eawf-jail-probe\"},\"profile\":{\"test\":false},\"executable\":\"%s\"}\\n' \"$FAKE_TEST_EXE\"\n\
+         printf '{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"eawfd\"},\"profile\":{\"test\":false},\"executable\":\"%s\"}\\n' \"$FAKE_TEST_EXE\"\n\
+         fi\n\
+         echo '{\"reason\":\"build-finished\",\"success\":true}'\n",
+    )?;
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))?;
+    let mut path = vec![scratch.path().to_path_buf()];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path = std::env::join_paths(path)?;
+
+    let recipes = recipes()?;
+    let recipe = recipes
+        .get("jail-test-binary")
+        .context("the jail-test-binary recipe")?;
+    let mut last = None;
+    for line in &recipe.body {
+        let mut command = Command::new("sh");
+        command
+            .args(["-cu", line, "jail-test-binary"])
+            .arg(out)
+            .env("PATH", &path)
+            .env_remove("FAKE_TEST_EXE");
+        if let Some(exe) = exe {
+            command.env("FAKE_TEST_EXE", exe);
+        }
+        let output = command.output().context("run sh")?;
+        let failed = !output.status.success();
+        last = Some(output);
+        if failed {
+            break;
+        }
+    }
+    last.context("the recipe has a line")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_windows_jail_test_binary_recipe_copies_the_row_test_executable() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let exe = scratch.path().join("windows_jail_escape-0123abcd.exe");
+    fs::write(&exe, b"MZ jail rows\x00\xff")?;
+    let out = scratch.path().join("jail-test");
+    let output = jail_test_binary(&out, Some(&exe))?;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(out.join(format!("{JAIL_TEST}.exe")))?,
+        b"MZ jail rows\x00\xff"
+    );
+    for sibling in ["eawf-jail-probe", "eawfd"] {
+        assert_eq!(
+            fs::read(out.join(format!("{sibling}.exe")))?,
+            b"MZ jail rows\x00\xff"
+        );
+    }
+
+    // A build that reports no row test executable copies nothing.
+    let missing = scratch.path().join("missing");
+    let output = jail_test_binary(&missing, None)?;
+    assert_ne!(output.status.code(), Some(0));
+    assert!(!missing.join(format!("{JAIL_TEST}.exe")).exists());
+    Ok(())
+}
+
+// The Linux and macOS jail lanes: the row tests of gate-linux and
+// gate-macos, run after the full suite.
+
+/// Each gate leg that runs its own jail rows: the job, the row test binary
+/// its rows step names, the condition of that step, and the two tests the
+/// binary must hold, the rows inside the jail and the jail-off inversion.
+const JAIL_LANES: [(&str, &str, &str, [&str; 2]); 2] = [
+    (
+        "gate-linux",
+        "linux_jail_escape",
+        "${{ !cancelled() && steps.jail-host.outcome == 'success' }}",
+        [
+            "rows_hold_inside_the_jail_of_the_hub_run_launch",
+            "jail_off_fails_exactly_the_negative_control_rows",
+        ],
+    ),
+    (
+        "gate-macos",
+        "macos_jail_escape",
+        "${{ !cancelled() }}",
+        [
+            "rows_hold_inside_the_seatbelt_jail_of_the_hub_run_launch",
+            "jail_off_fails_exactly_the_negative_control_rows",
+        ],
+    ),
+];
+
+/// The lane that also runs the ignored e2e test of the `eawf setup` jail
+/// row, which needs a working bwrap, and that test's path in the eawf-cli
+/// e2e binary.
+const SETUP_JAIL_ROW: (&str, &str) = (
+    "gate-linux",
+    "setup_jail::linux::setup_jail_row_ok_when_bwrap_runs_the_probe_and_the_escape_rows",
+);
+
+/// The lane that also runs every ignored eawf-hub library test, and the
+/// path of the one its log must show, that of the hub commit's pre-commit
+/// hook in the bwrap gate jail.
+const HOOK_JAIL_ROW: (&str, &str) = (
+    "gate-linux",
+    "jail::commit::tests::precommit_jailed_store_unchanged_and_confined_under_bwrap",
+);
+
+/// The source of the eawf-hub test `binary`.
+fn hub_test_source(binary: &str) -> Result<String> {
+    let path = workspace_root()?.join(format!("crates/eawf-hub/tests/{binary}.rs"));
+    fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))
+}
+
+#[test]
+fn workflow_gate_jail_lanes_run_the_rows_and_jail_off_inversion_after_the_suite() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let call = Regex::new(r#"(?m)^\s*(just|rows "\$ROWS" "") jail-rows --test "\$ROWS"(\s|$)"#)?;
+    for (name, binary, condition, tests) in JAIL_LANES {
+        let job = job(&gate, name)?;
+        let rows = step(job, "jail rows")?;
+        let env = rows
+            .as_mapping_get("env")
+            .with_context(|| format!("{name} sets the rows step's env"))?;
+        assert_eq!(text(env, "ROWS"), Some(binary), "{name}");
+        let script = text(rows, "run").context("the rows step runs")?;
+        assert!(call.is_match(script), "{name}: {script}");
+        // A red suite still leaves the jail verdict on the leg.
+        assert_eq!(text(rows, "if"), Some(condition), "{name}");
+        assert!(
+            step_index(job, "test")? < step_index(job, "jail rows")?,
+            "{name}"
+        );
+
+        let functions = test_functions(&hub_test_source(binary)?)?;
+        for test in tests {
+            assert!(functions.contains_key(test), "{binary} has {test}");
+        }
+    }
+
+    // The recipe passes `--test <binary>` to cargo, ahead of the harness
+    // arguments that include every ignored row, and its own Windows row
+    // binary compiles no test on Linux or macOS.
+    let recipes = recipes()?;
+    let recipe = recipes.get("jail-rows").context("the jail-rows recipe")?;
+    let body = recipe.body.first().context("the recipe has a line")?;
+    let (cargo, harness) = body
+        .split_once(" -- ")
+        .with_context(|| format!("the recipe passes harness arguments: {body}"))?;
+    assert!(cargo.ends_with(" \"$@\""), "{body}");
+    assert_eq!(harness, "--include-ignored --test-threads=1");
+    let windows = hub_test_source(JAIL_TEST)?;
+    assert!(windows.lines().any(|line| line == "#![cfg(windows)]"));
+
+    // The Linux rows need bwrap and the user's systemd, so the suite never
+    // runs them: only the jail lane does.
+    let (_, binary, _, tests) = JAIL_LANES[0];
+    let linux = hub_test_source(binary)?;
+    assert!(
+        linux
+            .lines()
+            .any(|line| line == "#![cfg(target_os = \"linux\")]")
+    );
+    let functions = test_functions(&linux)?;
+    for test in tests {
+        assert_eq!(functions.get(test), Some(&true), "{test} is ignored");
+    }
+    Ok(())
+}
+
+#[test]
+fn workflow_gate_jail_lanes_linux_runs_the_ignored_setup_jail_row_after_its_rows() -> Result<()> {
+    let (lane, filter) = SETUP_JAIL_ROW;
+    let gate = workflow("gate.yaml")?;
+    let rows = step(job(&gate, lane)?, "jail rows")?;
+    let env = rows.as_mapping_get("env").context("the rows step's env")?;
+    assert_eq!(text(env, "SETUP_ROW"), Some(filter));
+    let script = text(rows, "run").context("the rows step runs")?;
+    let lines: Vec<&str> = script.lines().map(str::trim).collect();
+    let position = |line: &str| {
+        lines
+            .iter()
+            .position(|found| *found == line)
+            .with_context(|| format!("{lane} runs {line}: {script}"))
+    };
+    assert!(
+        position("rows \"$ROWS\" \"\" jail-rows --test \"$ROWS\" || status=$?")?
+            < position("rows e2e \"$SETUP_ROW\" jail-rows --test e2e \"$SETUP_ROW\" || status=$?")?
+    );
+
+    // The filter names one ignored test, compiled on Linux, in a module
+    // the eawf-cli e2e binary links.
+    let (module, rest) = filter.split_once("::").context("a module path")?;
+    let (inner, test) = rest.split_once("::").context("an inner module")?;
+    let e2e = workspace_root()?.join("crates/eawf-cli/tests/e2e");
+    let main = fs::read_to_string(e2e.join("main.rs"))?;
+    let declaration = format!("mod {module};");
+    assert!(
+        main.lines().any(|line| line == declaration),
+        "{declaration}"
+    );
+    let source = fs::read_to_string(e2e.join(format!("{module}.rs")))?;
+    let linux = format!("#[cfg(target_os = \"linux\")]\nmod {inner} {{");
+    assert!(source.contains(&linux), "{module} has {linux}");
+    assert_eq!(
+        test_functions(&source)?.get(test),
+        Some(&true),
+        "{test} is ignored"
+    );
+    Ok(())
+}
+
+#[test]
+fn workflow_gate_jail_lanes_linux_runs_the_ignored_hub_commit_hook_row_after_the_setup_row()
+-> Result<()> {
+    let (lane, filter) = HOOK_JAIL_ROW;
+    let gate = workflow("gate.yaml")?;
+    let rows = step(job(&gate, lane)?, "jail rows")?;
+    let env = rows.as_mapping_get("env").context("the rows step's env")?;
+    assert_eq!(text(env, "HOOK_ROW"), Some(filter));
+    let script = text(rows, "run").context("the rows step runs")?;
+    let lines: Vec<&str> = script.lines().map(str::trim).collect();
+    let position = |line: &str| {
+        lines
+            .iter()
+            .position(|found| *found == line)
+            .with_context(|| format!("{lane} runs {line}: {script}"))
+    };
+    assert!(
+        position("rows e2e \"$SETUP_ROW\" jail-rows --test e2e \"$SETUP_ROW\" || status=$?")?
+            < position("rows library \"$HOOK_ROW\" jail-lib-rows || status=$?")?
+    );
+
+    // The wanted test is an ignored one in the tests module of the source
+    // file its module path names, so the run cannot be one of no test.
+    let (path, test) = filter.rsplit_once("::").context("a test path")?;
+    let module = path
+        .strip_suffix("::tests")
+        .context("a test in a tests module")?;
+    let file = workspace_root()?
+        .join("crates/eawf-hub/src")
+        .join(format!("{}.rs", module.replace("::", "/")));
+    let source = fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+    assert!(
+        source.contains("\nmod tests {"),
+        "{} has mod tests",
+        file.display()
+    );
+    assert_eq!(
+        test_functions(&source)?.get(test),
+        Some(&true),
+        "{test} is ignored"
+    );
+    Ok(())
+}
+
+/// Every `.rs` file under `folder`.
+fn rust_files(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut folders = vec![folder.to_owned()];
+    let mut files = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The suite skips an ignored test, so each one of eawf-hub and eawf-jail
+/// must be in a run of a gate job: a library test in the unfiltered run of
+/// the Linux lane, and an integration test in a row binary, whose runs
+/// include every ignored test.
+#[test]
+fn workflow_gate_jail_lanes_run_every_ignored_hub_and_jail_test() -> Result<()> {
+    let recipes = recipes()?;
+    let recipe = recipes
+        .get("jail-lib-rows")
+        .context("the jail-lib-rows recipe")?;
+    assert_eq!(
+        recipe.body,
+        [
+            "cargo test --locked --package eawf-hub --package eawf-jail --features eawf-jail/jail-off --lib --no-fail-fast -- --ignored --test-threads=1"
+        ]
+    );
+
+    let crates = ["eawf-hub", "eawf-jail"].map(|name| Path::new("crates").join(name));
+    let root = workspace_root()?;
+    let row_binaries: Vec<PathBuf> = JAIL_LANES
+        .iter()
+        .map(|(_, binary, _, _)| *binary)
+        .chain([JAIL_TEST])
+        .map(|binary| root.join(format!("crates/eawf-hub/tests/{binary}.rs")))
+        .collect();
+    let ignored = Regex::new(r#"^(?:#\[.*\] *)?#\[ignore\b(?: = "([^"]*)")?"#)?;
+    let conditional = Regex::new(r"^(?:#\[.*\] *)?#\[cfg_attr\(.*\bignore\b")?;
+    for krate in crates {
+        let sources = root.join(&krate).join("src");
+        let mut in_library = 0;
+        for path in rust_files(&root.join(&krate))? {
+            let source = fs::read_to_string(&path)?;
+            for line in source.lines().map(str::trim) {
+                let at = path.display();
+                assert!(
+                    !conditional.is_match(line),
+                    "{at}: ignore it always: {line}"
+                );
+                let Some(found) = ignored.captures(line) else {
+                    continue;
+                };
+                if path.starts_with(&sources) {
+                    // The lane that runs it is Linux, so its reason names
+                    // what that lane has and the suite's other legs lack, or
+                    // that it writes outside a jail.
+                    let reason = found.get(1).map_or("", |reason| reason.as_str());
+                    assert!(
+                        ["bwrap", "systemd", "unjailed"]
+                            .iter()
+                            .any(|need| reason.contains(need)),
+                        "{at}: no gate step runs a library test ignored for {reason:?}"
+                    );
+                    in_library += 1;
+                } else {
+                    assert!(
+                        row_binaries.contains(&path),
+                        "{at}: no gate step runs {line}"
+                    );
+                }
+            }
+        }
+        assert!(in_library > 0, "{} has a library row", krate.display());
+    }
+    Ok(())
+}
+
+#[test]
+fn workflow_gate_jail_lanes_linux_host_installs_bubblewrap_and_loads_the_apparmor_profile()
+-> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let linux = job(&gate, "gate-linux")?;
+    let host = step(linux, "jail-host")?;
+    assert_eq!(text(host, "name"), Some("jail host"));
+    assert_eq!(text(host, "if"), Some("${{ !cancelled() }}"));
+    // The suite's own launch of a jailed Run needs the host as the rows do.
+    let order = [
+        step_index(linux, "jail-host")?,
+        step_index(linux, "test")?,
+        step_index(linux, "jail rows")?,
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+    // A host that starts no jail reds the leg and still leaves the suite's
+    // verdict.
+    let suite = step(linux, "test")?;
+    assert_eq!(
+        text(suite, "if"),
+        Some("${{ !cancelled() && steps.worker.outcome == 'success' }}")
+    );
+    assert_eq!(
+        step_index(linux, "worker")? + 1,
+        step_index(linux, "jail-host")?
+    );
+    assert_eq!(text(step(linux, "worker")?, "id"), Some("worker"));
+
+    let script = text(host, "run").context("the jail host step runs")?;
+    let lines: BTreeSet<&str> = script.lines().map(str::trim).collect();
+    assert!(
+        lines.contains("sudo apt-get install -y --no-install-recommends bubblewrap strace"),
+        "{script}"
+    );
+    // The commands eawf prints on Ubuntu 24.04 are the ones the gate runs,
+    // each on its own line, so a wrong command reds the gate.
+    let jail = fs::read_to_string(workspace_root()?.join("crates/eawf-jail/src/linux.rs"))?;
+    let apparmor = Regex::new(
+        r#"const UBUNTU_2404_APPARMOR: \[&str; 2\] = \[\s*r?"([^"]+)",\s*r?"([^"]+)",\s*\];"#,
+    )?
+    .captures(&jail)
+    .context("eawf-jail names the Ubuntu 24.04 AppArmor commands")?;
+    let ordered: Vec<&str> = script.lines().map(str::trim).collect();
+    let commands = [1, 2].map(|group| apparmor.get(group).map(|found| found.as_str()));
+    assert!(
+        ordered
+            .windows(2)
+            .any(|pair| commands == [Some(pair[0]), Some(pair[1])]),
+        "{commands:?}: {script}"
+    );
+    for line in [
+        "sudo loginctl enable-linger \"$(id -un)\"",
+        "sudo systemctl start \"user@$(id -u).service\"",
+    ] {
+        assert!(lines.contains(line), "{line}: {script}");
+    }
+    for variable in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        assert!(
+            lines.contains(format!("echo \"{variable}=${variable}\"").as_str()),
+            "{variable}: {script}"
+        );
+    }
+    assert!(script.contains(">> \"$GITHUB_ENV\""), "{script}");
+    assert!(
+        script.contains("systemd-run --user --scope") && script.contains("/usr/bin/bwrap "),
+        "the host proves a scope and a jail start: {script}"
+    );
+
+    let macos = job(&gate, "gate-macos")?;
+    assert!(
+        step(macos, "jail-host").is_err(),
+        "macOS needs no host step"
+    );
+    Ok(())
+}
+
+/// The AppArmor profile the jail host step loads, which lets only
+/// `/usr/bin/bwrap` create user namespaces on Ubuntu 24.04.
+#[cfg(target_os = "linux")]
+const BWRAP_PROFILE: &str = "abi <abi/4.0>,\ninclude <tunables/global>\n\
+                             profile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n";
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_jail_lanes_linux_host_stops_at_its_first_failing_command() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let gate = workflow("gate.yaml")?;
+    let host = step(job(&gate, "gate-linux")?, "jail-host")?;
+    let scratch = tempfile::tempdir()?;
+    let bin = scratch.path().join("bin");
+    fs::create_dir(&bin)?;
+    // Stand-ins for the host's commands: each logs its call and appends its
+    // stdin to FAKE_HOST_INPUT, and the call numbered FAKE_HOST_FAIL fails.
+    for tool in ["sudo", "systemd-run"] {
+        let target = bin.join(tool);
+        fs::write(
+            &target,
+            "#!/usr/bin/env bash\nprintf '%s %s\\n' \"${0##*/}\" \"$*\" >> \"$FAKE_HOST_LOG\"\n\
+             cat >> \"$FAKE_HOST_INPUT\"\n\
+             [ \"$(wc -l < \"$FAKE_HOST_LOG\")\" -ne \"$FAKE_HOST_FAIL\" ]\n",
+        )?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+    }
+    let mut path = vec![bin];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path = std::env::join_paths(path)?;
+    let path = path.to_str().context("PATH is UTF-8")?;
+    let log = scratch.path().join("host.log");
+    let input = scratch.path().join("host-input");
+    let github_env = scratch.path().join("github-env");
+    let (log_var, input_var, env_var) = (
+        log.display().to_string(),
+        input.display().to_string(),
+        github_env.display().to_string(),
+    );
+    let run = |fail: usize| -> Result<(Ran, Vec<String>, String)> {
+        for file in [&log, &input, &github_env] {
+            fs::write(file, "")?;
+        }
+        let fail = fail.to_string();
+        let ran = run_step(
+            host,
+            scratch.path(),
+            &[
+                ("PATH", path),
+                ("GITHUB_ENV", env_var.as_str()),
+                ("FAKE_HOST_LOG", log_var.as_str()),
+                ("FAKE_HOST_INPUT", input_var.as_str()),
+                ("FAKE_HOST_FAIL", fail.as_str()),
+            ],
+        )?;
+        let calls = fs::read_to_string(&log)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        Ok((ran, calls, fs::read_to_string(&input)?))
+    };
+
+    let (ran, calls, profile) = run(0)?;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    // A failing command stops the step at once, so the jail rows never run
+    // on a host that skipped part of its setup.
+    for fail in 1..=calls.len() {
+        let (ran, made, _) = run(fail)?;
+        let failing = &calls[fail - 1];
+        assert_ne!(ran.code, Some(0), "the step goes on past {failing}");
+        assert_eq!(made, calls[..fail], "the step stops at {failing}");
+    }
+
+    assert_eq!(profile, BWRAP_PROFILE);
+    assert_eq!(
+        calls[..4],
+        [
+            "sudo apt-get update",
+            "sudo apt-get install -y --no-install-recommends bubblewrap strace",
+            "sudo tee /etc/apparmor.d/bwrap",
+            "sudo apparmor_parser -r /etc/apparmor.d/bwrap",
+        ]
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_jail_lanes_linux_fails_a_named_row_that_runs_no_test() -> Result<()> {
+    let (lane, binary, _, _) = JAIL_LANES[0];
+    let (_, setup) = SETUP_JAIL_ROW;
+    let (_, hook) = HOOK_JAIL_ROW;
+    let passed = |test: &str| format!("test {test} ... ok\n\ntest result: ok. 1 passed");
+    let (setup_ok, hook_ok) = (passed(setup), passed(hook));
+    let rows_ok = "test result: ok. 3 passed";
+    let ran = jail_rows(
+        lane,
+        Some(binary),
+        Some((setup, &setup_ok, "0")),
+        Some((hook, &hook_ok, "0")),
+        rows_ok,
+        "0",
+    )?;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+
+    // A filter that matches no test, or only a longer-named one, leaves
+    // cargo green; the step fails and names the row that did not run.
+    let none = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 12 filtered out";
+    let other = passed(&format!("{hook}_too"));
+    for (setup_output, hook_output, label, test) in [
+        (none, hook_ok.as_str(), "e2e", setup),
+        (setup_ok.as_str(), none, "library", hook),
+        (setup_ok.as_str(), other.as_str(), "library", hook),
+    ] {
+        let ran = jail_rows(
+            lane,
+            Some(binary),
+            Some((setup, setup_output, "0")),
+            Some((hook, hook_output, "0")),
+            rows_ok,
+            "0",
+        )?;
+        assert_eq!(ran.code, Some(1), "{label}: {hook_output}");
+        assert_eq!(ran.summary, format!("{label} failed: {test} did not run\n"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_jail_lanes_linux_passes_a_named_row_whose_result_line_a_child_split() -> Result<()>
+{
+    let (lane, binary, _, _) = JAIL_LANES[0];
+    let (_, setup) = SETUP_JAIL_ROW;
+    let (_, hook) = HOOK_JAIL_ROW;
+    let setup_ok = format!("test {setup} ... ok\n\ntest result: ok. 1 passed");
+    // With one test thread libtest prints the name before the test runs,
+    // so a child's output lands between the name and its result.
+    let split = format!(
+        "running 1 test\ntest {hook} ...     Finished `test` profile [unoptimized + debuginfo] \
+         target(s) in 0.07s\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; \
+         280 filtered out; finished in 0.17s"
+    );
+    let ran = jail_rows(
+        lane,
+        Some(binary),
+        Some((setup, &setup_ok, "0")),
+        Some((hook, &split, "0")),
+        "test result: ok. 3 passed",
+        "0",
+    )?;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(ran.summary, "");
+
+    // An ignored run of the named test leaves cargo green but proves
+    // nothing.
+    let ignored =
+        format!("test {hook} ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored");
+    let ran = jail_rows(
+        lane,
+        Some(binary),
+        Some((setup, &setup_ok, "0")),
+        Some((hook, &ignored, "0")),
+        "test result: ok. 3 passed",
+        "0",
+    )?;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(ran.summary, format!("library failed: {hook} did not run\n"));
+    Ok(())
+}
+
+#[test]
+fn workflow_gate_jail_lanes_keep_one_rust_cache_key_per_leg() -> Result<()> {
+    let gate = workflow("gate.yaml")?;
+    let legs = GATE_JOBS
+        .iter()
+        .map(|(name, _)| *name)
+        .chain([JAIL_JOB, EMULATED_JOB]);
+    for name in legs {
+        let cache = uses(job(&gate, name)?, "Swatinem/rust-cache")?;
+        assert_eq!(cache.len(), 1, "{name} restores one cache");
+        // Without a shared key the action keys the cache on the job and
+        // the runner's operating system.
+        let shared = cache[0]
+            .as_mapping_get("with")
+            .and_then(|with| with.as_mapping_get("shared-key"));
+        assert!(shared.is_none(), "{name} shares its cache key");
+    }
+    Ok(())
+}
+
+/// The log libtest prints when each test of `failed` fails, ending with its
+/// list of failed tests.
+#[cfg(target_os = "linux")]
+fn red_log(failed: &[&str]) -> String {
+    let each = |line: fn(&str) -> String| failed.iter().map(|name| line(name)).collect::<String>();
+    format!(
+        "{}\nfailures:\n\n{}\nfailures:\n{}\ntest result: FAILED. 0 passed; {} failed",
+        each(|name| format!("test {name} ... FAILED\n")),
+        each(|name| format!("---- {name} stdout ----\n    output\n\n")),
+        each(|name| format!("    {name}\n")),
+        failed.len()
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workflow_gate_jail_lanes_report_the_failing_row_tests_of_each_lane() -> Result<()> {
+    let (setup_lane, filter) = SETUP_JAIL_ROW;
+    let (hook_lane, hook_filter) = HOOK_JAIL_ROW;
+    let setup_ok = format!("test {filter} ... ok\n\ntest result: ok. 1 passed");
+    let hook_ok = format!("test {hook_filter} ... ok\n\ntest result: ok. 1 passed");
+    for (name, binary, _, [rows, jail_off]) in JAIL_LANES {
+        // The setup and hook rows pass here, so only the rows decide.
+        let setup = (name == setup_lane).then_some((filter, setup_ok.as_str(), "0"));
+        let hook = (name == hook_lane).then_some((hook_filter, hook_ok.as_str(), "0"));
+        let passed = jail_rows(
+            name,
+            Some(binary),
+            setup,
+            hook,
+            "test result: ok. 3 passed; 0 failed",
+            "0",
+        )?;
+        assert_eq!(passed.code, Some(0), "{name}: {}", passed.stderr);
+        assert_eq!(passed.summary, "", "{name}");
+
+        let one = format!("test {jail_off} ... ok\n{}", red_log(&[rows]));
+        let ran = jail_rows(name, Some(binary), setup, hook, &one, "101")?;
+        assert_eq!(ran.code, Some(101), "{name}");
+        assert_eq!(ran.summary, format!("{binary} failed: {rows}\n"));
+
+        let both = red_log(&[rows, jail_off]);
+        let ran = jail_rows(name, Some(binary), setup, hook, &both, "101")?;
+        assert_eq!(ran.code, Some(101), "{name}");
+        assert_eq!(
+            ran.summary,
+            format!("{binary} failed: {rows}, {jail_off}\n")
+        );
+
+        // The build failed: no row ran, and the summary says so.
+        let ran = jail_rows(
+            name,
+            Some(binary),
+            setup,
+            hook,
+            "error: could not compile `eawf-hub`",
+            "101",
+        )?;
+        assert_eq!(ran.code, Some(101), "{name}");
+        assert_eq!(
+            ran.summary,
+            format!("{binary} failed: no row test reported a result\n")
+        );
+    }
+
+    // A red setup jail row fails the step after green rows, and beside red
+    // rows each run names its own failing test.
+    let (_, binary, _, [rows, _]) = JAIL_LANES[0];
+    let red = red_log(&[filter]);
+    let setup = Some((filter, red.as_str(), "101"));
+    let hook = Some((hook_filter, hook_ok.as_str(), "0"));
+    let ran = jail_rows(
+        setup_lane,
+        Some(binary),
+        setup,
+        hook,
+        "test result: ok. 3 passed",
+        "0",
+    )?;
+    assert_eq!(ran.code, Some(101));
+    assert_eq!(ran.summary, format!("e2e failed: {filter}\n"));
+
+    let one = red_log(&[rows]);
+    let ran = jail_rows(setup_lane, Some(binary), setup, hook, &one, "101")?;
+    assert_eq!(ran.code, Some(101));
+    assert_eq!(
+        ran.summary,
+        format!("{binary} failed: {rows}\ne2e failed: {filter}\n")
+    );
+
+    // Red library rows fail the step after green rows and a green setup
+    // row, and name the failing tests of both crates, also one whose result
+    // a build's output split from its name.
+    let jailed = "linux::tests::backend_probe_live_passes_on_this_host";
+    let red_hook = format!(
+        "{}\n\n{}",
+        red_log(&[hook_filter]).replacen(
+            " ... FAILED",
+            " ...     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s\nFAILED",
+            1
+        ),
+        red_log(&[jailed])
+    );
+    let ran = jail_rows(
+        hook_lane,
+        Some(binary),
+        Some((filter, setup_ok.as_str(), "0")),
+        Some((hook_filter, red_hook.as_str(), "101")),
+        "test result: ok. 3 passed",
+        "0",
+    )?;
+    assert_eq!(ran.code, Some(101));
+    assert_eq!(
+        ran.summary,
+        format!("library failed: {hook_filter}, {jailed}\n")
+    );
+    Ok(())
+}
+
+// The Node lane: the TypeScript worker on the fast lane and every gate and
+// nightly test leg.
+
+/// The jobs that build and test the worker, by workflow.
+const NODE_JOBS: [(&str, &str); 7] = [
+    ("ci.yaml", "fast-linux"),
+    ("gate.yaml", "gate-linux"),
+    ("gate.yaml", "gate-macos"),
+    ("gate.yaml", "gate-windows"),
+    ("nightly.yaml", "nightly-linux"),
+    ("nightly.yaml", "nightly-macos"),
+    ("nightly.yaml", "nightly-windows"),
+];
+
+/// The lockfile the npm cache is keyed on.
+const WORKER_LOCKFILE: &str = "worker/claude/package-lock.json";
+
+/// The Node version the worker package declares as its floor, the oldest
+/// its lockfile installs on: the `>=` bound of `engines.node`, which the
+/// lockfile's root entry repeats.
+fn worker_node_floor() -> Result<String> {
+    let read = |name: &str| -> Result<serde_json::Value> {
+        let path = workspace_root()?.join("worker/claude").join(name);
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        Ok(serde_json::from_str(&text)?)
+    };
+    let package = read("package.json")?;
+    let lock = read("package-lock.json")?;
+    let declared = package["engines"]["node"]
+        .as_str()
+        .context("package.json declares engines.node")?;
+    anyhow::ensure!(
+        lock["packages"][""]["engines"]["node"] == declared,
+        "the lockfile root repeats engines.node {declared}"
+    );
+    Ok(declared
+        .strip_prefix(">=")
+        .with_context(|| format!("engines.node {declared} is a >= bound"))?
+        .trim()
+        .to_owned())
+}
+
+/// A string that names a provider login or a secret: a secrets context, a
+/// provider credential variable or a login command.
+fn login_or_secret() -> Result<Regex> {
+    Ok(Regex::new(
+        r"secrets\.|\b(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|CODEX_API_KEY)\b|\b(claude|codex)\s+(login|setup-token)\b|\bnpm\s+login\b",
+    )?)
+}
+
+#[test]
+fn workflow_node_lane_installs_the_worker_floor_with_its_npm_cache_on_every_leg() -> Result<()> {
+    let floor = worker_node_floor()?;
+    for (file, name) in NODE_JOBS {
+        let workflow = workflow(file)?;
+        let job = job(&workflow, name)?;
+        let setup = uses(job, "actions/setup-node")?;
+        assert_eq!(setup.len(), 1, "{name} installs Node once");
+        let with = setup[0]
+            .as_mapping_get("with")
+            .with_context(|| format!("{name} configures setup-node"))?;
+        assert_eq!(
+            text(with, "node-version"),
+            Some(floor.as_str()),
+            "{name} tests on the oldest Node the worker supports"
+        );
+        assert_eq!(text(with, "cache"), Some("npm"), "{name}");
+        assert_eq!(
+            text(with, "cache-dependency-path"),
+            Some(WORKER_LOCKFILE),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn workflow_node_lane_pins_setup_node_by_commit_sha_with_its_tag() -> Result<()> {
+    let pinned = Regex::new(r"^actions/setup-node@[0-9a-f]{40}$")?;
+    for unpinned in [
+        "actions/setup-node@v7",
+        "actions/setup-node@v7.2.0",
+        "actions/setup-node@8fccf15",
+    ] {
+        assert!(!pinned.is_match(unpinned), "{unpinned}");
+    }
+    let tagged = Regex::new(r"^\s*- uses: actions/setup-node@[0-9a-f]{40} # v\d+\.\d+\.\d+$")?;
+    for file in ["ci.yaml", "gate.yaml", "nightly.yaml"] {
+        let workflow = workflow(file)?;
+        for (job_file, name) in NODE_JOBS {
+            if job_file != file {
+                continue;
+            }
+            let setup = uses(job(&workflow, name)?, "actions/setup-node")?;
+            assert!(!setup.is_empty(), "{name} installs Node");
+            for step in setup {
+                let action = text(step, "uses").context("the step uses an action")?;
+                assert!(pinned.is_match(action), "{name} pins {action}");
+            }
+        }
+        let source = fs::read_to_string(workspace_root()?.join(".github/workflows").join(file))?;
+        for line in source
+            .lines()
+            .filter(|line| line.contains("actions/setup-node@"))
+        {
+            assert!(
+                tagged.is_match(line),
+                "{file} names the release tag: {line}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn workflow_node_lane_runs_the_worker_recipe_before_the_tests_without_a_login() -> Result<()> {
+    let detector = login_or_secret()?;
+    for named in [
+        "${{ secrets.ANTHROPIC_API_KEY }}",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "claude setup-token",
+        "codex login --with-api-key",
+    ] {
+        assert!(detector.is_match(named), "{named}");
+    }
+    for plain in ["just worker-test", "worker/claude/package-lock.json", "npm"] {
+        assert!(!detector.is_match(plain), "{plain}");
+    }
+
+    for (file, name) in NODE_JOBS {
+        let workflow = workflow(file)?;
+        let job = job(&workflow, name)?;
+        assert_eq!(
+            text(step(job, "worker")?, "run"),
+            Some("just worker-test"),
+            "{name}"
+        );
+        // The xtask worker tests in the suite need Node as well, so Node
+        // comes before the worker step and both before the tests.
+        let node = steps(job)?
+            .iter()
+            .position(|step| {
+                text(step, "uses").is_some_and(|action| action.starts_with("actions/setup-node@"))
+            })
+            .with_context(|| format!("{name} installs Node"))?;
+        assert!(node < step_index(job, "worker")?, "{name}");
+        assert!(
+            step_index(job, "worker")? < step_index(job, "test")?,
+            "{name}"
+        );
+
+        let mut values = Vec::new();
+        strings(job, &mut values);
+        for value in values {
+            assert!(!detector.is_match(value), "{name} names {value}");
+        }
+    }
+
+    let recipes = recipes()?;
+    let worker = recipes
+        .get("worker-test")
+        .context("the worker-test recipe")?;
+    for line in &worker.body {
+        assert!(!detector.is_match(line), "worker-test runs {line}");
     }
     Ok(())
 }
@@ -1235,6 +3219,71 @@ fn workflow_recipes_every_nightly_job_name_starts_nightly() -> Result<()> {
     assert!(!names.is_empty(), "nightly.yaml has jobs");
     for name in names {
         assert!(name.starts_with("nightly-"), "{name}");
+    }
+    Ok(())
+}
+
+/// The tools `job` installs through install-action.
+fn installed_tools(job: &YamlOwned) -> Result<BTreeSet<&str>> {
+    let install = uses(job, "taiki-e/install-action")?;
+    let with = install
+        .first()
+        .and_then(|step| step.as_mapping_get("with"))
+        .context("the job installs its tools")?;
+    Ok(text(with, "tool")
+        .context("the step names its tools")?
+        .split(',')
+        .collect())
+}
+
+/// A nightly test job runs the suite of its gate job, so it needs every
+/// set-up step the gate job takes before it. Left out are the steps and
+/// tools of the gate's other checks.
+#[test]
+fn workflow_recipes_nightly_test_jobs_set_up_what_their_gate_job_does() -> Result<()> {
+    let (gate, nightly) = (workflow("gate.yaml")?, workflow("nightly.yaml")?);
+    for (gate_name, image) in GATE_JOBS {
+        let name = gate_name.replace("gate-", "nightly-");
+        let (gated, night) = (job(&gate, gate_name)?, job(&nightly, &name)?);
+        assert_eq!(text(night, "runs-on"), Some(image), "{name}");
+        let env = night
+            .as_mapping_get("env")
+            .with_context(|| format!("{name} sets its environment"))?;
+        assert_eq!(text(env, "NEXTEST_PROFILE"), Some("nightly"), "{name}");
+        assert_eq!(text(env, "PROPTEST_CASES"), Some("10000"), "{name}");
+        assert!(!continues_on_error(night), "{name}");
+        for step in steps(night)? {
+            assert!(
+                !continues_on_error(step),
+                "{name} passes over a failing step"
+            );
+        }
+        let mut last = None;
+        for wanted in &steps(gated)?[..step_index(gated, "test")? + 1] {
+            let same = match (text(wanted, "uses"), text(wanted, "name")) {
+                // The nightly run checks out dev and saves no cache.
+                (Some(action), _) => steps(night)?.iter().position(|step| {
+                    text(step, "uses") == Some(action)
+                        && (!action.starts_with("actions/setup-node@") || step == wanted)
+                }),
+                (None, Some("supply chain" | "toolchain")) => continue,
+                (None, _) => steps(night)?.iter().position(|step| step == wanted),
+            };
+            assert!(same.is_some(), "{name} lacks {wanted:?}");
+            assert!(same > last, "{name} takes {wanted:?} too early");
+            last = same;
+        }
+        let missing: Vec<&str> = installed_tools(gated)?
+            .difference(&installed_tools(night)?)
+            .copied()
+            .filter(|tool| !["cargo-deny", "cargo-llvm-cov"].contains(tool))
+            .collect();
+        assert_eq!(missing, Vec::<&str>::new(), "{name}");
+        assert!(
+            text(step(night, "toolchain")?, "run")
+                .is_some_and(|run| run.starts_with("rustup toolchain install")),
+            "{name}"
+        );
     }
     Ok(())
 }

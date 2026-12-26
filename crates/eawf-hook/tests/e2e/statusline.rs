@@ -14,7 +14,6 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -184,60 +183,17 @@ fn run(mut command: Command, stdin: &[u8]) -> io::Result<Output> {
     child.wait_with_output()
 }
 
-/// The `eawf` binary in the folder of [`HOOK`], built once per process
-/// with the Cargo that runs the tests.
-///
-/// [`HOOK`] is `<target-dir>/<profile-folder>/eawf-hook`, so the build
-/// takes its target folder and profile from that path: a run with its own
-/// target folder (`--target-dir`, cargo llvm-cov) then gets `eawf` beside
-/// the hook instead of in Cargo's default folder.
+/// The `eawf` binary in the folder of [`HOOK`], built there once per
+/// process.
 ///
 /// # Errors
 ///
-/// The build failing or yielding no `eawf`, or the built `eawf` landing
-/// outside the folder of [`HOOK`].
+/// The errors of [`eawf_testkit::binary::sibling`].
 fn eawf() -> Result<PathBuf, Box<dyn Error>> {
-    static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-    let built = BUILT.get_or_init(|| {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-        let profile_dir = Path::new(HOOK)
-            .parent()
-            .ok_or_else(|| format!("{HOOK} has no folder"))?;
-        let target_dir = profile_dir
-            .parent()
-            .ok_or_else(|| format!("{HOOK} has no target folder"))?;
-        let profile = match profile_dir.file_name().and_then(|name| name.to_str()) {
-            Some("debug") | None => "dev",
-            Some(name) => name,
-        };
-        let output = Command::new(cargo)
-            .args(["build", "--locked", "-p", "eawf-cli", "--bin", "eawf"])
-            .args(["--profile", profile])
-            .arg("--target-dir")
-            .arg(target_dir)
-            .arg("--message-format=json")
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .stdin(Stdio::null())
-            .stderr(Stdio::inherit())
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(format!("building eawf exited with {}", output.status));
-        }
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|message| {
-                message["reason"] == "compiler-artifact" && message["target"]["name"] == "eawf"
-            })
-            .find_map(|message| message["executable"].as_str().map(PathBuf::from))
-            .ok_or_else(|| "cargo built no eawf executable".to_owned())
-    });
-    let path = built.clone()?;
-    if path.parent() != Path::new(HOOK).parent() {
-        return Err(format!("{} is not beside {HOOK}", path.display()).into());
-    }
-    Ok(path)
+    let folder = Path::new(HOOK)
+        .parent()
+        .ok_or_else(|| format!("{HOOK} has no folder"))?;
+    Ok(eawf_testkit::binary::sibling("eawf", folder)?)
 }
 
 /// The Unix seconds of `YYYY-MM-DDTHH:MM:SS+00:00`.
@@ -249,26 +205,26 @@ fn utc_seconds(text: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
-/// One golden case: its payload with each readable reset moved by the
-/// time since the goldens' clock, its environment and the bytes the
-/// entry points print.
+/// One golden case: its payload, its environment and the bytes the entry
+/// points print.
 struct Case {
     name: String,
-    stdin: Vec<u8>,
+    payload: Value,
     vars: Vec<(String, String)>,
     expected: String,
 }
 
-fn cases() -> Result<Vec<Case>, Box<dyn Error>> {
-    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/statusline");
-    let mut dirs: Vec<PathBuf> = fs::read_dir(&root)?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<_, _>>()?;
-    dirs.sort();
-    let mut cases = Vec::new();
-    for dir in dirs {
-        let mut payload: Value = serde_json::from_slice(&fs::read(dir.join("stdin.json"))?)?;
+impl Case {
+    /// The payload with each readable reset moved by the time since the
+    /// goldens' clock, read now: an entry point run right after prints
+    /// the golden countdown however long the cases waited.
+    ///
+    /// # Errors
+    ///
+    /// A clock before the Unix epoch or past `i64` seconds.
+    fn stdin(&self) -> Result<Vec<u8>, Box<dyn Error>> {
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+        let mut payload = self.payload.clone();
         for window in ["five_hour", "seven_day"] {
             let pointer = format!("/rate_limits/{window}/resets_at");
             if let Some(reset) = payload.pointer_mut(&pointer)
@@ -277,6 +233,19 @@ fn cases() -> Result<Vec<Case>, Box<dyn Error>> {
                 *reset = json!(now + at - GOLDEN_NOW);
             }
         }
+        Ok(serde_json::to_vec(&payload)?)
+    }
+}
+
+fn cases() -> Result<Vec<Case>, Box<dyn Error>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/statusline");
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&root)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<_, _>>()?;
+    dirs.sort();
+    let mut cases = Vec::new();
+    for dir in dirs {
+        let payload = serde_json::from_slice(&fs::read(dir.join("stdin.json"))?)?;
         let vars = fs::read_to_string(dir.join("env"))?
             .lines()
             .filter_map(|line| line.split_once('='))
@@ -288,7 +257,7 @@ fn cases() -> Result<Vec<Case>, Box<dyn Error>> {
             .or_else(|_| fs::read_to_string(dir.join("expected.out")))?;
         cases.push(Case {
             name: dir.file_name().unwrap_or_default().to_string_lossy().into(),
-            stdin: serde_json::to_vec(&payload)?,
+            payload,
             vars,
             expected,
         });
@@ -296,21 +265,19 @@ fn cases() -> Result<Vec<Case>, Box<dyn Error>> {
     Ok(cases)
 }
 
-/// Renders `stdin` with both entry points and returns both outputs.
+/// Renders the bytes `stdin` makes with both entry points and returns
+/// both outputs. `stdin` runs right before each entry point, after any
+/// build of `eawf`, so a clock it reads is the clock of that run.
 fn render_both(
     fixture: &Fixture,
     cwd: &Path,
     vars: &[(&str, &str)],
-    stdin: &[u8],
+    stdin: impl Fn() -> Result<Vec<u8>, Box<dyn Error>>,
 ) -> Result<[Output; 2], Box<dyn Error>> {
-    let hook = run(
-        fixture.command(Path::new(HOOK), &["statusline"], cwd, vars)?,
-        stdin,
-    )?;
-    let cli = run(
-        fixture.command(&eawf()?, &["cc", "statusline"], cwd, vars)?,
-        stdin,
-    )?;
+    let hook = fixture.command(Path::new(HOOK), &["statusline"], cwd, vars)?;
+    let hook = run(hook, &stdin()?)?;
+    let cli = fixture.command(&eawf()?, &["cc", "statusline"], cwd, vars)?;
+    let cli = run(cli, &stdin()?)?;
     Ok([hook, cli])
 }
 
@@ -321,9 +288,6 @@ fn statusline_goldens_match_both_entry_points() -> TestResult {
     for _ in 0..GOLDEN_HOOKS {
         fixture.hook_event("NoSuchEvent", &repo, "session-1")?;
     }
-    // The cases move each reset by the clock; a build after that would
-    // shift the countdown the entry points print.
-    eawf()?;
     let cases = cases()?;
     assert_eq!(cases.len(), 10);
     for case in &cases {
@@ -333,7 +297,7 @@ fn statusline_goldens_match_both_entry_points() -> TestResult {
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_str())),
         );
-        for (output, entry) in render_both(&fixture, &repo, &vars, &case.stdin)?
+        for (output, entry) in render_both(&fixture, &repo, &vars, || case.stdin())?
             .iter()
             .zip(["eawf-hook statusline", "eawf cc statusline"])
         {
@@ -367,7 +331,6 @@ fn statusline_goldens_fit_columns_less_the_settings_padding() -> TestResult {
         fixture.home.join(".claude/settings.json"),
         settings.to_string(),
     )?;
-    eawf()?;
     let cases = cases()?;
     let case = cases
         .iter()
@@ -384,7 +347,7 @@ fn statusline_goldens_fit_columns_less_the_settings_padding() -> TestResult {
             },
         )
     }));
-    for output in render_both(&fixture, &repo, &vars, &case.stdin)? {
+    for output in render_both(&fixture, &repo, &vars, || case.stdin())? {
         assert_eq!(String::from_utf8_lossy(&output.stdout), case.expected);
     }
     Ok(())
@@ -423,7 +386,7 @@ fn statusline_health_renders_never_start_a_hub_or_any_process() -> TestResult {
     fs::create_dir(&plain)?;
     let payload = json!({ "model": { "display_name": "Opus" }, "session_id": "s" });
     for cwd in [&repo, &plain] {
-        for output in render_both(&fixture, cwd, &[], payload.to_string().as_bytes())? {
+        for output in render_both(&fixture, cwd, &[], || Ok(payload.to_string().into_bytes()))? {
             assert_eq!(output.status.code(), Some(0));
             assert_eq!(String::from_utf8_lossy(&output.stderr), "");
             assert!(String::from_utf8_lossy(&output.stdout).contains("Opus"));
@@ -449,7 +412,9 @@ fn statusline_health_ack_hides_hooks_until_a_fresh_failure() -> TestResult {
     fixture.hook_event("PreToolUse", &repo, "session-1")?;
     let line = || -> Result<String, Box<dyn Error>> {
         let payload = json!({ "model": "Opus", "session_id": "s" }).to_string();
-        let [hook, cli] = render_both(&fixture, &repo, &[("NO_COLOR", "1")], payload.as_bytes())?;
+        let [hook, cli] = render_both(&fixture, &repo, &[("NO_COLOR", "1")], || {
+            Ok(payload.as_bytes().to_vec())
+        })?;
         assert_eq!(hook.stdout, cli.stdout);
         Ok(String::from_utf8(hook.stdout)?)
     };

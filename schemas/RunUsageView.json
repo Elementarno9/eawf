@@ -1,0 +1,116 @@
+{
+  "$defs": {
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    },
+    "UsageQuality": {
+      "description": "How far a usage reading is trusted, most trusted first.",
+      "oneOf": [
+        {
+          "const": "measured",
+          "description": "Read from the provider's receipt.",
+          "type": "string"
+        },
+        {
+          "const": "derived",
+          "description": "Computed from measured readings.",
+          "type": "string"
+        },
+        {
+          "const": "estimated",
+          "description": "Estimated without a reading.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "No reading could be had.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `runtime.run.usage.read`: one Run's tokens by kind,\nsummed over its usage records, and the cap it runs under.",
+  "properties": {
+    "cache_read_tokens": {
+      "description": "Input tokens read from the cache.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "cache_write_1h_tokens": {
+      "description": "Tokens written to the one-hour cache.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "cache_write_5m_tokens": {
+      "description": "Tokens written to the five-minute cache.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "cache_write_unclassed_tokens": {
+      "description": "Cache writes whose provider names no lifetime.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "cap_tokens": {
+      "description": "The Run's token cap; `None` for a Run without one, such as a host\nsession.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "input_tokens": {
+      "description": "Input tokens read without the cache.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "output_tokens": {
+      "description": "Output tokens.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "quality": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UsageQuality"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The least trusted quality among the Run's usage records; `None`\nwhen it has none."
+    },
+    "reasoning_tokens": {
+      "description": "Reasoning tokens a provider counts apart from output.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "run": {
+      "$ref": "#/$defs/RunKey",
+      "description": "The Run."
+    }
+  },
+  "required": [
+    "run",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_5m_tokens",
+    "cache_write_1h_tokens",
+    "cache_write_unclassed_tokens",
+    "reasoning_tokens"
+  ],
+  "title": "RunUsageView",
+  "type": "object"
+}

@@ -8,8 +8,8 @@
 //! highest of them all.
 
 use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{BufRead as _, BufReader, ErrorKind};
 use std::path::Path;
 
 use eawf_config::catalogue::CATALOGUE;
@@ -216,17 +216,23 @@ pub fn check_store(
 /// Raises `found` by every header of the segment file at `path` and
 /// returns the count of headers; an absent file has none.
 fn scan_headers(path: &Path, found: &mut Option<Found>) -> Result<u64, StoreError> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match File::open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(StoreError::io(path, &e)),
     };
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
     let mut headers = 0;
-    // A last line without its newline is torn; recovery cuts it.
-    for line in bytes
-        .split_inclusive(|byte| *byte == b'\n')
-        .filter_map(|piece| piece.strip_suffix(b"\n"))
-    {
+    loop {
+        line.clear();
+        reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| StoreError::io(path, &e))?;
+        // The end of the file, or a torn last line, which recovery cuts.
+        let Some(line) = line.strip_suffix(b"\n") else {
+            return Ok(headers);
+        };
         // Most lines are no header; skip their JSON parse.
         if !line.windows(12).any(|window| window == b"segment.open") {
             continue;
@@ -251,7 +257,6 @@ fn scan_headers(path: &Path, found: &mut Option<Found>) -> Result<u64, StoreErro
             .and_then(|writer| serde_json::from_value::<WriterInfo>(writer.clone()).ok());
         Found::raise(found, format, writer);
     }
-    Ok(headers)
 }
 
 /// Returns the `format` of every seal of `repo`.

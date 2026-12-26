@@ -1,0 +1,1 @@
+{"seq":7,"prev":null,"at":"2027-01-14T09:12:40.118Z","kind":"login.paused","actor":"hub","repo":"ABC","data":{"provider":"claude","auth":"subscription","until":"2027-01-14T10:00:00.000Z","cause":"rate_limited"}}

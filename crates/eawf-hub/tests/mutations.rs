@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 
 use eawf_hub::index::{CurrentStatus, EntityKind};
 use eawf_hub::jsonrpc::RpcError;
+use eawf_hub::ops::Call;
 use eawf_hub::ops::domain::apply_transition;
-use eawf_hub::ops::{Call, Dispatch, TABLES};
 use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
 use eawf_hub::repo_state::{RepoState, Repos, Settings};
-use eawf_hub::server::Hub;
+use eawf_hub::server::{Hub, HubParts};
 use eawf_hub::transport::PeerIdentity;
 use eawf_layout::{Class, GITIGNORE_BLOCK, Instance, Repo, RuntimeKind};
 use eawf_model::error::{ErrorCode, ExitCode};
@@ -174,13 +174,11 @@ fn hub(home: &Path, fail_sync: Arc<AtomicBool>) -> Result<Arc<Hub>, Box<dyn Erro
         instance: instance.clone(),
     });
     settings.probe = Arc::new(move |_| Box::new(FailingSync(Arc::clone(&fail_sync))));
-    Ok(Arc::new(Hub {
-        owner: PeerIdentity::Uid(0),
-        dispatch: Dispatch::new(&TABLES),
-        repos: Repos::new(settings),
-        registry: RegistryTask::load(Identity::running(instance, home.to_path_buf())),
-        started_at: std::time::SystemTime::now(),
-    }))
+    Ok(Arc::new(Hub::new(HubParts::new(
+        PeerIdentity::Uid(0),
+        Repos::new(settings),
+        RegistryTask::load(Identity::running(instance, home.to_path_buf())),
+    ))))
 }
 
 /// Makes `dir` a git repository holding a managed tree of `code` with its

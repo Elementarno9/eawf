@@ -12,17 +12,17 @@ use std::sync::Arc;
 
 use eawf_hub::index::{Index, RunsLoaded};
 use eawf_hub::ops::read::collection;
-use eawf_hub::ops::{Dispatch, TABLES};
 use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
 use eawf_hub::repo_state::{Repos, Settings};
 use eawf_hub::resolve::repo_for;
-use eawf_hub::server::{Hub, answer};
+use eawf_hub::server::{Hub, HubParts, answer};
 use eawf_hub::transport::PeerIdentity;
 use eawf_layout::{Class, Instance, Repo};
 use eawf_model::entity_read::EntityGroup as Group;
 use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_model::keys::{RunKey, TaskKey};
 use eawf_model::status::{RunStatus, TaskStatus};
+use eawf_model::urn::Urn;
 use eawf_store::import::convert::{Counterpart, prepare};
 use eawf_store::import::legacy::read_tree;
 use eawf_store::log::{Log, NewRecord};
@@ -137,11 +137,11 @@ impl Fixture {
         state
             .submit(NewRecord {
                 actor: "hub".to_owned(),
-                body: Body::RunStatus(RunStatusSet {
-                    run: RUN.parse::<RunKey>()?,
-                    status: RunStatus::Running,
-                    request: None,
-                }),
+                body: Body::RunStatus(RunStatusSet::moved(
+                    RUN.parse::<RunKey>()?,
+                    RunStatus::Running,
+                    None,
+                )),
             })?
             .await?;
         Ok(fixture)
@@ -170,13 +170,11 @@ impl Fixture {
         }
         .write(&home.path().join(REGISTRY_FILE))?;
         let instance = Instance::parse("test-reads")?;
-        let hub = Arc::new(Hub {
-            owner: PeerIdentity::Uid(0),
-            dispatch: Dispatch::new(&TABLES),
-            repos: Repos::new(Settings::new(writer_info()?)),
-            started_at: std::time::SystemTime::now(),
-            registry: RegistryTask::load(Identity::running(instance, home.path().to_path_buf())),
-        });
+        let hub = Arc::new(Hub::new(HubParts::new(
+            PeerIdentity::Uid(0),
+            Repos::new(Settings::new(writer_info()?)),
+            RegistryTask::load(Identity::running(instance, home.path().to_path_buf())),
+        )));
         Ok(Self {
             _home: home,
             _dir: dir,
@@ -296,8 +294,8 @@ async fn entity_reads_show_and_list_every_group_with_typed_refusals() -> TestRes
         }
         if group == Group::Task {
             task_key = keys.first().map(|key| (*key).to_owned());
-            // The URN is built from the key, never copied from a legacy
-            // row, so a key outside the Task grammar has none.
+            // A legacy row's URN is answered only when it parses, else it is
+            // built from the key, so a key outside the Task grammar has none.
             for row in rows {
                 let key = row["key"].as_str().unwrap_or_default();
                 let typed = key.parse::<TaskKey>().is_ok();
@@ -338,6 +336,63 @@ async fn entity_reads_show_and_list_every_group_with_typed_refusals() -> TestRes
             .is_err_and(|error| error.to_string().contains("-32601")),
         "{event:?}"
     );
+    Ok(())
+}
+
+/// Returns the field `name` a legacy row of `group` stores: beside its
+/// URN in a 0.7.4 row, inside its `record` in a migrated 0.6 one.
+fn stored<'a>(index: &'a Index, group: Group, key: &str, name: &str) -> Option<&'a str> {
+    let row = index.entity(collection(group), key)?;
+    let fields = if row.get("urn").is_none() {
+        row.get("record").unwrap_or(row)
+    } else {
+        row
+    };
+    fields.get(name)?.as_str()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entity_show_answers_the_stored_urn_byte_for_byte_and_an_actions_question() -> TestResult {
+    let fixture = Fixture::imported("F4").await?;
+    let (mut collapsible, mut actions) = (0, 0);
+    for group in Group::ALL {
+        let listed = fixture.call("entity.list", json!({"group": group})).await?;
+        for row in listed["rows"].as_array().ok_or("a list of rows")? {
+            let key = row["key"].as_str().ok_or("a key")?;
+            let shown = fixture
+                .call("entity.show", json!({"group": group, "key": key}))
+                .await?;
+            let record = &shown["record"];
+            let (urn, question) = fixture
+                .index(|index| {
+                    (
+                        stored(index, group, key, "urn").map(str::to_owned),
+                        stored(index, group, key, "question").map(str::to_owned),
+                    )
+                })
+                .await?;
+            if let Some(urn) = urn
+                && let Ok(typed) = urn.parse::<Urn>()
+            {
+                assert_eq!(record["urn"], urn.as_str(), "{group:?} {key}");
+                assert_eq!(row["urn"], urn.as_str(), "{group:?} {key}");
+                if typed.to_string() != urn {
+                    collapsible += 1;
+                }
+            }
+            if group == Group::Action {
+                actions += 1;
+                let question = question.ok_or_else(|| format!("{key} stores no question"))?;
+                assert_eq!(record["title"], question.trim(), "{key}");
+                assert_eq!(row["title"], question.trim(), "{key}");
+            }
+        }
+    }
+    assert!(
+        collapsible > 0,
+        "no stored URN the canonical spelling folds"
+    );
+    assert!(actions > 0, "the fixture holds no pending action");
     Ok(())
 }
 
@@ -613,7 +668,7 @@ mod held_read {
     use eawf_hub::ops::{Call, Dispatch, Method, Reply, TABLES};
     use eawf_hub::resolve::repo_for;
     use eawf_hub::runtime::{self, WORKER_THREADS};
-    use eawf_hub::server::{Hub, serve};
+    use eawf_hub::server::{Hub, HubParts, serve};
     use eawf_hub::transport::PeerIdentity;
     use eawf_hub::transport::unix;
     use serde_json::{Value, json};
@@ -677,15 +732,14 @@ mod held_read {
             let mut tables: Vec<&[Method]> = TABLES.to_vec();
             tables.push(HELD);
             let owner = PeerIdentity::Uid(eawf_platform::process::effective_uid());
-            let hub = Arc::new(Hub {
-                owner,
+            let hub = Arc::new(Hub::new(HubParts {
                 dispatch: Dispatch::new(&tables),
-                repos: Arc::clone(&fixture.hub.repos),
-                started_at: std::time::SystemTime::now(),
-                registry: eawf_hub::registry::RegistryTask::load(
-                    fixture.hub.registry.identity().clone(),
-                ),
-            });
+                ..HubParts::new(
+                    owner,
+                    Arc::clone(&fixture.hub.repos),
+                    eawf_hub::registry::RegistryTask::load(fixture.hub.registry.identity().clone()),
+                )
+            }));
             let socket_dir = tempfile::tempdir()?;
             let path = socket_dir.path().join("hub.sock");
             let server = tokio::spawn(serve(unix::bind(&path)?, hub));

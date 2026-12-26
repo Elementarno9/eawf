@@ -18,6 +18,11 @@ const WORKSPACE_FILES: [&str; 4] = [
     "rust-toolchain.toml",
 ];
 
+/// Root folders outside every crate, each with the crates whose tests
+/// exercise it: the worker tree is bundled and run by the hub's tests and
+/// checked by the xtask worker tests.
+const TESTED_BY: [(&str, [&str; 2]); 1] = [("worker", ["eawf-hub", "xtask"])];
+
 /// Arguments of `cargo xtask affected`.
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -45,8 +50,9 @@ enum Format {
 /// selects none.
 ///
 /// Returns exit status 0 on success, or 2 when the base ref is unknown, git
-/// or `cargo metadata` fails, or their output cannot be read; a usage error
-/// exits 2 from the argument parser.
+/// or `cargo metadata` fails, their output cannot be read, or a changed
+/// folder's testing crate is not a workspace member; a usage error exits 2
+/// from the argument parser.
 pub fn run(args: Args) -> ExitCode {
     match select(&args.base) {
         Ok(crates) => {
@@ -119,6 +125,15 @@ fn select(base: &str) -> Result<BTreeSet<String>> {
         .iter()
         .filter_map(|path| workspace.owner(path))
         .collect();
+    for (folder, testers) in TESTED_BY {
+        if in_workspace.iter().any(|path| path.starts_with(folder)) {
+            for name in testers {
+                queue.push(workspace.id(name).with_context(|| {
+                    format!("{folder}/ is tested by {name}, which is not a workspace member")
+                })?);
+            }
+        }
+    }
     while let Some(id) = queue.pop() {
         if !selected.insert(id.clone()) {
             continue;
@@ -207,6 +222,15 @@ impl Workspace {
             folders,
             dependents,
         })
+    }
+
+    /// The package id of the member named `name`; `None` when no member has
+    /// that name.
+    fn id(&self, name: &str) -> Option<String> {
+        self.members
+            .iter()
+            .find(|(_, member)| *member == name)
+            .map(|(id, _)| id.clone())
     }
 
     /// The id of the member whose folder holds `path`, the innermost one when

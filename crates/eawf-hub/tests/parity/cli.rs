@@ -3,7 +3,6 @@
 //! import of its pre-exchange tree against the hub serving that import.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -59,14 +58,15 @@ pub struct Eawf {
 
 impl Eawf {
     /// The `eawf` of this workspace, with `eawf-hook` beside it, built once
-    /// per process with the Cargo that runs this one, and its catalogue as
-    /// `eawf --json verbs` prints it.
+    /// per process into the folder of the `eawfd` under test, and its
+    /// catalogue as `eawf --json verbs` prints it.
     ///
     /// # Errors
     ///
-    /// Returns why there is none: Cargo cannot be started, the build fails
-    /// or reports no `eawf`, or the catalogue cannot be read; a failure is
-    /// not retried in the same process.
+    /// Returns why there is none: the errors of
+    /// [`eawf_testkit::binary::sibling`] for either binary, or the
+    /// catalogue cannot be read; a failure is not retried in the same
+    /// process.
     pub fn built() -> Result<&'static Self, String> {
         static BUILT: OnceLock<Result<Eawf, String>> = OnceLock::new();
         BUILT.get_or_init(build).as_ref().map_err(Clone::clone)
@@ -248,40 +248,19 @@ fn is_not_built(document: &Value) -> bool {
             .is_some_and(|next| next.starts_with("not built in "))
 }
 
-/// Builds `eawf` and `eawf-hook` and reads the catalogue of the `eawf`
-/// Cargo reports.
+/// Builds `eawf` and `eawf-hook` as siblings of the `eawfd` under test
+/// and reads the catalogue of that `eawf`. A sibling build resolves
+/// features as the workspace test build does, so it finds both binaries
+/// that build linked instead of compiling the dependency graph again.
 fn build() -> Result<Eawf, String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-    let output = eawf_layout::process::command(&cargo)
-        .args([
-            "build",
-            "--locked",
-            "-p",
-            "eawf-cli",
-            "-p",
-            "eawf-hook",
-            "--bin",
-            "eawf",
-            "--bin",
-            "eawf-hook",
-            "--message-format=json",
-        ])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|error| format!("cannot start {}: {error}", cargo.to_string_lossy()))?;
-    if !output.status.success() {
-        return Err(format!("building eawf exited with {}", output.status));
-    }
-    let path = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|message| {
-            message["reason"] == "compiler-artifact" && message["target"]["name"] == "eawf"
-        })
-        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
-        .ok_or_else(|| "cargo built no eawf executable".to_owned())?;
+    let folder = Path::new(env!("CARGO_BIN_EXE_eawfd"))
+        .parent()
+        .ok_or_else(|| "the eawfd under test has no folder".to_owned())?;
+    let sibling = |bin: &str| {
+        eawf_testkit::binary::sibling(bin, folder).map_err(|error| format!("build {bin}: {error}"))
+    };
+    sibling("eawf-hook")?;
+    let path = sibling("eawf")?;
     let verbs = catalogue(&path).map_err(|error| format!("read the verb catalogue: {error}"))?;
     Ok(Eawf { path, verbs })
 }

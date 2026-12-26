@@ -25,6 +25,7 @@ use eawf_store::record::{
 use eawf_store::relpath::RelPath;
 use proptest::prelude::*;
 use proptest::sample::select;
+use proptest::test_runner::TestRunner;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
@@ -165,11 +166,11 @@ fn task(number: u32, actor: &str) -> Result<NewRecord, Box<dyn Error>> {
 fn run(number: u32, actor: &str) -> Result<NewRecord, Box<dyn Error>> {
     Ok(NewRecord {
         actor: actor.to_owned(),
-        body: Body::RunStatus(RunStatusSet {
-            run: format!("RUN-{number:08}").parse::<RunKey>()?,
-            status: RunStatus::ALL[number as usize % RunStatus::ALL.len()],
-            request: None,
-        }),
+        body: Body::RunStatus(RunStatusSet::moved(
+            format!("RUN-{number:08}").parse::<RunKey>()?,
+            RunStatus::ALL[number as usize % RunStatus::ALL.len()],
+            None,
+        )),
     })
 }
 
@@ -814,11 +815,7 @@ fn body_strategy() -> impl Strategy<Value = Body> {
             key::<RunKey>("RUN-[0-9]{8}"),
             select(RunStatus::ALL.to_vec())
         )
-            .prop_map(|(run, status)| Body::RunStatus(RunStatusSet {
-                run,
-                status,
-                request: None
-            })),
+            .prop_map(|(run, status)| Body::RunStatus(RunStatusSet::moved(run, status, None))),
     ]
 }
 
@@ -880,15 +877,19 @@ fn append_then_replay(steps: Vec<Step>) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-proptest! {
-    // Every append syncs its file and every new segment its folder, so a
-    // case costs disk syncs, not CPU: 64 cases of up to 11 steps still
-    // cross months and mix both streams, and stay far inside the
-    // runner's time limit on a disk with slow syncs.
-    #![proptest_config(ProptestConfig::with_cases(64))]
-
-    #[test]
-    fn log_append_replay_prop(steps in prop::collection::vec(step_strategy(), 0..12)) {
-        append_then_replay(steps)?;
-    }
+// Every append syncs its file and every new segment its folder, so a case
+// costs disk syncs, not CPU: 64 cases of up to 11 steps still cross months
+// and mix both streams, and stay far inside the runner's time limit on a
+// disk with slow syncs. `proptest!` would put PROPTEST_CASES, which the
+// nightly run sets to 10000, in place of the 64, so the test drives the
+// runner itself.
+#[test]
+fn log_append_replay_prop() -> TestResult {
+    let mut runner = TestRunner::new(ProptestConfig {
+        source_file: Some(file!()),
+        ..ProptestConfig::with_cases(64)
+    });
+    let steps = prop::collection::vec(step_strategy(), 0..12);
+    runner.run(&steps, append_then_replay)?;
+    Ok(())
 }

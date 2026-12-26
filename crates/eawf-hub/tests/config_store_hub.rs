@@ -11,10 +11,9 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use eawf_hub::ops::store::outcome;
-use eawf_hub::ops::{Dispatch, TABLES};
 use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
 use eawf_hub::repo_state::{Repos, Settings};
-use eawf_hub::server::{Hub, answer};
+use eawf_hub::server::{Hub, HubParts, answer};
 use eawf_hub::transport::PeerIdentity;
 use eawf_layout::{Class, Instance, Repo, RuntimeKind};
 use eawf_model::error::{ErrorCode, ExitCode};
@@ -118,13 +117,11 @@ impl Fixture {
     /// A hub of this home; must be built on a Tokio runtime.
     fn hub(&self) -> Result<Arc<Hub>, Box<dyn Error>> {
         let writer = writer_info()?;
-        Ok(Arc::new(Hub {
-            owner: PeerIdentity::Uid(0),
-            dispatch: Dispatch::new(&TABLES),
-            repos: Repos::new(Settings::new(writer.clone())),
-            registry: RegistryTask::load(Identity::running(writer.instance, self.home.clone())),
-            started_at: std::time::SystemTime::now(),
-        }))
+        Ok(Arc::new(Hub::new(HubParts::new(
+            PeerIdentity::Uid(0),
+            Repos::new(Settings::new(writer.clone())),
+            RegistryTask::load(Identity::running(writer.instance, self.home.clone())),
+        ))))
     }
 
     /// Writes one record, so the store holds a format-2 segment header

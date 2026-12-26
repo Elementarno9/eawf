@@ -10,6 +10,7 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
+use eawf_model::keys::ProjectCode;
 use eawf_store::Repo;
 use serde::Deserialize;
 
@@ -76,12 +77,13 @@ enum SchemaVersion {
     V2,
 }
 
-/// `[project]`: the keys spec 22 allows there.
+/// `[project]`: the keys spec 22 allows there. The code is parsed as a
+/// [`ProjectCode`], so a file with a malformed code never drives a release.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Project {
     #[expect(dead_code, reason = "parsed to hold the table to its closed keys")]
-    code: String,
+    code: ProjectCode,
     #[expect(dead_code, reason = "parsed to hold the table to its closed keys")]
     #[serde(default)]
     name: Option<String>,
@@ -131,7 +133,8 @@ impl RepoConfig {
     ///
     /// - [`RepoConfigError::Invalid`] when the text is not TOML of the
     ///   modelled shape: a missing or unknown `schema_version`, an unknown
-    ///   leaf, a wrong type or an unknown target.
+    ///   leaf, a wrong type, a malformed `project.code` or an unknown
+    ///   target.
     /// - [`RepoConfigError::TargetsInvalid`] when `tag` is combined with
     ///   another target.
     pub fn from_toml(text: &str) -> Result<Self, RepoConfigError> {
@@ -206,6 +209,28 @@ mod tests {
         .unwrap();
         assert_eq!(config.integration_branch, "dev");
         assert!(config.targets.is_empty());
+    }
+
+    #[test]
+    fn repo_config_refuses_a_malformed_project_code() {
+        for code in ["abc", "A", "1AB", "AB C", "ABCDEFGHIJKLMNOPQ", ""] {
+            let text = format!("schema_version = \"2.0\"\n[project]\ncode = \"{code}\"\n");
+            assert!(
+                matches!(
+                    RepoConfig::from_toml(&text),
+                    Err(RepoConfigError::Invalid(_))
+                ),
+                "{code:?} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_config_accepts_project_codes_at_both_length_bounds() {
+        for code in ["AB", "A_-9ABCDEFGHIJKL"] {
+            let text = format!("schema_version = \"2.0\"\n[project]\ncode = \"{code}\"\n");
+            assert!(RepoConfig::from_toml(&text).is_ok(), "{code:?} was refused");
+        }
     }
 
     #[test]

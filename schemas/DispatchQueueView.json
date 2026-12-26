@@ -1,0 +1,212 @@
+{
+  "$defs": {
+    "AdmissionReading": {
+      "additionalProperties": false,
+      "description": "The reading admission decides on.",
+      "properties": {
+        "available_mb": {
+          "description": "The available memory, in MB; `None` when the platform gave no\nreading.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "live_runs": {
+          "description": "The live worker Runs of every repository.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_runs": {
+          "description": "`hub.max_runs`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reserve_mb": {
+          "description": "The memory kept free of Runs, in MB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reviewer_slot_mb": {
+          "description": "The memory kept for the reviewer slot, in MB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_runs",
+        "live_runs",
+        "reserve_mb",
+        "reviewer_slot_mb"
+      ],
+      "type": "object"
+    },
+    "AdmissionWait": {
+      "description": "What a queued Run waits for.",
+      "oneOf": [
+        {
+          "const": "memory",
+          "description": "Available memory, less the reserve and the reviewer slot, is below\nits estimate.",
+          "type": "string"
+        },
+        {
+          "const": "max_runs",
+          "description": "`hub.max_runs` worker Runs are live.",
+          "type": "string"
+        },
+        {
+          "const": "reviewer_slot",
+          "description": "A reviewer Run waits for the one reviewer slot.",
+          "type": "string"
+        },
+        {
+          "const": "login_paused",
+          "description": "Admission on its login is paused by a rate limit or an expired\nlogin.",
+          "type": "string"
+        },
+        {
+          "const": "budget_interlock",
+          "description": "In-flight tokens passed `budget.inflight_tokens`.",
+          "type": "string"
+        }
+      ]
+    },
+    "QueuedRun": {
+      "additionalProperties": false,
+      "description": "One worker Run of a [`DispatchQueueView`].",
+      "properties": {
+        "estimate_mb": {
+          "description": "The memory admission reserves for it, in MB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queued_at": {
+          "$ref": "#/$defs/UtcTimestamp",
+          "description": "When it was queued."
+        },
+        "run": {
+          "$ref": "#/$defs/RunKey",
+          "description": "The Run."
+        },
+        "status": {
+          "$ref": "#/$defs/RunStatus",
+          "description": "Its status: queued, running or suspended."
+        },
+        "task": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Task it works; `None` for a Run not bound to a Task."
+        },
+        "waiting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdmissionWait"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What a queued Run waits for; `None` once it is admitted."
+        }
+      },
+      "required": [
+        "run",
+        "status",
+        "estimate_mb",
+        "queued_at"
+      ],
+      "type": "object"
+    },
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    },
+    "RunStatus": {
+      "description": "The status of a Run.",
+      "oneOf": [
+        {
+          "const": "QUEUED",
+          "description": "Admitted, not started.",
+          "type": "string"
+        },
+        {
+          "const": "RUNNING",
+          "description": "Its process runs.",
+          "type": "string"
+        },
+        {
+          "const": "SUSPENDED",
+          "description": "Waiting for an operator answer; holds no process.",
+          "type": "string"
+        },
+        {
+          "const": "INTERRUPTED",
+          "description": "Stopped by a hub stop; recovery has not decided yet.",
+          "type": "string"
+        },
+        {
+          "const": "COMPLETED",
+          "description": "Finished.",
+          "type": "string"
+        },
+        {
+          "const": "FAILED",
+          "description": "Ended with a failure.",
+          "type": "string"
+        },
+        {
+          "const": "CANCELLED",
+          "description": "Cancelled.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskKey": {
+      "description": "A Task key, `<PROJECT>-<NNNN>`, prefixed by its project's code.",
+      "type": "string"
+    },
+    "UtcTimestamp": {
+      "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `runtime.dispatch.queue.read`: the repository's worker\nRuns that have not ended, and the hub's admission reading they wait on.",
+  "properties": {
+    "admission": {
+      "$ref": "#/$defs/AdmissionReading",
+      "description": "The admission reading of the hub, shared by every repository."
+    },
+    "read_at": {
+      "$ref": "#/$defs/UtcTimestamp",
+      "description": "When the hub answered."
+    },
+    "runs": {
+      "description": "Every queued or live worker Run, in key order.",
+      "items": {
+        "$ref": "#/$defs/QueuedRun"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "runs",
+    "admission",
+    "read_at"
+  ],
+  "title": "DispatchQueueView",
+  "type": "object"
+}

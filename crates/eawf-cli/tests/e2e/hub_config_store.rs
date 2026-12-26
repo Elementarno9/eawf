@@ -14,7 +14,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
-use eawf_layout::{Class, Endpoint, Instance, Repo};
+use eawf_layout::{Class, Endpoint, Env, Instance, Repo, SOCKET_PATH_LIMIT, System, User};
 use eawf_model::keys::TaskKey;
 use eawf_model::status::{Lifecycle as _, TaskStatus};
 use eawf_store::log::{Log, NewRecord};
@@ -438,6 +438,102 @@ fn hub_verbs_install_writes_and_enables_the_units_from_the_records_bin_dir() -> 
     assert_eq!(record["bin_dir"], bin_dir.display().to_string());
     assert_eq!(record["version"], env!("CARGO_PKG_VERSION"));
     assert!(!hub_runs(&home)?, "install started a hub");
+    Ok(())
+}
+
+/// The files in the folder the supervisor reads its units from; none
+/// when the folder does not exist.
+fn unit_files(fake: &FakeSupervisor) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    match fs::read_dir(fake.units()) {
+        Ok(entries) => Ok(entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<_, _>>()?),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A short-root socket folder made by a test, removed on drop: it lies
+/// outside every temporary folder.
+struct ShortRootFolder(PathBuf);
+
+impl Drop for ShortRootFolder {
+    fn drop(&mut self) {
+        // Already gone when the test failed before making it.
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn hub_install_refuses_an_unbindable_socket_folder() -> TestResult {
+    let parent = tempfile::tempdir()?;
+    // Deep enough that eawf-layout moves the socket to a short-root folder.
+    let home = parent.path().join("h".repeat(SOCKET_PATH_LIMIT));
+    fs::create_dir(&home)?;
+    let roots = User {
+        system: System::host(),
+        env: Env::from_iter([("EAWF_HOME", &home)]),
+        home: home.clone(),
+    }
+    .roots(&Instance::parse("test")?);
+    let Endpoint::Socket(socket) = &roots.endpoint else {
+        return Err("a test home has a socket".into());
+    };
+    let folder = socket.parent().ok_or("the socket has no folder")?;
+    assert!(!folder.starts_with(&home), "the socket stayed in the home");
+    fs::create_dir(folder)?;
+    let folder = ShortRootFolder(folder.to_path_buf());
+    // Group and others may enter it, so no hub may bind in it.
+    fs::set_permissions(&folder.0, fs::Permissions::from_mode(0o755))?;
+    let fake = FakeSupervisor::new()?;
+
+    let run = eawf(&home, &home, &["hub", "install", "--json"], &fake.env()?)?;
+
+    assert_eq!(run.code(), Some(4), "{}", run.stderr());
+    let error = &run.json()?["errors"][0];
+    assert_eq!(error["code"], "hub_unsupervised", "{error}");
+    assert_eq!(unit_files(&fake)?, Vec::<PathBuf>::new());
+    assert_eq!(fake.calls(), Vec::<String>::new());
+    assert!(
+        !home.join("instance.json").exists(),
+        "install wrote its record before refusing"
+    );
+    Ok(())
+}
+
+#[test]
+fn hub_install_rewrites_a_stale_bin_dir() -> TestResult {
+    let home = TestHome::new()?;
+    let fake = FakeSupervisor::new()?;
+    let old = tempfile::tempdir()?;
+    let stale = old.path().join("bin");
+    let record_path = home.path().join("instance.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&record_path)?)?;
+    record["bin_dir"] = Value::from(stale.to_str().ok_or("a path that is not UTF-8")?);
+    fs::write(&record_path, record.to_string())?;
+    let running = Path::new(env!("CARGO_BIN_EXE_eawf"))
+        .parent()
+        .ok_or("eawf has no folder")?;
+
+    let run = eawf(home.path(), home.path(), &["hub", "install"], &fake.env()?)?;
+
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let recorded = bin_dir(&home)?;
+    assert_eq!(fs::canonicalize(&recorded)?, fs::canonicalize(running)?);
+    let eawfd = recorded.join("eawfd").display().to_string();
+    let units = unit_files(&fake)?
+        .iter()
+        .map(fs::read_to_string)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(
+        units.iter().any(|unit| unit.contains(&eawfd)),
+        "no unit names {eawfd}: {units:?}"
+    );
+    let stale = stale.display().to_string();
+    assert!(
+        units.iter().all(|unit| !unit.contains(&stale)),
+        "a unit names {stale}: {units:?}"
+    );
     Ok(())
 }
 

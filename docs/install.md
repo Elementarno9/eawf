@@ -1,10 +1,12 @@
 # Install Eä
 
-Eä is an agent-driven development framework. You install three programs: `eawf`, the command line; `eawfd`, the hub daemon that keeps the project state and runs in the background; and `eawf-hook`, the small program that draws the Claude Code status line and that the Claude Code and Codex plugins call once they ship.
+Eä is an agent-driven development framework. You install three programs: `eawf`, the command line; `eawfd`, the hub daemon that keeps the project state and runs in the background; and `eawf-hook`, the small program that draws the Claude Code status line and that the Claude Code and Codex plugins call once they ship. On Linux you also get `eawf-jail-relay`, a helper that `eawfd` starts inside the jail of a confined Run and that you never run yourself. Beside the programs stands the folder `worker-claude`, the Claude worker: `worker-claude.mjs`, a program `eawfd` starts with Node, and `package-lock.json`, from which `eawf setup` installs the Claude Agent SDK it needs. Keep the folder beside `eawfd`: without it no Run starts on the Agent SDK.
 
-## What 0.1.0-dev.3 does
+## What 0.1.0-dev.4 does
 
-0.1.0-dev.3 is the first pre-release with a working hub. `eawfd` keeps the registry of your repositories and one store per repository. `eawf` creates a project with `eawf init`, imports a repository that eawf 0.7.4 manages with `eawf import`, and reads and changes Tracks, Milestones, Batches, Tasks and Runs through the hub. `eawf-hook` draws the status line; called as a hook, it also guards a managed repository against data-loss commands, but no plugin installs it as a hook yet. This build starts no agent: a Run (one agent working on one Task) can be recorded, not started. There is no `eawf setup` and no plugin. See [Known limitations](limitations.md) for what is missing.
+0.1.0-dev.4 is the first pre-release that starts agents. `eawfd` keeps the registry of your repositories and one store per repository, and runs workers: `eawf run dispatch <TASK>` starts a Run (one agent working on one Task) on a Claude or Codex worker inside the agent jail. `eawf` creates a project with `eawf init`, imports a repository that eawf 0.7.4 manages with `eawf import`, and reads and changes Tracks, Milestones, Batches, Tasks and Runs through the hub. `eawf setup` checks and prepares a machine for worker Runs. `eawf-hook` draws the status line; called as a hook, it also guards a managed repository against data-loss commands, but no plugin installs it as a hook yet.
+
+Worker Runs start on Linux, macOS and Windows. On Linux the jail needs bubblewrap (`/usr/bin/bwrap`). On macOS it is `/usr/bin/sandbox-exec`, which macOS ships, and a Run also needs the Command Line Tools for their `git`: install them with `xcode-select --install`. On Windows it is an MXC (Microsoft Execution Containers) process container, which Windows 11 provides from the builds that [What a Run needs on Windows](#what-a-run-needs-on-windows) lists, and a Run also needs Node and Git for Windows. See [Known limitations](limitations.md) for what is missing.
 
 ## Supported platforms
 
@@ -15,7 +17,7 @@ Eä is an agent-driven development framework. You install three programs: `eawf`
 | macOS arm64 (Apple silicon) | `@elementarno/eawf-darwin-arm64` | `elementarno-eawf-darwin-arm64-<version>.tgz` |
 | Windows x86_64 | `@elementarno/eawf-win32-x64` | `elementarno-eawf-win32-x64-<version>.tgz` |
 
-No other platform is supported, including macOS on Intel. Each platform ships one release file, the tarball of its npm platform package, which holds the three binaries under `package/bin/` (with `.exe` on Windows). npm and both install scripts install that same file. Each GitHub Release carries these tarballs, the tarball of the `@elementarno/eawf` launcher package, a `SHA256SUMS` file, `release-manifest.json`, `install.sh` and `install.ps1`.
+No other platform is supported, including macOS on Intel. Each platform ships one release file, the tarball of its npm platform package, which holds `eawf`, `eawfd` and `eawf-hook` under `package/bin/` (with `.exe` on Windows) and, on Linux only, `eawf-jail-relay`, and the folder `worker-claude`, the same on every platform. npm and both install scripts install that same file. Each GitHub Release carries these tarballs, the tarball of the `@elementarno/eawf` launcher package, a `SHA256SUMS` file, `release-manifest.json`, `install.sh` and `install.ps1`.
 
 ## Channels
 
@@ -24,26 +26,28 @@ No other platform is supported, including macOS on Intel. Each platform ships on
 | `latest` | the newest stable release, such as `0.1.0` | `latest` |
 | `next` | the newest release, pre-release or stable, so it is never older than `latest` | `next` |
 
-Until 0.1.0 is released there is no stable release, so `latest` finds nothing. Install a pre-release with channel `next` as the commands below show. Replace `<version>` with the version you want, for example `0.1.0-dev.3`.
+Until 0.1.0 is released there is no stable release, so `latest` finds nothing. Install a pre-release by its version, as the script commands below do, or with npm from `next`. Replace `<version>` with the version you want, for example `0.1.0-dev.4`.
 
 ## Install paths
+
+Take the install script from the release you install, and give it that version, as the commands below do. Each script knows the files of its own release: one from 0.1.0-dev.3 installs 0.1.0-dev.4 without `worker-claude` and `eawf-jail-relay`, and one from 0.1.0-dev.4 refuses 0.1.0-dev.3, which has no such folder, and installs nothing. A pre-release script run with `--channel next` (`-Channel next` on Windows) takes the newest release, which may be a later one than its own.
 
 ### Install script on Linux and macOS
 
 ```sh
-curl -fsSL https://github.com/Elementarno9/eawf/releases/download/v<version>/install.sh | sh -s -- --channel next --no-setup
+curl -fsSL https://github.com/Elementarno9/eawf/releases/download/v<version>/install.sh | sh -s -- --version <version>
 ```
 
 From 0.1.0 on, the stable command is `curl -fsSL https://github.com/Elementarno9/eawf/releases/latest/download/install.sh | sh`.
 
-`install.sh` takes `--channel latest|next` (default `latest`), `--version <semver>` (overrides the channel), `--prefix <dir>` (default `~/.local/bin`) and `--no-setup`. It detects the platform, reads `release-manifest.json` to find the tarball of the platform's npm package, downloads the tarball and `SHA256SUMS`, and checks the tarball's SHA-256 sum before it installs anything. A mismatch stops it with `checksum mismatch for <file>; nothing installed`. When the GitHub command line `gh` is on your `PATH`, it also verifies the build attestation; otherwise it prints `build attestation not checked: gh not found`. It then unpacks the tarball with `tar`, moves `eawf`, `eawfd` and `eawf-hook` from its `package/bin/` into the prefix and prints `eawf --version`. When the prefix is not on your `PATH`, it prints the line to add to your shell. Pass `--no-setup` with 0.1.0-dev.3, because `eawf setup` is not part of this build.
+`install.sh` takes `--channel latest|next` (default `latest`), `--version <semver>` (overrides the channel), `--prefix <dir>` (default `~/.local/bin`) and `--no-setup`. It detects the platform, reads `release-manifest.json` to find the tarball of the platform's npm package, downloads the tarball and `SHA256SUMS`, and checks the tarball's SHA-256 sum before it installs anything. A mismatch stops it with `checksum mismatch for <file>; nothing installed`. When the GitHub command line `gh` is on your `PATH`, it also verifies the build attestation; otherwise it prints `build attestation not checked: gh not found`. It then unpacks the tarball with `tar`, moves `eawf`, `eawfd`, `eawf-hook` and, on Linux, `eawf-jail-relay` from its `package/bin/` into the prefix, with the folder `worker-claude`, which replaces an older one as a whole, and prints `eawf --version`. A tarball that lacks one of these files stops it before it changes an earlier install. When the prefix is not on your `PATH`, it prints the line to add to your shell. Last, it runs `eawf setup` on your terminal, which checks and prepares the machine for worker Runs; without a terminal it prints `next: run eawf setup`. Pass `--no-setup` to skip this step.
 
 ### Install script on Windows
 
 In PowerShell:
 
 ```powershell
-& ([scriptblock]::Create((irm https://github.com/Elementarno9/eawf/releases/download/v<version>/install.ps1))) -Channel next -NoSetup
+& ([scriptblock]::Create((irm https://github.com/Elementarno9/eawf/releases/download/v<version>/install.ps1))) -Version <version> -NoSetup
 ```
 
 From 0.1.0 on, the stable command is `& ([scriptblock]::Create((irm https://github.com/Elementarno9/eawf/releases/latest/download/install.ps1))) -Channel latest`.
@@ -56,7 +60,7 @@ From 0.1.0 on, the stable command is `& ([scriptblock]::Create((irm https://gith
 npm install -g @elementarno/eawf@next
 ```
 
-From 0.1.0 on, `npm install -g @elementarno/eawf` installs the `latest` dist-tag. The package pulls in one optional dependency per platform, which carries that platform's three binaries. Versions 0.7.x and earlier of `@elementarno/eawf` are the older Python product, not this one.
+From 0.1.0 on, `npm install -g @elementarno/eawf` installs the `latest` dist-tag. The package pulls in one optional dependency per platform, which carries that platform's binaries. Versions 0.7.x and earlier of `@elementarno/eawf` are the older Python product, not this one.
 
 ### From source
 
@@ -68,7 +72,22 @@ cargo install --locked --path crates/eawf-hub
 cargo install --locked --path crates/eawf-hook
 ```
 
-A source build has no channel and no attestation.
+These put the programs into `~/.cargo/bin`. Worker Runs need two more parts in the same folder. On Linux, build the relay `eawf-jail-relay` as a static program, for `aarch64-unknown-linux-musl` on arm64:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo install --locked --path crates/eawf-jail-relay --target x86_64-unknown-linux-musl
+```
+
+For Claude workers, build the bundle, which needs `just`, Node 20 or later and npm, and copy it with its lockfile:
+
+```sh
+just worker-build
+mkdir -p ~/.cargo/bin/worker-claude
+cp worker/claude/dist/worker-claude.mjs worker/claude/package-lock.json ~/.cargo/bin/worker-claude/
+```
+
+Then run `eawf setup`, whose `node` item installs the Agent SDK. A source build has no channel and no attestation.
 
 ## Start the hub
 
@@ -124,13 +143,21 @@ Hub-launched Runs on Windows are on by default. Eä runs each worker in a Window
 - If Smart App Control is on, Windows blocks the unsigned binaries with no exception, and `install.ps1` stops and tells you.
 - `install.ps1` installs into `%LOCALAPPDATA%\Programs\eawf\` and adds that folder to your user `Path`. `eawf setup --uninstall` removes the entry.
 
-### What 0.1.0-dev.3 does on Windows
+### What a Run needs on Windows
 
-The limits above describe hub-launched Runs and commands that 0.1.0-dev.3 does not have yet: this build starts no worker, its `eawf doctor` runs only the store checks, and it has no `eawf setup`. What applies to it now is the unsigned-binary notice, Smart App Control and the install folder. The hub listens on a named pipe that only your user can open; [Known limitations](limitations.md) lists what this build does not do on Windows yet. To remove the `Path` entry with this build, follow [Uninstall](#uninstall).
+- Windows 11 24H2 build 26100.9278, 25H2 build 26200.9278 or 26H2 build 26300.9550, or a later build of the same release, with the latest cumulative update. The hub does not go by the build number: before the first Run it starts one container for each drive the Run works on, and refuses the dispatch with `jail_unavailable` and the failing step when that does not work. The `jail` row of `eawf setup` makes the same check. Keep your repositories and the hub home on the system drive, normally `C:`, when you run Windows 11 25H2. On 25H2 build 26200.10251 on Arm64, the one 25H2 build tested, Windows hid a second drive from jailed programs, so git failed there; the hub refuses the dispatch when its check finds this. 26H2 build 26300.10251 on x64 worked on a second drive. Windows Server 2025 does not have this container.
+- Node and Git for Windows in folders on the `PATH` the hub starts with. Without one of them the Run ends FAILED with `jail_unavailable`, which names the missing program. PowerShell 7 is used when its folder is on that `PATH`.
+- A hub that runs in your desktop session. The hub that `eawf hub install` starts at logon does; one started from an SSH session or a service is refused.
+- For Codex workers, `codex.exe` in a folder on that `PATH`. npm puts only the script `codex.cmd` there, which the container cannot start: the hub refuses it with `driver_not_certified` until you add the folder of the `codex.exe` inside the npm package to `PATH`, or install Codex as a program.
+- For Codex workers, Windows Developer Mode, which is off unless you turned it on. The Run reaches the Codex login file through a symbolic link, and Windows lets an ordinary account make one only in Developer Mode. Without it every Codex Run ends FAILED with `run_home_unavailable`. Turn it on in the Windows settings; an API key is no way around it, see [Known limitations](limitations.md).
+
+### What 0.1.0-dev.4 does on Windows
+
+0.1.0-dev.4 starts worker Runs on Windows as described above. Two of the commands named there are not in it yet: its `eawf doctor` does not check variable names, and it has no `eawf setup --uninstall`. The hub listens on a named pipe that only your user can open; [Known limitations](limitations.md) lists what this build does not do on Windows yet. To remove the `Path` entry with this build, follow [Uninstall](#uninstall).
 
 ## Uninstall
 
-0.1.0-dev.3 has no uninstall command. Remove what it wrote in four steps, for each instance you used; `<instance>` is `default` for the published binaries and `dev` for a source build, unless you selected another (see [Instances](#instances)).
+0.1.0-dev.4 has no uninstall command. Remove what it wrote in four steps, for each instance you used; `<instance>` is `default` for the published binaries and `dev` for a source build, unless you selected another (see [Instances](#instances)).
 
 First stop the hub and take it away from the service manager:
 
@@ -161,13 +188,20 @@ First stop the hub and take it away from the service manager:
 
 Then delete the instance's folders listed under [Instances](#instances): the configuration folder, the hub home, which holds the registry, the hub log and any shadow import, and the cache folder.
 
+If `eawf setup` installed the Claude worker's Agent SDK, delete its folder too, once you use no instance any more, as all of them share it. Setup made it read-only, so each command below makes it writable first or removes it all the same:
+
+- Linux: `chmod -R u+w ~/.local/share/eawf/sdk && rm -r ~/.local/share/eawf/sdk`, or the same with `$XDG_DATA_HOME` in place of `~/.local/share` when it is set.
+- macOS: `chmod -R u+w ~/Library/"Application Support"/eawf/sdk && rm -r ~/Library/"Application Support"/eawf/sdk`.
+- Windows, in PowerShell: `Remove-Item -Recurse -Force "$env:LOCALAPPDATA\eawf\sdk"`.
+
 If you ran `eawf statusline install`, remove the `statusLine` entry it wrote from `~/.claude/settings.json`, or from `.claude/settings.local.json` in the repository for `--scope local`. Repositories you ran `eawf init` or `eawf import` in keep their `.ea/` folder and the managed blocks of `.gitignore` and `.gitattributes`; remove them with a commit of your own.
 
-Last, remove the three binaries:
+Last, remove the binaries:
 
-- Install script on Linux and macOS: `rm ~/.local/bin/eawf ~/.local/bin/eawfd ~/.local/bin/eawf-hook`, or the same three names under the `--prefix` you chose.
+- Install script on Linux: `rm -r ~/.local/bin/eawf ~/.local/bin/eawfd ~/.local/bin/eawf-hook ~/.local/bin/eawf-jail-relay ~/.local/bin/worker-claude`, or the same five names under the `--prefix` you chose.
+- Install script on macOS: `rm -r ~/.local/bin/eawf ~/.local/bin/eawfd ~/.local/bin/eawf-hook ~/.local/bin/worker-claude`, or the same four names under the `--prefix` you chose.
 - Install script on Windows: delete the folder `%LOCALAPPDATA%\Programs\eawf\` (or your `-Prefix`), then remove that folder from your user `Path` under "Edit environment variables for your account".
 - npm: `npm uninstall -g @elementarno/eawf`.
-- From source: `cargo uninstall eawf-cli eawf-hub eawf-hook`.
+- From source: `cargo uninstall eawf-cli eawf-hub eawf-hook`, on Linux also `cargo uninstall eawf-jail-relay`, and `rm -r ~/.cargo/bin/worker-claude`.
 
 A later pre-release adds `eawf setup --uninstall`, which also removes the hub units and the files setup wrote; this section will name it once it exists.

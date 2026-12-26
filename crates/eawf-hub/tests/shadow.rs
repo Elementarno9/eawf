@@ -19,11 +19,10 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use eawf_hub::ops::{Dispatch, TABLES};
 use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
 use eawf_hub::repo_state::{Repos, Settings};
 use eawf_hub::resolve::repo_for;
-use eawf_hub::server::{Hub, answer};
+use eawf_hub::server::{Hub, HubParts, answer};
 use eawf_hub::transport::PeerIdentity;
 use eawf_layout::{Class, Instance, Repo, RuntimeKind};
 use eawf_model::error::{ErrorCode, ExitCode};
@@ -130,13 +129,11 @@ impl Fixture {
             instance: instance.clone(),
         });
         settings.idle_drop = idle_drop;
-        let hub = Arc::new(Hub {
-            owner: PeerIdentity::Uid(0),
-            dispatch: Dispatch::new(&TABLES),
-            repos: Repos::new(settings),
-            started_at: SystemTime::now(),
-            registry: RegistryTask::load(Identity::running(instance, home.clone())),
-        });
+        let hub = Arc::new(Hub::new(HubParts::new(
+            PeerIdentity::Uid(0),
+            Repos::new(settings),
+            RegistryTask::load(Identity::running(instance, home.clone())),
+        )));
         Ok(Self {
             _dir: dir,
             root,

@@ -304,7 +304,7 @@
     "idempotency": "key_required",
     "mutating": true,
     "name": "question.open",
-    "request_type": "QuestionSet",
+    "request_type": "QuestionOpenParams",
     "result_type": "QuestionOpenAnswer"
   },
   {

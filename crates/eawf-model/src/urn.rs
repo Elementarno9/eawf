@@ -13,9 +13,11 @@
 //! - `urn:eawf:setting:<leaf>`, a configuration leaf.
 //!
 //! An entity URN prints in the collapsed form when its three container
-//! slots are equal, and in the five-slot form otherwise.
+//! slots are equal, and in the five-slot form otherwise; a URN read by
+//! [`Urn::verbatim`] prints as it was read instead.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
 use schemars::JsonSchema;
@@ -133,10 +135,27 @@ pub enum UrnTarget {
 
 /// A parsed URN. Equality and hashing use the parsed value, so the
 /// collapsed and the five-slot spelling of one entity are equal.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
 pub struct Urn {
     target: UrnTarget,
+    /// The spelling [`Urn::verbatim`] read, which prints in place of the
+    /// canonical one.
+    spelling: Option<String>,
+}
+
+impl PartialEq for Urn {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target
+    }
+}
+
+impl Eq for Urn {}
+
+impl Hash for Urn {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.target.hash(state);
+    }
 }
 
 /// A string or target that is not a URN.
@@ -209,7 +228,25 @@ impl Urn {
                 key: task.to_string(),
             });
         }
-        Ok(Self { target })
+        Ok(Self {
+            target,
+            spelling: None,
+        })
+    }
+
+    /// Parses `urn` and keeps its spelling, so a stored URN prints and
+    /// serializes byte for byte as it was stored; it still equals every
+    /// other spelling of its target.
+    ///
+    /// # Errors
+    ///
+    /// As [`Urn::from_str`].
+    pub fn verbatim(urn: &str) -> Result<Self, UrnError> {
+        let parsed: Self = urn.parse()?;
+        Ok(Self {
+            spelling: Some(urn.to_owned()),
+            ..parsed
+        })
     }
 }
 
@@ -292,8 +329,11 @@ impl From<Urn> for String {
 }
 
 impl fmt::Display for Urn {
-    /// Prints the canonical spelling.
+    /// Prints the spelling [`Urn::verbatim`] read, else the canonical one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(spelling) = &self.spelling {
+            return f.write_str(spelling);
+        }
         match &self.target {
             UrnTarget::Entity {
                 workspace,
@@ -351,7 +391,54 @@ pub fn legacy_member_names_milestone(member: &str, key: &str, code: &str) -> boo
 
 #[cfg(test)]
 mod tests {
-    use super::legacy_member_names_milestone;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash as _, Hasher as _};
+
+    use super::{Urn, UrnError, legacy_member_names_milestone};
+
+    fn hash_of(urn: &Urn) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        urn.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn urn_verbatim_round_trips_a_stored_spelling_byte_for_byte() {
+        for stored in [
+            "eawf://ABC/ABC/ABC/task/ABC-0141",
+            "eawf://ABC/task/ABC-0141",
+            "eawf://WS/ABC/ABC/task/ABC-0141",
+            "eawf://ABC",
+            "urn:eawf:job:JOB-0007",
+        ] {
+            let urn = Urn::verbatim(stored).unwrap();
+            assert_eq!(urn.to_string(), stored);
+            assert_eq!(serde_json::to_value(&urn).unwrap(), stored);
+            let canonical: Urn = stored.parse().unwrap();
+            assert_eq!(urn, canonical, "{stored}");
+            assert_eq!(hash_of(&urn), hash_of(&canonical), "{stored}");
+        }
+        let collapsed: Urn = "eawf://ABC/ABC/ABC/task/ABC-0141".parse().unwrap();
+        assert_eq!(collapsed.to_string(), "eawf://ABC/task/ABC-0141");
+    }
+
+    #[test]
+    fn urn_verbatim_refuses_what_parsing_refuses() {
+        for refused in [
+            "",
+            "eawf://ABC/ABC/_/task/ABC-0141",
+            "eawf://ABC/task/ABC-0141/",
+        ] {
+            assert!(
+                matches!(Urn::verbatim(refused), Err(UrnError::Malformed { .. })),
+                "{refused}"
+            );
+        }
+        assert!(matches!(
+            Urn::verbatim("eawf://ABC/task/MLS-0001"),
+            Err(UrnError::KindMismatch { .. })
+        ));
+    }
 
     #[test]
     fn legacy_member_names_milestone_by_first_segment_code() {

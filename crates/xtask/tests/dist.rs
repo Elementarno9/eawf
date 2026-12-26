@@ -49,11 +49,45 @@ fn exe_suffix(platform: &Platform) -> &'static str {
 
 #[cfg(unix)]
 fn binary_names(platform: &Platform) -> Vec<String> {
-    ["eawf", "eawfd", "eawf-hook"]
+    let mut names: Vec<String> = ["eawf", "eawfd", "eawf-hook"]
         .iter()
         .map(|name| format!("{name}{}", exe_suffix(platform)))
-        .collect()
+        .collect();
+    if platform.os == "linux" {
+        names.push(RELAY.to_owned());
+    }
+    names
 }
+
+/// The jail relay, which only the Linux platforms ship.
+#[cfg(unix)]
+const RELAY: &str = "eawf-jail-relay";
+
+/// The target `name` of `platform` is built for: the matching musl target
+/// for the relay, which links it statically, and the platform's own for
+/// every other binary.
+#[cfg(unix)]
+fn build_triple(platform: &Platform, name: &str) -> String {
+    if name == RELAY {
+        platform.triple.replace("-gnu", "-musl")
+    } else {
+        platform.triple.to_owned()
+    }
+}
+
+/// The files of the Claude worker bundle, by their path in a platform's
+/// folder, each with its path in the checkout after `just worker-build`.
+#[cfg(unix)]
+const BUNDLE: [(&str, &str); 2] = [
+    (
+        "worker-claude/worker-claude.mjs",
+        "worker/claude/dist/worker-claude.mjs",
+    ),
+    (
+        "worker-claude/package-lock.json",
+        "worker/claude/package-lock.json",
+    ),
+];
 
 /// Distinct per platform and binary, and not valid UTF-8, so a mix-up or a
 /// text conversion shows.
@@ -86,8 +120,9 @@ fn recipe_lines(head: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// A cargo target folder holding the release binaries of every platform,
-/// leaving out the binary `omit` names for its triple.
+/// A checkout holding the built worker bundle and a cargo target folder
+/// with the release binaries of every platform, leaving out the binary
+/// `omit` names for its triple.
 #[cfg(unix)]
 struct TargetDir {
     dir: TempDir,
@@ -98,17 +133,27 @@ impl TargetDir {
     fn new(omit: Option<(&str, &str)>) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         for platform in &PLATFORMS {
-            let release = dir
-                .path()
-                .join("target")
-                .join(platform.triple)
-                .join("release");
-            fs::create_dir_all(&release)?;
             for name in binary_names(platform) {
+                let release = dir
+                    .path()
+                    .join("target")
+                    .join(build_triple(platform, &name))
+                    .join("release");
+                fs::create_dir_all(&release)?;
                 if omit != Some((platform.triple, name.as_str())) {
                     fs::write(release.join(&name), binary_bytes(platform, &name))?;
                 }
             }
+        }
+        // A workspace build also leaves a dynamic relay among the gnu
+        // binaries, which must not be the one shipped.
+        for platform in PLATFORMS.iter().filter(|p| p.os == "linux") {
+            let release = dir.path().join("target").join(platform.triple);
+            fs::write(release.join("release").join(RELAY), "dynamic relay")?;
+        }
+        fs::create_dir_all(dir.path().join("worker/claude/dist"))?;
+        for (name, source) in BUNDLE {
+            fs::write(dir.path().join(source), name)?;
         }
         Ok(Self { dir })
     }
@@ -127,6 +172,7 @@ impl TargetDir {
                 .args(["-cu", &line, "dist-binaries", triple])
                 .arg(self.out())
                 .env("CARGO_TARGET_DIR", self.dir.path().join("target"))
+                .current_dir(self.dir.path())
                 .output()
                 .context("run sh")?;
             let failed = !output.status.success();
@@ -141,7 +187,7 @@ impl TargetDir {
 
 #[cfg(unix)]
 #[test]
-fn dist_binaries_recipe_copies_the_three_binaries_of_each_platform() -> Result<()> {
+fn dist_binaries_recipe_copies_the_binaries_of_each_platform() -> Result<()> {
     let target = TargetDir::new(None)?;
     for platform in &PLATFORMS {
         let output = target.binaries(platform.triple)?;
@@ -150,7 +196,13 @@ fn dist_binaries_recipe_copies_the_three_binaries_of_each_platform() -> Result<(
         let copied: BTreeSet<String> = fs::read_dir(&folder)?
             .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
             .collect::<Result<_>>()?;
-        assert_eq!(copied, binary_names(platform).into_iter().collect());
+        let mut expected: BTreeSet<String> = binary_names(platform).into_iter().collect();
+        expected.insert("worker-claude".to_owned());
+        assert_eq!(copied, expected);
+        assert_eq!(fs::read_dir(folder.join("worker-claude"))?.count(), 2);
+        for (name, _) in BUNDLE {
+            assert_eq!(fs::read_to_string(folder.join(name))?, name);
+        }
         for name in binary_names(platform) {
             let bytes = fs::read(folder.join(&name))?;
             assert_eq!(bytes, binary_bytes(platform, &name), "{}", platform.triple);
@@ -194,6 +246,10 @@ fn dist_binaries_recipe_feeds_npm_stage() -> Result<()> {
                 "{folder} {name}"
             );
         }
+        for (name, _) in BUNDLE {
+            let staged_text = fs::read_to_string(staged.join(folder).join("bin").join(name))?;
+            assert_eq!(staged_text, name, "{folder}");
+        }
     }
     Ok(())
 }
@@ -209,6 +265,164 @@ fn dist_binaries_recipe_fails_on_a_missing_binary() -> Result<()> {
             assert!(stderr(&output).contains(&name), "{}", stderr(&output));
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dist_binaries_recipe_fails_on_a_missing_worker_bundle_file() -> Result<()> {
+    for platform in &PLATFORMS {
+        for (_, source) in BUNDLE {
+            let target = TargetDir::new(None)?;
+            fs::remove_file(target.dir.path().join(source))?;
+            let output = target.binaries(platform.triple)?;
+            assert_ne!(
+                output.status.code(),
+                Some(0),
+                "{} {source}",
+                platform.triple
+            );
+            assert!(stderr(&output).contains(source), "{}", stderr(&output));
+        }
+    }
+    Ok(())
+}
+
+// The worker-build recipe
+
+/// The line of the `worker-build` recipe that holds `part`.
+#[cfg(unix)]
+fn worker_build_line(part: &str) -> Result<String> {
+    recipe_lines("worker-build:")?
+        .into_iter()
+        .find(|line| line.contains(part))
+        .with_context(|| format!("worker-build has a line with {part}"))
+}
+
+/// Runs the recipe line `line` in the checkout `root`.
+#[cfg(unix)]
+fn run_line(line: &str, root: &Path) -> Result<Output> {
+    Command::new("sh")
+        .args(["-cu", line])
+        .current_dir(root)
+        .output()
+        .context("run sh")
+}
+
+/// The part of the `worker-build` recipe that adds the licences.
+#[cfg(unix)]
+const LICENCES: &str = "LICENSE";
+
+#[cfg(unix)]
+#[test]
+fn worker_build_recipe_adds_the_licence_of_each_package_the_metafile_lists() -> Result<()> {
+    let line = worker_build_line(LICENCES)?;
+    let dir = tempfile::tempdir()?;
+    let package = dir.path().join("worker/claude");
+    let file = package.join("dist/worker-claude.mjs");
+    fs::create_dir_all(package.join("dist"))?;
+    // In the order the notices must have, which is not that of the metafile.
+    let packages = [
+        "node_modules/@scope/two",
+        "node_modules/one",
+        "node_modules/one/node_modules/three",
+    ];
+    for name in packages.iter().chain(&["node_modules/not-bundled"]) {
+        fs::create_dir_all(package.join(name))?;
+        let text = format!("licence of {name}\r\nsecond line\r\n");
+        fs::write(package.join(name).join("LICENSE"), text)?;
+    }
+    // Written as text, as serde_json would sort the keys.
+    let metafile = r#"{
+        "inputs": {"node_modules/not-bundled/x.js": {}},
+        "outputs": {"dist/worker-claude.mjs": {"inputs": {
+            "node_modules/one/node_modules/three/d.js": {},
+            "node_modules/one/lib/b.js": {},
+            "node_modules/one/a.js": {},
+            "node_modules/@scope/two/c.js": {},
+            "src/main.ts": {}
+        }}}
+    }"#;
+    fs::write(
+        package.join("node_modules/worker-claude.meta.json"),
+        metafile,
+    )?;
+    fs::write(&file, "main();\n")?;
+    let output = run_line(&line, dir.path())?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let notices: String = packages
+        .iter()
+        .map(|name| format!("\n/* {name}\n\nlicence of {name}\nsecond line\n*/\n"))
+        .collect();
+    assert_eq!(
+        fs::read_to_string(&file)?,
+        format!("main();\n{notices}"),
+        "each bundled package once, sorted, with LF line ends"
+    );
+    Ok(())
+}
+
+/// Copies the worker package from `from` to `to` without its installed
+/// packages and build output.
+#[cfg(unix)]
+fn copy_worker(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (path, name) = (entry.path(), entry.file_name());
+        if name == "node_modules" || name == "dist" {
+            continue;
+        }
+        if path.is_dir() {
+            copy_worker(&path, &to.join(name))?;
+        } else {
+            fs::copy(&path, to.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_build_recipe_ends_the_real_bundle_with_the_zod_licence_or_fails() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let package = dir.path().join("worker/claude");
+    copy_worker(&workspace_root()?.join("worker/claude"), &package)?;
+    let bundle = package.join("dist/worker-claude.mjs");
+    let lines = recipe_lines("worker-build:")?;
+    let (_, build) = lines[0]
+        .split_once("--ignore-scripts && ")
+        .context("the recipe installs, then builds")?;
+    // The second build reuses the installed packages.
+    let again = format!("cd worker/claude && {build}");
+    let mut built = Vec::new();
+    for build in [&lines[0], &again] {
+        for line in [build, &lines[1]] {
+            let output = run_line(line, dir.path())?;
+            assert_eq!(output.status.code(), Some(0), "{line}: {}", stderr(&output));
+        }
+        built.push(fs::read_to_string(&bundle)?);
+    }
+    assert_eq!(built[0], built[1], "two builds give the same bytes");
+    let (_, notices) = built[0]
+        .split_once("\n/* node_modules/")
+        .context("the bundle ends with notices")?;
+    assert!(notices.starts_with("zod\n"), "{notices}");
+    assert!(
+        notices.contains("Copyright (c) 2025 Colin McDonnell"),
+        "{notices}"
+    );
+    assert!(!notices.contains("claude-agent-sdk"), "{notices}");
+    assert!(!built[0].contains('\r'));
+
+    fs::remove_file(package.join("node_modules/zod/LICENSE"))?;
+    let output = run_line(&worker_build_line(LICENCES)?, dir.path())?;
+    assert_ne!(output.status.code(), Some(0));
+    assert!(
+        stderr(&output).contains("node_modules/zod/LICENSE"),
+        "{}",
+        stderr(&output)
+    );
     Ok(())
 }
 
@@ -490,6 +704,238 @@ fn dist_manifest_lists_assets_only_from_a_complete_release_folder() -> Result<()
     let first = fs::read(dist.manifest_path())?;
     assert_eq!(dist.run(SHA, REPOSITORY)?.status.code(), Some(1));
     assert_eq!(fs::read(dist.manifest_path())?, first);
+    Ok(())
+}
+
+// No MXC telemetry routing in a release build.
+
+/// The TraceLogging provider metadata mxc-sdk compiles in for its
+/// `Microsoft.MXC` provider: a little-endian 16-bit total size, the
+/// provider name and its NUL, then for a routed build the provider group
+/// trait (16-bit size 19, type 1, the 16-byte group GUID).
+fn mxc_provider_metadata(group: Option<[u8; 16]>) -> Vec<u8> {
+    let mut meta = vec![0, 0];
+    meta.extend_from_slice(b"Microsoft.MXC\0");
+    if let Some(group) = group {
+        meta.extend_from_slice(&[19, 0, 1]);
+        meta.extend_from_slice(&group);
+    }
+    let size = u16::try_from(meta.len()).unwrap_or(u16::MAX).to_le_bytes();
+    meta[..2].copy_from_slice(&size);
+    meta
+}
+
+/// A Windows binary holding the MXC provider metadata among other bytes.
+fn windows_binary(group: Option<[u8; 16]>) -> Vec<u8> {
+    let mut bytes = b"MZ\x90\x00 eawfd.exe ".to_vec();
+    bytes.extend(mxc_provider_metadata(group));
+    bytes.extend([0x00, 0xff, 0x7f, 0x80]);
+    bytes
+}
+
+/// The npm platform tarball of `package` with `bin/<name>` holding `binary`.
+fn platform_tarball(package: &str, name: &str, binary: &[u8]) -> Result<Vec<u8>> {
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gzip);
+    let manifest = serde_json::to_vec(&json!({"name": package, "version": VERSION}))?;
+    let bin = format!("package/bin/{name}");
+    for (path, bytes) in [
+        ("package/package.json", manifest.as_slice()),
+        (bin.as_str(), binary),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(u64::try_from(bytes.len())?);
+        header.set_mode(0o755);
+        tar.append_data(&mut header, path, bytes)?;
+    }
+    Ok(tar.into_inner()?.finish()?)
+}
+
+#[test]
+fn dist_no_mxc_routing_manifest_refuses_a_tarball_whose_binary_embeds_the_routing_group()
+-> Result<()> {
+    let windows = PLATFORMS
+        .iter()
+        .find(|platform| platform.triple == "x86_64-pc-windows-msvc")
+        .context("the platform map ships Windows x86_64")?;
+    let group = [
+        0x82, 0x92, 0x3b, 0xf7, 0x10, 0xf6, 0xa7, 0x4f, 0xba, 0x62, 0x70, 0x83, 0x53, 0xd1, 0x62,
+        0xc4,
+    ];
+    // The unrouted metadata is a strict prefix of the routed one but for
+    // its size, so only the group trait tells them apart.
+    assert_eq!(mxc_provider_metadata(None).len(), 16);
+    assert_eq!(mxc_provider_metadata(Some(group)).len(), 35);
+
+    for (case, binary, code) in [
+        ("an unrouted build", windows_binary(None), 0),
+        ("a routed build", windows_binary(Some(group)), 1),
+        (
+            "a routed build with a zero group",
+            windows_binary(Some([0; 16])),
+            1,
+        ),
+    ] {
+        for name in ["eawfd.exe", "eawf-hook.exe"] {
+            let dist = DistDir::new()?;
+            let tarball = tarball_name(windows.package, VERSION);
+            fs::write(
+                dist.path().join(&tarball),
+                platform_tarball(windows.package, name, &binary)?,
+            )?;
+            let output = dist.run(SHA, REPOSITORY)?;
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{case} {name}: {}",
+                stderr(&output)
+            );
+            assert_eq!(dist.manifest_path().exists(), code == 0, "{case} {name}");
+            if code != 0 {
+                let message = stderr(&output);
+                assert!(
+                    message.contains(&tarball) && message.contains(name),
+                    "{case}: {message}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the `build-release` recipe for `triple` as just runs it, the recipe
+/// it depends on first and each line in its own `sh -cu`, with a cargo stand-in that records whether
+/// `MXC_TELEMETRY_COMPONENT_PATH` is set and empty, and writes one mxc-sdk
+/// build script output per value of `eligible`, as cargo lays them out.
+#[cfg(unix)]
+fn build_release(triple: &str, eligible: &[&str]) -> Result<(Output, String)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = tempfile::tempdir()?;
+    let bin = scratch.path().join("bin");
+    fs::create_dir(&bin)?;
+    let cargo = bin.join("cargo");
+    fs::write(
+        &cargo,
+        "#!/bin/sh\n\
+         if [ \"${MXC_TELEMETRY_COMPONENT_PATH+set}\" = set ]; then\n\
+         printf 'component path [%s]\\n' \"$MXC_TELEMETRY_COMPONENT_PATH\" >> \"$FAKE_CARGO_LOG\"\n\
+         else\n\
+         echo 'component path unset' >> \"$FAKE_CARGO_LOG\"\n\
+         fi\n\
+         printf '%s\\n' \"$*\" >> \"$FAKE_CARGO_LOG\"\n\
+         n=0\n\
+         for value in $FAKE_ELIGIBLE; do\n\
+         n=$((n + 1))\n\
+         run=\"$CARGO_TARGET_DIR/$FAKE_TRIPLE/release/build/mxc-sdk/hash$n/run\"\n\
+         mkdir -p \"$run\"\n\
+         printf 'cargo::rustc-env=MXC_BUILD_EVENT_KEYWORD=1\\ncargo::rustc-env=MXC_BUILD_REQUIRED_COLLECTION_ELIGIBLE=%s\\n' \"$value\" > \"$run/stdout\"\n\
+         done\n",
+    )?;
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))?;
+    let log = scratch.path().join("cargo.log");
+    fs::write(&log, "")?;
+    let mut path = vec![bin];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+
+    let mut last = None;
+    let mut lines = recipe_lines("build-eawf-jail-relay target:")?;
+    lines.extend(recipe_lines(
+        "build-release target: (build-eawf-jail-relay target)",
+    )?);
+    for line in lines {
+        let output = Command::new("sh")
+            .args(["-cu", &line, "build-release", triple])
+            .env("PATH", std::env::join_paths(&path)?)
+            .env("CARGO_TARGET_DIR", scratch.path().join("target"))
+            .env_remove("MXC_TELEMETRY_COMPONENT_PATH")
+            .env("FAKE_CARGO_LOG", &log)
+            .env("FAKE_TRIPLE", triple)
+            .env("FAKE_ELIGIBLE", eligible.join(" "))
+            .output()
+            .context("run sh")?;
+        let failed = !output.status.success();
+        last = Some(output);
+        if failed {
+            break;
+        }
+    }
+    Ok((
+        last.context("the recipe has a line")?,
+        fs::read_to_string(&log)?,
+    ))
+}
+
+#[cfg(unix)]
+#[test]
+fn dist_no_mxc_routing_build_release_builds_unrouted_and_requires_collection_eligible_0()
+-> Result<()> {
+    let windows = "x86_64-pc-windows-msvc";
+    let (output, log) = build_release(windows, &["0"])?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        log,
+        format!("component path []\nbuild --locked --release --bins --target {windows}\n")
+    );
+
+    for (case, eligible) in [
+        ("an eligible build", &["1"][..]),
+        (
+            "an eligible build beside an ineligible one",
+            &["0", "1"][..],
+        ),
+        ("no mxc-sdk build output", &[][..]),
+    ] {
+        let (output, _) = build_release(windows, eligible)?;
+        assert_ne!(output.status.code(), Some(0), "{case}");
+        assert!(
+            stderr(&output).contains("MXC_BUILD_REQUIRED_COLLECTION_ELIGIBLE"),
+            "{case}: {}",
+            stderr(&output)
+        );
+    }
+
+    // mxc-sdk is a Windows dependency only, so no other build has its output.
+    for platform in PLATFORMS.iter().filter(|p| p.triple != windows) {
+        let (output, _) = build_release(platform.triple, &[])?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}: {}",
+            platform.triple,
+            stderr(&output)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dist_build_release_builds_the_relay_for_the_musl_target_of_each_linux_target() -> Result<()> {
+    for (triple, relay) in [
+        (
+            "x86_64-unknown-linux-gnu",
+            Some("x86_64-unknown-linux-musl"),
+        ),
+        (
+            "aarch64-unknown-linux-gnu",
+            Some("aarch64-unknown-linux-musl"),
+        ),
+        ("aarch64-apple-darwin", None),
+        ("x86_64-pc-windows-msvc", None),
+    ] {
+        let (output, log) = build_release(triple, &["0"])?;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let calls: Vec<&str> = log.lines().filter(|l| l.starts_with("build ")).collect();
+        let mut wanted: Vec<String> = relay
+            .iter()
+            .map(|musl| format!("build --locked --release -p {RELAY} --target {musl}"))
+            .collect();
+        wanted.push(format!("build --locked --release --bins --target {triple}"));
+        assert_eq!(calls, wanted, "{triple}");
+    }
     Ok(())
 }
 

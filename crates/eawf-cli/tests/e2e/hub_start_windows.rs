@@ -1,44 +1,37 @@
 //! The Windows start path: without the autostart value no verb starts a
 //! hub and `eawf status` exits 4 with `hub_unsupervised`; with the value,
 //! the hub that `eawf hub install` starts outlives the `eawf` process that
-//! started it. The second test writes the current user's `Run` key, so
-//! both are ignored by default and the Windows gate leg runs them with
-//! `--include-ignored`.
+//! started it. The second test writes the current user's `Run` key and
+//! removes it again.
 #![cfg(windows)]
 
 use std::error::Error;
-use std::fs::{self, File, TryLockError};
-use std::io::ErrorKind;
+use std::fs;
 use std::process::{Output, Stdio};
 
+use eawf_layout::Endpoint;
 use eawf_platform::supervisor::{RUN_KEY, read_run_value, remove_run_value};
 use eawf_testkit::TestHome;
 use serde_json::Value;
 
+use crate::hub_install_windows::{hub_log, output_once_exited};
 use crate::pipe_windows::{Fixture, describe, document, pipe_exists, test_instance};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn eawf(home: &TestHome, args: &[&str]) -> Result<Output, Box<dyn Error>> {
-    Ok(eawf_layout::process::command(env!("CARGO_BIN_EXE_eawf"))
-        .args(args)
-        .env("EAWF_HOME", home.path())
-        .env_remove("EAWF_INSTANCE")
-        .stdin(Stdio::null())
-        .output()?)
+    let mut command = eawf_layout::process::command(env!("CARGO_BIN_EXE_eawf"));
+    output_once_exited(home.select(&mut command).args(args).stdin(Stdio::null()))
 }
 
-/// Whether a hub holds the lock on the home's `hub.json`.
+/// Whether the hub of `home` runs: its named pipe exists. A Windows hub
+/// takes no lock on its `hub.json`; the pipe is its single-instance claim.
 fn hub_runs(home: &TestHome) -> Result<bool, Box<dyn Error>> {
-    let file = match File::open(&home.roots().hub_json) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    match file.try_lock_shared() {
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(error)) => Err(error.into()),
+    match &home.roots().endpoint {
+        Endpoint::Pipe(pipe) => Ok(pipe_exists(
+            &pipe.name(&eawf_platform::sid::current_user_sid()?),
+        )),
+        Endpoint::Socket(path) => Err(format!("a socket endpoint: {}", path.display()).into()),
     }
 }
 
@@ -59,7 +52,6 @@ fn stop_hub(home: &TestHome) {
 }
 
 #[test]
-#[ignore = "the Windows gate leg runs the start path checks"]
 fn hub_start_windows_without_the_autostart_value_starts_nothing_and_exits_4() -> TestResult {
     let fixture = Fixture::new()?;
     let instance = test_instance();
@@ -94,22 +86,26 @@ fn hub_start_windows_without_the_autostart_value_starts_nothing_and_exits_4() ->
 }
 
 #[test]
-#[ignore = "writes the current user's Run key and starts a hub; the Windows gate leg runs it"]
 fn hub_start_windows_with_the_autostart_value_the_hub_outlives_its_starter() -> TestResult {
     let home = TestHome::new()?;
     let name = format!("eawf-hub-{}", home.instance());
 
-    let output = eawf(&home, &["hub", "install"])?;
+    let output = eawf(&home, &["hub", "install"]);
     let outlives = hub_runs(&home);
+    let log = hub_log(&home);
     stop_hub(&home);
     remove_run_value(RUN_KEY, &name)?;
+    let output = output?;
 
     assert_eq!(
         output.status.code(),
         Some(0),
-        "{}",
+        "{}\n{log}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(outlives?, "the hub ended with the eawf that started it");
+    assert!(
+        outlives?,
+        "the hub ended with the eawf that started it\n{log}"
+    );
     Ok(())
 }

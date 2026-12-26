@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use eawf_cli::decode::Answer;
-use eawf_layout::{Class, DiscoverError, Env, Repo};
+use eawf_layout::{Class, DiscoverError, Env, Repo, slash};
 use eawf_model::error::ExitCode;
 use eawf_model::repo_ops::{
     Classified, InitQuestion, InitWorkspace, RepoInitAnswer, RepoInitParams,
@@ -352,13 +352,7 @@ fn local_preview(cwd: &Path, invocation: &Invocation) -> Result<(), Failure> {
             };
             let mut files: Vec<String> = [repo.config(), repo.decisions()]
                 .iter()
-                .filter_map(|path| path.strip_prefix(&main_root).ok())
-                .map(|path| {
-                    path.components()
-                        .map(|part| part.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/")
-                })
+                .filter_map(|path| slash(path.strip_prefix(&main_root).ok()?).ok())
                 .collect();
             files.extend(GIT_FILES.map(str::to_owned));
             let folder = main_root

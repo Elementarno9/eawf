@@ -18,12 +18,13 @@ use eawf_model::entity_read::{
 };
 use eawf_model::error::{DomainError, ErrorCode, RefusedStatus};
 use eawf_model::keys::ProjectCode;
+use eawf_model::plan::EffortBucket;
 use eawf_model::projection::RouteReadParams;
 use eawf_model::protocol::{NativeStatus, PROTOCOL, StatusParams, StatusResult};
 use eawf_model::seal::{Seal, UtcTimestamp};
 use eawf_model::status::{Lifecycle as _, MilestoneStatus, TaskStatus};
 use eawf_model::urn::{EntityKey, Urn, UrnTarget};
-use serde::Serialize;
+use serde::{Deserialize as _, Serialize};
 use serde_json::{Value, json};
 
 use super::{Call, Method, Reply, params, result, validated};
@@ -461,6 +462,9 @@ fn task_detail(row: &Value) -> EntityDetail {
         priority: text(fields.get("priority")),
         criteria,
         write_claims: texts(fields.get("write_claims")),
+        effort_bucket: fields
+            .get("effort_bucket")
+            .and_then(|bucket| EffortBucket::deserialize(bucket).ok()),
     })
 }
 
@@ -500,14 +504,34 @@ impl Record {
         }
     }
 
+    /// Returns the record's address as the entity reads answer it: the
+    /// stored one, spelled as stored, when it parses, else the one built
+    /// from its key.
+    fn typed_urn(&self, project: &ProjectCode, group: EntityGroup) -> Option<Urn> {
+        self.urn
+            .as_deref()
+            .and_then(|urn| Urn::verbatim(urn).ok())
+            .or_else(|| urn_of(project, group, &self.key))
+    }
+
+    /// Returns the record's title as the entity reads answer it: a pending
+    /// action's is its question, which a projection row states as a fact
+    /// instead.
+    fn shown_title(&self, group: EntityGroup) -> Option<String> {
+        if group == EntityGroup::Action {
+            return text(fields(&self.row).get("question"));
+        }
+        self.title.clone()
+    }
+
     /// Returns the record as `entity.show` answers it.
     fn entity(self, project: &ProjectCode, group: EntityGroup) -> EntityRecord {
         EntityRecord {
-            urn: urn_of(project, group, &self.key),
+            urn: self.typed_urn(project, group),
+            title: self.shown_title(group),
             key: self.key,
             revision: self.revision,
             status: self.status,
-            title: self.title,
             parent: self.parent_key,
             detail: self.detail,
         }
@@ -517,10 +541,10 @@ impl Record {
     fn summary(&self, project: &ProjectCode, group: EntityGroup) -> EntitySummary {
         EntitySummary {
             key: self.key.clone(),
-            urn: urn_of(project, group, &self.key),
+            urn: self.typed_urn(project, group),
             revision: self.revision,
             status: self.status.clone(),
-            title: self.title.clone(),
+            title: self.shown_title(group),
             parent: self.parent_key.clone(),
         }
     }
@@ -912,7 +936,9 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{derived_title, fields, revision_of, timestamp};
+    use super::{
+        EffortBucket, EntityDetail, derived_title, fields, revision_of, task_detail, timestamp,
+    };
 
     #[test]
     fn derived_title_takes_the_label_and_cuts_a_long_intent_at_a_word() {
@@ -925,6 +951,24 @@ mod tests {
         assert!(!title.contains("wor\u{2026}"));
         let one_word = "x".repeat(100);
         assert_eq!(derived_title(&one_word).chars().count(), 80);
+    }
+
+    #[test]
+    fn task_detail_shows_the_stored_effort_bucket_and_none_without_a_known_one() {
+        let shown = |row: &serde_json::Value| {
+            let EntityDetail::Task(task) = task_detail(row) else {
+                unreachable!("a Task's fields are of the Task group")
+            };
+            task.effort_bucket
+        };
+        let native = json!({"urn": "u", "effort_bucket": "XS"});
+        assert_eq!(shown(&native), Some(EffortBucket::Xs));
+        let imported = json!({"record": {"effort_bucket": "XL"}});
+        assert_eq!(shown(&imported), Some(EffortBucket::Xl));
+        for bucket in [json!(null), json!("XXL"), json!(3)] {
+            assert_eq!(shown(&json!({"urn": "u", "effort_bucket": bucket})), None);
+        }
+        assert_eq!(shown(&json!({"urn": "u"})), None);
     }
 
     #[test]

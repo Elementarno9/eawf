@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use eawf_layout::{
-    SocketAccess, SocketConnectError, SocketFolderError, SocketFolderFault, connect_socket,
-    private_socket_folder,
+    SocketAccess, SocketConnectError, SocketFolderError, SocketFolderFault, SocketFolderReading,
+    connect_socket, connect_socket_with, private_socket_folder,
 };
 
 /// A short-root folder name, `/tmp/eawf-<16 hex>`, unique to this test
@@ -224,4 +224,92 @@ fn socket_folder_connect_socket_reports_a_missing_hub_as_a_connect_error() {
         Err(SocketConnectError::Connect(error)) if error.kind() == io::ErrorKind::NotFound
     ));
     assert!(fs::symlink_metadata(&folder.0).is_err());
+}
+
+#[test]
+fn socket_folder_connect_socket_drops_the_stream_through_a_folder_planted_during_the_connect()
+-> io::Result<()> {
+    let folder = ShortFolder::new();
+    let mut planted = None;
+    let connected = connect_socket_with(&folder.socket(), |socket| {
+        planted = Some(plant_open_folder(&folder)?);
+        UnixStream::connect(socket)
+    });
+    assert!(matches!(
+        connected,
+        Err(SocketConnectError::Folder(SocketFolderError {
+            fault: SocketFolderFault::OpenMode { mode: 0o777 },
+            ..
+        }))
+    ));
+    let listener = planted.ok_or_else(|| io::Error::other("the connect never ran"))?;
+    let (mut accepted, _) = listener.accept()?;
+    // No read timeout: macOS refuses any socket option on a socket whose
+    // peer has closed (EINVAL). The client's end is closed or kept by the
+    // time the connect returns, so a nonblocking read tells them apart: end
+    // of file if it was dropped, `WouldBlock` if it was kept.
+    accepted.set_nonblocking(true)?;
+    assert_eq!(
+        accepted.read(&mut [0; 1]).map_err(|error| error.kind()),
+        Ok(0),
+        "the client kept its stream"
+    );
+    Ok(())
+}
+
+#[test]
+fn socket_folder_owned_by_another_user_is_refused_as_foreign_owner_whatever_its_mode() {
+    for (owner, uid) in [(1001, 1000), (0, 1000), (1000, 0), (u32::MAX, 1000)] {
+        for mode in [0o700, 0o777] {
+            assert!(
+                matches!(
+                    SocketFolderReading { owner, mode }.check(uid),
+                    Err(SocketFolderFault::ForeignOwner { owner: found, uid: me })
+                        if found == owner && me == uid
+                ),
+                "owner {owner} uid {uid} mode {mode:o}"
+            );
+        }
+    }
+}
+
+#[test]
+fn socket_folder_owned_by_this_user_passes_only_when_private() {
+    for uid in [0, 1000] {
+        for mode in [0o700, 0o500, 0o000] {
+            assert!(
+                SocketFolderReading { owner: uid, mode }.check(uid).is_ok(),
+                "uid {uid} mode {mode:o}"
+            );
+        }
+        for open in [0o710, 0o701, 0o770] {
+            assert!(
+                matches!(
+                    SocketFolderReading { owner: uid, mode: open }.check(uid),
+                    Err(SocketFolderFault::OpenMode { mode }) if mode == open
+                ),
+                "uid {uid} mode {open:o}"
+            );
+        }
+    }
+}
+
+#[test]
+fn socket_folder_reading_of_a_real_folder_is_refused_for_any_other_uid() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let folder = ShortFolder::new();
+    private_socket_folder(&folder.socket(), SocketAccess::Bind).map_err(io::Error::other)?;
+    let metadata = fs::symlink_metadata(&folder.0)?;
+    let reading = SocketFolderReading {
+        owner: metadata.uid(),
+        mode: metadata.mode() & 0o777,
+    };
+    assert!(reading.check(metadata.uid()).is_ok());
+    let other = metadata.uid().wrapping_add(1);
+    assert!(matches!(
+        reading.check(other),
+        Err(SocketFolderFault::ForeignOwner { owner, uid }) if owner == metadata.uid() && uid == other
+    ));
+    Ok(())
 }

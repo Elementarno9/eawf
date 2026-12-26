@@ -8,12 +8,37 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result};
+use regex::Regex;
 use serde_json::json;
 use tempfile::TempDir;
 
 /// The fire proof of the slow-test timeout; the first override of
 /// `.config/nextest.toml` names it.
 const SLOW_TIMEOUT_TEST: &str = "nextest_slow_timeout_reports_slow_and_terminates_hung_tests";
+
+/// The property tests that take seconds at the nightly case count, in
+/// order: the nightly profile gives each a longer limit.
+const SLOW_PROPERTIES: [&str; 8] = [
+    "record_kinds_roundtrip_blob_ref",
+    "record_kinds_roundtrip_criterion_evidence",
+    "record_kinds_roundtrip_milestone_sealed",
+    "record_kinds_roundtrip_run_status",
+    "record_kinds_roundtrip_segment_open",
+    "record_kinds_roundtrip_task_status",
+    "seal_no_committed_digest_in_generated_decision_rows",
+    "seal_no_committed_digest_in_generated_seals",
+];
+
+/// The property tests that take about 0.1 s at the nightly case count.
+const QUICK_PROPERTIES: [&str; 7] = [
+    "transition_batch_table_refuses_every_other_pair",
+    "transition_other_tables_refuse_every_other_milestone_pair",
+    "transition_other_tables_refuse_every_other_plan_revision_pair",
+    "transition_other_tables_refuse_every_other_question_pair",
+    "transition_other_tables_refuse_every_other_track_pair",
+    "transition_run_table_refuses_every_other_pair",
+    "transition_task_table_refuses_every_other_pair",
+];
 
 fn workspace_root() -> Result<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -70,6 +95,17 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
     );
     assert_eq!(string("profile.default.slow-timeout.period")?, "5s");
     assert_eq!(integer("profile.default.slow-timeout.terminate-after")?, 4);
+    // A stalled hosted runner gets 120 s before a test is terminated.
+    for profile in ["ci", "nightly"] {
+        assert_eq!(
+            string(&format!("profile.{profile}.slow-timeout.period"))?,
+            "5s"
+        );
+        assert_eq!(
+            integer(&format!("profile.{profile}.slow-timeout.terminate-after"))?,
+            24
+        );
+    }
 
     assert_eq!(integer("profile.ci.retries")?, 0);
     assert_eq!(integer("profile.nightly.retries")?, 2);
@@ -97,8 +133,13 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
             overrides.push((name.as_str(), entry));
         }
     }
-    assert_eq!(overrides.len(), 5, "five overrides in every profile");
-    assert!(overrides.iter().all(|(profile, _)| *profile == "default"));
+    let profiles: Vec<&str> = overrides.iter().map(|(profile, _)| *profile).collect();
+    assert_eq!(
+        profiles,
+        [
+            "default", "default", "default", "default", "default", "default", "nightly"
+        ]
+    );
     let slow = overrides[0]
         .1
         .as_table()
@@ -143,8 +184,8 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
         Some(4)
     );
     assert_eq!(replay_timeout.len(), 2, "period and terminate-after only");
-    // The five tests slowed by synced store writes or process starts get a
-    // longer timeout, on Windows only.
+    // The seventeen tests slowed by synced store writes, process starts or
+    // npm installs get a longer timeout, on Windows only.
     let walk = overrides[2]
         .1
         .as_table()
@@ -160,7 +201,19 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
              | test(=entity_reads_show_and_list_every_group_with_typed_refusals) \
              | test(=preflight_z5_seal_p3_refuses_each_legacy_state_path_naming_the_first_commit) \
              | test(=import_git_convert_stopped_after_step_8_resumes_and_finishes_steps_9_to_11) \
-             | test(=affected_selection_selects_every_crate_for_a_build_configuration_change)"
+             | test(=affected_selection_selects_every_crate_for_a_build_configuration_change) \
+             | test(=shadow_registration_refuses_registering_or_moving_onto_a_shadow_folder) \
+             | test(=statusline::statusline_goldens_fit_columns_less_the_settings_padding) \
+             | test(=entity_routes_answer_the_ten_routes_with_rows_and_a_cursor) \
+             | test(=entity_routes_imported_seals_read_released_or_accepted_whatever_the_tag) \
+             | test(=worker_claude_types_equal_those_generated_from_the_committed_schemas) \
+             | test(=worker_claude_types_go_stale_when_a_schema_file_changes) \
+             | test(=worker_claude_types_pass_tsc_over_the_package) \
+             | test(=worker_claude_lockfile_bundle_leaves_the_sdk_external) \
+             | test(=worker_claude_hello_relays_a_recorded_session_as_hello_events_and_report) \
+             | test(=worker_claude_isolation_passes_no_settings_source_memory_or_sandbox) \
+             | test(=worker_claude_judge_sends_guard_judge_and_obeys_the_hub_or_its_timeout) \
+             | test(=worker_claude_steer_queues_steering_interrupts_and_forwards_eawf_tools)"
         )
     );
     assert_eq!(
@@ -231,7 +284,117 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
         Some(4)
     );
     assert_eq!(e2e_timeout.len(), 2, "period and terminate-after only");
+    // The hub test modules whose first use builds the fake worker get the
+    // same limit.
+    let worker = overrides[5]
+        .1
+        .as_table()
+        .context("an override is a table")?;
+    assert_eq!(
+        worker.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["filter", "slow-timeout"]
+    );
+    let filter = worker
+        .get("filter")
+        .and_then(toml::Value::as_str)
+        .context("the fake worker override has a filter")?;
+    let named: Vec<&str> = filter
+        .strip_prefix("package(eawf-hub) & test(/^(")
+        .and_then(|rest| rest.strip_suffix(")::/)"))
+        .context("the filter names modules of eawf-hub")?
+        .split('|')
+        .collect();
+    assert_eq!(named, fake_worker_modules()?);
+    assert_eq!(
+        worker.get("slow-timeout").and_then(toml::Value::as_table),
+        Some(e2e_timeout)
+    );
     Ok(())
+}
+
+/// The nightly run raises the case count of every test in a `proptest!`
+/// block, whatever count the block sets. A new one belongs in one of the two
+/// lists once it is timed at `PROPTEST_CASES=10000`; one that costs disk
+/// syncs drives a `TestRunner` instead, which keeps its own count.
+#[test]
+fn nextest_nightly_limits_cover_every_property_test_the_case_count_reaches() -> Result<()> {
+    let root = workspace_root()?;
+    let mut known: Vec<&str> = SLOW_PROPERTIES
+        .into_iter()
+        .chain(QUICK_PROPERTIES)
+        .collect();
+    known.sort_unstable();
+    assert_eq!(property_tests(&root.join("crates"))?, known);
+
+    let config: toml::Table =
+        toml::from_str(&fs::read_to_string(root.join(".config/nextest.toml"))?)?;
+    let overrides = lookup(&config, "profile.nightly.overrides")?
+        .as_array()
+        .context("the nightly overrides are an array")?;
+    let filter = SLOW_PROPERTIES
+        .map(|name| format!("test(={name})"))
+        .join(" | ");
+    let expected: toml::Table = toml::from_str(&format!(
+        "filter = \"{filter}\"\nslow-timeout = {{ period = \"60s\", terminate-after = 5 }}"
+    ))?;
+    assert_eq!(overrides, &[toml::Value::Table(expected)]);
+    Ok(())
+}
+
+/// The names of the tests in the `proptest!` blocks under `folder`, sorted.
+fn property_tests(folder: &Path) -> Result<Vec<String>> {
+    let block = Regex::new(r"(?m)^\s*proptest!")?;
+    let property = Regex::new(r"(?m)^\s*fn (\w+)\(\s*\w+ in ")?;
+    let mut folders = vec![folder.to_owned()];
+    let mut names = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let text = fs::read_to_string(&path)?;
+                if block.is_match(&text) {
+                    names.extend(property.captures_iter(&text).map(|name| name[1].to_owned()));
+                }
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The eawf-hub modules whose tests start the fake worker, in order: each
+/// source file that calls `fake_worker` or `scenario`, or uses the
+/// scheduler queue's test fixture, which starts it too.
+fn fake_worker_modules() -> Result<Vec<String>> {
+    let source = workspace_root()?.join("crates/eawf-hub/src");
+    let mut folders = vec![source.clone()];
+    let mut modules = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let text = fs::read_to_string(&path)?;
+            if ["fake_worker()", "scenario(", "queue::testing::"]
+                .iter()
+                .any(|mark| text.contains(mark))
+            {
+                let module: Vec<_> = path
+                    .strip_prefix(&source)?
+                    .with_extension("")
+                    .iter()
+                    .map(|part| part.to_string_lossy().into_owned())
+                    .collect();
+                modules.push(module.join("::"));
+            }
+        }
+    }
+    modules.sort();
+    Ok(modules)
 }
 
 #[test]
@@ -249,6 +412,20 @@ fn nextest_slow_timeout_reports_slow_and_terminates_hung_tests() -> Result<()> {
     let e2e = fixture.path().join("tests/e2e");
     fs::create_dir_all(&e2e)?;
     fs::write(e2e.join("main.rs"), "//! No end-to-end test.\n")?;
+    // Likewise for a package() filter: an empty member stands for the hub.
+    let hub = fixture.path().join("eawf-hub");
+    fs::create_dir_all(hub.join("src"))?;
+    fs::write(hub.join("src/lib.rs"), "//! No test.\n")?;
+    fs::write(
+        hub.join("Cargo.toml"),
+        "[package]\nname = \"eawf-hub\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )?;
+    let manifest = fixture.path().join("Cargo.toml");
+    let root_manifest = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        root_manifest.replace("[workspace]", "[workspace]\nmembers = [\"eawf-hub\"]"),
+    )?;
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let mut command = Command::new(cargo);

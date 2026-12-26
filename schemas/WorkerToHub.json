@@ -1,0 +1,524 @@
+{
+  "$defs": {
+    "AgentReport": {
+      "additionalProperties": false,
+      "description": "The report a worker of either provider ends its Run with. A question\nset comes only with a `blocked` verdict, so a parsed report holding one\nwith another verdict is refused.",
+      "properties": {
+        "artifacts": {
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "type": "array"
+        },
+        "changed_paths": {
+          "items": {
+            "$ref": "#/$defs/RepoPath"
+          },
+          "type": "array"
+        },
+        "criteria": {
+          "items": {
+            "$ref": "#/$defs/CriterionReport"
+          },
+          "type": "array"
+        },
+        "followups": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "question_set": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionSet"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict"
+        }
+      },
+      "required": [
+        "verdict",
+        "criteria",
+        "changed_paths",
+        "artifacts",
+        "followups",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "Artifact": {
+      "additionalProperties": false,
+      "description": "One file of the Run's `out/` folder the worker asks the hub to keep.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ArtifactKind",
+          "description": "What the file is."
+        },
+        "path": {
+          "$ref": "#/$defs/RepoPath",
+          "description": "The file's path relative to `out/`."
+        },
+        "sha256": {
+          "description": "The lowercase hex SHA-256 of the file, which the hub checks.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "kind",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "ArtifactKind": {
+      "description": "What a kept artifact is.",
+      "oneOf": [
+        {
+          "const": "brief",
+          "description": "A job's brief.",
+          "type": "string"
+        },
+        {
+          "const": "round",
+          "description": "One research round's draft.",
+          "type": "string"
+        },
+        {
+          "const": "review",
+          "description": "A review of a round or a change.",
+          "type": "string"
+        },
+        {
+          "const": "sources",
+          "description": "The sources a study read.",
+          "type": "string"
+        },
+        {
+          "const": "spike",
+          "description": "A spike's result.",
+          "type": "string"
+        },
+        {
+          "const": "mockup",
+          "description": "A mockup's options.",
+          "type": "string"
+        },
+        {
+          "const": "report",
+          "description": "Any other report.",
+          "type": "string"
+        }
+      ]
+    },
+    "AskedBy": {
+      "additionalProperties": false,
+      "description": "Who asked a set.",
+      "properties": {
+        "principal": {
+          "description": "The asking principal.",
+          "type": "string"
+        },
+        "run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Run it asked from; none for a hub task."
+        }
+      },
+      "required": [
+        "principal"
+      ],
+      "type": "object"
+    },
+    "AuthSource": {
+      "description": "The login a provider used, as the worker maps the provider's own name\nfor it.",
+      "oneOf": [
+        {
+          "const": "subscription",
+          "description": "A plan login.",
+          "type": "string"
+        },
+        {
+          "const": "api_key",
+          "description": "An API key, also one an API key helper supplies.",
+          "type": "string"
+        },
+        {
+          "const": "third_party",
+          "description": "Any other credential, such as a cloud provider's; it never equals a\nconfigured login, so the hub ends the Run `auth_mismatch`.",
+          "type": "string"
+        }
+      ]
+    },
+    "Bulk": {
+      "additionalProperties": false,
+      "description": "The bulk answer a set offers.",
+      "properties": {
+        "all_recommended": {
+          "description": "Whether \"accept all recommended options\" is offered.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "all_recommended"
+      ],
+      "type": "object"
+    },
+    "CacheTtl": {
+      "description": "The prompt cache lifetime.",
+      "oneOf": [
+        {
+          "const": "5m",
+          "description": "Five minutes, the API default.",
+          "type": "string"
+        },
+        {
+          "const": "1h",
+          "description": "One hour.",
+          "type": "string"
+        }
+      ]
+    },
+    "CriterionKey": {
+      "description": "A Criterion id, `c<N>`, unique only inside its Task.",
+      "type": "string"
+    },
+    "CriterionReport": {
+      "additionalProperties": false,
+      "description": "The outcome of one declared criterion in a report.",
+      "properties": {
+        "evidence_refs": {
+          "description": "The evidence: gate commands with their exit status, source\ncitations or URNs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "$ref": "#/$defs/CriterionKey",
+          "description": "The criterion's id in its Task."
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome",
+          "description": "Whether it is met."
+        }
+      },
+      "required": [
+        "id",
+        "outcome",
+        "evidence_refs"
+      ],
+      "type": "object"
+    },
+    "Digest": {
+      "description": "A digest, `sha256:` plus 64 lowercase hex.",
+      "type": "string"
+    },
+    "Outcome": {
+      "description": "The outcome of one declared criterion.",
+      "oneOf": [
+        {
+          "const": "met",
+          "description": "The criterion holds and its evidence is recorded.",
+          "type": "string"
+        },
+        {
+          "const": "unmet",
+          "description": "The criterion was attempted and does not hold.",
+          "type": "string"
+        },
+        {
+          "const": "not_attempted",
+          "description": "Nobody attempted the criterion.",
+          "type": "string"
+        }
+      ]
+    },
+    "QuestionKey": {
+      "description": "A question key, `ACT-<NNNN>`.",
+      "type": "string"
+    },
+    "QuestionSet": {
+      "additionalProperties": false,
+      "description": "A set of questions asked together; a set of one question is the normal\ncase for an approval.",
+      "properties": {
+        "asked_by": {
+          "$ref": "#/$defs/AskedBy",
+          "description": "Who asked."
+        },
+        "bulk": {
+          "$ref": "#/$defs/Bulk",
+          "description": "The bulk answer offered."
+        },
+        "intro": {
+          "description": "What is being decided as a whole, Markdown of at most 2,000\ncharacters.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "$ref": "#/$defs/QuestionSetKey",
+          "description": "The set's key."
+        },
+        "questions": {
+          "description": "1 to 64 questions in authored order.",
+          "items": {
+            "$ref": "#/$defs/QuestionKey"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "description": "Rises when membership or order changes.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "scope_ref": {
+          "$ref": "#/$defs/Urn",
+          "description": "The Milestone, plan, Task or skill job the set belongs to."
+        },
+        "title": {
+          "description": "At most 72 characters.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "revision",
+        "title",
+        "scope_ref",
+        "asked_by",
+        "questions",
+        "bulk"
+      ],
+      "type": "object"
+    },
+    "QuestionSetKey": {
+      "description": "A question set key, `QSET-<NNNN>`.",
+      "type": "string"
+    },
+    "RepoPath": {
+      "description": "A repository-relative path with `/` separators; a directory ends with\n`/`. It cannot leave the repository, so a write claim or an evidence\ncitation names the same file on every platform.",
+      "type": "string"
+    },
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    },
+    "Urn": {
+      "description": "A parsed URN. Equality and hashing use the parsed value, so the\ncollapsed and the five-slot spelling of one entity are equal.",
+      "type": "string"
+    },
+    "Verdict": {
+      "description": "The verdict of a Run's report.",
+      "oneOf": [
+        {
+          "const": "pass",
+          "description": "Every criterion is met and evidenced.",
+          "type": "string"
+        },
+        {
+          "const": "pass-with-followups",
+          "description": "Done, with work left for later.",
+          "type": "string"
+        },
+        {
+          "const": "fail",
+          "description": "The work does not meet its criteria.",
+          "type": "string"
+        },
+        {
+          "const": "blocked",
+          "description": "The Run cannot go on without an answer.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One line a worker writes to the hub; `kind` names the message.",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "description": "The first line of a Run: what the worker applied.",
+      "properties": {
+        "auth_source": {
+          "$ref": "#/$defs/AuthSource",
+          "description": "The login the provider used."
+        },
+        "cache_ttl": {
+          "$ref": "#/$defs/CacheTtl",
+          "description": "The prompt cache lifetime the provider applied."
+        },
+        "cli_version": {
+          "description": "The version of the provider's program.",
+          "type": "string"
+        },
+        "effort_applied": {
+          "description": "The effort the provider applied, as it names it; `unsupported`\nwhen the provider takes no effort option.",
+          "type": "string"
+        },
+        "kind": {
+          "const": "hello",
+          "type": "string"
+        },
+        "model_applied": {
+          "description": "The model the provider applied.",
+          "type": "string"
+        },
+        "protocol": {
+          "description": "The worker protocol version, `<major>.<minor>`.",
+          "type": "string"
+        },
+        "sdk_version": {
+          "description": "The Agent SDK version; `None` for a worker without the SDK.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "protocol",
+        "effort_applied",
+        "model_applied",
+        "cli_version",
+        "auth_source",
+        "cache_ttl"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "One provider message, forwarded whole.",
+      "properties": {
+        "kind": {
+          "const": "event",
+          "type": "string"
+        },
+        "payload": {
+          "description": "The provider message as the provider wrote it."
+        }
+      },
+      "required": [
+        "kind",
+        "payload"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "A tool call outside tier 0, for the hub's rule table to decide.",
+      "properties": {
+        "class": {
+          "description": "The action class the worker's compiled table gave the call.",
+          "type": "string"
+        },
+        "id": {
+          "description": "The worker's id for the request, unique within the Run, which the\nanswer repeats.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "input_digest": {
+          "$ref": "#/$defs/Digest",
+          "description": "The digest of the call's input."
+        },
+        "kind": {
+          "const": "guard.judge",
+          "type": "string"
+        },
+        "run": {
+          "$ref": "#/$defs/RunKey",
+          "description": "The Run the call belongs to."
+        },
+        "target_class": {
+          "description": "The host class or path class the call targets; never a full URL\nor an absolute path.",
+          "type": "string"
+        },
+        "tool": {
+          "description": "The tool's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "run",
+        "tool",
+        "class",
+        "target_class",
+        "input_digest"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "A call of an eawf tool.",
+      "properties": {
+        "id": {
+          "description": "The worker's id for the request, unique within the Run, which the\nanswer repeats.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "const": "tool.call",
+          "type": "string"
+        },
+        "operation": {
+          "description": "The hub operation the tool calls, such as `question.read`.",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": true,
+          "description": "The operation's request.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "params"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The worker's final report, boxed because a report with a question\nset is several times the size of any other message.",
+      "properties": {
+        "kind": {
+          "const": "report",
+          "type": "string"
+        },
+        "report": {
+          "$ref": "#/$defs/AgentReport",
+          "description": "The worker's report."
+        }
+      },
+      "required": [
+        "kind",
+        "report"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "WorkerToHub"
+}

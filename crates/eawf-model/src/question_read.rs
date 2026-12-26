@@ -1,13 +1,55 @@
-//! The request and answer of `question.read`. Until the store holds
-//! question set records, the questions read are the imported pending
-//! actions and open questions, answered as the legacy rows they are and
-//! never dressed as a question set.
+//! The requests and answers of `question.open` and `question.read`. A
+//! question set the hub opened reads as the set with its questions; an
+//! imported pending action or open question reads as the legacy row it
+//! is, never dressed as a question set.
 
 use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::keys::{QuestionKey, QuestionSetKey};
+use crate::question::{Question, QuestionSet};
+
+/// The request of `question.open`. The hub gives the set and each of its
+/// questions the next free key, so the keys sent only tie the questions
+/// to the set's list and to each other's `depends_on`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionOpenParams {
+    /// The absolute working directory of the client, which selects the
+    /// repository.
+    pub cwd: PathBuf,
+    /// The client's name for this request.
+    pub idempotency_key: String,
+    /// The set to open.
+    pub set: QuestionSet,
+    /// Its questions, in the set's order.
+    pub questions: Vec<Question>,
+}
+
+/// What `question.open` did with a set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenOutcome {
+    /// The set is open and waits for the operator.
+    Asked,
+}
+
+/// The answer of `question.open`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionOpenAnswer {
+    /// The key the hub gave the set.
+    pub set_key: QuestionSetKey,
+    /// The keys the hub gave its questions, in the set's order.
+    pub questions: Vec<QuestionKey>,
+    /// What the hub did with the set.
+    pub outcome: OpenOutcome,
+    /// Whether this answer repeats the first answer to the same key.
+    pub replayed: bool,
+}
 
 /// The request of `question.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -65,10 +107,24 @@ pub enum Render {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum QuestionView {
-    /// One question, read by key.
+    /// A question set the hub opened, read by its key.
+    Set(Box<OpenedSet>),
+    /// One legacy question, read by key.
     One(LegacyQuestion),
     /// The questions of a list, read without a key.
     List(LegacyQuestions),
+}
+
+/// A question set the hub opened, with its questions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenedSet {
+    /// The set.
+    pub set: QuestionSet,
+    /// Its questions, in the set's order.
+    pub questions: Vec<Question>,
+    /// Whether no question of the set waits for an answer.
+    pub done: bool,
 }
 
 /// One legacy question.

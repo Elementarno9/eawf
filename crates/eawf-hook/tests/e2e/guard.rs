@@ -269,6 +269,52 @@ mod guard_patterns {
         );
         Ok(())
     }
+
+    #[test]
+    fn hook_skips_and_worktree_removals_behind_other_spellings_are_denied() -> TestResult {
+        let fixture = Fixture::new()?;
+        std::fs::create_dir_all(fixture.repo.join(".ea/worktrees/x"))?;
+        let bypass = "guard.hook_bypass";
+        let foreign = "guard.foreign_worktree_mutation";
+        for (line, rule) in [
+            ("git --config-env core.hooksPath=HOOKS commit -m x", bypass),
+            ("git --config-env=core.hooksPath=HOOKS push", bypass),
+            ("env -S 'git commit --no-verify -m x'", bypass),
+            ("function f { git commit --no-verify -m x; }", bypass),
+            ("sudo -D .ea/worktrees rm -rf x", foreign),
+            ("sudo --chdir=.ea/worktrees rm -rf x", foreign),
+        ] {
+            assert_denied(&fixture.bash(line)?, rule, line)?;
+        }
+        assert_allowed(
+            &fixture.bash("sudo -D .ea/worktrees rm -rf x/target")?,
+            "removal inside a worktree",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_case_variant_of_a_protected_path_is_denied_where_the_file_system_ignores_case()
+    -> TestResult {
+        let fixture = Fixture::new()?;
+        std::fs::create_dir_all(fixture.repo.join(".ea/worktrees/x"))?;
+        let store = fixture.repo.join(".EA/State/decisions.jsonl");
+        // The fixture holds the file under its lower case name only.
+        let ignores_case = store.exists();
+        let write = serde_json::json!({ "file_path": store, "content": "" });
+        let shouted = fixture.repo.to_string_lossy().to_uppercase();
+        let removal = format!("rm -rf '{shouted}/.ea/Worktrees/x'");
+        let written = fixture.pre_tool(&fixture.repo, "Write", &write)?;
+        let removed = fixture.bash(&removal)?;
+        if ignores_case {
+            assert_denied(&written, "guard.canonical_store_edit", "Write")?;
+            assert_denied(&removed, "guard.foreign_worktree_mutation", &removal)?;
+        } else {
+            assert_allowed(&written, "Write");
+            assert_allowed(&removed, &removal);
+        }
+        Ok(())
+    }
 }
 
 mod guard_recording {

@@ -179,7 +179,7 @@ fn acknowledge(
             index
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
-                .apply(record);
+                .apply(record.clone());
             changes.send_replace(());
             bus.publish(record);
         }

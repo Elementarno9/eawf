@@ -76,3 +76,4 @@ A refused command names one or more of these codes in `errors[].code`. The exit 
 | `rules_yaml_feature_refused` | 2 `VALIDATION_ERROR` | The rules file uses a YAML anchor, alias, merge key or tag. |
 | `rule_param_refused` | 2 `VALIDATION_ERROR` | A rule parameter is not declared by its check. |
 | `rule_unaccountable` | 1 `USER_ERROR` | A rule has no check, guard or measured signal. |
+| `import_leak_refused` | 2 `VALIDATION_ERROR` | The import's leak gate finds personal data in a committed file. |

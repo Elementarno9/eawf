@@ -63,12 +63,13 @@ use crate::usage::UsageError;
 /// The release this binary is.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The release planned to build the worker, rules, questions and git
-/// verbs.
-pub const DEV4: &str = "0.1.0-dev.4";
-
-/// The release planned to build the release, console and reflect verbs.
+/// The release planned to build the rules, memory, skill, plugin,
+/// question and git verbs.
 pub const DEV5: &str = "0.1.0-dev.5";
+
+/// The release planned to build the release, console, reflect and export
+/// verbs.
+pub const DEV6: &str = "0.1.0-dev.6";
 
 /// What a handler knows about the command line that reached it.
 #[derive(Debug)]

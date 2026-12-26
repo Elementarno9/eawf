@@ -27,7 +27,7 @@ use eawf_store::import::{ImportError, Options, Outcome, run};
 use eawf_store::registry::{Registry, RegistryError};
 use serde_json::json;
 
-use super::{DEV5, Invocation, VERSION};
+use super::{DEV5, DEV6, Invocation, VERSION, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call::{self, Hub, refusal, refuse};
 use crate::usage::{Failure, UsageError};
@@ -73,14 +73,18 @@ pub struct Args {
     /// Print what would be imported and write nothing.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Import while an eawf plugin older than 0.7.4 is installed.
+    #[arg(long)]
+    pub allow_old_clients: bool,
 }
 
 /// Runs `eawf import`.
 ///
 /// # Errors
 ///
-/// Returns a usage error, exit 1, for `--bundle`, which this build does
-/// not run, for an instance name that is not one, and for the importer's
+/// Returns a usage error, exit 1, for `--bundle` and
+/// `--allow-old-clients`, which this build does not run, for an instance name that is not one, and for the importer's
 /// own usage errors; [`Failure::Exit`] after printing any other refusal
 /// with its code's exit: `linked_worktree` 2, `hub_running` 4, a failed
 /// step 5; and a defect when no home folder is known or a result does not
@@ -90,9 +94,12 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
         return Err(UsageError {
             message: "eawf import --bundle has no handler in this build".to_owned(),
             entity_ref: Some("--bundle".to_owned()),
-            remediation: format!("not built in {VERSION}; planned for {DEV5}"),
+            remediation: format!("not built in {VERSION}; planned for {DEV6}"),
         }
         .into());
+    }
+    if args.allow_old_clients {
+        return Err(word_not_built(invocation, "--allow-old-clients", DEV5).into());
     }
     let user = User::host().map_err(|error| Failure::Defect(error.to_string()))?;
     let (name, roots) = hub_call::instance(invocation)?;
@@ -255,7 +262,8 @@ fn action_row(action: &Action) -> String {
     )
 }
 
-/// The text summary of one import's receipt element.
+/// The text summary of one import's receipt element: its counts, one row
+/// per value the converter shortened, and the next step.
 fn summary(receipt: &Receipt, hub_home: &Path) -> String {
     let mode = match receipt.mode {
         Mode::Convert => "converted",
@@ -268,6 +276,12 @@ fn summary(receipt: &Receipt, hub_home: &Path) -> String {
         receipt.sources.len(),
         receipt.staged.len()
     );
+    for transform in &receipt.transforms {
+        text.push_str(&format!(
+            "shortened {} {} from {} characters: {}\n",
+            transform.key, transform.field, transform.original_length, transform.reason
+        ));
+    }
     match receipt.mode {
         Mode::Shadow => text.push_str(&format!(
             "the shadow folder is under {}\n",
@@ -281,9 +295,11 @@ fn summary(receipt: &Receipt, hub_home: &Path) -> String {
 }
 
 /// Prints an import refusal and returns the failure to exit with. A usage
-/// error goes out as one, exit 1; any other refusal carries its code and
-/// that code's exit, and a step that failed without a code exits 5 with
-/// the cause alone.
+/// error goes out as one, exit 1; a leak-gate refusal carries
+/// `import_leak_refused`, exit 2, with every finding in its one message;
+/// an old plugin carries `old_client`, exit 2, with how to update it;
+/// any other refusal carries its code and that code's exit, and a step
+/// that failed without a code exits 5 with the cause alone.
 fn import_refusal(invocation: &Invocation, error: &ImportError) -> Failure {
     if let ImportError::Usage(message) = error {
         return UsageError {
@@ -292,6 +308,33 @@ fn import_refusal(invocation: &Invocation, error: &ImportError) -> Failure {
             remediation: "see eawf import --help".to_owned(),
         }
         .into();
+    }
+    if matches!(error, ImportError::Leak { .. }) {
+        return refuse(
+            invocation,
+            vec![refusal(
+                ErrorCode::ImportLeakRefused,
+                error.to_string(),
+                None,
+                "remove the personal data from the named lines, then run eawf import again",
+            )],
+        );
+    }
+    // The importer's own text names the override flag, which this build
+    // refuses, so the refusal is worded here.
+    if let ImportError::OldClient { version, dir } = error {
+        return refuse(
+            invocation,
+            vec![refusal(
+                ErrorCode::OldClient,
+                format!(
+                    "old_client: eawf plugin {version} is installed in {}",
+                    dir.display()
+                ),
+                None,
+                "update the eawf plugin to 0.7.4 or remove it, then run eawf import again",
+            )],
+        );
     }
     codeless_or(
         invocation,
@@ -305,8 +348,8 @@ fn import_refusal(invocation: &Invocation, error: &ImportError) -> Failure {
 /// Prints `message` as the refusal of `code` with `remediation` and
 /// returns the failure that exits with that code's exit. A failure with
 /// no code, which the closed code set cannot carry in `errors[]`, is
-/// returned as a defect, so its cause prints in text and JSON mode alike
-/// and it exits 5.
+/// returned as a defect, so it exits 5 with its cause as the `error:`
+/// line in text mode and as the envelope's `message` with `--json`.
 fn codeless_or(
     invocation: &Invocation,
     code: Option<ErrorCode>,

@@ -390,6 +390,11 @@
           "const": "rule_unaccountable",
           "description": "A rule has no check, guard or measured signal.",
           "type": "string"
+        },
+        {
+          "const": "import_leak_refused",
+          "description": "The import's leak gate finds personal data in a committed file.",
+          "type": "string"
         }
       ]
     },
@@ -432,6 +437,12 @@
     },
     "exit_name": {
       "type": "string"
+    },
+    "message": {
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "operation": {
       "type": "string"

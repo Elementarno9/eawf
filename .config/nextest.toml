@@ -5,7 +5,8 @@
 retries = 0
 fail-fast = false
 # A test slower than 5 s outside the end-to-end and live tests is a defect:
-# it is reported slow at 5 s and terminated at 20 s.
+# it is reported slow at 5 s and terminated at 20 s, on a hosted runner at
+# 120 s (profiles ci and nightly).
 slow-timeout = { period = "5s", terminate-after = 4 }
 
 # The fire proof of the slow-test timeout runs a nested nextest run that
@@ -14,8 +15,8 @@ slow-timeout = { period = "5s", terminate-after = 4 }
 filter = "test(=nextest_slow_timeout_reports_slow_and_terminates_hung_tests)"
 slow-timeout = { period = "60s", terminate-after = 3 }
 
-# The log replay property writes and syncs segment files over 256 cases
-# and runs past 20 s on Windows, so it gets 120 s there only and keeps
+# The log replay property writes and syncs segment files in each of its
+# cases, which is slow on Windows, so it gets 120 s there only and keeps
 # every case.
 [[profile.default.overrides]]
 filter = "test(=log_append_replay_prop)"
@@ -27,10 +28,14 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 # and about 30 s on Windows, and the entity reads, legacy state path and
 # resumed conversion tests take 15 s to 20 s there. The affected-selection
 # test builds three fixture repositories and runs git and cargo metadata
-# in each, and process starts are slow there too: 14 s to 17 s. They get
-# 120 s there only.
+# in each, and process starts are slow there too: 14 s to 17 s. The shadow
+# registration refusals take 12 s there, and the statusline padding golden
+# took 20 s under load. The two entity route reads pass 20 s there too, and
+# the Claude worker checks that install the worker package with npm and run
+# Node or tsc take 5 s to 17 s on Linux and pass 20 s there. They get 120 s
+# there only.
 [[profile.default.overrides]]
-filter = "test(=lifecycle_mutations_apply_every_edge_of_each_entity) | test(=entity_reads_show_and_list_every_group_with_typed_refusals) | test(=preflight_z5_seal_p3_refuses_each_legacy_state_path_naming_the_first_commit) | test(=import_git_convert_stopped_after_step_8_resumes_and_finishes_steps_9_to_11) | test(=affected_selection_selects_every_crate_for_a_build_configuration_change)"
+filter = "test(=lifecycle_mutations_apply_every_edge_of_each_entity) | test(=entity_reads_show_and_list_every_group_with_typed_refusals) | test(=preflight_z5_seal_p3_refuses_each_legacy_state_path_naming_the_first_commit) | test(=import_git_convert_stopped_after_step_8_resumes_and_finishes_steps_9_to_11) | test(=affected_selection_selects_every_crate_for_a_build_configuration_change) | test(=shadow_registration_refuses_registering_or_moving_onto_a_shadow_folder) | test(=statusline::statusline_goldens_fit_columns_less_the_settings_padding) | test(=entity_routes_answer_the_ten_routes_with_rows_and_a_cursor) | test(=entity_routes_imported_seals_read_released_or_accepted_whatever_the_tag) | test(=worker_claude_types_equal_those_generated_from_the_committed_schemas) | test(=worker_claude_types_go_stale_when_a_schema_file_changes) | test(=worker_claude_types_pass_tsc_over_the_package) | test(=worker_claude_lockfile_bundle_leaves_the_sdk_external) | test(=worker_claude_hello_relays_a_recorded_session_as_hello_events_and_report) | test(=worker_claude_isolation_passes_no_settings_source_memory_or_sandbox) | test(=worker_claude_judge_sends_guard_judge_and_obeys_the_hub_or_its_timeout) | test(=worker_claude_steer_queues_steering_interrupts_and_forwards_eawf_tools)"
 platform = "cfg(windows)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
@@ -50,8 +55,18 @@ threads-required = "num-test-threads"
 filter = "binary(e2e)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
+# The hub's own tests that start the fake worker, directly or through a
+# shared fixture, build it on first use, as the end-to-end tests build
+# eawfd, so a clean target needs the same limit.
+[[profile.default.overrides]]
+filter = "package(eawf-hub) & test(/^(budget|jail::commit|ops::scheduler|ops::stalls|recovery|route|scheduler::admission|scheduler::login|scheduler::queue|server|worker::cli::adapter|worker::cli::certify|worker::exit|worker::supervise)::/)"
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.ci]
 retries = 0
+# A hosted runner can stall: tests that take 4 s to 17 s there have run past
+# 20 s on one. They still report slow at 5 s, and a hung test ends at 120 s.
+slow-timeout = { period = "5s", terminate-after = 24 }
 
 [profile.ci.junit]
 path = "junit.xml"
@@ -59,9 +74,20 @@ path = "junit.xml"
 [profile.nightly]
 # A test that fails, then passes, is a flake candidate in the JUnit output.
 retries = 2
+# The nightly runs use the same hosted runners as profile ci.
+slow-timeout = { period = "5s", terminate-after = 24 }
 
 [profile.nightly.junit]
 path = "junit.xml"
+
+# The nightly run sets PROPTEST_CASES to 10000, which `proptest!` puts in
+# place of a test's own count. At that count these take 4 s to 14 s on a
+# developer machine, and a hosted runner has taken about three times
+# that, so they get 300 s. The other properties take 0.1 s and need no more
+# than the profile's 120 s.
+[[profile.nightly.overrides]]
+filter = "test(=record_kinds_roundtrip_blob_ref) | test(=record_kinds_roundtrip_criterion_evidence) | test(=record_kinds_roundtrip_milestone_sealed) | test(=record_kinds_roundtrip_run_status) | test(=record_kinds_roundtrip_segment_open) | test(=record_kinds_roundtrip_task_status) | test(=seal_no_committed_digest_in_generated_decision_rows) | test(=seal_no_committed_digest_in_generated_seals)"
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 # The live tests under tests/live/ drive real agent runtimes and are ignored
 # by default; the live lane runs this profile with --run-ignored only. Their

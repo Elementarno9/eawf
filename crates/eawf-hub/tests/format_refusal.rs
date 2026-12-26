@@ -77,11 +77,11 @@ fn store_at(repo: &Repo, format: u32) -> TestResult {
     })?;
     log.append(NewRecord {
         actor: "hub".to_owned(),
-        body: Body::RunStatus(RunStatusSet {
-            run: "RUN-00000001".parse::<RunKey>()?,
-            status: RunStatus::ALL[0],
-            request: None,
-        }),
+        body: Body::RunStatus(RunStatusSet::moved(
+            "RUN-00000001".parse::<RunKey>()?,
+            RunStatus::ALL[0],
+            None,
+        )),
     })?;
     Ok(())
 }

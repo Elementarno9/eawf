@@ -11,7 +11,7 @@ use eawf_layout::{Class, process};
 use eawf_model::error::ExitCode as Exit;
 use serde_json::json;
 
-use super::{DEV4, Invocation, not_built};
+use super::{DEV5, Invocation, not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call;
 use crate::usage::{Failure, UsageError};
@@ -65,7 +65,7 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
             Ok(())
         }
         Command::Health(HealthCommand::Ack) => ack(invocation),
-        Command::Dispatch => Err(not_built(invocation, DEV4).into()),
+        Command::Dispatch => Err(not_built(invocation, DEV5).into()),
     }
 }
 

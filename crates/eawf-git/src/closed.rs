@@ -1,0 +1,1100 @@
+//! git calls that start no program but git.
+//!
+//! A worker writes the files of its worktree, and a repository can name a
+//! script there as a filter, a hook, a diff driver or a file system
+//! monitor. git would start it as the caller, outside the Run's jail. A
+//! repository inside the worktree is worse: the worker writes its
+//! configuration too, and git starts a second git in it. The options of the
+//! first reach the second, but they turn off only the names the first one's
+//! configuration has, not a filter the worker named there. Every call the hub makes on a Run's worktree
+//! goes through [`closed`] or [`add`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::time::Duration;
+
+use crate::hold;
+use crate::run::{self, GitError};
+
+/// The subcommands that are asked what the configuration or a name says and
+/// start no program. They run with no option of this module, which would
+/// change the answer.
+const READS: [&str; 2] = ["config", "rev-parse"];
+
+/// The subcommands that start no program once [`Drivers::off`] is applied.
+/// `add` is not among them, as it starts git in a repository inside the
+/// worktree: see [`add`].
+const CLOSABLE: [&str; 11] = [
+    "check-attr",
+    "commit-tree",
+    "diff",
+    "ls-files",
+    "ls-tree",
+    "merge-base",
+    "read-tree",
+    "reset",
+    "update-ref",
+    "worktree",
+    "write-tree",
+];
+
+/// The settings every closed call starts with: no file system monitor, no
+/// hook folder and no git started in a submodule.
+const OFF: [&str; 3] = ["core.fsmonitor=false", HOOKS_OFF, "submodule.recurse=false"];
+
+/// A hook folder that holds no hook: the null device.
+#[cfg(not(windows))]
+const HOOKS_OFF: &str = "core.hooksPath=/dev/null";
+#[cfg(windows)]
+const HOOKS_OFF: &str = "core.hooksPath=NUL";
+
+/// The options of `git diff` that keep it from starting a diff or text
+/// conversion driver, or a git in a submodule: `git status` for whether it
+/// changed, `git diff` when `diff.submodule` asks for its changes.
+const DIFF_OFF: [&str; 4] = [
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=dirty",
+    "--submodule=short",
+];
+
+/// The settings of `git diff` that have no option, at git's own defaults: it
+/// writes what it learnt of the files into the index, and prints an empty
+/// line of context with its space.
+const DIFF_PINNED: [&str; 4] = [
+    "-c",
+    "diff.autoRefreshIndex=true",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+];
+
+/// How many paths one call is given, well below every system's limit on the
+/// length of a command line.
+const PATHS_PER_CALL: usize = 200;
+
+/// What `git ls-files --stage` prints before an entry that is a repository
+/// of its own.
+const GITLINK: &[u8] = b"160000 ";
+
+/// The filters and hooks the configuration of a repository names, from
+/// every configuration file.
+struct Drivers {
+    /// The filters, each with whether it runs a program on the way into the
+    /// store.
+    filters: BTreeMap<String, bool>,
+    /// The hooks the configuration defines, which git runs since 2.54 and
+    /// `core.hooksPath` does not turn off.
+    hooks: BTreeSet<String>,
+}
+
+impl Drivers {
+    /// Reads what the git of `dir` finds configured, for at most `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::Program`] for a name `git -c` would read as
+    /// another one, [`GitError::Failed`] when git cannot read the
+    /// configuration, and as [`run::within`].
+    fn read(dir: &Path, limit: Duration) -> Result<Self, GitError> {
+        let args = ["config", "--null", "--get-regexp", r"^(filter|hook)\."];
+        let found = run::decoded(&run::within(dir, &args, limit, None)?);
+        // git exits 1 when no setting matches.
+        if !matches!(found.status, Some(0 | 1)) {
+            return Err(run::failed(&args, &found));
+        }
+        // Whether each filter's `clean` and `process` is set; the last value
+        // of a setting counts.
+        let mut programs: BTreeMap<String, [bool; 2]> = BTreeMap::new();
+        let mut hooks = BTreeSet::new();
+        for entry in found.stdout.split_terminator('\0') {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            // A key such as `hook.jobs` names no driver.
+            let Some((kind, name, setting)) = key.split_once('.').and_then(|(kind, rest)| {
+                let (name, setting) = rest.rsplit_once('.')?;
+                Some((kind, name, setting))
+            }) else {
+                continue;
+            };
+            // `git -c` ends the key at the first `=`, and a name that is not
+            // UTF-8 was replaced here, so either would stay on.
+            if name.contains(['=', char::REPLACEMENT_CHARACTER]) {
+                return Err(GitError::Program {
+                    what: format!("{kind}.{name}"),
+                });
+            }
+            if kind == "hook" {
+                hooks.insert(name.to_owned());
+                continue;
+            }
+            let [clean, process] = programs.entry(name.to_owned()).or_default();
+            match setting {
+                "clean" => *clean = !value.is_empty(),
+                "process" => *process = !value.is_empty(),
+                _ => {}
+            }
+        }
+        let filters = programs
+            .into_iter()
+            .map(|(name, [clean, process])| (name, clean || process))
+            .collect();
+        Ok(Self { filters, hooks })
+    }
+
+    /// Returns the options that turn every one of them off, and [`OFF`].
+    fn off(&self) -> Vec<OsString> {
+        let filters = self.filters.keys().flat_map(|name| {
+            ["clean=", "smudge=", "process=", "required=false"]
+                .map(|setting| format!("filter.{name}.{setting}"))
+        });
+        let hooks = self
+            .hooks
+            .iter()
+            .map(|name| format!("hook.{name}.enabled=false"));
+        OFF.map(str::to_owned)
+            .into_iter()
+            .chain(filters)
+            .chain(hooks)
+            .flat_map(|setting| ["-c".into(), setting.into()])
+            .collect()
+    }
+}
+
+/// Runs `git -C <dir> <args>` for at most `limit`, with everything off that
+/// makes git start another program: the file system monitor, the hooks of a
+/// folder and of the configuration, filters, diff and text conversion
+/// drivers, and git in a submodule. An option of `args` before the
+/// subcommand must hold its own value.
+///
+/// A call that writes files writes them as the store holds them, with no
+/// filter applied. One killed at `limit` leaves no lock file behind, unless
+/// a program of it may still run.
+///
+/// Returns what git gave back, whatever its status.
+///
+/// # Errors
+///
+/// Returns [`GitError::Program`] for a subcommand not known to be closed
+/// this way and for a configured name git cannot be told to turn off, and
+/// as [`run::within`].
+pub fn closed<S: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[S],
+    limit: Duration,
+) -> Result<Output, GitError> {
+    closed_on(linked(dir), dir, args, limit)
+}
+
+/// Returns `dir` when it is a linked worktree, as only those are a Task's.
+fn linked(dir: &Path) -> Option<&Path> {
+    dir.join(".git").is_file().then_some(dir)
+}
+
+/// Returns the standard input of a call that may write in `worktree`, or in
+/// none that is a Task's.
+///
+/// # Errors
+///
+/// As [`hold::input`].
+fn input(worktree: Option<&Path>) -> Result<Option<File>, GitError> {
+    worktree.map_or(Ok(None), hold::input)
+}
+
+/// [`closed`], where a call that may write does so in `worktree`: it holds
+/// the lock of that one while a process of it lives.
+///
+/// # Errors
+///
+/// As [`closed`], and [`GitError::Spawn`] when the lock cannot be taken.
+fn closed_on<S: AsRef<OsStr>>(
+    worktree: Option<&Path>,
+    dir: &Path,
+    args: &[S],
+    limit: Duration,
+) -> Result<Output, GitError> {
+    let named = args
+        .iter()
+        .position(|arg| !arg.as_ref().as_encoded_bytes().starts_with(b"-"));
+    let (before, after) = args.split_at(named.map_or(args.len(), |at| at + 1));
+    let subcommand = before
+        .last()
+        .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if READS.contains(&subcommand.as_str()) {
+        return run::within(dir, args, limit, None);
+    }
+    if !CLOSABLE.contains(&subcommand.as_str()) {
+        return Err(GitError::Program {
+            what: format!("git {subcommand}"),
+        });
+    }
+    closed_call(dir, &subcommand, (before, after), limit, input(worktree)?)
+}
+
+/// Runs the call of [`closed`] whose arguments up to the subcommand are
+/// `before` and whose others are `after`, with the standard input `input`.
+///
+/// # Errors
+///
+/// As [`Drivers::read`].
+fn closed_call<S: AsRef<OsStr>>(
+    dir: &Path,
+    subcommand: &str,
+    (before, after): (&[S], &[S]),
+    limit: Duration,
+    input: Option<File>,
+) -> Result<Output, GitError> {
+    let mut all = Drivers::read(dir, limit)?.off();
+    if subcommand == "diff" {
+        all.extend(DIFF_PINNED.map(OsString::from));
+    }
+    all.extend(before.iter().map(|arg| arg.as_ref().to_owned()));
+    if subcommand == "diff" {
+        all.extend(DIFF_OFF.map(OsString::from));
+    }
+    all.extend(after.iter().map(|arg| arg.as_ref().to_owned()));
+    // A lock file that is there already belongs to another git.
+    let free: Vec<PathBuf> = lock_files(dir, subcommand, after)
+        .into_iter()
+        .filter(|lock| fs::symlink_metadata(lock).is_err())
+        .collect();
+    run::within(dir, &all, limit, input.as_ref()).map_err(|error| {
+        unlock(&error, &free);
+        match error {
+            // The caller knows the call without the options added here.
+            GitError::TimedOut { seconds, gone, .. } => GitError::TimedOut {
+                command: run::joined(&before.iter().chain(after).collect::<Vec<_>>()),
+                seconds,
+                gone,
+            },
+            GitError::Spawn { .. }
+            | GitError::Failed { .. }
+            | GitError::Program { .. }
+            | GitError::Nested { .. } => error,
+        }
+    })
+}
+
+/// Removes the lock files `free`, which were not there before the call that
+/// failed with `error`, when it was killed and none of its programs is left
+/// to hold them. Each later git would refuse to run beside them; one that
+/// stays makes the next call say so.
+fn unlock(error: &GitError, free: &[PathBuf]) {
+    if let GitError::TimedOut { gone: true, .. } = error {
+        for lock in free {
+            let _ = fs::remove_file(lock);
+        }
+    }
+}
+
+/// The lock files `git -C <dir> <subcommand> <args>` may hold; none for a
+/// subcommand that takes none, and for a `dir` whose git directory is not
+/// found.
+fn lock_files<S: AsRef<OsStr>>(dir: &Path, subcommand: &str, args: &[S]) -> Vec<PathBuf> {
+    let read = |file: PathBuf| {
+        let text = fs::read_to_string(file).ok()?;
+        Some(text.trim_end_matches(['\r', '\n']).to_owned())
+    };
+    let dot_git = dir.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if let Some(named) = read(dot_git)
+        && let Some(named) = named.strip_prefix("gitdir: ")
+    {
+        dir.join(named)
+    } else {
+        return Vec::new();
+    };
+    // The branches are in the repository's own git directory, which the one
+    // of a linked worktree names.
+    let branch = |name: &str| {
+        let common = read(git_dir.join("commondir"))
+            .map_or_else(|| git_dir.clone(), |common| git_dir.join(common));
+        common.join(format!("{name}.lock"))
+    };
+    let index = git_dir.join("index.lock");
+    let head = git_dir.join("HEAD.lock");
+    match subcommand {
+        "add" | "diff" | "read-tree" => vec![index],
+        // It writes where HEAD was to `ORIG_HEAD`, and HEAD once more.
+        "reset" => {
+            let mut locks = vec![index, head, git_dir.join("ORIG_HEAD.lock")];
+            if let Some(text) = read(git_dir.join("HEAD"))
+                && let Some(name) = text.strip_prefix("ref: ")
+            {
+                locks.push(branch(name));
+            }
+            locks
+        }
+        "update-ref" => {
+            let name = args
+                .iter()
+                .map(|arg| arg.as_ref().to_string_lossy())
+                .find(|arg| !arg.starts_with('-'));
+            let mut locks = vec![head];
+            locks.extend(name.map(|name| branch(&name)));
+            locks
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// [`closed`], returning git's standard output, decoded lossily.
+///
+/// # Errors
+///
+/// As [`closed`], and [`GitError::Failed`] when git exits other than 0.
+pub(crate) fn checked<S: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[S],
+    limit: Duration,
+) -> Result<String, GitError> {
+    run::success(args, run::decoded(&closed(dir, args, limit)?))
+}
+
+/// [`checked`] with the call `args` in the main checkout `main` that makes
+/// the worktree `path`, whose missing parent folders are made.
+///
+/// # Errors
+///
+/// As [`checked`], and [`GitError::Spawn`] when the worktree's lock cannot
+/// be taken.
+pub(crate) fn making<S: AsRef<OsStr>>(
+    path: &Path,
+    main: &Path,
+    args: &[S],
+    limit: Duration,
+) -> Result<String, GitError> {
+    run::success(
+        args,
+        run::decoded(&closed_on(Some(path), main, args, limit)?),
+    )
+}
+
+/// Runs `git add <options> -- <paths>` in the worktree `dir`, closed as
+/// [`closed`] says and each path taken literally, in as many calls as the
+/// number of paths needs, each for at most `limit`. No path does nothing.
+///
+/// # Errors
+///
+/// Returns [`GitError::Nested`] when a path is, holds or lies in a
+/// repository of its own, in which `git add` would start git under the configuration of that
+/// repository; nothing of its call is added then. Otherwise as [`checked`].
+pub fn add<S: AsRef<OsStr>>(
+    dir: &Path,
+    options: &[&str],
+    paths: &[S],
+    limit: Duration,
+) -> Result<(), GitError> {
+    for some in paths.chunks(PATHS_PER_CALL) {
+        refuse_nested(dir, some, limit)?;
+        let before = ["--literal-pathspecs", "add"].map(OsStr::new);
+        let after: Vec<&OsStr> = options
+            .iter()
+            .map(OsStr::new)
+            .chain([OsStr::new("--")])
+            .chain(some.iter().map(AsRef::as_ref))
+            .collect();
+        let output = closed_call(dir, "add", (&before, &after), limit, input(linked(dir))?)?;
+        run::success(&[&before[..], &after].concat(), run::decoded(&output))?;
+    }
+    Ok(())
+}
+
+/// Lists the entries of `paths` in the worktree `dir` with `git ls-files`
+/// and `options`, each path taken literally, as the bytes git prints.
+///
+/// # Errors
+///
+/// As [`printed`].
+fn listed<S: AsRef<OsStr>>(
+    dir: &Path,
+    options: &[&str],
+    paths: &[S],
+    limit: Duration,
+) -> Result<Vec<Vec<u8>>, GitError> {
+    let args: Vec<&OsStr> = ["--literal-pathspecs", "ls-files", "-z"]
+        .iter()
+        .chain(options)
+        .map(OsStr::new)
+        .chain([OsStr::new("--")])
+        .chain(paths.iter().map(AsRef::as_ref))
+        .collect();
+    let printed = printed(dir, &args, limit)?;
+    Ok(printed
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// [`closed`], returning git's standard output as it is.
+///
+/// # Errors
+///
+/// As [`checked`].
+fn printed<S: AsRef<OsStr>>(dir: &Path, args: &[S], limit: Duration) -> Result<Vec<u8>, GitError> {
+    let output = closed(dir, args, limit)?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    Err(run::failed(args, &run::decoded(&output)))
+}
+
+/// The file name git printed as `name`.
+#[cfg(unix)]
+#[must_use]
+pub fn os_name(name: &[u8]) -> OsString {
+    <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name).to_owned()
+}
+
+/// The file name git printed as `name`, which is UTF-8 on Windows.
+#[cfg(not(unix))]
+#[must_use]
+pub fn os_name(name: &[u8]) -> OsString {
+    String::from_utf8_lossy(name).into_owned().into()
+}
+
+/// Whether the folder `folder` holds a `.git`.
+fn is_repository(folder: &Path) -> bool {
+    fs::symlink_metadata(folder.join(".git")).is_ok()
+}
+
+/// Checks that none of `paths` in the worktree `dir` is, holds or lies in a
+/// repository of its own: a tracked one with a `.git` in it, or an
+/// untracked one.
+///
+/// # Errors
+///
+/// Returns [`GitError::Nested`] naming the first and as [`checked`].
+fn refuse_nested<S: AsRef<OsStr>>(
+    dir: &Path,
+    paths: &[S],
+    limit: Duration,
+) -> Result<(), GitError> {
+    let nested = |path: &[u8]| GitError::Nested {
+        path: String::from_utf8_lossy(path).into_owned(),
+    };
+    let mut known: Vec<Vec<u8>> = Vec::new();
+    for entry in listed(dir, &["--stage"], paths, limit)? {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let path = &entry[tab + 1..];
+        if entry.starts_with(GITLINK) && is_repository(&dir.join(os_name(path))) {
+            return Err(nested(path));
+        }
+        known.push(path.to_vec());
+    }
+    for path in listed(dir, &["--others", "--exclude-standard"], paths, limit)? {
+        // git names an untracked repository as a folder and lists none of
+        // its files.
+        if let Some(path) = path.strip_suffix(b"/") {
+            return Err(nested(path));
+        }
+        known.push(path);
+    }
+    // `git add` leaves a file of a nested repository out without a word. A
+    // folder with a `.git` that is none is listed like any other.
+    for path in paths.iter().map(AsRef::as_ref) {
+        let bytes = path.as_encoded_bytes();
+        let listed = || {
+            known.iter().any(|known| {
+                known
+                    .strip_prefix(bytes)
+                    .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))
+            })
+        };
+        let inside = Path::new(path)
+            .ancestors()
+            .skip(1)
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .any(|folder| is_repository(&dir.join(folder)));
+        if inside && !listed() {
+            return Err(nested(bytes));
+        }
+    }
+    Ok(())
+}
+
+/// Returns the first file `paths` name in the worktree `dir`, or hold as
+/// folders, that goes through a filter with a program on the way into the
+/// store, and that filter's name; `None` when no file does.
+///
+/// Both the attributes of the worktree and those of the index count. The
+/// worker writes the first, and could take away the filter that encrypts a
+/// file; the index must hold what HEAD does.
+///
+/// # Errors
+///
+/// As [`checked`].
+pub(crate) fn filtered<S: AsRef<OsStr>>(
+    dir: &Path,
+    paths: &[S],
+    limit: Duration,
+) -> Result<Option<(String, String)>, GitError> {
+    let filters = Drivers::read(dir, limit)?.filters;
+    if !filters.values().any(|runs| *runs) {
+        return Ok(None);
+    }
+    let options = [
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--deduplicate",
+    ];
+    for some in paths.chunks(PATHS_PER_CALL) {
+        // Only a regular file has content to filter: a deleted path or a
+        // link has none.
+        let files: Vec<OsString> = listed(dir, &options, some, limit)?
+            .iter()
+            .map(|path| os_name(path))
+            .filter(|path| fs::symlink_metadata(dir.join(path)).is_ok_and(|found| found.is_file()))
+            .collect();
+        for files in files.chunks(PATHS_PER_CALL) {
+            for from in [&["check-attr"][..], &["check-attr", "--cached"]] {
+                let args: Vec<&OsStr> = from
+                    .iter()
+                    .chain(&["-z", "filter", "--"])
+                    .map(OsStr::new)
+                    .chain(files.iter().map(OsString::as_os_str))
+                    .collect();
+                let printed = checked(dir, &args, limit)?;
+                let fields: Vec<&str> = printed.split_terminator('\0').collect();
+                for &[path, _, filter] in fields.as_chunks::<3>().0 {
+                    if filters.get(filter).is_some_and(|runs| *runs) {
+                        return Ok(Some((path.to_owned(), filter.to_owned())));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    use eawf_layout::Repo;
+
+    use super::{Drivers, add, closed, filtered, lock_files};
+    use crate::{CALL_LIMIT, GitError};
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    /// The test's own git, with the user's configuration left out.
+    fn git(dir: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .output()?;
+        if !output.status.success() {
+            return Err(format!("git {} failed", args.join(" ")).into());
+        }
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
+    /// Makes a repository at `dir` with the tracked file `file`.
+    fn repository(dir: &Path) -> TestResult {
+        fs::create_dir_all(dir)?;
+        git(dir, &["init", "--quiet", "--initial-branch=main"])?;
+        git(dir, &["config", "user.name", "eawf fixture"])?;
+        git(dir, &["config", "user.email", ""])?;
+        // Git for Windows turns it on for the whole system, and a checkout
+        // then writes other bytes than were committed.
+        git(dir, &["config", "core.autocrlf", "false"])?;
+        fs::write(dir.join("file"), "one\n")?;
+        git(dir, &["add", "file"])?;
+        git(dir, &["commit", "--quiet", "-m", "one"])?;
+        Ok(())
+    }
+
+    /// A repository in a temporary folder, and a marker file outside it that
+    /// [`marking`] names.
+    fn fixture() -> Result<(tempfile::TempDir, PathBuf, PathBuf), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        // git cannot add a linked worktree under a Windows `\\?\` path.
+        let base = Repo::without_verbatim_prefix(fs::canonicalize(root.path())?);
+        let dir = base.join("main");
+        repository(&dir)?;
+        Ok((root, dir, base.join("ran")))
+    }
+
+    /// A shell command that leaves `marker` behind.
+    fn marking(marker: &Path) -> String {
+        format!(
+            "echo ran >> '{}'; cat",
+            marker.display().to_string().replace('\\', "/")
+        )
+    }
+
+    /// Makes the repository `sub` in `dir`, whose own configuration names a
+    /// filter that leaves `marker` behind, with a file git must read again.
+    fn nested(dir: &Path, marker: &Path) -> TestResult {
+        let sub = dir.join("sub");
+        repository(&sub)?;
+        git(&sub, &["config", "filter.inner.clean", &marking(marker)])?;
+        fs::write(sub.join(".gitattributes"), "* filter=inner\n")?;
+        fs::write(sub.join("file"), "two\n")?;
+        Ok(())
+    }
+
+    /// Gives the repository `dir` a hook `name` that leaves `marker` behind.
+    fn hook(dir: &Path, name: &str, marker: &Path) -> TestResult {
+        let hook = dir.join(".git").join("hooks").join(name);
+        fs::create_dir_all(hook.parent().ok_or("no parent")?)?;
+        fs::write(&hook, format!("#!/bin/sh\n{}\n", marking(marker)))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_lock_stays_while_the_git_that_made_it_may_still_run() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let lock = dir.path().join("index.lock");
+        for gone in [false, true] {
+            fs::write(&lock, "")?;
+            let error = GitError::TimedOut {
+                command: "add".to_owned(),
+                seconds: 60,
+                gone,
+            };
+            super::unlock(&error, std::slice::from_ref(&lock));
+            assert_eq!(lock.exists(), !gone);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_diff_starts_no_driver_filter_or_git_in_a_nested_repository() -> TestResult {
+        let (_root, dir, marker) = fixture()?;
+        nested(&dir, &marker)?;
+        git(&dir, &["add", "file", "sub"])?;
+        fs::write(
+            dir.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = x\n\tignore = none\n",
+        )?;
+        fs::write(dir.join(".gitattributes"), "* diff=mark filter=mark\n")?;
+        fs::write(dir.join("file"), "two\n")?;
+        let command = marking(&marker);
+        for key in [
+            "diff.external",
+            "diff.mark.command",
+            "diff.mark.textconv",
+            "filter.mark.clean",
+        ] {
+            git(&dir, &["config", key, &command])?;
+        }
+
+        let output = closed(&dir, &["diff", "HEAD"], CALL_LIMIT)?;
+
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout)?;
+        assert!(text.contains("-one\n+two\n"), "{text}");
+        assert!(!marker.exists(), "a program ran");
+        // The driver's output is no diff, so git may fail here.
+        let _ = git(&dir, &["diff", "HEAD"]);
+        assert!(marker.exists(), "the programs are set up");
+        Ok(())
+    }
+
+    #[test]
+    fn add_refuses_a_nested_repository_and_starts_no_git_in_it() -> TestResult {
+        let (_root, dir, marker) = fixture()?;
+        nested(&dir, &marker)?;
+        fs::create_dir(dir.join("folder"))?;
+        fs::rename(dir.join("sub"), dir.join("folder").join("sub"))?;
+        let refused = Err(GitError::Nested {
+            path: "folder/sub".to_owned(),
+        });
+
+        let untracked = add(&dir, &[], &["file", "folder"], CALL_LIMIT);
+        assert_eq!(untracked, refused);
+        git(&dir, &["add", "folder"])?;
+        // As long as the committed text, so git must read it to compare.
+        fs::write(dir.join("folder/sub/file"), "six\n")?;
+        let tracked = add(&dir, &[], &["folder"], CALL_LIMIT);
+
+        assert_eq!(tracked, refused);
+        assert!(!marker.exists(), "git ran in the nested repository");
+        git(&dir, &["add", "folder"])?;
+        assert!(marker.exists(), "git add does run it");
+        Ok(())
+    }
+
+    #[test]
+    fn add_refuses_a_file_that_lies_in_a_nested_repository() -> TestResult {
+        let (_root, dir, marker) = fixture()?;
+        nested(&dir, &marker)?;
+        // A folder with a `.git` that is no repository, whose files git adds.
+        fs::create_dir_all(dir.join("plain/.git"))?;
+        fs::write(dir.join("plain/file"), "plain\n")?;
+        fs::write(dir.join("file"), "two\n")?;
+
+        for tracked in [false, true] {
+            if tracked {
+                git(&dir, &["add", "sub"])?;
+            }
+            let refused = add(&dir, &[], &["file", "sub/file"], CALL_LIMIT);
+            assert!(
+                matches!(&refused, Err(GitError::Nested { path }) if path.starts_with("sub")),
+                "{refused:?}"
+            );
+        }
+        add(&dir, &[], &["file", "plain/file"], CALL_LIMIT)?;
+        let staged = git(&dir, &["diff", "--cached", "--name-only"])?;
+        assert_eq!(staged, "file\nplain/file\nsub\n");
+        Ok(())
+    }
+
+    /// Gives `dir` a filter with a program, committed for `*.key`, and a
+    /// tracked file of that kind.
+    fn encrypting(dir: &Path) -> TestResult {
+        git(dir, &["config", "filter.lock.clean", "cat"])?;
+        fs::write(dir.join(".gitattributes"), "*.key filter=lock\n")?;
+        fs::create_dir(dir.join("folder"))?;
+        fs::write(dir.join("folder/a.key"), "one\n")?;
+        git(dir, &["add", ".gitattributes", "folder"])?;
+        git(dir, &["commit", "--quiet", "-m", "filter"])?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_filter_counts_when_only_the_worktree_or_only_the_index_names_it() -> TestResult {
+        let (_root, dir, _marker) = fixture()?;
+        encrypting(&dir)?;
+        fs::write(dir.join("folder/a.key"), "two\n")?;
+        let found = |path: &str| filtered(&dir, &[path], CALL_LIMIT);
+        let lock = |path: &str| Ok(Some((path.to_owned(), "lock".to_owned())));
+
+        assert_eq!(found("folder"), lock("folder/a.key"));
+        fs::write(dir.join(".gitattributes"), "")?;
+        assert_eq!(found("folder"), lock("folder/a.key"), "taken away");
+        assert_eq!(found("file"), Ok(None));
+        fs::write(dir.join(".gitattributes"), "file filter=lock\n")?;
+        assert_eq!(found("file"), lock("file"), "added");
+        Ok(())
+    }
+
+    /// Without it, the file would be taken for a deleted one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_filter_counts_for_a_name_that_is_not_utf8() -> TestResult {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let (_root, dir, _marker) = fixture()?;
+        encrypting(&dir)?;
+        fs::remove_file(dir.join("folder/a.key"))?;
+        let name = std::ffi::OsStr::from_bytes(b"\xff.key");
+        fs::write(dir.join("folder").join(name), "secret\n")?;
+
+        let found = filtered(&dir, &["folder"], CALL_LIMIT)?;
+
+        assert_eq!(found.map(|(_, filter)| filter), Some("lock".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_is_taken_literally_and_not_as_a_pattern() -> TestResult {
+        let (_root, dir, _marker) = fixture()?;
+        encrypting(&dir)?;
+        // As a pattern it names `a.key` as well.
+        fs::write(dir.join("folder/[ab].key"), "")?;
+        fs::write(dir.join(".gitattributes"), "a.key filter=lock\n")?;
+        git(&dir, &["add", ".gitattributes"])?;
+
+        assert_eq!(
+            filtered(&dir, &["folder/[ab].key"], CALL_LIMIT)?,
+            None,
+            "only the file of that name"
+        );
+        let missing = add(&dir, &[], &["folder/[a].key"], CALL_LIMIT);
+        assert!(
+            matches!(missing, Err(GitError::Failed { .. })),
+            "{missing:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn fifo(file: &Path) -> TestResult {
+        let made = Command::new("mkfifo")
+            .arg(file)
+            .stdin(Stdio::null())
+            .status()?;
+        assert!(made.success());
+        Ok(())
+    }
+
+    /// Runs `args`, which wait on the new FIFO `waits_on`, until they are
+    /// killed, and makes `lock` once they wait.
+    #[cfg(unix)]
+    fn killed_beside(dir: &Path, args: &[&str], waits_on: &Path, lock: &Path) -> TestResult {
+        fifo(waits_on)?;
+        let (file, lock) = (waits_on.to_path_buf(), lock.to_path_buf());
+        let late = std::thread::spawn(move || {
+            let writer = fs::File::options().write(true).open(file)?;
+            fs::write(lock, "").map(|()| writer)
+        });
+        let killed = closed(dir, args, std::time::Duration::from_secs(3));
+        late.join().map_err(|_| "the lock was not made")??;
+        assert!(
+            matches!(killed, Err(GitError::TimedOut { .. })),
+            "{killed:?}"
+        );
+        fs::remove_file(waits_on)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_call_removes_the_locks_it_may_hold_and_no_other() -> TestResult {
+        let (_root, dir, _marker) = fixture()?;
+        fs::create_dir_all(dir.join(".git/info"))?;
+        let index = dir.join(".git/index.lock");
+        fs::write(&index, "")?;
+
+        // One that was there before belongs to another git.
+        let attributes = dir.join(".git/info/attributes");
+        fs::write(dir.join("file"), "two\n")?;
+        let other = dir.join(".git/HEAD.lock");
+        killed_beside(&dir, &["diff"], &attributes, &other)?;
+        assert!(index.exists() && other.exists());
+        fs::remove_file(&index)?;
+        killed_beside(&dir, &["diff"], &attributes, &index)?;
+        assert!(!index.exists(), "the lock of the killed diff");
+        assert!(other.exists(), "a lock diff does not take");
+        Ok(())
+    }
+
+    #[test]
+    fn lock_files_name_the_locks_in_the_worktrees_and_the_shared_git_directory() -> TestResult {
+        let (_root, dir, _marker) = fixture()?;
+        let tree = dir.with_file_name("tree");
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "task",
+                &tree.to_string_lossy(),
+            ],
+        )?;
+        let names = |dir: &Path, subcommand: &str, args: &[&str]| -> Vec<bool> {
+            let own = dir.join(".git/worktrees/tree");
+            let locks = lock_files(&tree, subcommand, args);
+            [
+                own.join("index.lock"),
+                own.join("HEAD.lock"),
+                own.join("ORIG_HEAD.lock"),
+                dir.join(".git/refs/heads/task.lock"),
+            ]
+            .iter()
+            .map(|lock| {
+                // The branch's lock is named through `../..`.
+                locks.iter().any(|found| {
+                    let folder = |file: &Path| fs::canonicalize(file.parent()?).ok();
+                    found.file_name() == lock.file_name() && folder(found) == folder(lock)
+                })
+            })
+            .collect()
+        };
+
+        let args = ["--no-deref", "refs/heads/task", "a", "b"];
+        assert_eq!(names(&dir, "update-ref", &args), [false, true, false, true]);
+        assert_eq!(names(&dir, "reset", &["--quiet"]), [true, true, true, true]);
+        assert_eq!(
+            names(&dir, "read-tree", &["a"]),
+            [true, false, false, false]
+        );
+        // A file may be named like a call that takes the lock.
+        assert!(lock_files(&tree, "ls-files", &["add", " add --intent-to-add "]).is_empty());
+        assert!(lock_files::<&str>(&dir.join("none"), "add", &[]).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn add_takes_more_paths_than_one_call_and_an_empty_submodule() -> TestResult {
+        let (_root, dir, _marker) = fixture()?;
+        let head = git(&dir, &["rev-parse", "HEAD"])?;
+        let entry = format!("160000,{},gone", head.trim());
+        git(&dir, &["update-index", "--add", "--cacheinfo", &entry])?;
+        fs::create_dir(dir.join("gone"))?;
+        let mut paths = vec!["gone".to_owned()];
+        for number in 0..=super::PATHS_PER_CALL {
+            let name = format!("new{number}");
+            fs::write(dir.join(&name), "")?;
+            paths.push(name);
+        }
+        add(&dir, &[], &paths, CALL_LIMIT)?;
+        add::<&str>(&dir, &[], &[], CALL_LIMIT)?;
+        let staged = git(&dir, &["diff", "--cached", "--name-only"])?;
+        assert_eq!(staged.lines().count(), paths.len());
+        Ok(())
+    }
+
+    /// The hooks and the filter are scripts of the committed tree, which
+    /// `git worktree add` checks out first.
+    #[test]
+    fn a_closed_worktree_add_and_read_tree_run_no_smudge_filter_or_hook() -> TestResult {
+        let (_root, dir, marker) = fixture()?;
+        fs::write(dir.join(".gitattributes"), "file filter=mark\n")?;
+        git(&dir, &["add", ".gitattributes"])?;
+        git(&dir, &["commit", "--quiet", "-m", "attributes"])?;
+        git(&dir, &["config", "filter.mark.smudge", &marking(&marker)])?;
+        git(&dir, &["config", "filter.mark.required", "true"])?;
+        hook(&dir, "post-checkout", &marker)?;
+        let tree = dir.with_file_name("tree");
+        let path = tree.to_string_lossy().into_owned();
+
+        let added = closed(&dir, &["worktree", "add", "-b", "one", &path], CALL_LIMIT)?;
+        assert!(added.status.success(), "{added:?}");
+        fs::remove_file(tree.join("file"))?;
+        let reset = closed(&tree, &["read-tree", "--reset", "-u", "HEAD"], CALL_LIMIT)?;
+
+        assert!(reset.status.success(), "{reset:?}");
+        assert_eq!(fs::read_to_string(tree.join("file"))?, "one\n");
+        assert!(!marker.exists(), "a program ran");
+        let path = dir.with_file_name("other").to_string_lossy().into_owned();
+        git(&dir, &["worktree", "add", "--quiet", "-b", "two", &path])?;
+        assert!(marker.exists(), "the programs are set up");
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_read_tree_starts_no_git_in_a_submodule() -> TestResult {
+        let (_root, dir, marker) = fixture()?;
+        let sub = dir.join("sub");
+        repository(&sub)?;
+        fs::write(sub.join(".gitattributes"), "* filter=inner\n")?;
+        git(&sub, &["add", ".gitattributes"])?;
+        git(&sub, &["commit", "--quiet", "-m", "attributes"])?;
+        fs::write(
+            dir.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./x\n",
+        )?;
+        git(&dir, &["add", ".gitmodules", "sub"])?;
+        git(&dir, &["commit", "--quiet", "-m", "submodule"])?;
+        git(&dir, &["config", "submodule.sub.active", "true"])?;
+        git(&dir, &["config", "submodule.recurse", "true"])?;
+        fs::write(sub.join("file"), "two\n")?;
+        git(&sub, &["commit", "--quiet", "-a", "-m", "two"])?;
+        git(&sub, &["config", "filter.inner.smudge", &marking(&marker)])?;
+        let reset = ["read-tree", "--reset", "-u", "HEAD"];
+
+        assert!(closed(&dir, &reset, CALL_LIMIT)?.status.success());
+
+        assert!(!marker.exists(), "git ran in the submodule");
+        git(&dir, &reset)?;
+        assert!(marker.exists(), "git does start there");
+        Ok(())
+    }
+
+    #[test]
+    fn a_configured_hook_is_turned_off_by_name() -> TestResult {
+        let (_root, dir, _marker) = fixture()?;
+        git(&dir, &["config", "hook.Mark.One.command", "false"])?;
+        git(&dir, &["config", "hook.jobs", "2"])?;
+        let off = Drivers::read(&dir, CALL_LIMIT)?.off();
+        let wanted: OsString = "hook.Mark.One.enabled=false".into();
+        assert!(off.contains(&wanted), "{off:?}");
+        assert!(!off.contains(&"hook.jobs.enabled=false".into()));
+        Ok(())
+    }
+
+    /// Runs the hooks defined in the configuration, which git has since
+    /// 2.54; an older one runs none, and the test then proves nothing.
+    #[test]
+    fn a_closed_update_ref_runs_no_configured_hook() -> TestResult {
+        let (_root, dir, marker) = fixture()?;
+        git(&dir, &["config", "hook.mark.command", &marking(&marker)])?;
+        git(
+            &dir,
+            &["config", "hook.mark.event", "reference-transaction"],
+        )?;
+        let args = ["update-ref", "refs/heads/new", "HEAD"];
+        assert!(closed(&dir, &args, CALL_LIMIT)?.status.success());
+        assert!(!marker.exists(), "the hook ran");
+        Ok(())
+    }
+
+    #[test]
+    fn closed_refuses_a_subcommand_it_does_not_know_and_a_name_it_cannot_turn_off() -> TestResult {
+        let (_root, dir, _marker) = fixture()?;
+        for args in [&["add", "file"][..], &["status"], &[]] {
+            let refused = closed(&dir, args, CALL_LIMIT);
+            assert!(
+                matches!(refused, Err(GitError::Program { .. })),
+                "{refused:?}"
+            );
+        }
+        git(&dir, &["config", "filter.a=b.clean", "false"])?;
+        let refused = closed(&dir, &["reset", "--quiet"], CALL_LIMIT);
+        assert!(
+            matches!(&refused, Err(GitError::Program { what }) if what == "filter.a=b"),
+            "{refused:?}"
+        );
+        Ok(())
+    }
+
+    /// git warns of a file it cannot open and prints what the others hold,
+    /// so a filter would stay on. A folder in its place cannot be read.
+    #[test]
+    fn closed_refuses_to_run_when_the_filters_cannot_all_be_read() -> TestResult {
+        for lost in ["config", "config.worktree"] {
+            let (_root, dir, _marker) = fixture()?;
+            git(&dir, &["config", "filter.mark.clean", "cat"])?;
+            git(&dir, &["config", "extensions.worktreeConfig", "true"])?;
+            let file = dir.join(".git").join(lost);
+            if file.exists() {
+                fs::remove_file(&file)?;
+            }
+            fs::create_dir(&file)?;
+
+            let read = super::Drivers::read(&dir, CALL_LIMIT).map(|read| read.filters);
+
+            assert!(
+                matches!(&read, Err(GitError::Failed { stderr, .. }) if stderr.contains(lost)),
+                "{lost}: {read:?}"
+            );
+            assert!(closed(&dir, &["ls-files"], CALL_LIMIT).is_err(), "{lost}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_call_that_waits_on_the_worktree_is_killed_at_its_limit() -> TestResult {
+        let (_root, dir, _marker) = fixture()?;
+        let made = Command::new("mkfifo")
+            .arg(dir.join(".gitignore"))
+            .stdin(Stdio::null())
+            .status()?;
+        assert!(made.success());
+        fs::write(dir.join("new"), "new\n")?;
+        let limit = std::time::Duration::from_secs(1);
+        let refused = add(&dir, &[], &["new"], limit);
+        assert!(
+            matches!(refused, Err(GitError::TimedOut { seconds: 1, .. })),
+            "{refused:?}"
+        );
+        Ok(())
+    }
+}

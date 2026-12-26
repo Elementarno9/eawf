@@ -479,7 +479,7 @@ fn usage_errors_take_the_longest_legacy_path_before_a_positional_argument() {
     let error = &json(&output)["errors"][0];
     assert_eq!(
         error["remediation"],
-        format!("not built in {VERSION}; planned for 0.1.0-dev.5")
+        format!("not built in {VERSION}; planned for 0.1.0-dev.6")
     );
 }
 
@@ -515,41 +515,6 @@ fn usage_errors_value_outside_a_closed_set_lists_valid_values() {
 }
 
 #[test]
-fn usage_errors_task_without_actor() {
-    let output = eawf(&[
-        "runtime",
-        "certify",
-        "claude-code",
-        "--task",
-        "ABC-0042",
-        "--json",
-    ]);
-    assert_eq!(output.status.code(), Some(1));
-    let error = &json(&output)["errors"][0];
-    assert_eq!(error["code"], "usage_error");
-    assert_eq!(error["entity_ref"], "--actor");
-
-    // With both flags the command line parses and reaches the verb.
-    let output = eawf(&[
-        "runtime",
-        "certify",
-        "claude-code",
-        "--task",
-        "ABC-0042",
-        "--actor",
-        "OP-0001",
-        "--json",
-    ]);
-    let error = &json(&output)["errors"][0];
-    assert!(
-        error["remediation"]
-            .as_str()
-            .unwrap()
-            .starts_with("not built in ")
-    );
-}
-
-#[test]
 fn usage_errors_unbuilt_verb_names_its_planned_release() {
     let output = eawf(&["memory", "list", "--json"]);
     assert_eq!(output.status.code(), Some(1));
@@ -559,8 +524,225 @@ fn usage_errors_unbuilt_verb_names_its_planned_release() {
     assert_eq!(error["code"], "usage_error");
     assert_eq!(
         error["remediation"],
-        format!("not built in {VERSION}; planned for 0.1.0-dev.4")
+        format!("not built in {VERSION}; planned for 0.1.0-dev.5")
     );
+}
+
+const DEV4: &str = "0.1.0-dev.4";
+const DEV5: &str = "0.1.0-dev.5";
+const DEV6: &str = "0.1.0-dev.6";
+
+/// A command line reaching the refusal of every verb, flag and argument
+/// this build parses but does not run, with the release it names.
+const UNBUILT: [(&[&str], &str); 78] = [
+    (&["milestone", "purge", "MLS-0001"], DEV5),
+    (&["batch", "create"], DEV5),
+    (&["batch", "squash"], DEV5),
+    (&["batch", "rebind"], DEV5),
+    (&["batch", "rebind-rewritten"], DEV5),
+    (&["batch", "integrate"], DEV5),
+    (&["batch", "close-landed"], DEV5),
+    (&["task", "prove"], DEV5),
+    (&["task", "list", "--status", "PLANNED"], DEV5),
+    (&["question", "reply", "QSET-0001"], DEV5),
+    (&["repository", "create"], DEV5),
+    (&["hook", "dispatch"], DEV5),
+    (&["plugin", "install"], DEV5),
+    (&["plugin", "doctor"], DEV5),
+    (&["plugin", "package"], DEV5),
+    (&["plugin", "sync"], DEV5),
+    (&["skill", "list"], DEV5),
+    (&["skill", "check-report"], DEV5),
+    (&["session", "bind"], DEV5),
+    (&["doctor", "hooks"], DEV5),
+    (&["sync"], DEV5),
+    (&["research", "check"], DEV5),
+    (&["local", "gc"], DEV5),
+    (&["local", "tidy"], DEV5),
+    (&["paths", "local"], DEV5),
+    (&["worktree", "gc"], DEV5),
+    (&["worktree", "create"], DEV5),
+    (&["worktree", "list"], DEV5),
+    (&["worktree", "land", "ABC-0001"], DEV5),
+    (&["worktree", "adopt", "p"], DEV5),
+    (&["worktree", "resolve", "n"], DEV5),
+    (&["git", "commit"], DEV5),
+    (&["git", "cherry-pick"], DEV5),
+    (&["git", "push"], DEV5),
+    (&["rules", "list"], DEV5),
+    (&["rules", "show", "r"], DEV5),
+    (&["rules", "add"], DEV5),
+    (&["rules", "edit", "r"], DEV5),
+    (&["rules", "disable", "r"], DEV5),
+    (&["rules", "remove", "r"], DEV5),
+    (&["rules", "check"], DEV5),
+    (&["rules", "diff"], DEV5),
+    (&["rules", "enable", "r"], DEV5),
+    (&["memory", "list"], DEV5),
+    (&["memory", "show", "N"], DEV5),
+    (&["memory", "add"], DEV5),
+    (&["memory", "edit", "N"], DEV5),
+    (&["memory", "retire", "N"], DEV5),
+    (&["memory", "review"], DEV5),
+    (&["memory", "import"], DEV5),
+    (&["ask"], DEV5),
+    (&["dispatch", "next"], DEV5),
+    (&["mcp"], DEV5),
+    (&["wait"], DEV5),
+    (&["store", "redact-content"], DEV5),
+    (&["hub", "logs", "--tail", "5"], DEV5),
+    (&["validate", "state.json"], DEV5),
+    (&["schema", "dump", "--schema-only"], DEV5),
+    (&["help", "exit-codes"], DEV5),
+    (&["config", "check", "--composed"], DEV5),
+    (&["lint", "--accept-new"], DEV5),
+    (&["track", "edit", "TRK-0001", "--policy", "p"], DEV5),
+    (&["run", "show", "RUN-00000001", "--transcript"], DEV6),
+    (&["release", "0.1.0"], DEV6),
+    (&["ui"], DEV6),
+    (&["reflect", "run"], DEV6),
+    (&["reflect", "show"], DEV6),
+    (&["reflect", "export"], DEV6),
+    (&["reflect", "prune"], DEV6),
+    (&["reflect", "prices", "check"], DEV6),
+    (&["reflect", "prices", "refresh"], DEV6),
+    (&["statusline", "doctor"], DEV6),
+    (&["statusline", "legend"], DEV6),
+    (&["ship", "accept"], DEV6),
+    (&["ship", "open", "MLS-0001"], DEV6),
+    (&["ship", "check"], DEV6),
+    (&["export", "--out", "f"], DEV6),
+    (&["import", "--bundle", "b.tar"], DEV6),
+];
+
+/// The verbs this build runs, wholly or but for a flag or argument that
+/// [`UNBUILT`] lists.
+const BUILT: [&str; 81] = [
+    "action list",
+    "action show",
+    "batch edit",
+    "batch list",
+    "batch show",
+    "cc statusline",
+    "config check",
+    "config edit",
+    "config explain",
+    "config get",
+    "config list",
+    "config schema",
+    "config set",
+    "config unset",
+    "decision list",
+    "decision show",
+    "doctor",
+    "help",
+    "hook health ack",
+    "hook run",
+    "hub install",
+    "hub logs",
+    "hub ping",
+    "hub restart",
+    "hub run",
+    "hub status",
+    "hub stop",
+    "import",
+    "init",
+    "lint",
+    "milestone create",
+    "milestone edit",
+    "milestone list",
+    "milestone show",
+    "plan apply",
+    "plan approve",
+    "plan list",
+    "plan show",
+    "plan submit",
+    "question list",
+    "question show",
+    "record append",
+    "record evidence",
+    "release list",
+    "release show",
+    "repo add",
+    "repo handover",
+    "repo list",
+    "repo move",
+    "repo prune",
+    "repo remove",
+    "run cancel",
+    "run create",
+    "run dispatch",
+    "run edit",
+    "run list",
+    "run report",
+    "run show",
+    "runtime certify",
+    "schema dump",
+    "setup",
+    "status",
+    "statusline install",
+    "store upgrade",
+    "task create",
+    "task edit",
+    "task list",
+    "task show",
+    "track create",
+    "track edit",
+    "track list",
+    "track show",
+    "validate",
+    "verbs",
+    "version",
+    "workspace add",
+    "workspace list",
+    "workspace member add",
+    "workspace member remove",
+    "workspace show",
+    "workspace status",
+];
+
+#[test]
+fn usage_errors_unbuilt_verbs_name_their_release_and_none_dev4() {
+    let mut unbuilt_verbs = BTreeSet::new();
+    let mut dev4 = BTreeSet::new();
+    for (args, planned) in UNBUILT {
+        let mut argv = vec!["--json"];
+        argv.extend_from_slice(args);
+        let output = eawf(&argv);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let error = &json(&output)["errors"][0];
+        assert_eq!(error["code"], "usage_error", "{args:?}");
+        assert_eq!(
+            error["remediation"],
+            format!("not built in {VERSION}; planned for {planned}"),
+            "{args:?}"
+        );
+        // A verb refused whole names itself; a flag or argument names
+        // the word.
+        let refused = error["entity_ref"].as_str().unwrap().to_owned();
+        if !refused.starts_with('-') && !refused.starts_with('<') {
+            unbuilt_verbs.insert(refused.clone());
+        }
+        if planned == DEV4 {
+            dev4.insert(refused);
+        }
+    }
+    assert_eq!(
+        dev4,
+        BTreeSet::new(),
+        "every verb planned for {DEV4} is built"
+    );
+    let built: BTreeSet<String> = BUILT.map(String::from).into();
+    assert!(
+        built.is_disjoint(&unbuilt_verbs),
+        "{:?}",
+        built.intersection(&unbuilt_verbs).collect::<Vec<_>>()
+    );
+    let current: BTreeSet<String> = current_rows()
+        .iter()
+        .map(|row| row["verb"].to_owned())
+        .collect();
+    assert_eq!(&built | &unbuilt_verbs, current);
 }
 
 #[test]

@@ -53,3 +53,23 @@ pub(crate) fn write(dir: &Path, kind: Kind, body: &[u8]) -> Result<BlobRef, Stor
         bytes: body.len() as u64,
     })
 }
+
+/// Reads the body `blob` cites from the blobs folder `dir`.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Io`] when the blob cannot be read, or when its
+/// bytes do not hash to its digest or have another length than `blob`
+/// records.
+pub fn read(dir: &Path, blob: &BlobRef) -> Result<Vec<u8>, StoreError> {
+    let hex = blob.blob.as_str().trim_start_matches("sha256:");
+    let path = dir.join(&hex[..2]).join(hex);
+    let body = fs::read(&path).map_err(|e| StoreError::io(&path, &e))?;
+    if sha256_hex(&body) != hex || body.len() as u64 != blob.bytes {
+        return Err(StoreError::Io {
+            path,
+            reason: "the blob does not hold the body its reference names".to_owned(),
+        });
+    }
+    Ok(body)
+}

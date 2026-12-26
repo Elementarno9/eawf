@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::decision::DecisionRow;
+use crate::plan::EffortBucket;
 use crate::rows::BlobRef;
 use crate::seal::Version;
 use crate::urn::Urn;
@@ -185,6 +186,9 @@ pub struct TaskDetail {
     pub criteria: Vec<CriterionText>,
     /// The paths the Task may write.
     pub write_claims: Vec<String>,
+    /// The effort bucket the Task is sized at; none for a Task created
+    /// without one.
+    pub effort_bucket: Option<EffortBucket>,
 }
 
 /// One declared criterion of a Task.

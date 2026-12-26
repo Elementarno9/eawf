@@ -126,7 +126,7 @@ macro_rules! error_codes {
         impl ErrorCode {
             /// Every code: first those kept from 0.7.4, then those added
             /// since.
-            pub const ALL: [Self; 70] = [$(Self::$variant,)*];
+            pub const ALL: [Self; 71] = [$(Self::$variant,)*];
 
             /// Returns the snake-case name the wire carries.
             #[must_use]
@@ -235,6 +235,7 @@ error_codes! {
     RulesYamlFeatureRefused = "rules_yaml_feature_refused", Some(E2), "The rules file uses a YAML anchor, alias, merge key or tag.";
     RuleParamRefused = "rule_param_refused", Some(E2), "A rule parameter is not declared by its check.";
     RuleUnaccountable = "rule_unaccountable", Some(E1), "A rule has no check, guard or measured signal.";
+    ImportLeakRefused = "import_leak_refused", Some(E2), "The import's leak gate finds personal data in a committed file.";
 }
 
 impl ErrorCode {
@@ -307,6 +308,9 @@ pub struct RefusalEnvelope {
     pub exit: ExitCode,
     /// Every refusal.
     pub errors: Vec<DomainError>,
+    /// The cause of a failure no code of the closed set names, which
+    /// leaves `errors` empty; `None` when `errors` names the cause.
+    pub message: Option<String>,
     /// The JSON-RPC request id when the hub answered.
     pub correlation_id: Option<String>,
 }
@@ -320,6 +324,7 @@ struct RefusalWire {
     exit_code: ExitCode,
     exit_name: String,
     errors: Vec<DomainError>,
+    message: Option<String>,
     correlation_id: Option<String>,
 }
 
@@ -347,6 +352,7 @@ impl TryFrom<RefusalWire> for RefusalEnvelope {
             operation: wire.operation,
             exit: wire.exit_code,
             errors: wire.errors,
+            message: wire.message,
             correlation_id: wire.correlation_id,
         })
     }
@@ -360,6 +366,7 @@ impl From<RefusalEnvelope> for RefusalWire {
             exit_code: envelope.exit,
             exit_name: envelope.exit.name().to_owned(),
             errors: envelope.errors,
+            message: envelope.message,
             correlation_id: envelope.correlation_id,
         }
     }

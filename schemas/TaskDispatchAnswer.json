@@ -1,0 +1,98 @@
+{
+  "$defs": {
+    "DriverFallback": {
+      "additionalProperties": false,
+      "description": "The fall-back of a dispatch to the operator's session.",
+      "properties": {
+        "cause": {
+          "$ref": "#/$defs/SessionFallbackCause",
+          "description": "Why no worker takes it."
+        },
+        "driver": {
+          "$ref": "#/$defs/FallbackDriver",
+          "description": "The driver that takes the Task instead of a worker."
+        }
+      },
+      "required": [
+        "driver",
+        "cause"
+      ],
+      "type": "object"
+    },
+    "FallbackDriver": {
+      "description": "The driver a dispatch falls back to.",
+      "oneOf": [
+        {
+          "const": "session",
+          "description": "The operator's own host session drives the Batch.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunKey": {
+      "description": "A Run key, `RUN-` plus 8 digits.",
+      "type": "string"
+    },
+    "SessionFallbackCause": {
+      "description": "Why a dispatch falls back to the operator's session.",
+      "oneOf": [
+        {
+          "const": "login_unset",
+          "description": "`accounts.claude.auth` is unset and no other provider of the route\nhas a login and a certified runtime.",
+          "type": "string"
+        },
+        {
+          "const": "login_none",
+          "description": "`accounts.claude.auth` is `none`: the operator runs Claude Tasks in\ntheir own session.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "No provider of the route has a certified worker runtime on this\nmachine.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskKey": {
+      "description": "A Task key, `<PROJECT>-<NNNN>`, prefixed by its project's code.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The answer of `runtime.task.dispatch`: the Run the hub created, or a\nfall-back to the operator's own session, never both.",
+  "properties": {
+    "driver_fallback": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DriverFallback"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "replayed": {
+      "type": "boolean"
+    },
+    "run": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunKey"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "task": {
+      "$ref": "#/$defs/TaskKey"
+    }
+  },
+  "required": [
+    "task",
+    "replayed"
+  ],
+  "title": "TaskDispatchAnswer",
+  "type": "object"
+}

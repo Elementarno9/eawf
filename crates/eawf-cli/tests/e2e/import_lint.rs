@@ -223,17 +223,33 @@ fn lint_no_epoch_fires_on_the_0_7_1_refusal_text_naming_path_and_line() -> TestR
         .concat()
     );
 
+    // With findings, --json prints a refusal naming each one, not a
+    // success envelope.
     let output = world.eawf(tree.path(), &["--json", "lint"], &[])?;
     assert_eq!(output.status.code(), Some(1));
     let document = json(&output)?;
-    let check = format!("no-{}", term());
+    assert_eq!(document["status"], "refused", "{document}");
+    assert_eq!(document["operation"], "lint", "{document}");
+    assert_eq!(document["exit_name"], "USER_ERROR", "{document}");
+    assert_eq!(document["errors"], json!([]), "{document}");
     assert_eq!(
-        document["result"]["findings"],
-        json!([
-            {"check": check, "path": "crates/demo/src/refusal.rs", "line": 3},
-            {"check": check, "path": "docs/old.md", "line": 2},
-        ])
+        document["message"],
+        format!(
+            "no-{}: 2 findings: crates/demo/src/refusal.rs:3, docs/old.md:2",
+            term()
+        ),
+        "{document}"
     );
+    assert_eq!(stderr(&output), "");
+
+    // A clean tree still prints the success envelope with no finding.
+    fs::remove_dir_all(tree.path().join("crates"))?;
+    fs::remove_dir_all(tree.path().join("docs"))?;
+    let output = world.eawf(tree.path(), &["--json", "lint"], &[])?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let document = json(&output)?;
+    assert_eq!(document["status"], "ok", "{document}");
+    assert_eq!(document["result"]["findings"], json!([]), "{document}");
     Ok(())
 }
 
@@ -351,7 +367,7 @@ fn lint_no_epoch_refuses_an_unknown_lint_and_the_baseline_flags() -> TestResult 
         if args[2].starts_with("--") {
             assert_eq!(
                 document["errors"][0]["remediation"],
-                format!("not built in {VERSION}; planned for 0.1.0-dev.4"),
+                format!("not built in {VERSION}; planned for 0.1.0-dev.5"),
                 "{args:?}"
             );
         }
@@ -461,7 +477,101 @@ fn import_usage_errors_exit_1_and_write_nothing() -> TestResult {
     let output = world.eawf(&repo, &["--json", "import", "--bundle", "b.tar"], &[])?;
     assert_eq!(
         json(&output)?["errors"][0]["remediation"],
+        format!("not built in {VERSION}; planned for 0.1.0-dev.6")
+    );
+    let args = ["--json", "import", "--shadow", "--allow-old-clients"];
+    assert_usage_error(&world, &repo, &args, &watched, |text| {
+        text == "eawf import --allow-old-clients has no handler in this build"
+    })?;
+    let output = world.eawf(&repo, &args, &[])?;
+    assert_eq!(
+        json(&output)?["errors"][0]["remediation"],
         format!("not built in {VERSION}; planned for 0.1.0-dev.5")
+    );
+    Ok(())
+}
+
+#[test]
+fn import_verb_old_client_refusal_names_no_unbuilt_flag() -> TestResult {
+    let world = World::new()?;
+    let repo = world.unpack("F2", "repo")?;
+    fs::create_dir_all(
+        world
+            .path("claude")
+            .join("plugins")
+            .join("cache")
+            .join("eawf")
+            .join("eawf")
+            .join("0.7.3"),
+    )?;
+    let checkout = repo.display().to_string();
+
+    let output = world.eawf(
+        &world.path("home"),
+        &["--json", "import", "--shadow", "--repo", &checkout],
+        &[],
+    )?;
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let document = json(&output)?;
+    assert_eq!(document["errors"][0]["code"], "old_client", "{document}");
+    let message = document["errors"][0]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(message.contains("0.7.3"), "{document}");
+    assert!(
+        !stdout(&output)?.contains("--allow-old-clients"),
+        "{document}"
+    );
+
+    let output = world.eawf(
+        &world.path("home"),
+        &["import", "--shadow", "--repo", &checkout],
+        &[],
+    )?;
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let text = stderr(&output);
+    assert!(text.contains("old_client"), "{text}");
+    assert!(!text.contains("--allow-old-clients"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn import_verb_summary_lists_each_shortened_title() -> TestResult {
+    let world = World::new()?;
+    let repo = world.unpack("F5", "repo")?;
+    let ledger = repo
+        .join(".ea")
+        .join("generations")
+        .join("gen-ca819f3245bf71a8")
+        .join("ledger")
+        .join("decision.jsonl");
+    let text = fs::read_to_string(&ledger)?;
+    let line = text
+        .lines()
+        .find(|line| line.contains("\"record_key\":\"D74\""))
+        .ok_or("F5 holds D74")?;
+    let mut row: Value = serde_json::from_str(line)?;
+    let title = "Keep the widget catalogue in one sorted file so every reader finds items fast";
+    row["record_key"] = "D200".into();
+    row["payload"]["payload"]["key"] = "D200".into();
+    row["payload"]["payload"]["title"] = title.into();
+    fs::write(&ledger, format!("{text}{}\n", serde_json::to_string(&row)?))?;
+
+    let output = world.eawf(
+        &world.path("home"),
+        &["import", "--shadow", "--repo", &repo.display().to_string()],
+        &[],
+    )?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output)?;
+    let shortened: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("shortened "))
+        .collect();
+    assert_eq!(
+        shortened,
+        ["shortened D200 title from 77 characters: title over the 72-character cap"],
+        "{text}"
     );
     Ok(())
 }
@@ -512,32 +622,45 @@ fn import_verb_leak_gate_prints_each_finding_once_in_both_modes() -> TestResult 
     )?;
     let checkout = repo.display().to_string();
 
-    for mode in [
-        &["import", "--shadow", "--repo", &checkout][..],
+    let cause = "leak gate: 1 findings: .ea/rules.yaml:1";
+    let output = world.eawf(
+        &world.path("home"),
+        &["import", "--shadow", "--repo", &checkout],
+        &[],
+    )?;
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(stdout(&output)?, "");
+    let text = stderr(&output);
+    let causes: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("error: "))
+        .collect();
+    assert_eq!(causes, [cause], "{text}");
+    assert_eq!(text.matches(".ea/rules.yaml:1").count(), 1, "{text}");
+    assert!(
+        text.ends_with("exit_code: 2 (VALIDATION_ERROR)\n"),
+        "{text}"
+    );
+
+    let output = world.eawf(
+        &world.path("home"),
         &["--json", "import", "--shadow", "--repo", &checkout],
-    ] {
-        let output = world.eawf(&world.path("home"), mode, &[])?;
-        assert_eq!(
-            output.status.code(),
-            Some(5),
-            "{mode:?}: {}",
-            stderr(&output)
-        );
-        let text = stderr(&output);
-        let causes: Vec<&str> = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("error: "))
-            .collect();
-        assert_eq!(
-            causes,
-            ["leak gate: 1 findings: .ea/rules.yaml:1"],
-            "{mode:?}: {text}"
-        );
-        assert!(
-            text.ends_with("exit_code: 5 (INTERNAL_ERROR)\n"),
-            "{mode:?}: {text}"
-        );
-    }
+        &[],
+    )?;
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let document = json(&output)?;
+    assert_eq!(document["status"], "refused", "{document}");
+    assert_eq!(document["exit_name"], "VALIDATION_ERROR", "{document}");
+    let errors = document["errors"].as_array().ok_or("no errors")?;
+    assert_eq!(errors.len(), 1, "{document}");
+    assert_eq!(errors[0]["code"], "import_leak_refused", "{document}");
+    assert_eq!(errors[0]["message"], cause, "{document}");
+    assert_eq!(
+        stdout(&output)?.matches(".ea/rules.yaml:1").count(),
+        1,
+        "{document}"
+    );
     Ok(())
 }
 
@@ -671,29 +794,30 @@ fn import_verb_registry_prints_a_codeless_failure_once_in_both_modes() -> TestRe
     fs::create_dir(world.hub().join("registry.json"))?;
     let home = world.path("home");
 
-    for mode in [
-        &["import", "--registry"][..],
-        &["--json", "import", "--registry"],
-    ] {
-        let output = world.eawf(&home, mode, &[])?;
-        assert_eq!(
-            output.status.code(),
-            Some(5),
-            "{mode:?}: {}",
-            stderr(&output)
-        );
-        let text = stderr(&output);
-        let causes: Vec<&str> = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("error: "))
-            .collect();
-        assert_eq!(causes.len(), 1, "{mode:?}: {text}");
-        assert!(causes[0].contains("registry.json"), "{mode:?}: {text}");
-        assert!(
-            text.ends_with("exit_code: 5 (INTERNAL_ERROR)\n"),
-            "{mode:?}: {text}"
-        );
-    }
+    let output = world.eawf(&home, &["import", "--registry"], &[])?;
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let text = stderr(&output);
+    let causes: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("error: "))
+        .collect();
+    assert_eq!(causes.len(), 1, "{text}");
+    assert!(causes[0].contains("registry.json"), "{text}");
+    assert!(text.ends_with("exit_code: 5 (INTERNAL_ERROR)\n"), "{text}");
+
+    // Under --json the cause is the message of one refusal on stdout.
+    let output = world.eawf(&home, &["--json", "import", "--registry"], &[])?;
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let document = json(&output)?;
+    assert_eq!(document["exit_name"], "INTERNAL_ERROR", "{document}");
+    assert_eq!(document["errors"], json!([]), "{document}");
+    assert!(
+        document["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("registry.json")),
+        "{document}"
+    );
     Ok(())
 }
 

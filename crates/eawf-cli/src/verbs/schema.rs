@@ -3,7 +3,7 @@
 use clap::{Args, Subcommand};
 use eawf_model::schema;
 
-use super::{DEV4, Invocation, word_not_built};
+use super::{DEV5, Invocation, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::usage::{self, Failure, UsageError};
 
@@ -37,7 +37,7 @@ pub struct Dump {
 pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> {
     let Command::Dump(args) = command;
     if args.schema_only {
-        return Err(word_not_built(invocation, "--schema-only", DEV4).into());
+        return Err(word_not_built(invocation, "--schema-only", DEV5).into());
     }
     let mut schemas = schema::schemas();
     let Some(name) = args.type_name else {

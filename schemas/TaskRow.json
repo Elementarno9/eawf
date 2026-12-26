@@ -4,6 +4,36 @@
       "description": "A Criterion id, `c<N>`, unique only inside its Task.",
       "type": "string"
     },
+    "EffortBucket": {
+      "description": "An effort size.",
+      "oneOf": [
+        {
+          "const": "XS",
+          "description": "Extra small.",
+          "type": "string"
+        },
+        {
+          "const": "S",
+          "description": "Small.",
+          "type": "string"
+        },
+        {
+          "const": "M",
+          "description": "Medium.",
+          "type": "string"
+        },
+        {
+          "const": "L",
+          "description": "Large.",
+          "type": "string"
+        },
+        {
+          "const": "XL",
+          "description": "Extra large.",
+          "type": "string"
+        }
+      ]
+    },
     "RepoPath": {
       "description": "A repository-relative path with `/` separators; a directory ends with\n`/`. It cannot leave the repository, so a write claim or an evidence\ncitation names the same file on every platform.",
       "type": "string"
@@ -106,6 +136,16 @@
         "$ref": "#/$defs/TaskCriterion"
       },
       "type": "array"
+    },
+    "effort_bucket": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EffortBucket"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "intent": {
       "type": "string"

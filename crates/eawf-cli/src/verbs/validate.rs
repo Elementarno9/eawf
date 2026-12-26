@@ -4,7 +4,7 @@ use eawf_layout::Class;
 use eawf_model::error::ErrorCode;
 use serde_json::json;
 
-use super::{DEV4, Invocation, word_not_built};
+use super::{DEV5, Invocation, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call;
 use crate::usage::Failure;
@@ -29,7 +29,7 @@ pub struct Args {
 /// is refused as not built in this release.
 pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     if args.path.is_some() {
-        return Err(word_not_built(invocation, "<path>", DEV4).into());
+        return Err(word_not_built(invocation, "<path>", DEV5).into());
     }
     let repo = hub_call::repository(invocation)?;
     if repo.class != Class::Managed {

@@ -38,9 +38,12 @@ fn recipe(name: &str) -> Result<Vec<String>> {
 
 #[test]
 fn build_release_recipe_sets_instance_default_in_the_justfile() -> Result<()> {
+    let body = recipe("build-release")?;
     assert_eq!(
-        recipe("build-release")?,
-        ["EAWF_BUILD_INSTANCE=default cargo build --locked --release --bins --target \"$1\""]
+        body.first().map(String::as_str),
+        Some(
+            "EAWF_BUILD_INSTANCE=default MXC_TELEMETRY_COMPONENT_PATH= cargo build --locked --release --bins --target \"$1\""
+        )
     );
     Ok(())
 }

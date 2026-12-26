@@ -1,6 +1,8 @@
-//! The heap a shadow load peaks at stays within 1.3 times the heap the
-//! loaded shadow keeps: the `state` stream is applied to the index line by
-//! line, never held whole beside it.
+//! The heap a shadow load peaks at stays within [`BESIDE_INDEX`] of the
+//! heap the loaded shadow keeps: the `state` stream is read one line at a
+//! time and each record moves into the index, so neither the stream nor a
+//! copy of its records is held beside the index. The bound does not grow
+//! with the index, so a more compact index still meets it.
 //!
 //! The test binary counts every heap byte through its global allocator.
 //! It imports the legacy fixture F5 as a shadow, grows its `state` stream
@@ -13,12 +15,10 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::SystemTime;
 
-use eawf_hub::ops::{Dispatch, TABLES};
 use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
 use eawf_hub::repo_state::{Repos, Settings};
-use eawf_hub::server::Hub;
+use eawf_hub::server::{Hub, HubParts};
 use eawf_hub::shadow::resolve;
 use eawf_hub::transport::PeerIdentity;
 use eawf_layout::{Class, Instance, Repo, RuntimeKind};
@@ -55,6 +55,12 @@ const STREAM_BYTES: u64 = 8 << 20;
 /// The submissions in flight while the stream grows, within the writer's
 /// queue.
 const IN_FLIGHT: usize = 1_024;
+
+/// The heap a load may hold beside the index it builds: the read buffer,
+/// the line in flight and the record parsed from it. About twice what a
+/// load of the grown stream measures; the stream held whole beside the
+/// index is at least 256 times as much.
+const BESIDE_INDEX: usize = 32 << 10;
 
 /// Imports F5 as a shadow under `home` and returns the shadow folder.
 fn import(root: &Path, home: &Path) -> Result<PathBuf, Box<dyn Error>> {
@@ -160,7 +166,7 @@ fn grow(repo: &Repo, writer: WriterInfo) -> Result<u64, Box<dyn Error>> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn shadow_load_peak_stays_within_1_3_times_the_heap_the_load_keeps() -> TestResult {
+async fn shadow_load_peak_holds_one_line_beside_the_index_it_keeps() -> TestResult {
     let dir = tempfile::tempdir()?;
     let root = fs::canonicalize(dir.path())?;
     let home = root.join("hub");
@@ -176,13 +182,11 @@ async fn shadow_load_peak_stays_within_1_3_times_the_heap_the_load_keeps() -> Te
         class: Class::Managed,
     };
     let stream_bytes = grow(&repo, writer.clone())?;
-    let hub = Arc::new(Hub {
-        owner: PeerIdentity::Uid(0),
-        dispatch: Dispatch::new(&TABLES),
-        repos: Repos::new(Settings::new(writer)),
-        started_at: SystemTime::now(),
-        registry: RegistryTask::load(Identity::running(instance, home.clone())),
-    });
+    let hub = Arc::new(Hub::new(HubParts::new(
+        PeerIdentity::Uid(0),
+        Repos::new(Settings::new(writer)),
+        RegistryTask::load(Identity::running(instance, home.clone())),
+    )));
 
     let before = HEAP.live();
     HEAP.reset_peak();
@@ -194,11 +198,14 @@ async fn shadow_load_peak_stays_within_1_3_times_the_heap_the_load_keeps() -> Te
     let peak = HEAP.peak().saturating_sub(before);
     let entities = state.read(|index| index.entities("task").count());
 
-    eprintln!("stream {stream_bytes} B, {entities} Tasks, kept {kept} B, peak {peak} B");
+    let beside = peak.saturating_sub(kept);
+    eprintln!(
+        "stream {stream_bytes} B, {entities} Tasks, kept {kept} B, peak {peak} B, beside {beside} B"
+    );
     assert!(entities > 0, "the grown shadow loads its Tasks");
     assert!(
-        peak * 10 <= kept * 13,
-        "the load peaked at {peak} B, over 1.3 times the {kept} B it keeps"
+        beside <= BESIDE_INDEX,
+        "the load peaked at {peak} B, {beside} B over the {kept} B it keeps"
     );
     Ok(())
 }

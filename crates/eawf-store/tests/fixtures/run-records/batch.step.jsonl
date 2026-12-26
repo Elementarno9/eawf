@@ -1,0 +1,1 @@
+{"seq":7,"prev":null,"at":"2027-01-14T09:12:40.118Z","kind":"batch.step","actor":"hub","repo":"ABC","data":{"batch":"BAT-0412","task":"ABC-0141","run":"RUN-00000042","step":"committed","ref":{"sha":"4a1f0c3e9b2d7a6c5e8f1b0a3d2c4e6f8a9b0c1d","tree":"0b9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e"},"at":"2027-01-14T09:12:40.001Z"}}

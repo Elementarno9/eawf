@@ -2,7 +2,7 @@
 
 use eawf_model::question::QuestionSet;
 
-use super::{DEV4, Invocation, not_built};
+use super::{DEV5, Invocation, not_built};
 use crate::payload::{self, Payload, PayloadArgs};
 use crate::usage::Failure;
 
@@ -28,6 +28,6 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     } else if args.payload.check {
         payload::check::<QuestionSet>(invocation, Payload::QuestionSet, &args.payload)
     } else {
-        Err(not_built(invocation, DEV4).into())
+        Err(not_built(invocation, DEV5).into())
     }
 }

@@ -488,11 +488,10 @@ fn hook_contract_hooks_off_exits_before_the_probe() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn hook_contract_exits_zero_whatever_the_owners_hook_exits() -> TestResult {
+/// Claims `repo` for another installed instance and returns the folder
+/// its `eawf-hook` goes in.
+fn claim_for_another_instance(fixture: &Fixture, repo: &Path) -> io::Result<PathBuf> {
     const OWNER: &str = "test-0000beef";
-    let fixture = Fixture::new()?;
-    let repo = fixture.managed("main", "2.0", true)?;
     let [owner_home, owner_bin] = ["owner-home", "owner-bin"].map(|name| fixture.root().join(name));
     for dir in [&owner_home, &owner_bin] {
         fs::create_dir(dir)?;
@@ -508,16 +507,29 @@ fn hook_contract_exits_zero_whatever_the_owners_hook_exits() -> TestResult {
     });
     fs::create_dir_all(repo.join(".ea/local/runtime"))?;
     fs::write(repo.join(".ea/local/runtime/owner.json"), claim.to_string())?;
+    Ok(owner_bin)
+}
+
+/// Installs an owner's `eawf-hook` in `owner_bin` that reads its input
+/// and runs `body`.
+fn owner_hook(owner_bin: &Path, body: &str) -> io::Result<()> {
+    let fake = owner_bin.join("eawf-hook");
+    fs::write(&fake, format!("#!/bin/sh\ncat > /dev/null\n{body}\n"))?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))
+}
+
+#[test]
+fn hook_contract_exits_zero_whatever_the_owners_hook_exits() -> TestResult {
+    let fixture = Fixture::new()?;
+    let repo = fixture.managed("main", "2.0", true)?;
+    let owner_bin = claim_for_another_instance(&fixture, &repo)?;
     let marker = fixture.root().join("owner-hook-ran");
     // 101 is the status of a Rust panic.
     for status in [101, 2, 1] {
-        let fake = owner_bin.join("eawf-hook");
-        let script = format!(
-            "#!/bin/sh\ncat > /dev/null\necho {status} >> '{}'\nexit {status}\n",
-            marker.display()
-        );
-        fs::write(&fake, script)?;
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))?;
+        owner_hook(
+            &owner_bin,
+            &format!("echo {status} >> '{}'\nexit {status}", marker.display()),
+        )?;
         let output = fixture.hook("PreToolUse", &repo, "session-1")?;
         assert_eq!(
             output.status.code(),
@@ -526,6 +538,39 @@ fn hook_contract_exits_zero_whatever_the_owners_hook_exits() -> TestResult {
         );
     }
     assert_eq!(fs::read_to_string(&marker)?, "101\n2\n1\n");
+    let rows = health_rows(&repo)?;
+    assert_eq!(rows.len(), 1, "one row per session: {rows:?}");
+    assert_eq!(rows[0]["code"], "owner_hook_failed");
+    Ok(())
+}
+
+#[test]
+fn hook_contract_an_owners_hook_that_panics_leaves_one_row_and_exits_zero() -> TestResult {
+    let fixture = Fixture::new()?;
+    let repo = fixture.managed("main", "2.0", true)?;
+    let owner_bin = claim_for_another_instance(&fixture, &repo)?;
+    // A Rust panic writes its message to standard error and exits 101.
+    owner_hook(
+        &owner_bin,
+        "echo \"thread 'main' panicked at src/main.rs:1:1:\" >&2\nexit 101",
+    )?;
+    for session in ["session-1", "session-1", "session-2"] {
+        let output = fixture.hook("PreToolUse", &repo, session)?;
+        assert_eq!(output.status.code(), Some(0), "the routing hook's status");
+    }
+    let rows = health_rows(&repo)?;
+    let sessions: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row["session_id"].as_str())
+        .collect();
+    assert_eq!(sessions, ["session-1", "session-2"], "{rows:?}");
+    for row in &rows {
+        assert_eq!(row["code"], "owner_hook_failed");
+        assert_eq!(row["hook"], "route");
+    }
+    owner_hook(&owner_bin, "exit 0")?;
+    fixture.hook("PreToolUse", &repo, "session-3")?;
+    assert_eq!(health_rows(&repo)?.len(), 2, "a passing owner's hook");
     Ok(())
 }
 

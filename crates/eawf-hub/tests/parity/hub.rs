@@ -9,12 +9,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use eawf_hub::ops::{Dispatch, TABLES};
 use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
 use eawf_hub::repo_state::{Repos, Settings};
-use eawf_hub::server::{Hub, serve};
+use eawf_hub::server::{Hub, HubParts, serve};
 use eawf_hub::transport::{Listener, PeerIdentity};
 use eawf_layout::Instance;
 use eawf_store::import::{self, Options, Outcome};
@@ -257,16 +256,14 @@ where
     let version = env!("CARGO_PKG_VERSION")
         .parse()
         .map_err(io::Error::other)?;
-    let hub = Arc::new(Hub {
+    let hub = Arc::new(Hub::new(HubParts::new(
         owner,
-        dispatch: Dispatch::new(&TABLES),
-        repos: Repos::new(Settings::new(WriterInfo {
+        Repos::new(Settings::new(WriterInfo {
             version,
             instance: instance.clone(),
         })),
-        started_at: SystemTime::now(),
-        registry: RegistryTask::load(Identity::running(instance, home.home.clone())),
-    });
+        RegistryTask::load(Identity::running(instance, home.home.clone())),
+    )));
     let served = tokio::spawn(serve(listener, hub));
     let outcome = tokio::time::timeout(ANSWER_WAIT, client).await;
     served.abort();

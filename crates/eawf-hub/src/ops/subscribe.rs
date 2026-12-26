@@ -267,7 +267,26 @@ fn subject(record: &Record) -> Option<(&str, &str)> {
         | Body::LegacyDecision(_)
         | Body::MemoryNote(_)
         | Body::RecordAppended(_)
-        | Body::EvidenceRecorded(_) => None,
+        | Body::EvidenceRecorded(_)
+        | Body::RunOpen(_)
+        | Body::RunLaunch(_)
+        | Body::RunPhase(_)
+        | Body::RunSession(_)
+        | Body::RunCheckpoint(_)
+        | Body::RunReport(_)
+        | Body::BatchStep(_)
+        | Body::LoginPaused(_)
+        | Body::Usage(_)
+        | Body::RateLimit(_)
+        | Body::RunStall(_)
+        | Body::BudgetCrossing(_)
+        | Body::RunError(_)
+        | Body::CommitIntent(_)
+        | Body::CommitDone(_)
+        | Body::SandboxDecision(_)
+        | Body::Notice(_)
+        | Body::QuestionSet(_)
+        | Body::JailPcCheck(_) => None,
     }
 }
 

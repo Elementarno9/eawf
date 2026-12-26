@@ -67,7 +67,40 @@ jobs:
         with:
           tool: just,cargo-nextest
           fallback: none
+      # The set-up of gate-linux that the suite needs: pre-commit for the
+      # secret-scan configuration test, the worker bundle, and a bwrap that
+      # starts a jail.
+      - name: pre-commit
+        run: pipx install pre-commit==4.7.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: worker/claude/package-lock.json
+      - name: worker
+        id: worker
+        run: just worker-test
+      - name: jail host
+        id: jail-host
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap strace
+          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/bwrap > /dev/null
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          {
+            echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+            echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
+          } >> "$GITHUB_ENV"
+          systemd-run --user --scope --quiet -p MemoryMax=64M -p TasksMax=64 -- \
+            /usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net --die-with-parent /bin/true
       - name: test
+        if: ${{ !cancelled() && steps.worker.outcome == 'success' }}
         run: just test-all
 
   nightly-macos:
@@ -96,6 +129,13 @@ jobs:
         with:
           tool: just,cargo-nextest
           fallback: none
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: worker/claude/package-lock.json
+      - name: worker
+        run: just worker-test
       - name: test
         run: just test-all
 
@@ -125,6 +165,13 @@ jobs:
         with:
           tool: just,cargo-nextest
           fallback: none
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: worker/claude/package-lock.json
+      - name: worker
+        run: just worker-test
       - name: test
         run: just test-all
 

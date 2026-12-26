@@ -4,12 +4,14 @@
 //! No verb starts the hub on Linux and macOS: the supervisor listens on
 //! the hub socket and starts the hub on the first connection to it. A verb
 //! that must not start the hub, such as `hub stop`, learns whether one
-//! runs from the lock the hub holds on its `hub.json` and connects only
-//! when it does. Windows has no supervisor that starts a process on the
-//! first connection to a named pipe, so there `hub install` and
-//! `hub restart` start the hub themselves.
+//! runs from the lock the hub holds on its `hub.json`, on Windows from its
+//! named pipe, and connects only when it does. Windows has no supervisor
+//! that starts a process on the first connection to a named pipe, so
+//! there `hub install` and `hub restart` start the hub themselves.
 
-use std::fs::{self, File, TryLockError};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -17,9 +19,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand};
 use eawf_cli::decode::Answer;
-#[cfg(unix)]
-use eawf_layout::User;
 use eawf_layout::{Endpoint, INSTANCE_FILE, UserRoots};
+#[cfg(unix)]
+use eawf_layout::{SocketAccess, User};
 use eawf_model::error::{ErrorCode, ExitCode as Exit};
 use eawf_model::format::{FORMAT_READ_MIN, FORMAT_WRITE};
 use eawf_model::hub_control::{HubDrainParams, ShutdownParams};
@@ -27,7 +29,7 @@ use eawf_model::protocol::{HubState, PROTOCOL, PingParams, StatusParams};
 use eawf_platform::supervisor::HubService;
 use serde_json::{Value, json};
 
-use super::{DEV4, Invocation, VERSION, word_not_built};
+use super::{DEV5, Invocation, VERSION, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call::{self, Hub, Retry};
 use crate::usage::{Failure, UsageError};
@@ -143,9 +145,14 @@ fn bin_dir(target: &Target) -> Result<PathBuf, Failure> {
             "run eawf hub install",
         )
     })?;
-    if let Some(bin_dir) = record.and_then(|record| record.bin_dir) {
-        return Ok(bin_dir);
+    match record.and_then(|record| record.bin_dir) {
+        Some(bin_dir) => Ok(bin_dir),
+        None => running_dir(),
     }
+}
+
+/// Returns the folder of the running `eawf`.
+fn running_dir() -> Result<PathBuf, Failure> {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
@@ -195,6 +202,7 @@ fn utc_now() -> io::Result<String> {
 ///
 /// Returns the operating system error when `hub.json` exists but cannot be
 /// opened or locked.
+#[cfg(unix)]
 fn running(roots: &UserRoots) -> io::Result<bool> {
     let file = match File::open(&roots.hub_json) {
         Ok(file) => file,
@@ -206,6 +214,29 @@ fn running(roots: &UserRoots) -> io::Result<bool> {
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(error)) => Err(error),
     }
+}
+
+/// Whether a hub of the instance runs. A Windows hub takes no lock on its
+/// `hub.json`: the first instance of its named pipe is its single-instance
+/// claim, so a hub runs while the pipe exists. Waiting for the pipe
+/// connects to nothing. A socket endpoint, which `EAWF_HOME` selects, has
+/// no Windows listener, so no hub runs there.
+///
+/// # Errors
+///
+/// Returns the operating system error when the user's SID cannot be read.
+#[cfg(windows)]
+fn running(roots: &UserRoots) -> io::Result<bool> {
+    let Endpoint::Pipe(pipe) = &roots.endpoint else {
+        return Ok(false);
+    };
+    let name = pipe.name(&eawf_platform::sid::current_user_sid()?);
+    // A wait that times out or finds every instance busy still found the
+    // pipe.
+    Ok(match eawf_platform::pipe::wait(&name, POLL) {
+        Ok(()) => true,
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    })
 }
 
 /// Waits up to [`HUB_WAIT`] for the hub of `target` to exit.
@@ -252,20 +283,37 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
         Command::Stop(Stop { retry }) => stop(&target, invocation, retry),
         Command::Restart => restart(&target, invocation),
         Command::Logs(Logs { tail: Some(_) }) => {
-            Err(word_not_built(invocation, "--tail", DEV4).into())
+            Err(word_not_built(invocation, "--tail", DEV5).into())
         }
         Command::Logs(Logs { tail: None }) => logs(&target),
         Command::Ping => ping(&target, invocation),
     }
 }
 
-/// `hub install`: rewrites the install record, then drains a running hub,
-/// writes the supervisor's units and has the supervisor take them, so the
-/// next connection starts the binary of `bin_dir`. The binaries are in
-/// place already: the package install puts them beside `eawf`, and
-/// `cargo xtask dev-install` copies a development build into the hub home.
+/// `hub install`: checks the socket folder as the hub binds it, then
+/// rewrites the install record naming the folder of the running `eawf` as
+/// `bin_dir`, drains a running hub, writes the supervisor's units and has
+/// the supervisor take them, so the next connection starts the binary of
+/// `bin_dir`. The binaries are in place already: the package install puts
+/// them beside `eawf`.
+///
+/// The folder check runs first because the supervisor, not the hub, binds
+/// the socket on Linux and macOS: a short-root folder another user made,
+/// or one open to others, is refused before any record or unit is
+/// written, and a missing one is made private for the supervisor.
 fn install(target: &Target, invocation: &Invocation) -> Result<(), Failure> {
-    let bin_dir = bin_dir(target)?;
+    #[cfg(unix)]
+    if let Endpoint::Socket(socket) = &target.roots.endpoint {
+        eawf_layout::private_socket_folder(socket, SocketAccess::Bind).map_err(|error| {
+            refuse(
+                invocation,
+                ErrorCode::HubUnsupervised,
+                error.to_string(),
+                "remove the folder, or give it to this user with mode 0700",
+            )
+        })?;
+    }
+    let bin_dir = running_dir()?;
     write_record(target, &bin_dir).map_err(|error| {
         refuse(
             invocation,
@@ -522,8 +570,8 @@ mod windows {
     use std::thread;
     use std::time::Instant;
 
-    use eawf_layout::Endpoint;
     use eawf_platform::supervisor::{HubService, RUN_KEY, write_run_value};
+    use eawf_platform::windows::inherit::StdStreamsUninherited;
 
     use super::{Activated, HUB_WAIT, POLL, Target, Unsupervised, running};
 
@@ -536,8 +584,11 @@ mod windows {
     const BREAKAWAY: u32 = 0x0100_0000;
 
     /// Writes the autostart value, starts `eawfd.exe --background` and
-    /// waits up to 30 s until the hub holds its `hub.json` and its pipe
-    /// takes clients.
+    /// waits up to 30 s until the hub's pipe exists and the hub has
+    /// written its `hub.json`, which it does right after it binds the
+    /// pipe. On timeout the message says whether `eawfd` exited and with
+    /// what status, since a background hub writes its boot errors nowhere
+    /// else.
     pub(super) fn install(
         target: &Target,
         service: &HubService,
@@ -547,7 +598,10 @@ mod windows {
             message: format!("cannot write the autostart value {}: {error}", value.name),
             remediation: format!("check write access to HKCU\\{RUN_KEY}"),
         })?;
+        // The hub outlives this process; a copy of a pipe eawf's caller
+        // reads would keep that pipe open until the hub ends.
         let start = |flags: u32| {
+            let _streams = StdStreamsUninherited::hold()?;
             eawf_layout::process::command(service.eawfd_exe())
                 .args(["--instance", target.instance.as_str(), "--background"])
                 .creation_flags(flags)
@@ -556,32 +610,25 @@ mod windows {
                 .stderr(Stdio::null())
                 .spawn()
         };
-        let child = start(DETACHED | BREAKAWAY)
+        let mut child = start(DETACHED | BREAKAWAY)
             .or_else(|_| start(DETACHED))
             .map_err(|error| Unsupervised {
                 message: format!("cannot start {}: {error}", service.eawfd_exe().display()),
                 remediation: "run eawf hub logs".to_owned(),
             })?;
-        let pipe = match &target.roots.endpoint {
-            Endpoint::Pipe(pipe) => eawf_platform::sid::current_user_sid()
-                .map(|sid| pipe.name(&sid))
-                .ok(),
-            Endpoint::Socket(_) => None,
-        };
         let deadline = Instant::now() + HUB_WAIT;
         loop {
-            let listens =
-                pipe.as_deref()
-                    .is_some_and(|name| match eawf_platform::pipe::wait(name, POLL) {
-                        Ok(()) => true,
-                        Err(error) => eawf_platform::pipe::is_busy(&error),
-                    });
-            if listens && running(&target.roots).unwrap_or(false) {
+            if running(&target.roots).unwrap_or(false) && target.roots.hub_json.is_file() {
                 break;
             }
             if Instant::now() >= deadline {
+                let started = match child.try_wait() {
+                    Ok(Some(status)) => format!("eawfd exited with {status}"),
+                    Ok(None) => format!("eawfd (pid {}) still runs", child.id()),
+                    Err(error) => format!("cannot read the state of eawfd: {error}"),
+                };
                 return Err(Unsupervised {
-                    message: "hub did not become ready in 30 s".to_owned(),
+                    message: format!("hub did not become ready in 30 s: {started}"),
                     remediation: "run eawf hub logs".to_owned(),
                 });
             }

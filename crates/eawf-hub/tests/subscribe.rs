@@ -12,11 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eawf_hub::bus::{BUS_LIMIT, SUBSCRIBER_QUEUE};
-use eawf_hub::ops::{Dispatch, TABLES};
 use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
 use eawf_hub::repo_state::{RepoState, Repos, Settings};
 use eawf_hub::resolve::repo_for;
-use eawf_hub::server::{Hub, answer, serve};
+use eawf_hub::server::{Hub, HubParts, answer, serve};
 use eawf_hub::transport::{Listener, PeerIdentity};
 use eawf_layout::{Class, Instance, Repo};
 use eawf_model::error::ErrorCode;
@@ -124,13 +123,11 @@ impl Harness {
             ..Registry::default()
         }
         .write(&home.join(REGISTRY_FILE))?;
-        let hub = Arc::new(Hub {
-            owner: PeerIdentity::Uid(0),
-            dispatch: Dispatch::new(&TABLES),
-            repos: Repos::new(settings),
-            registry: RegistryTask::load(Identity::running(Instance::parse("test")?, home)),
-            started_at: std::time::SystemTime::now(),
-        });
+        let hub = Arc::new(Hub::new(HubParts::new(
+            PeerIdentity::Uid(0),
+            Repos::new(settings),
+            RegistryTask::load(Identity::running(Instance::parse("test")?, home)),
+        )));
         let (connect, accepted) = mpsc::unbounded_channel();
         let serving = tokio::spawn(serve(Pipes(accepted), Arc::clone(&hub)));
         Ok(Self {
@@ -228,11 +225,11 @@ fn task(number: u32, step: usize) -> Result<NewRecord, Box<dyn Error>> {
 fn run(number: u32) -> Result<NewRecord, Box<dyn Error>> {
     Ok(NewRecord {
         actor: "hub".to_owned(),
-        body: Body::RunStatus(RunStatusSet {
-            run: format!("RUN-{number:08}").parse::<RunKey>()?,
-            status: RunStatus::ALL[0],
-            request: None,
-        }),
+        body: Body::RunStatus(RunStatusSet::moved(
+            format!("RUN-{number:08}").parse::<RunKey>()?,
+            RunStatus::ALL[0],
+            None,
+        )),
     })
 }
 

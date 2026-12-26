@@ -6,10 +6,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use eawf_layout::slash;
 use eawf_model::error::ExitCode as Exit;
 use serde_json::json;
 
-use super::{DEV4, Invocation, VERSION};
+use super::{DEV5, Invocation, VERSION};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call;
 use crate::usage::{Failure, UsageError};
@@ -93,16 +94,16 @@ pub struct Args {
 /// `EAWF_ROOT`, else the checkout `-w` names, else the current directory.
 ///
 /// Prints one line per finding, `no-epoch: <path>:<line>: "<term>" is not
-/// an eawf term`, on stdout, or with `--json` the findings as the
-/// envelope's result. `--check` changes nothing, as the lint never writes.
+/// an eawf term`, on stdout, or with `--json` an envelope with no finding.
+/// `--check` changes nothing, as the lint never writes.
 ///
 /// # Errors
 ///
 /// Returns a usage error for a lint this build does not run and for
 /// `--accept-new` and `--baseline`, which it does not hold;
-/// [`Failure::Exit`] with exit 1 after printing the findings when there
-/// is one; and a defect when the current directory or a folder cannot be
-/// read.
+/// [`Failure::Exit`] with exit 1 when there is a finding, after printing
+/// the findings, or with `--json` a refusal naming each one; and a defect
+/// when the current directory or a folder cannot be read.
 pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     if let Some(flag) = [
         (args.accept_new, "--accept-new"),
@@ -114,7 +115,7 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
         return Err(UsageError {
             message: format!("eawf lint {flag} has no handler in this build"),
             entity_ref: Some(flag.to_owned()),
-            remediation: format!("not built in {VERSION}; planned for {DEV4}"),
+            remediation: format!("not built in {VERSION}; planned for {DEV5}"),
         }
         .into());
     }
@@ -130,11 +131,22 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     let findings = scan(&root)
         .map_err(|(path, error)| Failure::Defect(format!("{}: {error}", path.display())))?;
     if invocation.json {
-        let rows: Vec<_> = findings
-            .iter()
-            .map(|finding| json!({"check": LINT_NAME, "path": finding.path, "line": finding.line}))
-            .collect();
-        print_envelope("lint", json!({ "findings": rows }))?;
+        if !findings.is_empty() {
+            let places: Vec<String> = findings
+                .iter()
+                .map(|finding| format!("{}:{}", finding.path, finding.line))
+                .collect();
+            return Err(hub_call::refuse_exit(
+                invocation,
+                Exit::UserError,
+                &format!(
+                    "{LINT_NAME}: {} findings: {}",
+                    places.len(),
+                    places.join(", ")
+                ),
+            ));
+        }
+        print_envelope("lint", json!({ "findings": [] }))?;
     } else {
         print_text(
             &findings
@@ -190,14 +202,13 @@ fn scan(root: &Path) -> Result<Vec<Finding>, (PathBuf, io::Error)> {
     }
     files.sort();
     for file in files {
-        let Ok(relative) = file.strip_prefix(root) else {
+        let Some(relative) = file
+            .strip_prefix(root)
+            .ok()
+            .and_then(|relative| slash(relative).ok())
+        else {
             continue;
         };
-        let relative = relative
-            .components()
-            .map(|part| part.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
         if allowed(&relative) {
             continue;
         }

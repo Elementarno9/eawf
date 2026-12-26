@@ -1,6 +1,6 @@
 //! The guard: typed denies of the data-loss patterns in a managed
-//! repository. Each refusal names its `guard.<pattern>` row of the jail's
-//! closed tier 1 rule table, a reason and a remedy.
+//! repository. Each refusal names its `guard.<pattern>` row of the closed
+//! tier 1 rule table the hook shares with the jail, a reason and a remedy.
 //!
 //! The judge reads the tool call, the session's folders and a few small
 //! files (`.git` markers, `HEAD`, the repository settings), so it needs
@@ -16,15 +16,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use eawf_hook::rules::RuleId;
 use eawf_layout::{Repo, UserRoots};
 use serde_json::{Value, json};
 
 use crate::catalogue::{self, Message};
 use crate::health::Health;
 use crate::payload::Payload;
-
-/// The tier every guard rule decides in: a deterministic deny.
-const TIER: u8 = 1;
 
 /// The user configuration file's name in the configuration folder.
 const USER_FILE: &str = "config.toml";
@@ -61,19 +59,25 @@ pub enum Pattern {
 }
 
 impl Pattern {
+    /// Returns the pattern's row of the shared rule table.
+    #[must_use]
+    pub const fn rule(self) -> RuleId {
+        match self {
+            Self::CanonicalStoreEdit => RuleId::GuardCanonicalStoreEdit,
+            Self::OutOfRootWorktree => RuleId::GuardOutOfRootWorktree,
+            Self::ForeignWorktreeMutation => RuleId::GuardForeignWorktreeMutation,
+            Self::DriftedCommit => RuleId::GuardDriftedCommit,
+            Self::HookBypass => RuleId::GuardHookBypass,
+            Self::ProtectedPush => RuleId::GuardProtectedPush,
+            Self::EawfConfigEdit => RuleId::GuardEawfConfigEdit,
+            Self::Unjudged => RuleId::GuardUnjudged,
+        }
+    }
+
     /// Returns the rule id of the pattern's table row.
     #[must_use]
     pub const fn rule_id(self) -> &'static str {
-        match self {
-            Self::CanonicalStoreEdit => "guard.canonical_store_edit",
-            Self::OutOfRootWorktree => "guard.out_of_root_worktree",
-            Self::ForeignWorktreeMutation => "guard.foreign_worktree_mutation",
-            Self::DriftedCommit => "guard.drifted_commit",
-            Self::HookBypass => "guard.hook_bypass",
-            Self::ProtectedPush => "guard.protected_push",
-            Self::EawfConfigEdit => "guard.eawf_config_edit",
-            Self::Unjudged => "guard.unjudged",
-        }
+        self.rule().row().id
     }
 }
 
@@ -141,7 +145,7 @@ impl Refusal {
         json!({
             "denied": true,
             "rule_id": self.pattern.rule_id(),
-            "tier": TIER,
+            "tier": self.pattern.rule().row().tier.number(),
             "reason": self.reason,
             "remedy": self.remedy,
         })
@@ -191,23 +195,25 @@ impl Scope {
     /// Returns the scope of a session in `repo` whose payload names
     /// `cwd`: the process folder when `cwd` is absent or no folder, the
     /// host's project folder as the anchor when it names one, else the
-    /// current folder.
+    /// current folder. Every path is read by the rules of the file system
+    /// holding the main checkout.
     fn of_session(repo: &Repo, roots: &UserRoots, cwd: Option<&Path>) -> Self {
+        let flavour = Flavour::of_host(&repo.main_root);
         let process_dir = std::env::current_dir().unwrap_or_default();
         let cwd = cwd
             .map(|cwd| process_dir.join(cwd))
             .filter(|cwd| cwd.is_dir())
             .unwrap_or(process_dir);
-        let cwd = NormalPath::of_host(&cwd);
+        let cwd = NormalPath::of_host(flavour, &cwd);
         let anchor = std::env::var_os(PROJECT_DIR_VAR)
             .map(PathBuf::from)
             .filter(|dir| dir.is_dir())
-            .map_or_else(|| cwd.clone(), |dir| NormalPath::of_host(&dir));
-        let as_given = |path: &Path| NormalPath::parse(Flavour::HOST, &path.to_string_lossy());
+            .map_or_else(|| cwd.clone(), |dir| NormalPath::of_host(flavour, &dir));
+        let as_given = |path: &Path| NormalPath::parse(flavour, &path.to_string_lossy());
         Self {
             cwd,
             anchor,
-            main_root: NormalPath::of_host(&repo.main_root),
+            main_root: NormalPath::of_host(flavour, &repo.main_root),
             home: std::env::home_dir(),
             user_file: as_given(&roots.config.join(USER_FILE)),
             hub_home: as_given(&roots.hub_home),
@@ -278,7 +284,12 @@ pub fn judge(tool: &str, input: &Value, scope: &Scope) -> Option<Refusal> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flavour {
     /// `/` separates names and starts the root; names keep their case.
-    Posix,
+    Posix {
+        /// Whether the file system finds a name in any case, as the
+        /// default APFS volume of macOS does: names then compare as
+        /// Windows names do.
+        caseless: bool,
+    },
     /// `/` and `\` both separate names; a root is a drive `C:` or a share
     /// `\\server\share`, also behind a `\\?\` or `\\.\` prefix; a POSIX
     /// shell's drive spelling (`/c/x`, `/cygdrive/c/x`, the WSL `mnt` form)
@@ -288,25 +299,33 @@ pub enum Flavour {
 }
 
 impl Flavour {
-    /// The rules of the host the guard runs on.
-    const HOST: Self = if cfg!(windows) {
-        Self::Windows
-    } else {
-        Self::Posix
-    };
+    /// The rules of the host the guard runs on, for the file system holding
+    /// `dir`: under POSIX caseless when it finds `dir` spelled in another
+    /// case.
+    fn of_host(dir: &Path) -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Posix {
+                caseless: ignores_case(dir),
+            }
+        }
+    }
 
     /// Whether `a` and `b` name one file.
     fn same(self, a: &str, b: &str) -> bool {
         match self {
-            Self::Posix => a == b,
-            Self::Windows => a.chars().map(upper).eq(b.chars().map(upper)),
+            Self::Posix { caseless: false } => a == b,
+            Self::Posix { caseless: true } | Self::Windows => {
+                a.chars().map(upper).eq(b.chars().map(upper))
+            }
         }
     }
 
     /// Whether `c` separates names.
     const fn separates(self, c: char) -> bool {
         match self {
-            Self::Posix => c == '/',
+            Self::Posix { .. } => c == '/',
             Self::Windows => matches!(c, '/' | '\\'),
         }
     }
@@ -316,7 +335,7 @@ impl Flavour {
     /// `x.` names `x`; a name of nothing else stays whole.
     fn trimmed(self, name: &str) -> &str {
         match self {
-            Self::Posix => name,
+            Self::Posix { .. } => name,
             Self::Windows => {
                 let file = name.split_once(':').map_or(name, |(file, _)| file);
                 Some(file.trim_end_matches(['.', ' ']))
@@ -335,6 +354,32 @@ fn upper(c: char) -> char {
         (Some(single), None) => single,
         _ => c,
     }
+}
+
+/// Whether the file system holding `dir` finds it under its name in
+/// another case: both spellings exist and are one file. A `dir` with no
+/// cased letter counts as found, which only ever widens what is refused.
+#[cfg(unix)]
+fn ignores_case(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let text = dir.to_string_lossy();
+    let upper = text.to_uppercase();
+    let other = if upper == text {
+        text.to_lowercase()
+    } else {
+        upper
+    };
+    match (fs::metadata(dir), fs::metadata(other)) {
+        (Ok(given), Ok(other)) => (given.dev(), given.ino()) == (other.dev(), other.ino()),
+        _ => false,
+    }
+}
+
+/// Windows names are read by their own rules, which compare without case,
+/// so its file system is not asked.
+#[cfg(not(unix))]
+const fn ignores_case(_dir: &Path) -> bool {
+    false
 }
 
 /// A path in the guard's normal form: a root and its names, with `.` and
@@ -365,9 +410,10 @@ impl NormalPath {
         .join(raw)
     }
 
-    /// Reads a path of the host, through its symlinks when it exists.
-    fn of_host(path: &Path) -> Self {
-        Self::parse(Flavour::HOST, &real(path).to_string_lossy())
+    /// Reads a path of the host by `flavour`, through its symlinks when it
+    /// exists.
+    fn of_host(flavour: Flavour, path: &Path) -> Self {
+        Self::parse(flavour, &real(path).to_string_lossy())
     }
 
     /// Resolves `raw` against this folder as a shell would, without the
@@ -375,7 +421,7 @@ impl NormalPath {
     fn join(&self, raw: &str) -> Self {
         let mut path = self.clone();
         let rest = match self.flavour {
-            Flavour::Posix => match raw.strip_prefix('/') {
+            Flavour::Posix { .. } => match raw.strip_prefix('/') {
                 Some(rest) => {
                     path.set_root("/".to_owned(), false);
                     rest.to_owned()
@@ -477,16 +523,21 @@ impl NormalPath {
     /// depth, so it lies below `base` wherever its first names continue
     /// `base`'s last ones, taking the placement that leaves the fewest
     /// names below but at least one when any does; a floating `base` lies
-    /// wherever its names run inside this path, taking the deepest.
+    /// wherever its names run inside this path, taking the deepest. A path
+    /// on a volume root is placed as a floating one against a path on
+    /// another root, as the volume may be mounted as any drive or in any
+    /// folder.
     fn below(&self, base: &Self) -> Option<usize> {
-        if !self.flavour.same(&self.root, &base.root) {
+        let same_root = self.flavour.same(&self.root, &base.root);
+        if !(same_root || self.on_volume() || base.on_volume()) {
             return None;
         }
+        let floats = |path: &Self| path.floating || (!same_root && path.on_volume());
         let same = |a: &[String], b: &[String]| {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| self.flavour.same(x, y))
         };
         let (names, base_names) = (self.names.as_slice(), base.names.as_slice());
-        match (self.floating, base.floating) {
+        match (floats(self), floats(base)) {
             (true, false) if !base_names.is_empty() => (1..=names.len().min(base_names.len()))
                 .filter(|&k| same(&names[..k], &base_names[base_names.len() - k..]))
                 .map(|k| names.len() - k)
@@ -498,6 +549,15 @@ impl NormalPath {
             _ => (names.len() >= base_names.len() && same(&names[..base_names.len()], base_names))
                 .then(|| names.len() - base_names.len()),
         }
+    }
+
+    /// Whether the root is a volume root `\\?\Volume{...}`.
+    fn on_volume(&self) -> bool {
+        self.flavour == Flavour::Windows
+            && self
+                .root
+                .get(4..11)
+                .is_some_and(|device| device.eq_ignore_ascii_case("Volume{"))
     }
 
     /// This path cut to its first `len` names.
@@ -530,7 +590,7 @@ impl Eq for NormalPath {}
 impl std::fmt::Display for NormalPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let separator = match self.flavour {
-            Flavour::Posix => "/",
+            Flavour::Posix { .. } => "/",
             Flavour::Windows => "\\",
         };
         let names = self.names.join(separator);
@@ -538,7 +598,7 @@ impl std::fmt::Display for NormalPath {
             Flavour::Windows if !self.root.is_empty() && !self.floating => {
                 write!(f, "{}\\{names}", self.root)
             }
-            Flavour::Posix | Flavour::Windows => write!(f, "{}{names}", self.root),
+            Flavour::Posix { .. } | Flavour::Windows => write!(f, "{}{names}", self.root),
         }
     }
 }
@@ -1094,6 +1154,10 @@ const KEYWORDS: [&str; 9] = [
     "{", "!", "if", "then", "elif", "else", "while", "until", "do",
 ];
 
+/// The reserved word that opens a function definition after which its
+/// name follows.
+const FUNCTION_KEYWORD: &str = "function";
+
 /// A command prefix that runs the rest of the words after its own
 /// options.
 struct Wrapper {
@@ -1102,11 +1166,27 @@ struct Wrapper {
     short: &'static str,
     /// Its long options that take the next word as their value.
     long: &'static [&'static str],
+    /// Its short and long option naming the folder the command runs in.
+    chdir: Option<(&'static str, &'static str)>,
 }
 
 impl Wrapper {
     const fn new(name: &'static str, short: &'static str, long: &'static [&'static str]) -> Self {
-        Self { name, short, long }
+        Self {
+            name,
+            short,
+            long,
+            chdir: None,
+        }
+    }
+
+    /// This wrapper with `short` and `long` naming the folder its command
+    /// runs in.
+    const fn with_chdir(self, short: &'static str, long: &'static str) -> Self {
+        Self {
+            chdir: Some((short, long)),
+            ..self
+        }
     }
 }
 
@@ -1128,7 +1208,8 @@ const WRAPPERS: [Wrapper; 10] = [
             "--command-timeout",
             "--chroot",
         ],
-    ),
+    )
+    .with_chdir("D", "--chdir"),
     Wrapper::new("command", "", &[]),
     Wrapper::new("builtin", "", &[]),
     Wrapper::new("exec", "a", &[]),
@@ -1139,6 +1220,14 @@ const WRAPPERS: [Wrapper; 10] = [
     Wrapper::new("stdbuf", "ioe", &["--input", "--output", "--error"]),
     Wrapper::new("caffeinate", "tw", &[]),
 ];
+
+/// The options of `env` that take a value: its folder, its split
+/// string, a variable to unset and the name to run the command under.
+const ENV: Wrapper = Wrapper::new(
+    "env",
+    "CSua",
+    &["--chdir", "--split-string", "--unset", "--argv0"],
+);
 
 /// The options of `timeout` before its duration.
 const TIMEOUT: Wrapper = Wrapper::new("timeout", "sk", &["--signal", "--kill-after"]);
@@ -1170,8 +1259,8 @@ const COPIERS: [&str; 5] = ["cp", "install", "rsync", "ln", "ditto"];
 const IN_PLACE_EDITORS: [&str; 3] = ["sed", "gsed", "perl"];
 
 /// The git options before the subcommand that take a separate value,
-/// besides `-c`, `-C`, `--work-tree` and `--git-dir`.
-const GIT_VALUED: [&str; 3] = ["--namespace", "--exec-path", "--config-env"];
+/// besides `-c`, `--config-env`, `-C`, `--work-tree` and `--git-dir`.
+const GIT_VALUED: [&str; 2] = ["--namespace", "--exec-path"];
 
 /// The git setting that moves the hooks folder; any value skips the
 /// repository's hooks.
@@ -1365,65 +1454,129 @@ fn program_name(word: &str) -> &str {
     word.rsplit(['/', '\\']).next().unwrap_or(word)
 }
 
-/// The index of the first word at or after `index` that is not an option
-/// of `wrapper`, each option's separate value skipped.
-fn past_options(words: &[String], mut index: usize, wrapper: &Wrapper) -> usize {
-    while let Some(arg) = words.get(index).filter(|arg| arg.starts_with('-')) {
-        index += 1;
-        let separate_value = match arg.strip_prefix("--") {
-            Some(_) => wrapper.long.contains(&arg.as_str()),
-            // In a cluster of short options, the first that takes a value
-            // takes the rest of the cluster, or the next word at its end.
-            None => arg[1..]
+/// The option of `wrapper` that `arg` names and that takes a value, with
+/// that value: the rest of `arg` when it holds one, else the word at
+/// `index`, which `index` then steps past. In a cluster of short options
+/// the first that takes a value takes the rest of the cluster, or the
+/// next word at its end. `None` when no option of `arg` takes a value.
+fn valued_option<'a>(
+    arg: &'a str,
+    words: &'a [String],
+    index: &mut usize,
+    wrapper: &Wrapper,
+) -> Option<(&'a str, Option<&'a str>)> {
+    let (option, attached) = match arg.strip_prefix("--") {
+        Some(_) => match arg.split_once('=') {
+            Some((option, value)) => (option, Some(value)),
+            None if wrapper.long.contains(&arg) => (arg, None),
+            None => return None,
+        },
+        None => {
+            let (at, option) = arg
+                .get(1..)?
                 .char_indices()
-                .find(|(_, option)| wrapper.short.contains(*option))
-                .is_some_and(|(at, option)| at + option.len_utf8() == arg.len() - 1),
-        };
-        if separate_value {
-            index += 1;
+                .find(|(_, option)| wrapper.short.contains(*option))?;
+            let end = 1 + at + option.len_utf8();
+            let rest = &arg[end..];
+            (
+                &arg[1 + at..end],
+                Some(rest).filter(|rest| !rest.is_empty()),
+            )
         }
-    }
-    index
+    };
+    let value = attached.or_else(|| {
+        *index += 1;
+        words.get(*index - 1).map(String::as_str)
+    });
+    Some((option, value))
 }
 
-/// Drops assignments, reserved words and the prefixes that run the rest
-/// of the words; returns the command and the folder an `env -C` runs it
-/// in.
-fn unwrap(words: &[String]) -> (&[String], Option<&str>) {
+/// The index of the first word at or after `index` that is not an option
+/// of `wrapper`, each option's separate value skipped, and the value of
+/// the last option naming the folder the command runs in.
+fn past_options<'a>(
+    words: &'a [String],
+    mut index: usize,
+    wrapper: &Wrapper,
+) -> (usize, Option<&'a str>) {
     let mut chdir = None;
+    while let Some(arg) = words.get(index).filter(|arg| arg.starts_with('-')) {
+        index += 1;
+        let Some((option, value)) = valued_option(arg, words, &mut index, wrapper) else {
+            continue;
+        };
+        if wrapper
+            .chdir
+            .is_some_and(|(short, long)| option == short || option == long)
+        {
+            chdir = value;
+        }
+    }
+    (index, chdir)
+}
+
+/// A simple command with its prefixes dropped.
+struct Unwrapped<'a> {
+    /// The command and its arguments.
+    command: &'a [String],
+    /// The folders an `env -C` or a `sudo -D` runs the command in, the
+    /// outermost first, each relative to the one before.
+    chdirs: Vec<&'a str>,
+    /// The string an `env -S` splits into words in front of `command`.
+    split: Option<&'a str>,
+}
+
+/// Drops assignments, reserved words, a `function` name and the prefixes
+/// that run the rest of the words; stops at an `env -S`, whose string
+/// is read as words of its own.
+fn unwrap(words: &[String]) -> Unwrapped<'_> {
+    let mut chdirs = Vec::new();
     let mut index = 0;
+    let rest = |index: usize| words.get(index..).unwrap_or_default();
     while let Some(word) = words.get(index) {
         let name = program_name(word);
         if is_assignment(word) || KEYWORDS.contains(&word.as_str()) {
             index += 1;
+        } else if word == FUNCTION_KEYWORD {
+            index += 2;
         } else if let Some(wrapper) = WRAPPERS.iter().find(|wrapper| wrapper.name == name) {
-            index = past_options(words, index + 1, wrapper);
-        } else if name == "env" {
+            let (next, chdir) = past_options(words, index + 1, wrapper);
+            chdirs.extend(chdir);
+            index = next;
+        } else if name == ENV.name {
             index += 1;
             while let Some(arg) = words.get(index) {
                 if !(arg.starts_with('-') || is_assignment(arg)) {
                     break;
                 }
                 index += 1;
-                if matches!(arg.as_str(), "-C" | "--chdir" | "-u" | "--unset") {
-                    if matches!(arg.as_str(), "-C" | "--chdir") {
-                        chdir = words.get(index).map(String::as_str);
+                if !arg.starts_with('-') {
+                    continue;
+                }
+                match valued_option(arg, words, &mut index, &ENV) {
+                    Some(("S" | "--split-string", split)) => {
+                        return Unwrapped {
+                            command: rest(index),
+                            chdirs,
+                            split,
+                        };
                     }
-                    index += 1;
-                } else if let Some(dir) = arg.strip_prefix("--chdir=") {
-                    chdir = Some(dir);
-                } else if let Some(dir) = arg.strip_prefix("-C") {
-                    chdir = Some(dir);
+                    Some(("C" | "--chdir", dir)) => chdirs.extend(dir),
+                    _ => {}
                 }
             }
         } else if name == TIMEOUT.name {
             // The duration follows the options.
-            index = past_options(words, index + 1, &TIMEOUT) + 1;
+            index = past_options(words, index + 1, &TIMEOUT).0 + 1;
         } else {
             break;
         }
     }
-    (words.get(index..).unwrap_or_default(), chdir)
+    Unwrapped {
+        command: rest(index),
+        chdirs,
+        split: None,
+    }
 }
 
 /// The non-option arguments; every argument after `--` is one.
@@ -1450,21 +1603,34 @@ fn judge_words(
     scope: &Scope,
     depth: usize,
 ) -> Option<Refusal> {
-    let (command, chdir) = unwrap(words);
-    let (program, args) = command.split_first()?;
+    let Unwrapped {
+        command,
+        chdirs,
+        split,
+    } = unwrap(words);
     let mut moved;
-    let shell = match chdir {
-        // `env -C` moves only the command it runs.
-        Some(dir) => {
-            moved = Shell {
-                cwd: shell.cwd.join(dir),
-                moved: true,
-                vars: shell.vars.clone(),
-            };
-            &mut moved
-        }
-        None => shell,
+    let shell = if chdirs.is_empty() {
+        shell
+    } else {
+        // `env -C` and `sudo -D` move only the command they run.
+        moved = Shell {
+            cwd: chdirs
+                .iter()
+                .fold(shell.cwd.clone(), |cwd, dir| cwd.join(dir)),
+            moved: true,
+            vars: shell.vars.clone(),
+        };
+        &mut moved
     };
+    if let Some(split) = split {
+        // `env -S` reads the words of its string as its own arguments,
+        // options included, in front of the words after it; what they run
+        // moves nothing here.
+        let after: Vec<String> = command.iter().map(|word| shell_quote(word)).collect();
+        let line = format!("env {split} {}", after.join(" "));
+        return judge_line(&line, &mut shell.clone(), scope, depth + 1);
+    }
+    let (program, args) = command.split_first()?;
     let name = program_name(program);
     match name {
         "cd" | "pushd" => {
@@ -1481,7 +1647,7 @@ fn judge_words(
         }
         "eval" => judge_line(&args.join(" "), shell, scope, depth + 1),
         _ if name == XARGS.name => {
-            let start = past_options(args, 0, &XARGS).min(args.len());
+            let start = past_options(args, 0, &XARGS).0.min(args.len());
             judge_words(&args[start..], shell, scope, depth + 1)
         }
         "eawf" => None,
@@ -1597,24 +1763,27 @@ fn mv_operands(args: &[String]) -> (Vec<&str>, Option<&str>) {
 
 // ------------------------------------------------------------------ git
 
-/// Judges one git invocation. A `-c core.hooksPath` setting on a commit,
-/// merge or push skips the hooks.
+/// Judges one git invocation. A `core.hooksPath` setting by `-c` or
+/// `--config-env` on a commit, merge or push skips the hooks.
 fn judge_git(args: &[String], shell: &Shell, scope: &Scope) -> Option<Refusal> {
     let mut place = shell.cwd.clone();
     let mut explicit = shell.moved;
     let mut hooks_path = false;
+    // Config keys ignore case; a `-c` key with no value sets it to true.
+    let sets_hooks_path = |setting: &str| {
+        let key = setting.split_once('=').map_or(setting, |(key, _)| key);
+        key.eq_ignore_ascii_case(HOOKS_PATH_KEY)
+    };
     let mut index = 0;
     while let Some(arg) = args.get(index).filter(|arg| arg.starts_with('-')) {
         index += 1;
-        if arg == "-c" {
-            // Config keys ignore case; a key with no value sets it to true.
-            hooks_path |= args.get(index).is_some_and(|setting| {
-                let key = setting
-                    .split_once('=')
-                    .map_or(setting.as_str(), |(key, _)| key);
-                key.eq_ignore_ascii_case(HOOKS_PATH_KEY)
-            });
+        if matches!(arg.as_str(), "-c" | "--config-env") {
+            hooks_path |= args
+                .get(index)
+                .is_some_and(|setting| sets_hooks_path(setting));
             index += 1;
+        } else if let Some(setting) = arg.strip_prefix("--config-env=") {
+            hooks_path |= sets_hooks_path(setting);
         } else if matches!(arg.as_str(), "-C" | "--work-tree") {
             if let Some(dir) = args.get(index) {
                 place = place.join(dir);
@@ -1992,12 +2161,13 @@ mod guard_patterns {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use eawf_hook::rules::RuleId;
     use eawf_layout::Repo;
     use serde_json::{Value, json};
 
     use super::{
-        Flavour, NormalPath, Pattern, Scope, Segment, Token, commit_bypass, expand, judge, lex,
-        posix_drive, segments, toml_string, vcs_branches,
+        Flavour, NormalPath, PUSH_REMEDY, Pattern, Scope, Segment, Token, commit_bypass, expand,
+        judge, lex, posix_drive, segments, toml_string, vcs_branches,
     };
 
     /// A main checkout in a temporary folder with a `.git` folder whose
@@ -2020,8 +2190,9 @@ mod guard_patterns {
         /// The scope of a session started and standing in the checkout,
         /// with a home, user file and hub home that need not exist.
         fn scope(&self) -> Scope {
-            let at = |raw: &str| NormalPath::parse(Flavour::HOST, raw);
-            let root = NormalPath::of_host(&self.0);
+            let flavour = Flavour::of_host(&self.0);
+            let at = |raw: &str| NormalPath::parse(flavour, raw);
+            let root = NormalPath::of_host(flavour, &self.0);
             Scope {
                 cwd: root.clone(),
                 anchor: root.clone(),
@@ -2215,7 +2386,7 @@ mod guard_patterns {
             ("../../../..", "/"),
             ("", "/w/r"),
         ];
-        let wrong = misjoined(Flavour::Posix, "/w/r", &table);
+        let wrong = misjoined(Flavour::Posix { caseless: false }, "/w/r", &table);
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
@@ -2264,7 +2435,14 @@ mod guard_patterns {
         assert!(!windows(r"D:\Repo\x").starts_with(&windows(r"C:\Repo")));
         assert!(!windows(r"C:\Repo").starts_with(&windows(r"C:\Repo\x")));
         assert_eq!(windows(r"C:\Repo\x::$DATA"), windows(r"C:\Repo\x"));
-        assert!(!windows(r"\\?\Volume{1}\x").starts_with(&windows(r"C:\")));
+        let volume = windows(r"\\?\Volume{1}\a\b");
+        assert!(volume.starts_with(&windows(r"C:\a")));
+        assert!(volume.starts_with(&windows(r"D:\x\a")));
+        assert!(!volume.starts_with(&windows(r"C:\b")));
+        assert!(volume.starts_with(&windows(r"\\?\Volume{1}\a")));
+        assert!(!volume.starts_with(&windows(r"\\?\Volume{1}\b")));
+        assert!(windows(r"C:\x\a\b\c").starts_with(&volume));
+        assert!(!windows(r"\\?\GLOBALROOT\a\b").starts_with(&windows(r"C:\a")));
         let floating = windows("D:b/c");
         assert!(floating.starts_with(&windows(r"D:\a\b")));
         assert!(!floating.starts_with(&windows(r"D:\a\c")));
@@ -2273,7 +2451,7 @@ mod guard_patterns {
         assert_eq!(floating, windows(r"D:\a\b\c"));
         assert_ne!(floating, windows(r"D:\a\b\c\d"));
         assert!(!floating.starts_with(&windows(r"C:\a\b")));
-        let posix = |raw: &str| NormalPath::parse(Flavour::Posix, raw);
+        let posix = |raw: &str| NormalPath::parse(Flavour::Posix { caseless: false }, raw);
         assert_eq!(posix("/repo/x/"), posix("/repo//x"));
         assert_ne!(posix("/Repo"), posix("/repo"));
         assert!(posix("/repo/x").starts_with(&posix("/repo")));
@@ -2403,7 +2581,7 @@ mod guard_patterns {
         let tree = Tree::new("dev");
         let scope = tree.scope();
         let mut shell = super::Shell {
-            cwd: NormalPath::parse(Flavour::Posix, "/w"),
+            cwd: NormalPath::parse(Flavour::Posix { caseless: false }, "/w"),
             moved: false,
             vars: [("F".to_owned(), "v".to_owned())].into(),
         };
@@ -2674,6 +2852,65 @@ mod guard_patterns {
     }
 
     #[test]
+    fn protected_push_refusals_carry_the_id_and_tier_of_their_table_row() {
+        let tree = Tree::new("feature");
+        let scope = tree.scope();
+        let row = RuleId::GuardProtectedPush.row();
+        for (line, reason) in [
+            ("git push --force", "a force push is refused"),
+            (
+                "git push origin :feature",
+                "a push that deletes a remote branch is refused",
+            ),
+            (
+                "git push origin HEAD:dev",
+                "a push to the protected branch dev is refused",
+            ),
+        ] {
+            let refusal = judge("Bash", &bash(line), &scope).unwrap();
+            assert_eq!(
+                refusal.to_value(),
+                json!({
+                    "denied": true,
+                    "rule_id": row.id,
+                    "tier": row.tier.number(),
+                    "reason": reason,
+                    "remedy": PUSH_REMEDY,
+                }),
+                "{line}"
+            );
+        }
+        assert_eq!(row.id, "guard.protected_push");
+    }
+
+    #[test]
+    fn protected_push_and_every_other_pattern_map_to_distinct_guard_rows() {
+        let patterns = [
+            Pattern::CanonicalStoreEdit,
+            Pattern::OutOfRootWorktree,
+            Pattern::ForeignWorktreeMutation,
+            Pattern::DriftedCommit,
+            Pattern::HookBypass,
+            Pattern::ProtectedPush,
+            Pattern::EawfConfigEdit,
+            Pattern::Unjudged,
+        ];
+        let mut ids: Vec<&str> = patterns
+            .iter()
+            .map(|pattern| pattern.rule().row().id)
+            .collect();
+        assert!(ids.iter().all(|id| id.starts_with("guard.")), "{ids:?}");
+        assert!(
+            patterns
+                .iter()
+                .all(|pattern| pattern.rule_id() == pattern.rule().row().id)
+        );
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), patterns.len());
+    }
+
+    #[test]
     fn a_push_with_no_refspec_reads_the_current_branch() {
         let tree = Tree::new("dev");
         let scope = tree.scope();
@@ -2911,5 +3148,248 @@ mod guard_patterns {
         };
         assert_eq!(shell_rule(&substitutions(8), &scope), None);
         assert_eq!(shell_rule(&substitutions(9), &scope), unjudged);
+    }
+
+    #[test]
+    fn a_config_env_hooks_path_override_is_a_hook_bypass() {
+        let tree = Tree::new("feature");
+        let scope = tree.scope();
+        let bypass = Some("guard.hook_bypass");
+        for line in [
+            "git --config-env core.hooksPath=HOOKS commit -m x",
+            "git --config-env=core.hooksPath=HOOKS commit -m x",
+            "git --config-env CORE.HOOKSPATH=X merge y",
+            "git -C . --config-env=core.hookspath=X push origin feature",
+        ] {
+            assert_eq!(shell_rule(line, &scope), bypass, "{line}");
+        }
+        for line in [
+            "git --config-env core.editor=E commit -m x",
+            "git --config-env=core.hooksPath=X status",
+            "git --config-env core.hooksPath=X log",
+        ] {
+            assert_eq!(shell_rule(line, &scope), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn env_split_string_is_judged_as_the_words_it_splits_into() {
+        let tree = Tree::new("feature");
+        let scope = tree.scope();
+        let bypass = Some("guard.hook_bypass");
+        for line in [
+            "env -S 'git commit --no-verify -m x'",
+            "env -S'git commit -n'",
+            "env --split-string='git commit -n'",
+            "env --split-string 'git commit -n'",
+            "env -i -S 'A=1 git' commit --no-verify",
+            "env -S 'env -S \"git commit -n\"'",
+            "env -iS 'git commit --no-verify'",
+            "env -vS 'git commit -n'",
+            "env -iS'git commit -n'",
+            "env -0ivS 'git commit -n'",
+            "env -i -vS 'A=1 git' commit --no-verify",
+        ] {
+            assert_eq!(shell_rule(line, &scope), bypass, "{line}");
+        }
+        assert_eq!(
+            shell_rule("env -S '-C @ rm -rf state'", &scope),
+            Some("guard.canonical_store_edit")
+        );
+        assert_eq!(
+            shell_rule("env -iC @ rm -rf state", &scope),
+            Some("guard.canonical_store_edit")
+        );
+        assert_eq!(shell_rule("env -iS 'git commit -m x'", &scope), None);
+        assert_eq!(shell_rule("env -S 'git commit -m x'", &scope), None);
+        assert_eq!(shell_rule("env -S 'echo --no-verify'", &scope), None);
+    }
+
+    #[test]
+    fn sudo_chdir_moves_the_command_it_runs() {
+        let tree = Tree::new("feature");
+        let scope = tree.scope();
+        let foreign = Some("guard.foreign_worktree_mutation");
+        for line in [
+            "sudo -D @/worktrees rm -rf x",
+            "sudo -D@/worktrees rm -rf x",
+            "sudo --chdir @/worktrees rm -rf x",
+            "sudo --chdir=@/worktrees rm -rf x",
+            "sudo -u me -D @/worktrees rm -rf x",
+            "sudo -ED @/worktrees rm -rf x",
+            "env -C @ sudo -D worktrees rm -rf x",
+            "sudo -D @ sudo --chdir worktrees rm -rf x",
+        ] {
+            assert_eq!(shell_rule(line, &scope), foreign, "{line}");
+        }
+        assert_eq!(
+            shell_rule("sudo -D @ rm -rf state", &scope),
+            Some("guard.canonical_store_edit")
+        );
+        assert_eq!(
+            shell_rule("sudo -D @/worktrees rm -rf x/target", &scope),
+            None
+        );
+        assert_eq!(shell_rule("sudo -D /elsewhere rm -rf x", &scope), None);
+    }
+
+    #[test]
+    fn sudo_chdir_names_the_folder_of_a_commit() {
+        let home = Tree::new("dev");
+        let other = Tree::new("feature");
+        let mut scope = home.scope();
+        let there = other.scope().cwd;
+        scope.cwd.clone_from(&there);
+        let named = format!("sudo -D '{}' git commit -m x", home.scope().cwd);
+        assert_eq!(shell_rule(&named, &scope), None);
+        assert_eq!(
+            shell_rule("sudo git commit -m x", &scope),
+            Some("guard.drifted_commit")
+        );
+    }
+
+    #[test]
+    fn a_function_keyword_body_is_judged_as_its_commands() {
+        let tree = Tree::new("feature");
+        let scope = tree.scope();
+        let bypass = Some("guard.hook_bypass");
+        for line in [
+            "function f { git commit --no-verify; }",
+            "function f() { git commit -n; }",
+            "function f\n{\n  git commit -n\n}",
+            "function f { true; git push --no-verify origin feature; }",
+        ] {
+            assert_eq!(shell_rule(line, &scope), bypass, "{line}");
+        }
+        for line in ["function f { git commit -m x; }", "echo function"] {
+            assert_eq!(shell_rule(line, &scope), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn windows_volume_roots_may_name_the_worktrees_root() {
+        let scope = windows_scope();
+        let store = Some("guard.canonical_store_edit");
+        let foreign = Some("guard.foreign_worktree_mutation");
+        let cases = [
+            (
+                "Bash",
+                r"rm -rf '\\?\Volume{1}\Repo\@\worktrees\x'",
+                foreign,
+            ),
+            (
+                "Bash",
+                r"rm -rf '\\?\volume{1}\repo\@\WORKTREES\x'",
+                foreign,
+            ),
+            (
+                "Bash",
+                r"rm -rf '//?/Volume{1}/Repo/@/worktrees/x'",
+                foreign,
+            ),
+            ("Bash", r"rm -rf '\\?\Volume{1}\Repo\@\worktrees'", foreign),
+            (
+                "Bash",
+                r"git worktree remove '\\?\Volume{1}\Repo\@\worktrees\x'",
+                foreign,
+            ),
+            // A volume mounted on the main checkout's folder.
+            ("Bash", r"rm -rf '\\?\Volume{1}\@\worktrees\x'", foreign),
+            ("Bash", r"rm -rf '\\?\Volume{1}\Repo'", store),
+            (
+                "Bash",
+                r"rm -rf '\\?\Volume{1}\Repo\@\worktrees\x\target'",
+                None,
+            ),
+            ("Bash", r"rm -rf '\\?\Volume{1}\Other\x'", None),
+            ("Write", r"\\?\Volume{1}\Repo\@\local\research\x.md", None),
+        ];
+        let wrong = misjudged(&scope, &cases);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The scope of a session in the main checkout `root` of a POSIX host
+    /// whose file system compares names without case when `caseless`.
+    fn posix_scope(root: &str, caseless: bool) -> Scope {
+        let at = |raw: &str| NormalPath::parse(Flavour::Posix { caseless }, raw);
+        Scope {
+            cwd: at(root),
+            anchor: at(root),
+            main_root: at(root),
+            home: Some(PathBuf::from("/u")),
+            user_file: at("/u/.config/eawf/dev/config.toml"),
+            hub_home: at("/u/.local/state/eawf/dev"),
+            branches: vec!["dev".to_owned(), "main".to_owned()],
+        }
+    }
+
+    #[test]
+    fn a_case_variant_of_a_protected_path_matches_where_the_file_system_ignores_case() {
+        let store = "guard.canonical_store_edit";
+        let config = "guard.eawf_config_edit";
+        let foreign = "guard.foreign_worktree_mutation";
+        let upper = ea("@").to_uppercase();
+        let cases = [
+            ("Write", format!("/W/Repo/{upper}/STATE/x"), store),
+            ("Write", ea("/w/repo/@/Local/Runtime/x"), store),
+            ("Bash", ea("rm -rf /W/REPO/@/Worktrees/x"), foreign),
+            ("Bash", ea("rm -rf /w/repo/@/WORKTREES"), foreign),
+            (
+                "Bash",
+                "echo a=1 >> /U/.CONFIG/eawf/DEV/Config.toml".to_owned(),
+                config,
+            ),
+            (
+                "Bash",
+                "touch /u/.Local/State/EAWF/dev/registry.json".to_owned(),
+                config,
+            ),
+            ("Bash", "rm -rf /U/.local".to_owned(), config),
+        ];
+        for caseless in [true, false] {
+            let scope = posix_scope("/W/Repo", caseless);
+            let table: Vec<(&str, &str, Option<&str>)> = cases
+                .iter()
+                .map(|(tool, text, rule)| (*tool, text.as_str(), caseless.then_some(*rule)))
+                .collect();
+            let wrong = misjudged(&scope, &table);
+            assert!(wrong.is_empty(), "caseless {caseless}: {wrong:#?}");
+        }
+        let caseless = |raw: &str| NormalPath::parse(Flavour::Posix { caseless: true }, raw);
+        assert_eq!(caseless("/Repo/X"), caseless("/repo/x"));
+        assert!(caseless("/REPO/x/y").starts_with(&caseless("/repo")));
+        assert!(!caseless("/repository").starts_with(&caseless("/REPO")));
+        assert!(!caseless(r"/repo\x").starts_with(&caseless("/repo")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_host_flavour_follows_the_case_rule_of_the_file_system() {
+        let tree = Tree::new("dev");
+        let folder = tree.0.join("Probe");
+        fs::create_dir(&folder).unwrap();
+        let ignores_case = fs::metadata(tree.0.join("PROBE")).is_ok();
+        let expected = Flavour::Posix {
+            caseless: cfg!(target_os = "macos") && ignores_case,
+        };
+        assert_eq!(Flavour::of_host(&folder), expected);
+    }
+
+    #[test]
+    fn a_drive_relative_path_joins_the_current_folder_only_on_the_current_drive() {
+        let from_drive = [
+            ("C:x", r"C:\w\r\x"),
+            ("c:x", r"C:\w\r\x"),
+            ("C:", r"C:\w\r"),
+            ("C:..", r"C:\w"),
+            ("D:x", "D:x"),
+            ("d:x", "d:x"),
+            (r"C:\x", r"C:\x"),
+        ];
+        let wrong = misjoined(Flavour::Windows, r"C:\w\r", &from_drive);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let from_share = [("C:x", "C:x"), (r"\x", r"\\host\share\x")];
+        let wrong = misjoined(Flavour::Windows, r"\\host\share\w", &from_share);
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

@@ -4,6 +4,7 @@
 
 pub mod affected;
 pub mod buildenv;
+pub mod codex_types;
 pub mod deps;
 pub mod ledger;
 pub mod perf;

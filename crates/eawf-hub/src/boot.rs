@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use eawf_jail::windows::probe::{PATH_CHECK, PATH_HIDDEN};
 use eawf_layout::{
     BUILD_INSTANCE, Endpoint, HomeNotFound, Instance, InstanceError, Repo, Selection,
     TEST_INSTANCE, User, UserRoots,
@@ -212,7 +213,19 @@ pub enum BootError {
 /// Runs `eawfd` with the process arguments and returns its exit status: 0
 /// when it served until idle or another hub of the instance runs, 1 for a
 /// command line it does not accept, 5 when it could not start.
+///
+/// With [`PATH_CHECK`] and at most one folder as its arguments it starts no
+/// hub: it exits 0 when the folder resolves, else [`PATH_HIDDEN`]. The Windows jail's
+/// backend probe runs that form inside a container.
 pub fn main(args: impl IntoIterator<Item = OsString>) -> std::process::ExitCode {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if let [_, word, folder @ ..] = args.as_slice()
+        && word == PATH_CHECK
+        && folder.len() <= 1
+    {
+        let folder = folder.first().map(Path::new);
+        return std::process::ExitCode::from(path_check(folder));
+    }
     let code = match Args::parse(args) {
         Ok(args) => match run(&args) {
             Ok(()) => ExitCode::Ok,
@@ -227,6 +240,19 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> std::process::ExitCode 
         }
     };
     std::process::ExitCode::from(code.code())
+}
+
+/// Returns the exit status of [`PATH_CHECK`] for `folder`: 0 when it
+/// canonicalizes, which on Windows maps it back to its drive letter, else
+/// [`PATH_HIDDEN`] with the error printed; 0 with no folder.
+fn path_check(folder: Option<&Path>) -> u8 {
+    match folder.map(fs::canonicalize) {
+        None | Some(Ok(_)) => 0,
+        Some(Err(error)) => {
+            eprintln!("eawfd: {error}");
+            PATH_HIDDEN
+        }
+    }
 }
 
 /// Boots the hub and serves until it is idle.
@@ -311,6 +337,9 @@ pub fn run(args: &Args) -> Result<(), BootError> {
         instance,
     };
     let served = runtime.block_on(listen_and_serve(&roots, writer));
+    // This waits for the git calls that still change a worktree, which a new
+    // hub must not look at before.
+    drop(runtime);
     #[cfg(unix)]
     drop(lock);
     served
@@ -351,8 +380,11 @@ fn select_instance(
     Ok((instance, record))
 }
 
-/// Creates `folder` and its missing parents, owner-only on Unix so that
-/// the folder, not the socket file, keeps other users from connecting.
+/// Creates `folder` and its missing parents and makes it owner-only: mode
+/// 0700 on Unix, so that the folder, not the socket file, keeps other
+/// users from connecting, and the owner-only access list on Windows,
+/// where the folder is the hub home. An existing folder is narrowed too,
+/// such as a hub home `eawf hub install` created first.
 fn private_folder(folder: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -363,8 +395,11 @@ fn private_folder(folder: &Path) -> io::Result<()> {
             .create(folder)?;
         fs::set_permissions(folder, fs::Permissions::from_mode(0o700))
     }
-    #[cfg(not(unix))]
-    fs::create_dir_all(folder)
+    #[cfg(windows)]
+    {
+        fs::create_dir_all(folder)?;
+        eawf_platform::windows::acl::make_private(folder)
+    }
 }
 
 /// Installs the JSON-lines log subscriber writing through `writer`.
@@ -472,9 +507,11 @@ async fn serve_pipe(
     }
 }
 
-/// Builds the registry task, which reads the registry, then serves
-/// `listener` until the idle exit. No repository is recovered here:
-/// recovery waits for a request naming one.
+/// Builds the registry task, which reads the registry, recovers the Runs
+/// of every registered repository that ran one, then serves `listener`
+/// until the idle exit. Recovery ends before the first request is served,
+/// so no Run is admitted before it; any other repository is loaded on the
+/// first request naming it.
 async fn serve_until_idle<L: crate::transport::Listener>(
     listener: L,
     hub_home: &Path,
@@ -487,13 +524,17 @@ async fn serve_until_idle<L: crate::transport::Listener>(
         writer.instance.clone(),
         hub_home.to_path_buf(),
     ));
-    let hub = Arc::new(crate::server::Hub {
+    let workers = crate::worker::supervise::Workers::host(registry.identity());
+    let hub = Arc::new(crate::server::Hub::new(crate::server::HubParts {
         owner,
         dispatch: crate::ops::Dispatch::new(&crate::ops::TABLES),
         repos: crate::repo_state::Repos::new(crate::repo_state::Settings::new(writer)),
         registry,
         started_at: std::time::SystemTime::now(),
-    });
+        workers,
+        scheduler: crate::scheduler::queue::Scheduler::new(eawf_platform::memory::available_bytes),
+    }));
+    crate::recovery::at_boot(&hub).await;
     let repos = Arc::clone(&hub.repos);
     tokio::select! {
         () = crate::server::serve_until_idle(listener, hub, IDLE_EXIT) => {
@@ -506,5 +547,44 @@ async fn serve_until_idle<L: crate::transport::Listener>(
             tokio::time::sleep(DRAIN_ANSWER_GRACE).await;
             tracing::info!("drained: exiting");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::ffi::OsString;
+    use std::io;
+
+    use eawf_jail::windows::probe::{PATH_CHECK, PATH_HIDDEN};
+
+    use super::{Args, USAGE, path_check};
+
+    #[test]
+    fn path_check_exits_zero_only_when_the_folder_resolves() -> io::Result<()> {
+        let present = env::current_dir()?;
+        assert_eq!(path_check(None), 0);
+        assert_eq!(path_check(Some(&present)), 0);
+        let absent = present.join("no-such-folder");
+        assert_eq!(path_check(Some(&absent)), PATH_HIDDEN);
+        for (folder, status) in [(present, 0), (absent, PATH_HIDDEN)] {
+            let args = ["eawfd".into(), PATH_CHECK.into(), folder.into_os_string()];
+            assert_eq!(
+                format!("{:?}", super::main(args)),
+                format!("{:?}", std::process::ExitCode::from(status))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn path_check_argument_starts_no_hub_and_stays_out_of_the_usage() {
+        let args = ["eawfd", PATH_CHECK].map(OsString::from);
+        assert!(Args::parse(args.clone()).is_err());
+        assert_eq!(
+            format!("{:?}", super::main(args)),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
+        assert!(!USAGE.contains(PATH_CHECK), "{USAGE}");
     }
 }

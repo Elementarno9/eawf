@@ -227,35 +227,37 @@ pub fn refuse(invocation: &Invocation, errors: Vec<DomainError>) -> Failure {
         .first()
         .and_then(|first| first.code.exit())
         .unwrap_or(ExitCode::InternalError);
-    print_refusal(invocation, exit, errors, "")
+    print_refusal(invocation, exit, errors, None)
 }
 
 /// Prints a failure no code of the closed set names, with an empty
-/// `errors[]` in JSON mode and `message` as the `error:` line in text
-/// mode, and returns the failure that exits with `exit`.
+/// `errors[]` and `message` as the envelope's `message` in JSON mode and
+/// as the `error:` line in text mode, and returns the failure that exits
+/// with `exit`.
 pub fn refuse_exit(invocation: &Invocation, exit: ExitCode, message: &str) -> Failure {
-    print_refusal(invocation, exit, Vec::new(), message)
+    print_refusal(invocation, exit, Vec::new(), Some(message.to_owned()))
 }
 
-/// Prints the refusal envelope of `errors` on the process streams and
-/// returns the failure that exits with `exit`.
+/// Prints the refusal envelope of `errors`, or of the code-less cause
+/// `message`, on the process streams and returns the failure that exits
+/// with `exit`.
 fn print_refusal(
     invocation: &Invocation,
     exit: ExitCode,
     errors: Vec<DomainError>,
-    message: &str,
+    message: Option<String>,
 ) -> Failure {
     let envelope = RefusalEnvelope {
         operation: invocation.verb.clone(),
         exit,
         errors,
+        message,
         correlation_id: None,
     };
     // A closed stdout or stderr leaves nothing to report to.
     let _ = write_refusal(
         invocation.json,
         &envelope,
-        message,
         &mut io::stdout().lock(),
         &mut io::stderr().lock(),
     );
@@ -263,12 +265,11 @@ fn print_refusal(
 }
 
 /// Writes `envelope` as one JSON document on `stdout` when `json`, else
-/// its error lines on `stderr`: `message` as the cause when the envelope
-/// lists no error, each error with its hint, then the exit line.
+/// its error lines on `stderr`: its `message` as the cause when it has
+/// one, each error with its hint, then the exit line.
 fn write_refusal(
     json: bool,
     envelope: &RefusalEnvelope,
-    message: &str,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> io::Result<()> {
@@ -276,7 +277,7 @@ fn write_refusal(
         let text = render_json(envelope).map_err(io::Error::other)?;
         return writeln!(stdout, "{text}");
     }
-    if envelope.errors.is_empty() {
+    if let Some(message) = &envelope.message {
         writeln!(stderr, "error: {message}")?;
     }
     for error in &envelope.errors {
@@ -864,13 +865,22 @@ pub fn receipt_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
     Ok(())
 }
 
-/// Renders a `question.read` answer: one question's stored row, or one
-/// line per question of a list.
+/// Renders a `question.read` answer: an opened set with one line per
+/// question, one question's stored row, or one line per question of a
+/// list.
 pub fn question_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
     let Answer::Question(view) = answer else {
         return writeln!(out, "{}", compact(answer));
     };
     match view {
+        QuestionView::Set(opened) => {
+            let text = render_json(&opened.set).map_err(io::Error::other)?;
+            writeln!(out, "{text}")?;
+            for question in &opened.questions {
+                writeln!(out, "{}  {}", question.key, question.question)?;
+            }
+            writeln!(out, "done: {}", opened.done)
+        }
         QuestionView::One(question) => {
             let text = render_json(&question.legacy).map_err(io::Error::other)?;
             writeln!(out, "{text}")?;
@@ -1080,22 +1090,24 @@ mod tests {
             operation: "hub stop".to_owned(),
             exit: ExitCode::DaemonUnreachable,
             errors: Vec::new(),
+            message: Some("hub not running".to_owned()),
             correlation_id: None,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        write_refusal(false, &envelope, "hub not running", &mut out, &mut err)?;
+        write_refusal(false, &envelope, &mut out, &mut err)?;
         assert!(out.is_empty());
         assert_eq!(
             String::from_utf8(err)?,
             "error: hub not running\nexit_code: 4 (DAEMON_UNREACHABLE)\n"
         );
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        write_refusal(true, &envelope, "hub not running", &mut out, &mut err)?;
+        write_refusal(true, &envelope, &mut out, &mut err)?;
         assert!(err.is_empty());
         let document: serde_json::Value = serde_json::from_slice(&out)?;
         assert_eq!(document["status"], "refused");
         assert_eq!(document["exit_code"], 4);
         assert_eq!(document["errors"], json!([]));
+        assert_eq!(document["message"], "hub not running");
         let with_error = RefusalEnvelope {
             errors: vec![refusal(
                 ErrorCode::UsageError,
@@ -1103,14 +1115,19 @@ mod tests {
                 None,
                 "fix it",
             )],
+            message: None,
             ..envelope
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        write_refusal(false, &with_error, "unused", &mut out, &mut err)?;
+        write_refusal(false, &with_error, &mut out, &mut err)?;
         assert_eq!(
             String::from_utf8(err)?,
             "error: bad\nhint: fix it\nexit_code: 4 (DAEMON_UNREACHABLE)\n"
         );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        write_refusal(true, &with_error, &mut out, &mut err)?;
+        let document: serde_json::Value = serde_json::from_slice(&out)?;
+        assert_eq!(document["message"], serde_json::Value::Null);
         Ok(())
     }
 }

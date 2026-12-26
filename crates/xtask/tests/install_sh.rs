@@ -26,6 +26,39 @@ use tempfile::TempDir;
 const SUPPORTED: &str = "linux x86_64, linux arm64, macos arm64, windows x86_64";
 const LINUX_X64: &str = "linux-x64";
 const BINARIES: [&str; 3] = ["eawf", "eawfd", "eawf-hook"];
+const RELAY: &str = "eawf-jail-relay";
+
+/// The binaries the platform package `platform` carries: the jail relay
+/// only on Linux.
+fn shipped(platform: &str) -> Vec<&'static str> {
+    let mut bins = BINARIES.to_vec();
+    if platform.starts_with("linux-") {
+        bins.push(RELAY);
+    }
+    bins
+}
+
+/// The folder of the Claude worker bundle and its files.
+const BUNDLE_DIR: &str = "worker-claude";
+const BUNDLE: [&str; 2] = [
+    "worker-claude/worker-claude.mjs",
+    "worker-claude/package-lock.json",
+];
+
+/// The bytes the bundle file `file` holds in a release at `version`.
+fn bundle_text(file: &str, version: &str) -> String {
+    format!("{file} {version}\n")
+}
+
+/// Gives the files under `package/bin` for a platform name.
+type Files = fn(&str) -> Vec<&'static str>;
+
+/// The files the platform package `platform` carries under `package/bin`.
+fn shipped_files(platform: &str) -> Vec<&'static str> {
+    let mut files = shipped(platform);
+    files.extend(BUNDLE);
+    files
+}
 
 /// The tools the script calls; each is linked into the sandbox `PATH`.
 const TOOLS: [&str; 12] = [
@@ -229,19 +262,20 @@ fn fake_binary(bin: &str, version: &str) -> String {
 }
 
 /// An `npm pack` tarball of the platform package `package` at `version`
-/// holding `bins` under `package/bin`, each with mode 0755 as npm packs an
-/// executable file.
-fn npm_tarball(package: &str, version: &str, bins: &[&str]) -> Result<Vec<u8>> {
+/// holding `shipped` under `package/bin`: a bundle file with mode 0644, any
+/// other a program with mode 0755, as npm packs them.
+fn npm_tarball(package: &str, version: &str, shipped: &[&str]) -> Result<Vec<u8>> {
     let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     let mut tar = tar::Builder::new(gzip);
     let manifest = serde_json::to_vec_pretty(&json!({"name": package, "version": version}))?;
     let mut files = vec![("package/package.json".to_owned(), manifest, 0o644)];
-    for bin in bins {
-        files.push((
-            format!("package/bin/{bin}"),
-            fake_binary(bin, version).into_bytes(),
-            0o755,
-        ));
+    for name in shipped {
+        let (text, mode) = if BUNDLE.contains(name) {
+            (bundle_text(name, version), 0o644)
+        } else {
+            (fake_binary(name, version), 0o755)
+        };
+        files.push((format!("package/bin/{name}"), text.into_bytes(), mode));
     }
     for (path, bytes, mode) in files {
         let mut header = tar::Header::new_gnu();
@@ -269,16 +303,16 @@ impl Fixture {
     /// package of each of `platforms`, its `release-manifest.json` and its
     /// `SHA256SUMS`.
     fn release(&mut self, version: &str, platforms: &[&str]) -> Result<&mut Self> {
-        self.release_with(version, platforms, &BINARIES)
+        self.release_with(version, platforms, shipped_files)
     }
 
-    /// Adds release `version` as [`Fixture::release`] does, with only
-    /// `bins` in each platform tarball.
+    /// Adds release `version` as [`Fixture::release`] does, with the
+    /// files `files` gives for a platform name in that platform's tarball.
     fn release_with(
         &mut self,
         version: &str,
         platforms: &[&str],
-        bins: &[&str],
+        files: Files,
     ) -> Result<&mut Self> {
         // The launcher package and the Windows package are listed but not
         // served, so the manifest has the shape the gate writes, with the
@@ -303,7 +337,7 @@ impl Fixture {
             let Platform {
                 package, triple, ..
             } = platform(name)?;
-            let bytes = npm_tarball(&package, version, bins)?;
+            let bytes = npm_tarball(&package, version, &files(name))?;
             tarballs.push((package, triple, bytes, true));
         }
         let mut artefacts = Vec::new();
@@ -520,18 +554,39 @@ fn assert_exit(output: &Output, code: i32) {
     assert_eq!(output.status.code(), Some(code), "{output:?}");
 }
 
-/// Asserts the prefix holds exactly the three binaries of `version`, each
-/// executable and byte-equal to the release's.
-fn assert_installed(sandbox: &Sandbox, version: &str) -> Result<()> {
+/// Asserts the prefix holds exactly the binaries and the worker bundle the
+/// package of `platform` carries at `version`, byte-equal to the release's,
+/// and each binary executable.
+fn assert_installed(sandbox: &Sandbox, platform: &str, version: &str) -> Result<()> {
+    let bins = shipped(platform);
     let names: BTreeSet<String> = fs::read_dir(sandbox.prefix())?
         .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_>>()?;
     assert_eq!(
         names,
-        BINARIES.iter().map(|b| (*b).to_owned()).collect(),
-        "the prefix holds the three binaries and nothing else"
+        bins.iter()
+            .chain(&[BUNDLE_DIR])
+            .map(|name| (*name).to_owned())
+            .collect(),
+        "the prefix holds what the platform's package ships and nothing else"
     );
-    for bin in BINARIES {
+    let bundle = snapshot(&sandbox.prefix().join(BUNDLE_DIR))?;
+    let wanted = BUNDLE
+        .iter()
+        .map(|file| {
+            let name = file.trim_start_matches("worker-claude/");
+            (
+                PathBuf::from(name),
+                Some(bundle_text(file, version).into_bytes()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        bundle,
+        Some(wanted),
+        "the bundle is whole and of one version"
+    );
+    for bin in bins {
         let path = sandbox.prefix().join(bin);
         assert_eq!(fs::read_to_string(&path)?, fake_binary(bin, version));
         assert_ne!(fs::metadata(&path)?.permissions().mode() & 0o111, 0);
@@ -571,7 +626,7 @@ fn install_sh_fixture_manifest_names_each_platform_tarball_by_its_triple() -> Re
 }
 
 #[test]
-fn install_sh_installs_the_three_binaries_from_a_fixture_release() -> Result<()> {
+fn install_sh_installs_the_binaries_from_a_fixture_release() -> Result<()> {
     let version = "0.1.0-dev.1";
     let mut fixture = Fixture::new();
     fixture.release(version, &[LINUX_X64])?;
@@ -590,7 +645,7 @@ fn install_sh_installs_the_three_binaries_from_a_fixture_release() -> Result<()>
              {prefix} is not on PATH; add this line to ~/.bashrc:\n  export PATH=\"{prefix}:$PATH\"\n"
         )
     );
-    assert_installed(&sandbox, version)?;
+    assert_installed(&sandbox, LINUX_X64, version)?;
     assert!(!sandbox.calls().exists(), "--no-setup runs no eawf setup");
     let tarball = platform(LINUX_X64)?.tarball(version);
     assert_eq!(
@@ -633,7 +688,7 @@ fn install_sh_installs_after_gh_verifies_the_build_attestation() -> Result<()> {
     assert_eq!(fields[..2], ["attestation", "verify"]);
     assert!(fields[2].ends_with(&format!("/{tarball}")), "{args:?}");
     assert_eq!(fields[3..], ["--repo", "Elementarno9/eawf"]);
-    assert_installed(&sandbox, version)
+    assert_installed(&sandbox, LINUX_X64, version)
 }
 
 #[test]
@@ -716,7 +771,11 @@ fn install_sh_refuses_a_tarball_missing_a_binary_and_keeps_the_old_install() -> 
     let version = "0.1.0-dev.1";
     let tarball = platform(LINUX_X64)?.tarball(version);
     let mut fixture = Fixture::new();
-    fixture.release_with(version, &[LINUX_X64], &["eawf", "eawf-hook"])?;
+    fixture.release_with(version, &[LINUX_X64], |name| {
+        let mut files = shipped_files(name);
+        files.retain(|file| *file != "eawfd");
+        files
+    })?;
     let server = fixture.serve()?;
     let sandbox = Sandbox::new("Linux", "x86_64")?;
     fs::create_dir_all(sandbox.prefix())?;
@@ -731,6 +790,170 @@ fn install_sh_refuses_a_tarball_missing_a_binary_and_keeps_the_old_install() -> 
         format!("tarball {tarball} has no package/bin/eawfd; nothing installed\n")
     );
     assert_eq!(snapshot(&sandbox.prefix())?, before);
+    Ok(())
+}
+
+#[test]
+fn install_sh_relay_is_replaced_by_an_upgrade_on_linux() -> Result<()> {
+    let versions = ["0.1.0-dev.1", "0.1.0-dev.2"];
+    let mut fixture = Fixture::new();
+    for version in versions {
+        fixture.release(version, &[LINUX_X64])?;
+    }
+    let server = fixture.serve()?;
+    let sandbox = Sandbox::new("Linux", "x86_64")?;
+    for version in versions {
+        assert_exit(&sandbox.install_version(&server, version)?, 0);
+        let relay = sandbox.prefix().join(RELAY);
+        assert_eq!(fs::read_to_string(&relay)?, fake_binary(RELAY, version));
+        assert_ne!(fs::metadata(&relay)?.permissions().mode() & 0o111, 0);
+        assert_installed(&sandbox, LINUX_X64, version)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn install_sh_relay_is_not_installed_on_macos() -> Result<()> {
+    let version = "0.1.0-dev.1";
+    let mut fixture = Fixture::new();
+    fixture.release(version, &["darwin-arm64"])?;
+    let server = fixture.serve()?;
+    let sandbox = Sandbox::new("Darwin", "arm64")?;
+    assert_exit(&sandbox.install_version(&server, version)?, 0);
+    assert!(!sandbox.prefix().join(RELAY).exists());
+    assert_installed(&sandbox, "darwin-arm64", version)
+}
+
+#[test]
+fn install_sh_relay_missing_from_a_linux_tarball_stops_the_install() -> Result<()> {
+    let version = "0.1.0-dev.1";
+    let tarball = platform(LINUX_X64)?.tarball(version);
+    let mut fixture = Fixture::new();
+    fixture.release_with(version, &[LINUX_X64], |_| [&BINARIES[..], &BUNDLE].concat())?;
+    let server = fixture.serve()?;
+    let sandbox = Sandbox::new("Linux", "x86_64")?;
+    fs::create_dir_all(sandbox.prefix())?;
+    fs::write(sandbox.prefix().join("eawfd"), "old eawfd\n")?;
+    let before = snapshot(&sandbox.prefix())?;
+
+    let output = sandbox.install_version(&server, version)?;
+
+    assert_exit(&output, 1);
+    assert_eq!(
+        text(&output.stderr)?,
+        format!("tarball {tarball} has no package/bin/{RELAY}; nothing installed\n")
+    );
+    assert_eq!(snapshot(&sandbox.prefix())?, before);
+    Ok(())
+}
+
+#[test]
+fn install_sh_worker_bundle_replaces_an_older_one_as_a_whole() -> Result<()> {
+    let versions = ["0.1.0-dev.1", "0.1.0-dev.2"];
+    let mut fixture = Fixture::new();
+    for version in versions {
+        fixture.release(version, &[LINUX_X64, "darwin-arm64"])?;
+    }
+    let server = fixture.serve()?;
+    for (os, arch, name) in [
+        ("Linux", "x86_64", LINUX_X64),
+        ("Darwin", "arm64", "darwin-arm64"),
+    ] {
+        let sandbox = Sandbox::new(os, arch)?;
+        assert_exit(&sandbox.install_version(&server, versions[0])?, 0);
+        // A file only the older bundle holds must not stay beside the new.
+        let left = sandbox.prefix().join(BUNDLE_DIR).join("chunk.mjs");
+        fs::write(&left, "older\n")?;
+        for version in [versions[1], versions[1], versions[0]] {
+            assert_exit(&sandbox.install_version(&server, version)?, 0);
+            assert_installed(&sandbox, name, version)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn install_sh_worker_bundle_is_added_to_an_install_that_has_none() -> Result<()> {
+    let version = "0.1.0-dev.2";
+    let mut fixture = Fixture::new();
+    fixture.release(version, &[LINUX_X64])?;
+    let server = fixture.serve()?;
+    let sandbox = Sandbox::new("Linux", "x86_64")?;
+    fs::create_dir_all(sandbox.prefix())?;
+    for bin in BINARIES {
+        fs::write(sandbox.prefix().join(bin), fake_binary(bin, "0.1.0-dev.1"))?;
+    }
+    assert_exit(&sandbox.install_version(&server, version)?, 0);
+    assert_installed(&sandbox, LINUX_X64, version)
+}
+
+#[test]
+fn install_sh_worker_bundle_missing_from_the_tarball_keeps_the_old_install() -> Result<()> {
+    let (old, new) = ("0.1.0-dev.1", "0.1.0-dev.2");
+    let tarball = platform(LINUX_X64)?.tarball(new);
+    let without: [(&str, Files); 2] = [
+        (BUNDLE[0], |name| {
+            [&shipped(name)[..], &BUNDLE[1..]].concat()
+        }),
+        (BUNDLE[1], |name| {
+            [&shipped(name)[..], &BUNDLE[..1]].concat()
+        }),
+    ];
+    for (missing, files) in without {
+        let mut fixture = Fixture::new();
+        fixture.release(old, &[LINUX_X64])?;
+        fixture.release_with(new, &[LINUX_X64], files)?;
+        let server = fixture.serve()?;
+        let sandbox = Sandbox::new("Linux", "x86_64")?;
+        assert_exit(&sandbox.install_version(&server, old)?, 0);
+        let before = snapshot(&sandbox.prefix())?;
+
+        let output = sandbox.install_version(&server, new)?;
+
+        assert_exit(&output, 1);
+        assert_eq!(
+            text(&output.stderr)?,
+            format!("tarball {tarball} has no package/bin/{missing}; nothing installed\n")
+        );
+        assert_eq!(snapshot(&sandbox.prefix())?, before);
+    }
+    Ok(())
+}
+
+/// The bundle is swapped with two moves. When the second fails, or the
+/// installer is stopped after the first, the older bundle comes back and no
+/// program is replaced.
+#[test]
+fn install_sh_worker_bundle_cut_off_between_its_moves_keeps_the_old_install() -> Result<()> {
+    let (old, new) = ("0.1.0-dev.1", "0.1.0-dev.2");
+    let mut fixture = Fixture::new();
+    for version in [old, new] {
+        fixture.release(version, &[LINUX_X64])?;
+    }
+    let server = fixture.serve()?;
+    let mv = which("mv").context("mv is on PATH")?;
+    for cut in ["exit 1", "kill -TERM $PPID; exit 0"] {
+        let sandbox = Sandbox::new("Linux", "x86_64")?;
+        assert_exit(&sandbox.install_version(&server, old)?, 0);
+        let before = snapshot(&sandbox.prefix())?;
+        // Stands in for the move of the new bundle out of the tarball only.
+        fs::remove_file(sandbox.bin().join("mv"))?;
+        let seen = sandbox.dir.path().join("cut");
+        sandbox.shim(
+            "mv",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *package/bin/worker-claude\\ *) : > '{}'; {cut} ;; esac\nexec '{}' \"$@\"\n",
+                seen.display(),
+                mv.display()
+            ),
+        )?;
+
+        let output = sandbox.install_version(&server, new)?;
+
+        assert!(seen.exists(), "the move of the new bundle ran");
+        assert_exit(&output, 1);
+        assert_eq!(snapshot(&sandbox.prefix())?, before, "{cut}");
+    }
     Ok(())
 }
 
@@ -783,7 +1006,7 @@ fn install_sh_unsupported_platform_check_accepts_each_supported_uname_pair() -> 
         let seen = server.requests().len();
         let output = sandbox.install_version(&server, version)?;
         assert_exit(&output, 0);
-        assert_installed(&sandbox, version)?;
+        assert_installed(&sandbox, name, version)?;
         let tarball = platform(name)?.tarball(version);
         assert_eq!(
             server.requests()[seen + 1],
@@ -849,7 +1072,7 @@ fn install_sh_channel_resolution_defaults_to_the_latest_release() -> Result<()> 
     assert_exit(&output, 0);
     assert_eq!(installed_version(&output)?.as_deref(), Some("0.2.0"));
     assert_eq!(server.requests()[0], "/api/releases/latest");
-    assert_installed(&sandbox, "0.2.0")
+    assert_installed(&sandbox, LINUX_X64, "0.2.0")
 }
 
 #[test]
@@ -866,7 +1089,7 @@ fn install_sh_channel_resolution_next_takes_the_highest_non_draft_release() -> R
     assert_exit(&output, 0);
     assert_eq!(installed_version(&output)?.as_deref(), Some("0.3.0-dev.10"));
     assert_eq!(server.requests()[0], "/api/releases?per_page=30");
-    assert_installed(&sandbox, "0.3.0-dev.10")
+    assert_installed(&sandbox, LINUX_X64, "0.3.0-dev.10")
 }
 
 #[test]
@@ -921,7 +1144,7 @@ fn install_sh_channel_resolution_version_overrides_the_channel() -> Result<()> {
         "--version reads no releases API: {:?}",
         server.requests()
     );
-    assert_installed(&sandbox, "0.1.0-dev.1")
+    assert_installed(&sandbox, LINUX_X64, "0.1.0-dev.1")
 }
 
 #[test]

@@ -18,10 +18,18 @@ use serde_json::Value;
 
 const CRATES_IO: &str = "https://github.com/rust-lang/crates.io-index";
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
-const LOCKFILE_BUDGET: usize = 300;
+// The Windows container SDK brings about a hundred packages of its own.
+const LOCKFILE_BUDGET: usize = 340;
 const SHIPPED_BINS: [&str; 3] = ["eawf", "eawfd", "eawf-hook"];
 // Split so the spawn-confinement test, which greps test files for the crate name, does not match here.
 const TEST_ONLY: [&str; 4] = ["proptest", "insta", concat!("assert", "_cmd"), "tempfile"];
+/// The dependency whose tree may hold a test-only crate in a shipped
+/// binary, with why: a test-only crate reached by any path that avoids it
+/// is still refused.
+const SDK_TREE: (&str, &str) = (
+    "mxc-sdk",
+    "the Windows container SDK links tempfile as a normal dependency",
+);
 
 fn workspace_root() -> Result<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -199,7 +207,7 @@ fn lock_of(count: usize) -> toml::Table {
 }
 
 #[test]
-fn lockfile_budget_holds_at_most_300_crates_io_or_path_packages() -> Result<()> {
+fn lockfile_budget_holds_at_most_340_crates_io_or_path_packages() -> Result<()> {
     let root = workspace_root()?;
     let lock = read_toml(&root.join("Cargo.lock"))?;
     assert_eq!(lock_gaps(&lock)?, Vec::new());
@@ -224,7 +232,7 @@ fn lockfile_budget_check_reports_a_git_source_fixture() -> Result<()> {
 }
 
 #[test]
-fn lockfile_budget_check_reports_one_package_over_300_and_accepts_300() -> Result<()> {
+fn lockfile_budget_check_reports_one_package_over_340_and_accepts_340() -> Result<()> {
     assert_eq!(lock_gaps(&lock_of(LOCKFILE_BUDGET))?, Vec::new());
     assert_eq!(
         lock_gaps(&lock_of(LOCKFILE_BUDGET + 1))?,
@@ -660,12 +668,15 @@ impl Resolved {
     }
 
     /// The names of every package reachable from `start` over normal and
-    /// build edges.
+    /// build edges without passing through [`SDK_TREE`]'s package.
     fn closure(&self, start: &str) -> Result<BTreeSet<String>> {
         let mut seen = BTreeSet::new();
         let mut queue = vec![start.to_owned()];
         while let Some(id) = queue.pop() {
             for next in self.linked.get(&id).into_iter().flatten() {
+                if self.names.get(next).map(String::as_str) == Some(SDK_TREE.0) {
+                    continue;
+                }
                 if seen.insert(next.clone()) {
                     queue.push(next.clone());
                 }
@@ -699,6 +710,59 @@ fn dev_dependency_split_keeps_test_crates_out_of_shipped_binaries() -> Result<()
         let found = resolved.test_only_in(id)?;
         assert!(found.is_empty(), "{bin} links {found:?}");
     }
+    Ok(())
+}
+
+/// A resolved graph of `edges` between packages whose ids are their names.
+fn graph(edges: &[(&str, &str)]) -> Resolved {
+    let mut resolved = Resolved {
+        names: BTreeMap::new(),
+        linked: BTreeMap::new(),
+        bins: BTreeMap::new(),
+        members: BTreeMap::new(),
+    };
+    for (from, to) in edges {
+        for id in [from, to] {
+            resolved.names.insert((*id).to_owned(), (*id).to_owned());
+        }
+        resolved
+            .linked
+            .entry((*from).to_owned())
+            .or_default()
+            .insert((*to).to_owned());
+    }
+    resolved
+}
+
+#[test]
+fn dev_dependency_split_allows_tempfile_only_inside_the_container_sdk_tree() -> Result<()> {
+    let sdk_only = graph(&[
+        ("eawf-cli", "eawf-jail"),
+        ("eawf-jail", SDK_TREE.0),
+        (SDK_TREE.0, "tempfile"),
+    ]);
+    assert_eq!(sdk_only.test_only_in("eawf-cli")?, BTreeSet::new());
+    let also_direct = graph(&[
+        ("eawf-cli", "eawf-jail"),
+        ("eawf-jail", SDK_TREE.0),
+        (SDK_TREE.0, "tempfile"),
+        ("eawf-jail", "tempfile"),
+    ]);
+    assert_eq!(
+        also_direct.test_only_in("eawf-cli")?,
+        BTreeSet::from(["tempfile".to_owned()])
+    );
+    let other_path = graph(&[
+        ("eawf-cli", "eawf-jail"),
+        ("eawf-jail", SDK_TREE.0),
+        (SDK_TREE.0, "tempfile"),
+        ("eawf-cli", "eawf-testkit"),
+        ("eawf-testkit", "tempfile"),
+    ]);
+    assert_eq!(
+        other_path.test_only_in("eawf-cli")?,
+        BTreeSet::from(["tempfile".to_owned()])
+    );
     Ok(())
 }
 

@@ -28,28 +28,52 @@ const TOKIO_LINKERS: [&str; 2] = ["eawf-hub", "eawf-ui"];
 /// The crates that reach the hub only over its socket.
 const HUB_CLIENTS: [&str; 2] = ["eawf-cli", "eawf-ui"];
 
-/// The platform crates only eawf-platform may name.
-const PLATFORM_ONLY: [&str; 2] = ["windows-sys", "libc"];
+/// External crates only one member may name: the platform crates, which
+/// keep system calls in eawf-platform, SQLite, which only the hub's cache
+/// links, and the Windows container SDK of the jail.
+const OWNED: [(&str, &str); 4] = [
+    ("windows-sys", "eawf-platform"),
+    ("libc", "eawf-platform"),
+    ("rusqlite", "eawf-hub"),
+    ("mxc-sdk", "eawf-jail"),
+];
+
+/// The exact requirement on mxc-sdk; its policy fields move between minor
+/// releases, so an update is a reviewed change of this line.
+const MXC_SDK: &str = "=1.3.0";
+
+/// The feature of eawf-jail that launches without a jail, for tests only.
+const JAIL_OFF: &str = "jail-off";
+
+/// The `ignored-paths` pattern that keeps cargo-shear from reporting the
+/// xtask fixture trees, which Cargo never builds, as unlinked files.
+const FIXTURE_PATHS: &str = "tests/fixtures/**";
 
 /// Dependencies a member must not declare with the kinds given: zip at
-/// all, and saphyr, which only tests read YAML with, outside the
+/// all, and saphyr and anyhow, which only tests use, outside the
 /// dev-dependencies.
-const DROPPED: [(&str, &str, &[Kind]); 2] = [
+const DROPPED: [(&str, &str, &[Kind]); 3] = [
     ("eawf-release", "zip", &Kind::ALL),
     ("xtask", "saphyr", &Kind::LINKED),
+    ("eawf-hub", "anyhow", &Kind::LINKED),
 ];
 
 /// The windows-sys features eawf-platform enables for named pipes, security
-/// descriptors, threads and tokens, and the registry.
-const WINDOWS_FEATURES: [&str; 4] = [
+/// descriptors and their access lists, threads and tokens, the registry,
+/// job objects, window stations and the memory status.
+const WINDOWS_FEATURES: [&str; 8] = [
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_JobObjects",
     "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ];
 
 /// The planned dependencies of each member: normal, then dev.
-const PLANNED: [(&str, &[&str], &[&str]); 16] = [
+const PLANNED: [(&str, &[&str], &[&str]); 18] = [
     ("eawf-layout", &[], &[]),
     (
         "eawf-model",
@@ -91,7 +115,11 @@ const PLANNED: [(&str, &[&str], &[&str]); 16] = [
         ],
         &["tempfile", "proptest", "flate2", "tar"],
     ),
-    ("eawf-git", &["eawf-model", "eawf-layout", "thiserror"], &[]),
+    (
+        "eawf-git",
+        &["eawf-model", "eawf-layout", "thiserror"],
+        &["tempfile"],
+    ),
     (
         "eawf-rules",
         &["eawf-model", "eawf-layout", "thiserror"],
@@ -99,9 +127,20 @@ const PLANNED: [(&str, &[&str], &[&str]); 16] = [
     ),
     (
         "eawf-jail",
-        &["eawf-model", "eawf-platform", "thiserror"],
+        &[
+            "eawf-hook",
+            "eawf-model",
+            "eawf-platform",
+            "eawf-layout",
+            "serde",
+            "serde_json",
+            "sha2",
+            "thiserror",
+        ],
         &[],
     ),
+    ("eawf-jail-relay", &[], &[]),
+    ("eawf-jail-probe", &["eawf-model", "serde_json"], &[]),
     (
         "eawf-hub",
         &[
@@ -111,15 +150,16 @@ const PLANNED: [(&str, &[&str], &[&str]); 16] = [
             "eawf-store",
             "eawf-platform",
             "eawf-git",
+            "eawf-jail",
+            "rusqlite",
             "tokio",
             "tracing",
             "tracing-subscriber",
             "serde",
             "serde_json",
             "thiserror",
-            "anyhow",
         ],
-        &["eawf-testkit", "tempfile"],
+        &["eawf-testkit", "eawf-jail", "tempfile", "tokio", "anyhow"],
     ),
     (
         "eawf-release",
@@ -148,6 +188,7 @@ const PLANNED: [(&str, &[&str], &[&str]); 16] = [
             "eawf-config",
             "eawf-store",
             "eawf-platform",
+            "eawf-jail",
             "clap",
             "clap_complete",
             "serde",
@@ -186,7 +227,7 @@ const PLANNED: [(&str, &[&str], &[&str]); 16] = [
 
 /// Each member whose cargo-shear ignore list is not empty, with every name
 /// the list holds and why cargo-shear flags that dependency without it.
-const SHEAR_IGNORED: [(&str, &[(&str, &str)]); 11] = [
+const SHEAR_IGNORED: [(&str, &[(&str, &str)]); 8] = [
     (
         "eawf-cli",
         &[
@@ -203,25 +244,6 @@ const SHEAR_IGNORED: [(&str, &[(&str, &str)]); 11] = [
         &[("insta", "planned snapshot tests; no test uses it yet")],
     ),
     (
-        "eawf-git",
-        &[("eawf-model", "planned; no code uses it yet")],
-    ),
-    (
-        "eawf-hub",
-        &[(
-            "anyhow",
-            "planned for the daemon; only tests use it, so cargo-shear calls it misplaced",
-        )],
-    ),
-    (
-        "eawf-jail",
-        &[
-            ("eawf-model", "the jail policy compiler has no code yet"),
-            ("eawf-platform", "the jail policy compiler has no code yet"),
-            ("thiserror", "the jail policy compiler has no code yet"),
-        ],
-    ),
-    (
         "eawf-model",
         &[("insta", "planned snapshot tests; no test uses it yet")],
     ),
@@ -230,7 +252,6 @@ const SHEAR_IGNORED: [(&str, &[(&str, &str)]); 11] = [
         &[
             ("base64", "planned; no code uses it yet"),
             ("eawf-git", "planned; no code uses it yet"),
-            ("eawf-model", "planned; no code uses it yet"),
             ("flate2", "planned; no code uses it yet"),
         ],
     ),
@@ -350,6 +371,28 @@ impl Manifest {
             .collect()
     }
 
+    /// Each declaration of `dependency` with one of `kinds`, with the
+    /// target it is under, if any.
+    fn specs(&self, kinds: &[Kind], dependency: &str) -> Vec<(Option<&str>, &toml::Value)> {
+        kinds
+            .iter()
+            .flat_map(|kind| self.tables(*kind))
+            .filter_map(|(target, table)| table.get(dependency).map(|spec| (target, spec)))
+            .collect()
+    }
+
+    /// The feature lists of `[features]`, by feature name; empty without
+    /// the table.
+    fn features(&self) -> BTreeMap<&str, BTreeSet<&str>> {
+        self.table
+            .get("features")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flatten()
+            .map(|(feature, enables)| (feature.as_str(), strings(Some(enables))))
+            .collect()
+    }
+
     /// The names of `[package.metadata.cargo-shear] ignored`; empty without
     /// the list.
     ///
@@ -431,6 +474,62 @@ fn set<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
     names.into_iter().map(str::to_owned).collect()
 }
 
+/// The strings of `value` when it is an array; empty otherwise.
+fn strings(value: Option<&toml::Value>) -> BTreeSet<&str> {
+    value
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .collect()
+}
+
+/// Whether a member's `spec` inherits its entry of
+/// `[workspace.dependencies]`.
+fn inherits(spec: &toml::Value) -> bool {
+    spec.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+}
+
+/// The entry of `dependency` in `[workspace.dependencies]`.
+fn workspace_spec<'a>(workspace: &'a toml::Table, dependency: &str) -> Option<&'a toml::Value> {
+    workspace
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(|dependencies| dependencies.get(dependency))
+}
+
+/// The version requirement a member's `spec` of `dependency` sets, read
+/// from the workspace entry when it inherits one.
+fn requirement<'a>(
+    workspace: &'a toml::Table,
+    dependency: &str,
+    spec: &'a toml::Value,
+) -> Option<&'a str> {
+    let spec = if inherits(spec) {
+        workspace_spec(workspace, dependency)?
+    } else {
+        spec
+    };
+    spec.as_str()
+        .or_else(|| spec.get("version").and_then(toml::Value::as_str))
+}
+
+/// The features a member's `spec` of `dependency` enables, those of the
+/// workspace entry it inherits included.
+fn enabled<'a>(
+    workspace: &'a toml::Table,
+    dependency: &str,
+    spec: &'a toml::Value,
+) -> BTreeSet<&'a str> {
+    let mut features = strings(spec.get("features"));
+    if inherits(spec) {
+        features.extend(strings(
+            workspace_spec(workspace, dependency).and_then(|entry| entry.get("features")),
+        ));
+    }
+    features
+}
+
 /// The members `start` reaches through `edges`, `start` left out.
 fn reachable(edges: &BTreeMap<String, BTreeSet<String>>, start: &str) -> BTreeSet<String> {
     let mut seen = BTreeSet::new();
@@ -447,11 +546,13 @@ fn reachable(edges: &BTreeMap<String, BTreeSet<String>>, start: &str) -> BTreeSe
 
 /// The ways `workspace` and `members` break the crate graph rules: the hook
 /// links only eawf-layout and serde_json, only the hub and the console link
-/// Tokio, neither the command line nor the console reaches the hub, only
-/// eawf-platform names the platform crates, leaves and the middle tier
-/// point only down, eawf-testkit takes the hub as a dev-dependency only,
-/// the linked edges form no cycle, and the dropped dependencies stay
-/// dropped. Empty when every rule holds.
+/// Tokio, neither the command line nor the console reaches the hub, each
+/// crate of [`OWNED`] is named by its owner only, the relay declares no
+/// dependency, mxc-sdk is pinned to [`MXC_SDK`] for Windows only, the
+/// jail-off feature exists, is off by default and is enabled through no
+/// linked edge, leaves and the middle tier point only down, eawf-testkit
+/// takes the hub as a dev-dependency only, the linked edges form no cycle,
+/// and the dropped dependencies stay dropped. Empty when every rule holds.
 fn graph_violations(workspace: &toml::Table, members: &[Manifest]) -> Vec<String> {
     let names: BTreeSet<String> = members.iter().map(|member| member.name.clone()).collect();
     let mut violations = Vec::new();
@@ -472,9 +573,53 @@ fn graph_violations(workspace: &toml::Table, members: &[Manifest]) -> Vec<String
         if linked.contains("tokio") && !TOKIO_LINKERS.contains(&name) {
             violations.push(format!("{name} links tokio"));
         }
-        for platform in PLATFORM_ONLY {
-            if every.contains(platform) && name != "eawf-platform" {
-                violations.push(format!("{name} names {platform}"));
+        for (owned, owner) in OWNED {
+            if every.contains(owned) && name != owner {
+                violations.push(format!("{name} names {owned}"));
+            }
+        }
+        if name == "eawf-jail-relay" && !every.is_empty() {
+            violations.push(format!("eawf-jail-relay declares {every:?}"));
+        }
+        for (target, spec) in member.specs(&Kind::ALL, "mxc-sdk") {
+            if target != Some("cfg(windows)") {
+                violations.push(format!(
+                    "{name} declares mxc-sdk for {}",
+                    target.unwrap_or("every target")
+                ));
+            }
+            let required = requirement(workspace, "mxc-sdk", spec);
+            if required != Some(MXC_SDK) {
+                violations.push(format!(
+                    "{name} requires mxc-sdk {required:?}, not {MXC_SDK:?}"
+                ));
+            }
+        }
+        // A release build carries only the normal and build edges, so the
+        // jail-off backend stays out of it unless one of them asks for it.
+        let jail_off_linked = member
+            .specs(&Kind::LINKED, "eawf-jail")
+            .into_iter()
+            .any(|(_, spec)| enabled(workspace, "eawf-jail", spec).contains(JAIL_OFF))
+            || member.features().values().any(|enables| {
+                enables.contains(format!("eawf-jail/{JAIL_OFF}").as_str())
+                    || enables.contains(format!("eawf-jail?/{JAIL_OFF}").as_str())
+            });
+        if jail_off_linked {
+            violations.push(format!(
+                "{name} enables {JAIL_OFF} of eawf-jail outside its dev-dependencies"
+            ));
+        }
+        if name == "eawf-jail" {
+            let features = member.features();
+            if !features.contains_key(JAIL_OFF) {
+                violations.push(format!("eawf-jail declares no {JAIL_OFF} feature"));
+            }
+            if features
+                .get("default")
+                .is_some_and(|enables| enables.contains(JAIL_OFF))
+            {
+                violations.push(format!("eawf-jail enables {JAIL_OFF} by default"));
             }
         }
         for (owner, dropped, kinds) in DROPPED {
@@ -490,6 +635,10 @@ fn graph_violations(workspace: &toml::Table, members: &[Manifest]) -> Vec<String
             // The store reads the merged configuration layers it persists.
             if name == "eawf-store" {
                 allowed.insert("eawf-config".to_owned());
+            }
+            // The jail judges by the tier 1 rule table of the hook's library.
+            if name == "eawf-jail" {
+                allowed.insert("eawf-hook".to_owned());
             }
             let outside: Vec<_> = inner.difference(&allowed).collect();
             if !outside.is_empty() {
@@ -544,9 +693,10 @@ fn graph_violations(workspace: &toml::Table, members: &[Manifest]) -> Vec<String
 }
 
 /// The planned dependencies `members` lack, each member of [`PLANNED`]
-/// that has no manifest, and the platform crates eawf-platform does not
-/// declare for their target with the planned windows-sys features. Empty
-/// when every plan holds.
+/// that has no manifest, the test features the hub's dev-dependencies do
+/// not enable, and the platform crates eawf-platform does not declare for
+/// their target with the planned windows-sys features. Empty when every
+/// plan holds.
 fn planned_violations(members: &[Manifest]) -> Vec<String> {
     let mut violations = Vec::new();
     for (name, normal, dev) in PLANNED {
@@ -561,6 +711,21 @@ fn planned_violations(members: &[Manifest]) -> Vec<String> {
                 .collect();
             if !missing.is_empty() {
                 violations.push(format!("{name} lacks {} {missing:?}", kind.table()));
+            }
+        }
+        if name == "eawf-hub" {
+            // Hub tests launch Runs without a jail and drive admission on a
+            // paused clock.
+            for (dependency, feature) in [("eawf-jail", JAIL_OFF), ("tokio", "test-util")] {
+                let enabled = member
+                    .specs(&[Kind::Dev], dependency)
+                    .into_iter()
+                    .any(|(_, spec)| strings(spec.get("features")).contains(feature));
+                if !enabled {
+                    violations.push(format!(
+                        "eawf-hub enables no {feature} of {dependency} in its dev-dependencies"
+                    ));
+                }
             }
         }
         if name != "eawf-platform" {
@@ -598,7 +763,9 @@ fn planned_violations(members: &[Manifest]) -> Vec<String> {
 }
 
 /// Each name a cargo-shear ignore list of `members` holds that its crate
-/// does not declare; empty when every ignored name is a dependency.
+/// does not declare, and an xtask manifest whose `ignored-paths` leaves its
+/// fixture trees to be reported as unlinked files; empty when every
+/// ignored name is a dependency and the fixtures are ignored.
 ///
 /// # Errors
 ///
@@ -606,6 +773,21 @@ fn planned_violations(members: &[Manifest]) -> Vec<String> {
 fn ignore_violations(members: &[Manifest]) -> Result<Vec<String>> {
     let mut violations = Vec::new();
     for member in members {
+        if member.name == "xtask" {
+            let paths = strings(
+                member
+                    .table
+                    .get("package")
+                    .and_then(|package| package.get("metadata"))
+                    .and_then(|metadata| metadata.get("cargo-shear"))
+                    .and_then(|shear| shear.get("ignored-paths")),
+            );
+            if !paths.contains(FIXTURE_PATHS) {
+                violations.push(format!(
+                    "xtask: cargo-shear ignored-paths lacks {FIXTURE_PATHS}"
+                ));
+            }
+        }
         let declared = member.declared(&Kind::ALL);
         for name in member.shear_ignored()? {
             if !declared.contains(&name) {
@@ -698,7 +880,15 @@ fn manifest_graph_keeps_the_spec_direction_in_the_committed_manifests() -> Resul
 fn manifest_graph_refuses_the_zip_dependency_of_an_earlier_commit() -> Result<()> {
     let (_, members) = committed()?;
     let release = Manifest::parse("eawf-release", &read(&fixture("release-zip.toml"))?)?;
-    let workspace: toml::Table = read(&fixture("workspace-zip.toml"))?.parse()?;
+    let mut workspace: toml::Table = read(&fixture("workspace-zip.toml"))?.parse()?;
+    // The earlier workspace predates the container SDK entry the committed
+    // jail inherits.
+    workspace
+        .get_mut("workspace")
+        .and_then(|workspace| workspace.get_mut("dependencies"))
+        .and_then(toml::Value::as_table_mut)
+        .context("the fixture workspace has dependencies")?
+        .insert("mxc-sdk".to_owned(), MXC_SDK.into());
     assert_eq!(
         graph_violations(&workspace, &with(members, release)),
         vec![
@@ -779,6 +969,150 @@ fn manifest_graph_accepts_a_dev_only_cycle_and_a_leaf_without_dependencies() -> 
     Ok(())
 }
 
+/// `violations` in name order, so a check reads as a set of findings.
+fn sorted(mut violations: Vec<String>) -> Vec<String> {
+    violations.sort();
+    violations
+}
+
+#[test]
+fn manifest_graph_refuses_sqlite_and_the_container_sdk_outside_their_owners() -> Result<()> {
+    let (workspace, members) = committed()?;
+    // A store that links SQLite, a jail that takes the container SDK on
+    // every target at a version off the pin, and a command line that
+    // names the SDK at all: each breaks one ownership rule.
+    let store = Manifest::parse(
+        "eawf-store",
+        "[dependencies]\neawf-config = {}\nrusqlite = { workspace = true }\n",
+    )?;
+    let jail = Manifest::parse(
+        "eawf-jail",
+        "[dependencies]\nmxc-sdk = \"1.2.0\"\n[features]\njail-off = []\n",
+    )?;
+    let cli = Manifest::parse(
+        "eawf-cli",
+        "[target.'cfg(windows)'.dependencies]\nmxc-sdk = \"=1.3.0\"\n",
+    )?;
+    let members = with(with(with(members, store), jail), cli);
+    assert_eq!(
+        sorted(graph_violations(&workspace, &members)),
+        vec![
+            "eawf-cli names mxc-sdk".to_owned(),
+            "eawf-jail declares mxc-sdk for every target".to_owned(),
+            "eawf-jail requires mxc-sdk Some(\"1.2.0\"), not \"=1.3.0\"".to_owned(),
+            "eawf-store names rusqlite".to_owned(),
+        ]
+    );
+
+    // A requirement inherited from the workspace entry is read there.
+    let (mut workspace, members) = committed()?;
+    workspace
+        .get_mut("workspace")
+        .and_then(|workspace| workspace.get_mut("dependencies"))
+        .and_then(toml::Value::as_table_mut)
+        .context("the workspace has dependencies")?
+        .insert("mxc-sdk".to_owned(), "1.2.0".into());
+    let jail = Manifest::parse(
+        "eawf-jail",
+        "[target.'cfg(windows)'.dependencies]\nmxc-sdk = { workspace = true }\n\
+         [features]\njail-off = []\n",
+    )?;
+    assert_eq!(
+        graph_violations(&workspace, &with(members, jail)),
+        vec!["eawf-jail requires mxc-sdk Some(\"1.2.0\"), not \"=1.3.0\"".to_owned()]
+    );
+    Ok(())
+}
+
+#[test]
+fn manifest_graph_refuses_a_relay_dependency_and_jail_off_on_a_linked_edge() -> Result<()> {
+    let (workspace, members) = committed()?;
+    let relay = Manifest::parse("eawf-jail-relay", "[dependencies]\nserde_json = {}\n")?;
+    let ui = Manifest::parse(
+        "eawf-ui",
+        "[features]\nunjailed = [\"eawf-jail/jail-off\"]\n",
+    )?;
+    let jail = Manifest::parse(
+        "eawf-jail",
+        "[features]\ndefault = [\"jail-off\"]\njail-off = []\n",
+    )?;
+    let changed = with(with(with(members, relay), ui), jail);
+    assert_eq!(
+        sorted(graph_violations(&workspace, &changed)),
+        vec![
+            "eawf-jail enables jail-off by default".to_owned(),
+            "eawf-jail-relay declares {\"serde_json\"}".to_owned(),
+            "eawf-ui enables jail-off of eawf-jail outside its dev-dependencies".to_owned(),
+        ]
+    );
+    let bare = Manifest::parse("eawf-jail", "[dependencies]\n")?;
+    assert_eq!(
+        graph_violations(&workspace, &with(committed()?.1, bare)),
+        vec!["eawf-jail declares no jail-off feature".to_owned()]
+    );
+    Ok(())
+}
+
+#[test]
+fn manifest_graph_refuses_jail_off_inherited_from_the_workspace_entry() -> Result<()> {
+    let (mut workspace, members) = committed()?;
+    workspace
+        .get_mut("workspace")
+        .and_then(|workspace| workspace.get_mut("dependencies"))
+        .and_then(|dependencies| dependencies.get_mut("eawf-jail"))
+        .and_then(toml::Value::as_table_mut)
+        .context("the workspace names eawf-jail")?
+        .insert(
+            "features".to_owned(),
+            toml::Value::Array(vec![JAIL_OFF.into()]),
+        );
+    assert_eq!(
+        graph_violations(&workspace, &members),
+        vec![
+            "eawf-cli enables jail-off of eawf-jail outside its dev-dependencies".to_owned(),
+            "eawf-hub enables jail-off of eawf-jail outside its dev-dependencies".to_owned(),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn manifest_shear_ignores_misplaced_refuses_the_linked_anyhow_of_an_earlier_hub() -> Result<()> {
+    // The hub's manifest kept anyhow as a normal dependency only tests use,
+    // and hid cargo-shear's finding behind its ignore list.
+    let (workspace, members) = committed()?;
+    let hub = Manifest::parse(
+        "eawf-hub",
+        "[package.metadata.cargo-shear]\nignored = [\"anyhow\"]\n\
+         [dependencies]\nanyhow = { workspace = true }\n",
+    )?;
+    assert_eq!(
+        graph_violations(&workspace, &with(members, hub)),
+        vec!["eawf-hub declares anyhow".to_owned()]
+    );
+    Ok(())
+}
+
+#[test]
+fn manifest_shear_ignores_unused_refuses_the_model_ignore_of_an_earlier_release_crate() -> Result<()>
+{
+    let release = Manifest::parse(
+        "eawf-release",
+        "[package.metadata.cargo-shear]\n\
+         ignored = [\"base64\", \"eawf-git\", \"eawf-model\", \"flate2\"]\n\
+         [dependencies]\nbase64 = {}\neawf-git = {}\neawf-model = {}\nflate2 = {}\n",
+    )?;
+    let violations = use_violations(&release, &workspace_root()?.join("crates/eawf-release"))?;
+    assert_eq!(
+        violations,
+        vec![
+            "eawf-release: cargo-shear ignores eawf-model, which src/repo_config.rs uses"
+                .to_owned()
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn manifest_shear_ignores_declared_hold_with_the_planned_lists() -> Result<()> {
     let (_, members) = committed()?;
@@ -789,10 +1123,14 @@ fn manifest_shear_ignores_declared_hold_with_the_planned_lists() -> Result<()> {
 
 #[test]
 fn manifest_shear_ignores_declared_refuses_an_ignore_left_after_its_dependency() -> Result<()> {
+    // That manifest also predates the fixture pattern in ignored-paths.
     let xtask = Manifest::parse("xtask", &read(&fixture("xtask-undeclared-ignore.toml"))?)?;
     assert_eq!(
         ignore_violations(&[xtask])?,
-        vec!["xtask: cargo-shear ignores saphyr, which it does not declare".to_owned()]
+        vec![
+            "xtask: cargo-shear ignored-paths lacks tests/fixtures/**".to_owned(),
+            "xtask: cargo-shear ignores saphyr, which it does not declare".to_owned(),
+        ]
     );
     let declared_by_target = Manifest::parse(
         "eawf-platform",
@@ -833,7 +1171,7 @@ fn manifest_shear_ignores_declared_refuses_a_missing_plan() -> Result<()> {
     let hub = Manifest::parse("eawf-hub", "[dependencies]\ntokio = {}\n")?;
     let members = with(members, hub);
     let violations = planned_violations(&members);
-    assert_eq!(violations.len(), 5, "{violations:?}");
+    assert_eq!(violations.len(), 7, "{violations:?}");
     assert_eq!(
         violations[0],
         "eawf-platform does not declare libc for cfg(unix)"
@@ -841,17 +1179,27 @@ fn manifest_shear_ignores_declared_refuses_a_missing_plan() -> Result<()> {
     assert_eq!(
         violations[1],
         "eawf-platform enables no windows-sys features \
-         [\"Win32_System_Registry\", \"Win32_System_Threading\"] for cfg(windows)"
+         [\"Win32_Security_Authorization\", \"Win32_System_JobObjects\", \
+         \"Win32_System_Registry\", \"Win32_System_StationsAndDesktops\", \
+         \"Win32_System_SystemInformation\", \"Win32_System_Threading\"] for cfg(windows)"
     );
     assert!(
-        violations[2].starts_with("eawf-hub lacks dependencies [\"anyhow\""),
+        violations[2].starts_with("eawf-hub lacks dependencies [\"eawf-config\""),
         "{violations:?}"
     );
     assert_eq!(
         violations[3],
-        "eawf-hub lacks dev-dependencies [\"eawf-testkit\", \"tempfile\"]"
+        "eawf-hub lacks dev-dependencies \
+         [\"anyhow\", \"eawf-jail\", \"eawf-testkit\", \"tempfile\", \"tokio\"]"
     );
-    assert_eq!(violations[4], "eawf-reflect has no manifest");
+    assert_eq!(
+        violations[4..6],
+        [
+            "eawf-hub enables no jail-off of eawf-jail in its dev-dependencies".to_owned(),
+            "eawf-hub enables no test-util of tokio in its dev-dependencies".to_owned(),
+        ]
+    );
+    assert_eq!(violations[6], "eawf-reflect has no manifest");
     Ok(())
 }
 

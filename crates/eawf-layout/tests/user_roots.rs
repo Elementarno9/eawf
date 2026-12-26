@@ -621,3 +621,82 @@ fn user_roots_socket_keeps_parent_segments_it_cannot_resolve() {
     let path = socket(&roots).map(Path::as_os_str);
     assert_eq!(path, Some(OsStr::new("/t/a/../home/run/hub.sock")));
 }
+
+#[test]
+fn user_roots_claude_sdk_root_linux_uses_xdg_data_home_or_local_share() {
+    assert_eq!(
+        user(System::Linux, LINUX_HOME, &[]).claude_sdk_root(),
+        PathBuf::from("/h/ada/.local/share/eawf/sdk/claude")
+    );
+    assert_eq!(
+        user(System::Linux, LINUX_HOME, &[("XDG_DATA_HOME", "/x/data")]).claude_sdk_root(),
+        PathBuf::from("/x/data/eawf/sdk/claude")
+    );
+    for unset in ["", "relative/data"] {
+        assert_eq!(
+            user(System::Linux, LINUX_HOME, &[("XDG_DATA_HOME", unset)]).claude_sdk_root(),
+            PathBuf::from("/h/ada/.local/share/eawf/sdk/claude"),
+            "{unset:?}"
+        );
+    }
+}
+
+#[test]
+fn user_roots_claude_sdk_root_macos_and_windows_use_their_data_folders() {
+    assert_eq!(
+        user(System::MacOs, MACOS_HOME, &[("XDG_DATA_HOME", "/x/data")]).claude_sdk_root(),
+        PathBuf::from("/h/ada/Library/Application Support/eawf/sdk/claude")
+    );
+    assert_eq!(
+        user(
+            System::Windows,
+            WINDOWS_HOME,
+            &[("LOCALAPPDATA", LOCALAPPDATA)]
+        )
+        .claude_sdk_root(),
+        PathBuf::from(format!(r"{LOCALAPPDATA}\eawf\sdk\claude"))
+    );
+    assert_eq!(
+        user(System::Windows, WINDOWS_HOME, &[("LOCALAPPDATA", "")]).claude_sdk_root(),
+        PathBuf::from(r"D:\profiles\ada\AppData\Local\eawf\sdk\claude")
+    );
+}
+
+#[test]
+fn user_roots_claude_sdk_root_lies_outside_every_instance_root() {
+    for (system, home, sep) in [
+        (System::Linux, LINUX_HOME, '/'),
+        (System::MacOs, MACOS_HOME, '/'),
+        (System::Windows, WINDOWS_HOME, '\\'),
+    ] {
+        let user = user(system, home, &[]);
+        let sdk = user.claude_sdk_root();
+        for name in EVERY_INSTANCE {
+            let roots = user.roots(&Instance::parse(name).unwrap());
+            for root in every_path(&roots) {
+                assert!(
+                    !at_or_under(&sdk, &root.to_string_lossy(), sep),
+                    "{system:?} {name}: {} under {}",
+                    sdk.display(),
+                    root.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn user_roots_claude_sdk_root_lies_in_the_test_home_on_every_system() {
+    for (system, home, sep) in [
+        (System::Linux, LINUX_HOME, '/'),
+        (System::MacOs, MACOS_HOME, '/'),
+        (System::Windows, WINDOWS_HOME, '\\'),
+    ] {
+        let sdk = user(system, home, &[("EAWF_HOME", "/t/home")]).claude_sdk_root();
+        assert_eq!(
+            sdk,
+            PathBuf::from(format!("/t/home{sep}sdk{sep}claude")),
+            "{system:?}"
+        );
+    }
+}

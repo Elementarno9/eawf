@@ -16,7 +16,7 @@ use eawf_config::load::{self, LayerInputs, LayerText};
 use eawf_git::repo::Location;
 use eawf_layout::{
     Class, CommittedWriter, DiscoverError, Env, GITATTRIBUTES_BLOCK, GITIGNORE_BLOCK, Instance,
-    Repo,
+    Repo, slash,
 };
 use eawf_model::error::{DomainError, ErrorCode};
 use eawf_model::keys::ProjectCode;
@@ -912,7 +912,12 @@ fn create(
         class: Class::Managed,
     };
     let committed_paths = committed_paths(&repo);
-    let mut files_written: Vec<String> = committed_paths.iter().map(|path| slashed(path)).collect();
+    let committed_labels = committed_paths
+        .iter()
+        .map(|path| slash(path))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| Refusal::internal("cannot name a file of", &repo.main_root, error))?;
+    let mut files_written = committed_labels.clone();
     files_written.extend([".gitignore".to_owned(), ".gitattributes".to_owned()]);
     if request.dry_run || request.plan_only {
         return Ok(RepoInitAnswer {
@@ -993,7 +998,7 @@ fn create(
         entry,
         classified: Classified::NotManaged,
         files_written,
-        staged: committed_paths.iter().map(|path| slashed(path)).collect(),
+        staged: committed_labels,
         commit,
         questions: Vec::new(),
     })
@@ -1010,15 +1015,6 @@ fn committed_paths(repo: &Repo) -> Vec<PathBuf> {
                 .unwrap_or(path)
         })
         .collect()
-}
-
-/// Returns a relative path with `/` separators, as git and the answer
-/// spell repository paths on every platform.
-pub(crate) fn slashed(path: &Path) -> String {
-    path.components()
-        .map(|part| part.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 /// Writes `block` into the file at `path`: in place of the block between

@@ -3,8 +3,10 @@
 //! operation is added by appending one entry to its module's table, and a
 //! new ops module by appending its table to [`TABLES`].
 
+pub mod certify;
 pub mod config;
 pub mod daemon;
+pub mod dispatch;
 pub mod domain;
 pub mod hub;
 pub mod plan;
@@ -12,8 +14,11 @@ pub mod question;
 pub mod read;
 pub mod release;
 pub mod repo;
+pub mod scheduler;
+pub mod stalls;
 pub mod store;
 pub mod subscribe;
+pub mod usage;
 pub mod workspace;
 
 use std::collections::BTreeMap;
@@ -53,9 +58,11 @@ pub struct Method {
 }
 
 /// The `METHODS` table of every ops module, in module name order.
-pub const TABLES: [&[Method]; 12] = [
+pub const TABLES: [&[Method]; 17] = [
+    certify::METHODS,
     config::METHODS,
     daemon::METHODS,
+    dispatch::METHODS,
     domain::METHODS,
     hub::METHODS,
     plan::METHODS,
@@ -63,8 +70,11 @@ pub const TABLES: [&[Method]; 12] = [
     read::METHODS,
     release::METHODS,
     repo::METHODS,
+    scheduler::METHODS,
+    stalls::METHODS,
     store::METHODS,
     subscribe::METHODS,
+    usage::METHODS,
     workspace::METHODS,
 ];
 
@@ -157,7 +167,7 @@ mod tests {
 
     use eawf_model::operations::OPERATIONS;
 
-    use super::TABLES;
+    use super::{Dispatch, TABLES};
 
     #[test]
     fn tables_name_each_frozen_operation_at_most_once() {
@@ -172,5 +182,28 @@ mod tests {
             assert!(seen.insert(method.name), "{} is served twice", method.name);
         }
         assert!(seen.contains("daemon.ping"));
+    }
+
+    /// A frozen operation no table lists has no handler, so the dispatch
+    /// answers it method-not-found: the hub's refusal of an operation not
+    /// built yet.
+    #[test]
+    fn each_frozen_operation_has_one_handler_or_the_not_built_refusal() {
+        let dispatch = Dispatch::new(&TABLES);
+        for operation in &OPERATIONS {
+            let tables = TABLES
+                .iter()
+                .filter(|table| table.iter().any(|method| method.name == operation.name))
+                .count();
+            assert!(tables <= 1, "{} is in {tables} tables", operation.name);
+            assert_eq!(
+                dispatch.handlers.contains_key(operation.name),
+                tables == 1,
+                "{}",
+                operation.name
+            );
+        }
+        let listed = TABLES.iter().map(|table| table.len()).sum::<usize>();
+        assert_eq!(dispatch.handlers.len(), listed);
     }
 }

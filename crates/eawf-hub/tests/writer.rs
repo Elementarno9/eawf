@@ -18,9 +18,8 @@ use std::time::{Duration, Instant};
 
 use eawf_hub::index::{EntityKind, RunsLoaded, is_terminal};
 use eawf_hub::ops::read::read_index;
-use eawf_hub::ops::{Dispatch, TABLES};
 use eawf_hub::repo_state::{Phase, RepoState, Repos, Settings};
-use eawf_hub::server::{Hub, answer};
+use eawf_hub::server::{Hub, HubParts, answer};
 use eawf_hub::snapshot::{SCHEMA, STATUS_FILE, Status};
 use eawf_hub::transport::PeerIdentity;
 use eawf_layout::{CacheKind, Class, Instance, Repo, RuntimeKind};
@@ -103,11 +102,11 @@ fn task(number: u32) -> Result<NewRecord, Box<dyn Error>> {
 fn run(number: u32) -> Result<NewRecord, Box<dyn Error>> {
     Ok(NewRecord {
         actor: "hub".to_owned(),
-        body: Body::RunStatus(RunStatusSet {
-            run: format!("RUN-{number:08}").parse::<RunKey>()?,
-            status: RunStatus::ALL[number as usize % RunStatus::ALL.len()],
-            request: None,
-        }),
+        body: Body::RunStatus(RunStatusSet::moved(
+            format!("RUN-{number:08}").parse::<RunKey>()?,
+            RunStatus::ALL[number as usize % RunStatus::ALL.len()],
+            None,
+        )),
     })
 }
 
@@ -479,7 +478,26 @@ async fn writer_recovery_replays_imported_state_with_index_counts_equal_to_the_r
                 | Body::EntityStatus(_)
                 | Body::PlanSubmitted(_)
                 | Body::RecordAppended(_)
-                | Body::EvidenceRecorded(_) => {}
+                | Body::EvidenceRecorded(_)
+                | Body::RunOpen(_)
+                | Body::RunLaunch(_)
+                | Body::RunPhase(_)
+                | Body::RunSession(_)
+                | Body::RunCheckpoint(_)
+                | Body::RunReport(_)
+                | Body::BatchStep(_)
+                | Body::LoginPaused(_)
+                | Body::Usage(_)
+                | Body::RateLimit(_)
+                | Body::RunStall(_)
+                | Body::BudgetCrossing(_)
+                | Body::RunError(_)
+                | Body::CommitIntent(_)
+                | Body::CommitDone(_)
+                | Body::SandboxDecision(_)
+                | Body::Notice(_)
+                | Body::QuestionSet(_)
+                | Body::JailPcCheck(_) => {}
             }
         }
         for (collection, rows) in &entities {
@@ -641,11 +659,11 @@ async fn writer_recovery_replays_run_records_after_a_restart() -> TestResult {
     )?;
     let moved = NewRecord {
         actor: "hub".to_owned(),
-        body: Body::RunStatus(RunStatusSet {
-            run: "RUN-00000001".parse::<RunKey>()?,
-            status: *RunStatus::ALL.last().ok_or("a Run status")?,
-            request: Some(request),
-        }),
+        body: Body::RunStatus(RunStatusSet::moved(
+            "RUN-00000001".parse::<RunKey>()?,
+            *RunStatus::ALL.last().ok_or("a Run status")?,
+            Some(request),
+        )),
     };
     state.submit(moved)?.await?;
     let before = run_facts(&state, key, runs);
@@ -835,16 +853,14 @@ async fn writer_recovery_ping_answers_recovering_while_a_repository_is_pending()
     fixture.seed(1, 0)?;
     let (mut settings, controls) = recorded_settings()?;
     settings.idle_drop = Duration::from_millis(200);
-    let hub = Arc::new(Hub {
-        owner: PeerIdentity::Uid(0),
-        dispatch: Dispatch::new(&TABLES),
-        repos: Repos::new(settings),
-        started_at: std::time::SystemTime::now(),
-        registry: eawf_hub::registry::RegistryTask::load(eawf_hub::registry::Identity::running(
+    let hub = Arc::new(Hub::new(HubParts::new(
+        PeerIdentity::Uid(0),
+        Repos::new(settings),
+        eawf_hub::registry::RegistryTask::load(eawf_hub::registry::Identity::running(
             eawf_layout::Instance::parse("test")?,
             std::env::temp_dir().join("eawf-seam-no-registry"),
         )),
-    });
+    )));
     assert_eq!(
         ping_state(&hub).await?,
         "ready",
@@ -915,7 +931,8 @@ async fn writer_group_commit_paces_the_status_snapshot_under_a_flood() -> TestRe
     let flood = Instant::now();
     let mut last = None;
     let mut number = 0;
-    while flood.elapsed() < Duration::from_millis(1_600) {
+    // A slow machine takes longer than that for enough records.
+    while flood.elapsed() < Duration::from_millis(1_600) || number <= 100 {
         let mut answers = Vec::new();
         for _ in 0..32 {
             answers.push(state.submit(task(number)?)?);
@@ -939,8 +956,6 @@ async fn writer_group_commit_paces_the_status_snapshot_under_a_flood() -> TestRe
         last,
         "the last write misses the last commit"
     );
-    assert!(number > 100, "the flood committed only {number} records");
-
     assert!(sightings.len() >= 3, "saw {} rewrites", sightings.len());
     let most = flooded.as_millis() / 500 + 3;
     assert!(

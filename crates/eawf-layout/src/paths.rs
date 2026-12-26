@@ -382,6 +382,14 @@ impl Repo {
         Ok(dir)
     }
 
+    /// Returns `<main_root>/.ea/local/cache/<kind>`, the folder
+    /// [`Repo::cache`] names, creating nothing, for a reader that must
+    /// leave a tree without the folder unchanged.
+    #[must_use]
+    pub fn cache_path(&self, kind: CacheKind) -> PathBuf {
+        self.local_root().join("cache").join(kind.dir())
+    }
+
     /// Returns the path of `file` in `<main_root>/.ea/local/cache/`,
     /// creating that folder as [`Repo::cache`] does; the file itself is not
     /// created.

@@ -190,11 +190,11 @@ fn task(number: u32, actor: &str) -> Result<NewRecord, Box<dyn Error>> {
 fn run(number: u32, actor: &str) -> Result<NewRecord, Box<dyn Error>> {
     Ok(NewRecord {
         actor: actor.to_owned(),
-        body: Body::RunStatus(RunStatusSet {
-            run: format!("RUN-{number:08}").parse::<RunKey>()?,
-            status: RunStatus::ALL[number as usize % RunStatus::ALL.len()],
-            request: None,
-        }),
+        body: Body::RunStatus(RunStatusSet::moved(
+            format!("RUN-{number:08}").parse::<RunKey>()?,
+            RunStatus::ALL[number as usize % RunStatus::ALL.len()],
+            None,
+        )),
     })
 }
 

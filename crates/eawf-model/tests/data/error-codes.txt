@@ -68,3 +68,4 @@ jail_unavailable none
 rules_yaml_feature_refused 2
 rule_param_refused 2
 rule_unaccountable 1
+import_leak_refused 2

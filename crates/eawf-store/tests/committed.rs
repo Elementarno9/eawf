@@ -380,11 +380,7 @@ fn committed_seal_io_one_reader_returns_seals_decisions_and_state_records() -> T
         status: TaskStatus::ALL[0],
         request: None,
     };
-    let run = RunStatusSet {
-        run: "RUN-00000001".parse::<RunKey>()?,
-        status: RunStatus::ALL[0],
-        request: None,
-    };
+    let run = RunStatusSet::moved("RUN-00000001".parse::<RunKey>()?, RunStatus::ALL[0], None);
     for body in [Body::TaskStatus(task.clone()), Body::RunStatus(run)] {
         writer
             .submit(NewRecord {

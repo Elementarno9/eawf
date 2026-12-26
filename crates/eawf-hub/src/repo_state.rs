@@ -160,6 +160,9 @@ pub struct RepoState {
     git: Option<GitObserver>,
     last_request: Mutex<Instant>,
     mutations: tokio::sync::Mutex<()>,
+    /// Where the drain of the hub that loaded it stands; the sender is gone
+    /// for a read-only state, which no drain waits for.
+    drain: watch::Receiver<Drain>,
 }
 
 impl RepoState {
@@ -176,7 +179,15 @@ impl RepoState {
             git: None,
             last_request: Mutex::new(Instant::now()),
             mutations: tokio::sync::Mutex::new(()),
+            drain: watch::channel(Drain::Serving).1,
         }
+    }
+
+    /// Returns a wait for the hub's drain to begin, which holds nothing of
+    /// the state: whoever keeps the state while it waits for something else
+    /// lets go of it then, as the drain waits for its last holder.
+    pub(crate) fn draining(&self) -> impl Future<Output = ()> + Send + use<> {
+        draining(self.drain.clone())
     }
 
     /// Returns the repository's project code.
@@ -422,7 +433,7 @@ impl Repos {
         loop {
             let mut progress = {
                 let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-                if *self.drain.borrow() != Drain::Serving {
+                if self.is_draining() {
                     return Err(RepoError::Draining);
                 }
                 match slots.get(project) {
@@ -607,6 +618,7 @@ impl Repos {
             git,
             last_request: Mutex::new(Instant::now()),
             mutations: tokio::sync::Mutex::new(()),
+            drain: self.drain.subscribe(),
         }))
     }
 
@@ -839,6 +851,16 @@ impl Repos {
         tracing::info!("every writer stopped");
     }
 
+    /// Returns whether [`Repos::drain`] has begun.
+    pub(crate) fn is_draining(&self) -> bool {
+        *self.drain.borrow() != Drain::Serving
+    }
+
+    /// Returns once [`Repos::drain`] has begun; never when none does.
+    pub(crate) async fn draining(&self) {
+        draining(self.drain.subscribe()).await;
+    }
+
     /// Returns once [`Repos::drain`] has stopped every writer; never when
     /// no drain begins.
     pub async fn drained(&self) {
@@ -846,6 +868,18 @@ impl Repos {
         // The sender lives as long as `self`, so the wait ends only by the
         // drain finishing.
         let _ = drain.wait_for(|drain| *drain == Drain::Drained).await;
+    }
+}
+
+/// Returns once `drain` leaves [`Drain::Serving`]; never when its sender is
+/// gone before.
+async fn draining(mut drain: watch::Receiver<Drain>) {
+    if drain
+        .wait_for(|drain| *drain != Drain::Serving)
+        .await
+        .is_err()
+    {
+        std::future::pending().await
     }
 }
 
@@ -892,7 +926,7 @@ fn recover_store(
 ) -> Result<Recovered, StoreError> {
     let mut index = Index::default();
     index.defer_runs();
-    let log = Log::open(repo, project, writer, |record| index.apply(&record))?;
+    let log = Log::open(repo, project, writer, |record| index.apply(record))?;
     let committed = committed::read_committed(repo)?;
     index.load_committed(committed.seals, committed.decisions);
     let snapshot = repo

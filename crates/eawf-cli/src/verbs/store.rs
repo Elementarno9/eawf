@@ -6,7 +6,7 @@ use eawf_model::keys::ProjectCode;
 use eawf_model::repo_ops::RepoCodeParams;
 use eawf_store::format::UpgradeOutcome;
 
-use super::{DEV4, Invocation, not_built};
+use super::{DEV5, Invocation, not_built};
 use crate::hub_call::{self, Hub, Retry};
 use crate::usage::{Failure, UsageError};
 
@@ -42,7 +42,7 @@ pub struct Upgrade {
 pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> {
     match command {
         Command::Upgrade(Upgrade { code, retry }) => upgrade(&code, retry, invocation),
-        Command::RedactContent => Err(not_built(invocation, DEV4).into()),
+        Command::RedactContent => Err(not_built(invocation, DEV5).into()),
     }
 }
 

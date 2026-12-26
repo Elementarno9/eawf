@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The parameters of `runtime.run.stalls.read`.",
+  "properties": {
+    "cwd": {
+      "description": "The absolute working directory of the client; selects the\nrepository whose Runs are listed.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "cwd"
+  ],
+  "title": "RunStallsRead",
+  "type": "object"
+}

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use eawf_hub::ops::repo::{HandoverProbe, handover};
 use eawf_hub::ownership::{self, Owner};
 use eawf_hub::registry::{Identity, REGISTRY_FILE, Refusal, RegistryTask};
-use eawf_layout::{Class, Instance, Repo};
+use eawf_layout::{Class, Instance, Repo, SOCKET_PATH_LIMIT};
 use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_model::format::{FORMAT_READ_MIN, FORMAT_WRITE};
 use eawf_model::keys::ProjectCode;
@@ -28,9 +28,6 @@ use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// The longest socket path a home here may give, as in the test kit.
-const SOCKET_PATH_MAX: usize = 100;
-
 /// How long a hub may take to answer ping ready.
 const READY_WAIT: Duration = Duration::from_secs(10);
 
@@ -39,11 +36,18 @@ const REGISTERED_AT: &str = "2026-01-01T00:00:00Z";
 
 // ------------------------------------------------------------- fixtures
 
-/// A temporary folder holding hub homes and repositories, short enough for
-/// a socket path below it.
+/// A temporary folder holding hub homes and repositories, short enough
+/// that eawf-layout keeps the socket of a hub home below it in that home.
+/// The socket is measured on the canonical path, as on macOS that of the
+/// temporary folder gains `/private`, for a home of the longest instance
+/// name, 16 characters.
 fn scratch() -> Result<TempDir, Box<dyn Error>> {
     let dir = tempfile::Builder::new().prefix("eawf-reg-").tempdir()?;
-    if dir.path().as_os_str().len() + 40 <= SOCKET_PATH_MAX {
+    let socket = fs::canonicalize(dir.path())?
+        .join("x".repeat(16))
+        .join("run")
+        .join("hub.sock");
+    if socket.as_os_str().len() < SOCKET_PATH_LIMIT {
         return Ok(dir);
     }
     Ok(tempfile::Builder::new()

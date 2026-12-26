@@ -3,7 +3,8 @@
 //! and selects the crates for the diff against `main`.
 //!
 //! The fixture graph: `store` depends on `model`, `cli` on `store` and, for
-//! its tests, on `testkit`; `hook` has no dependents.
+//! its tests, on `testkit`; `hook` has no dependents. The worker tests add
+//! `eawf-hub` under `testkit` and `xtask`, the crates that test `worker/`.
 
 mod common;
 
@@ -24,9 +25,57 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
+        Self::build(|_| Ok(()))
+    }
+
+    /// The fixture with the crates that test the worker added on `main`:
+    /// `eawf-hub`, which `testkit` depends on as in the eawf workspace, and
+    /// `xtask`, with no dependents.
+    fn with_worker_testers() -> Result<Self> {
+        Self::build(|root| {
+            for name in ["eawf-hub", "xtask"] {
+                let folder = root.join("crates").join(name);
+                fs::create_dir_all(folder.join("src"))?;
+                fs::write(
+                    folder.join("Cargo.toml"),
+                    format!(
+                        "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n"
+                    ),
+                )?;
+                fs::write(
+                    folder.join("src/lib.rs"),
+                    format!("//! The fixture crate {name}.\n"),
+                )?;
+            }
+            let testkit = root.join("crates/testkit/Cargo.toml");
+            let manifest = fs::read_to_string(&testkit)?;
+            fs::write(
+                &testkit,
+                format!("{manifest}\n[dependencies]\neawf-hub = {{ path = \"../eawf-hub\" }}\n"),
+            )?;
+            // The new members need lock entries for `cargo metadata --locked`;
+            // path-only members resolve offline.
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let status = Command::new(cargo)
+                .args(["generate-lockfile", "--offline"])
+                .current_dir(root)
+                .status()
+                .context("start cargo generate-lockfile")?;
+            anyhow::ensure!(
+                status.success(),
+                "cargo generate-lockfile exited with {status}"
+            );
+            Ok(())
+        })
+    }
+
+    /// Copies the fixture into a new repository, lets `extend` change the
+    /// copy, commits it on `main` and checks out branch `change`.
+    fn build(extend: impl FnOnce(&Path) -> Result<()>) -> Result<Self> {
         let repo = TempRepo::init()?;
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/affected");
         copy_tree(&source, repo.path())?;
+        extend(repo.path())?;
         repo.git(&["add", "--all"])?;
         repo.git(&["commit", "--quiet", "--message", "fixture"])?;
         repo.git(&["switch", "--quiet", "--create", "change"])?;
@@ -250,5 +299,60 @@ fn affected_selection_exits_2_on_a_usage_error() -> Result<()> {
         assert_eq!(output.status.code(), Some(2), "affected {args:?}");
         assert!(output.stdout.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn affected_selection_maps_a_worker_change_to_its_testers_and_their_dependents() -> Result<()> {
+    let fixture = Fixture::with_worker_testers()?;
+    fixture.commit(&[("worker/claude/src/main.ts", "export {};\n")])?;
+    assert_eq!(fixture.selection()?, "cli\neawf-hub\ntestkit\nxtask\n");
+    Ok(())
+}
+
+#[test]
+fn affected_selection_adds_the_worker_testers_beside_a_crate_change() -> Result<()> {
+    let fixture = Fixture::with_worker_testers()?;
+    fixture.commit(&[
+        ("worker/claude/package-lock.json", "{}\n"),
+        ("crates/hook/src/lib.rs", "//! Changed.\n"),
+    ])?;
+    assert_eq!(
+        fixture.selection()?,
+        "cli\neawf-hub\nhook\ntestkit\nxtask\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn affected_selection_prints_nothing_for_docs_beside_the_worker_testers() -> Result<()> {
+    let fixture = Fixture::with_worker_testers()?;
+    fixture.commit(&[("docs/worker.md", "The worker.\n")])?;
+    let output = fixture.affected(&["--base", "main"])?;
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn affected_selection_ignores_a_root_path_that_only_starts_with_worker() -> Result<()> {
+    let fixture = Fixture::with_worker_testers()?;
+    fixture.commit(&[
+        ("workers/notes.md", "Notes.\n"),
+        ("worker.md", "One file.\n"),
+    ])?;
+    let output = fixture.affected(&["--base", "main"])?;
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn affected_selection_exits_2_when_a_worker_tester_is_no_member() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.commit(&[("worker/claude/src/main.ts", "export {};\n")])?;
+    let output = fixture.affected(&["--base", "main"])?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
     Ok(())
 }

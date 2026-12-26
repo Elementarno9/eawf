@@ -30,8 +30,9 @@ type TestResult = Result<(), Box<dyn Error>>;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Every check of spec 08's Doctor table, in its order, with the store
-/// integrity row as the five checks specs 02 and 19 name.
-const TABLE: [&str; 17] = [
+/// integrity row as the five checks specs 02 and 19 name and spec 12's
+/// folder permissions check last.
+const TABLE: [&str; 18] = [
     "hub.supervision",
     "plugin.version",
     "hooks",
@@ -49,6 +50,7 @@ const TABLE: [&str; 17] = [
     "worktrees",
     "leftovers",
     "disk-use",
+    "modes",
 ];
 
 /// The seal example of spec 02, in its pretty form.
@@ -177,6 +179,23 @@ fn checks_of(output: &Output) -> Result<(Option<i32>, Vec<Value>), Box<dyn Error
     Ok((output.status.code(), checks))
 }
 
+/// Returns the message of the refusal an `eawf doctor --json` run prints
+/// when a check fails: one envelope with exit 1 and no code, naming the
+/// failed checks in its message.
+fn failure_of(output: &Output) -> Result<String, Box<dyn Error>> {
+    let document: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(document["status"], "refused", "{document}");
+    assert_eq!(document["operation"], "doctor", "{document}");
+    assert_eq!(document["exit_code"], 1, "{document}");
+    assert_eq!(document["exit_name"], "USER_ERROR", "{document}");
+    assert_eq!(document["errors"], Value::Array(Vec::new()), "{document}");
+    assert_eq!(output.status.code(), Some(1));
+    let message = document["message"]
+        .as_str()
+        .ok_or_else(|| format!("no message: {document}"))?;
+    Ok(message.to_owned())
+}
+
 /// Every folder and file of a tree: its relative path and, for a file,
 /// its text.
 type Tree = Vec<(PathBuf, Option<String>)>;
@@ -233,11 +252,11 @@ fn task(number: u32) -> Result<NewRecord, Box<dyn Error>> {
 fn run(number: u32) -> Result<NewRecord, Box<dyn Error>> {
     Ok(NewRecord {
         actor: "hub".to_owned(),
-        body: Body::RunStatus(RunStatusSet {
-            run: format!("RUN-{number:08}").parse::<RunKey>()?,
-            status: RunStatus::Running,
-            request: None,
-        }),
+        body: Body::RunStatus(RunStatusSet::moved(
+            format!("RUN-{number:08}").parse::<RunKey>()?,
+            RunStatus::Running,
+            None,
+        )),
     })
 }
 
@@ -277,6 +296,11 @@ fn doctor_checks_list_every_table_check_by_name() -> TestResult {
             // The fixture's own hub home runs no hub.
             assert_eq!(check["status"], "skip", "{check}");
             assert_eq!(check["message"], "the hub is not running");
+        } else if cfg!(windows) && name == Some("modes") {
+            // No hub resolved the fixture, so its folders inherit the
+            // temporary folder's access list instead of the owner-only one.
+            assert_eq!(check["status"], "warn", "{check}");
+            assert_eq!(check["remediation"], "run eawf doctor --fix", "{check}");
         } else {
             assert_eq!(check["status"], "skip", "{check}");
             assert_eq!(check["message"], format!("not built in {VERSION}"));
@@ -331,16 +355,10 @@ fn doctor_checks_fail_seals_when_a_seal_differs_from_its_sealed_record() -> Test
     })?;
     drop(log);
 
-    let (code, checks) = fixture.doctor(&["--check", "seals"])?;
-    let check = only(&checks)?;
-    assert_eq!(check["status"], "fail", "{check}");
-    assert!(
-        check["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("MLS-0012")),
-        "{check}"
-    );
-    assert_eq!(code, Some(1));
+    let message = failure_of(&fixture.eawf(&["doctor", "--json", "--check", "seals"])?)?;
+    assert!(message.contains("seals"), "{message}");
+    assert!(message.contains("MLS-0012"), "{message}");
+    assert!(message.contains("restore "), "{message}");
 
     let output = fixture.eawf(&["doctor", "--check", "seals"])?;
     assert_eq!(output.status.code(), Some(1));
@@ -411,16 +429,9 @@ fn doctor_log_chain_follows_a_run_stream_across_months_and_fails_a_changed_prev(
     let changed = text.replacen(prev.as_str(), &foreign_digest(), 1);
     assert!(changed.contains(prev.as_str()), "prev_segment_head kept");
     fs::write(&february, changed)?;
-    let (code, checks) = fixture.doctor(&["--check", "log-chain"])?;
-    let check = only(&checks)?;
-    assert_eq!(check["status"], "fail", "{check}");
-    assert!(
-        check["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("run-2027-02.jsonl")),
-        "{check}"
-    );
-    assert_eq!(code, Some(1));
+    let message = failure_of(&fixture.eawf(&["doctor", "--json", "--check", "log-chain"])?)?;
+    assert!(message.contains("log-chain"), "{message}");
+    assert!(message.contains("run-2027-02.jsonl"), "{message}");
     Ok(())
 }
 
@@ -433,7 +444,7 @@ fn doctor_checks_warn_backup_without_an_export_and_exit_0() -> TestResult {
     assert_eq!(check["status"], "warn", "{check}");
     assert_eq!(
         check["message"],
-        "plan and criterion text never exported; run eawf export --all --out <private folder>"
+        "plan and criterion text never exported; the export verb is planned for 0.1.0-dev.6"
     );
     assert_eq!(code, Some(0));
 
@@ -442,7 +453,7 @@ fn doctor_checks_warn_backup_without_an_export_and_exit_0() -> TestResult {
     let stdout = String::from_utf8(output.stdout)?;
     assert_eq!(
         stdout,
-        "warn backup: plan and criterion text never exported; run eawf export --all --out <private folder>\n"
+        "warn backup: plan and criterion text never exported; the export verb is planned for 0.1.0-dev.6\n"
     );
     Ok(())
 }
@@ -476,16 +487,10 @@ fn doctor_checks_exit_1_when_a_check_fails_beside_a_warning() -> TestResult {
     })?;
     drop(log);
 
-    let (code, checks) = fixture.doctor(&[])?;
-    let status = |name: &str| {
-        checks
-            .iter()
-            .find(|check| check["name"] == name)
-            .map(|check| check["status"].clone())
-    };
-    assert_eq!(status("backup"), Some(Value::from("warn")), "{checks:?}");
-    assert_eq!(status("seals"), Some(Value::from("fail")), "{checks:?}");
-    assert_eq!(code, Some(1));
+    // The refusal names the failed check, not the warning beside it.
+    let message = failure_of(&fixture.eawf(&["doctor", "--json"])?)?;
+    assert!(message.contains("seals"), "{message}");
+    assert!(!message.contains("backup"), "{message}");
 
     let output = fixture.eawf(&["doctor"])?;
     assert_eq!(output.status.code(), Some(1));
