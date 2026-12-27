@@ -27,7 +27,7 @@ use eawf_store::import::{ImportError, Options, Outcome, run};
 use eawf_store::registry::{Registry, RegistryError};
 use serde_json::json;
 
-use super::{DEV5, DEV6, Invocation, VERSION, word_not_built};
+use super::{DEV6, DEV7, Invocation, VERSION, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call::{self, Hub, refusal, refuse};
 use crate::usage::{Failure, UsageError};
@@ -94,12 +94,12 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
         return Err(UsageError {
             message: "eawf import --bundle has no handler in this build".to_owned(),
             entity_ref: Some("--bundle".to_owned()),
-            remediation: format!("not built in {VERSION}; planned for {DEV6}"),
+            remediation: format!("not built in {VERSION}; planned for {DEV7}"),
         }
         .into());
     }
     if args.allow_old_clients {
-        return Err(word_not_built(invocation, "--allow-old-clients", DEV5).into());
+        return Err(word_not_built(invocation, "--allow-old-clients", DEV6).into());
     }
     let user = User::host().map_err(|error| Failure::Defect(error.to_string()))?;
     let (name, roots) = hub_call::instance(invocation)?;

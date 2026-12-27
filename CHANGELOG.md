@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 The history of the earlier Python line of eawf is not repeated here; this repository's initial commit 4e78618 holds its last copy (`git show 4e78618:CHANGELOG.md`).
 
+## [0.1.0-dev.5]
+
+### Changed
+
+- A verb or flag this build does not run names 0.1.0-dev.6 or 0.1.0-dev.7 as the release planned to build it: what was planned for 0.1.0-dev.5 and 0.1.0-dev.6 comes one release later.
+- On Windows a worker reads what stands directly in the main checkout when its Run starts, apart from `.ea` and from links; before, it read the whole checkout folder apart from `.ea`.
+
+### Fixed
+
+- On Windows Claude workers can use their Write, Edit, Read and Glob tools in the Task worktree, and PowerShell starts in the worktree and can change to it. Before, the jail refused every program that looked up the folders above the worktree, so Claude could change files only through PowerShell with full paths. The state in `.ea`, other Tasks' worktrees and the hub home stay closed to a worker.
+- On Windows a PowerShell command of a Claude worker reports its own exit code. Before, each command, also one that passed, ended with an error code.
+- On Windows a worker's PowerShell can delete a file and list its folder in the worktree.
+- `eawf setup` installs the Claude worker's Agent SDK folder also with npm 11.12 and later, with npm 12 and with npm on Windows, which refused the folder because it held no `package.json`.
+- On the Claude Agent SDK, the default driver, a Claude Run whose saved sign-in cannot be used ends as an expired login, which opens the question to sign in again. Before, it ended with `auth_source_mismatch`.
+
 ## [0.1.0-dev.4]
 
 ### Added

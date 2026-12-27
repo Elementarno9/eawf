@@ -8,7 +8,7 @@ export type WorkerToHub =
       /**
        * The login the provider used.
        */
-      auth_source: "subscription" | "api_key" | "third_party";
+      auth_source: "subscription" | "api_key" | "third_party" | "none";
       /**
        * The prompt cache lifetime the provider applied.
        */

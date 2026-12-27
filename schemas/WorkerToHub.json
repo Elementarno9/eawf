@@ -161,6 +161,11 @@
           "const": "third_party",
           "description": "Any other credential, such as a cloud provider's; it never equals a\nconfigured login, so the hub ends the Run `auth_mismatch`.",
           "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "No login: the program found no sign-in it can use, so its provider\nrefuses the first turn.",
+          "type": "string"
         }
       ]
     },

@@ -25,7 +25,7 @@ use eawf_store::record::{Body, Kind, Payload, RunReport};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{DEV6, Invocation, word_not_built};
+use super::{DEV7, Invocation, word_not_built};
 use crate::hub_call::{self, Hub, Retry};
 use crate::usage::{Failure, UsageError};
 
@@ -216,7 +216,7 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
         }
         Command::Show(args) => {
             if let Some(flag) = unbuilt_flag(&args) {
-                return Err(word_not_built(invocation, flag, DEV6).into());
+                return Err(word_not_built(invocation, flag, DEV7).into());
             }
             hub_call::route(invocation, ROUTE, Some(args.run), "run")
         }

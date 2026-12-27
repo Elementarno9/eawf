@@ -367,7 +367,7 @@ fn lint_no_epoch_refuses_an_unknown_lint_and_the_baseline_flags() -> TestResult 
         if args[2].starts_with("--") {
             assert_eq!(
                 document["errors"][0]["remediation"],
-                format!("not built in {VERSION}; planned for 0.1.0-dev.5"),
+                format!("not built in {VERSION}; planned for 0.1.0-dev.6"),
                 "{args:?}"
             );
         }
@@ -477,7 +477,7 @@ fn import_usage_errors_exit_1_and_write_nothing() -> TestResult {
     let output = world.eawf(&repo, &["--json", "import", "--bundle", "b.tar"], &[])?;
     assert_eq!(
         json(&output)?["errors"][0]["remediation"],
-        format!("not built in {VERSION}; planned for 0.1.0-dev.6")
+        format!("not built in {VERSION}; planned for 0.1.0-dev.7")
     );
     let args = ["--json", "import", "--shadow", "--allow-old-clients"];
     assert_usage_error(&world, &repo, &args, &watched, |text| {
@@ -486,7 +486,7 @@ fn import_usage_errors_exit_1_and_write_nothing() -> TestResult {
     let output = world.eawf(&repo, &args, &[])?;
     assert_eq!(
         json(&output)?["errors"][0]["remediation"],
-        format!("not built in {VERSION}; planned for 0.1.0-dev.5")
+        format!("not built in {VERSION}; planned for 0.1.0-dev.6")
     );
     Ok(())
 }

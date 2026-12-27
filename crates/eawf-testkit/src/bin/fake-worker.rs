@@ -4,8 +4,8 @@
 //!
 //! Usage: `fake-worker <scenario>`.
 //!
-//! Every scenario but `wrong_auth` opens with a `hello` naming a plan
-//! login, then forwards a provider `system` `init` message as an `event`.
+//! Every scenario but `wrong_auth`, `no_login` and `no_login_report` opens
+//! with a `hello` naming a plan login, then forwards a provider `system` `init` message as an `event`.
 //! The provider messages it forwards have the Agent SDK's shapes; each
 //! assistant turn uses 1000 input and 500 output tokens.
 //!
@@ -18,6 +18,8 @@
 //! | `error_during_execution`, `error_max_turns`, `error_max_budget_usd`, `error_max_structured_output_retries` | one assistant turn and a result of that subtype |
 //! | `rate_limit` | a `rejected` rate limit event resetting a minute from now, an assistant error `rate_limit` and an `error_during_execution` result |
 //! | `auth_failure` | an assistant error `authentication_failed` and an `error_during_execution` result |
+//! | `no_login` | as `auth_failure`, after a `hello` naming no login |
+//! | `no_login_report` | as `report`, after a `hello` naming no login |
 //! | `crash` | one assistant turn, then exit status 3 |
 //! | `oom` | one assistant turn, then it writes to 256 MiB of memory, which a smaller memory cap kills out of memory; uncapped, exit status 4 |
 //! | `sleep` | one `event` per hub message read, holding it under `message`, until a `cancel` or the end of input |
@@ -85,6 +87,8 @@ enum Scenario {
     ErrorMaxStructuredOutputRetries,
     RateLimit,
     AuthFailure,
+    NoLogin,
+    NoLoginReport,
     Crash,
     Oom,
     Sleep,
@@ -92,7 +96,7 @@ enum Scenario {
 }
 
 /// Each scenario by the name the command line gives it.
-const SCENARIOS: [(&str, Scenario); 14] = [
+const SCENARIOS: [(&str, Scenario); 16] = [
     ("report", Scenario::Report),
     ("no_report", Scenario::NoReport),
     ("bad_line", Scenario::BadLine),
@@ -106,6 +110,8 @@ const SCENARIOS: [(&str, Scenario); 14] = [
     ),
     ("rate_limit", Scenario::RateLimit),
     ("auth_failure", Scenario::AuthFailure),
+    ("no_login", Scenario::NoLogin),
+    ("no_login_report", Scenario::NoLoginReport),
     ("crash", Scenario::Crash),
     ("oom", Scenario::Oom),
     ("sleep", Scenario::Sleep),
@@ -149,6 +155,7 @@ fn main() -> ExitCode {
 fn play(scenario: Scenario, worker: &mut Worker<impl Write>) -> io::Result<ExitCode> {
     let auth = match scenario {
         Scenario::WrongAuth => AuthSource::ThirdParty,
+        Scenario::NoLogin | Scenario::NoLoginReport => AuthSource::None,
         Scenario::Report
         | Scenario::NoReport
         | Scenario::BadLine
@@ -166,7 +173,7 @@ fn play(scenario: Scenario, worker: &mut Worker<impl Write>) -> io::Result<ExitC
     worker.hello(auth)?;
     worker.init()?;
     match scenario {
-        Scenario::Report | Scenario::WrongAuth => worker.finish(1)?,
+        Scenario::Report | Scenario::WrongAuth | Scenario::NoLoginReport => worker.finish(1)?,
         Scenario::Usage => worker.finish(3)?,
         Scenario::NoReport => {
             worker.assistant(None)?;
@@ -184,7 +191,7 @@ fn play(scenario: Scenario, worker: &mut Worker<impl Write>) -> io::Result<ExitC
             worker.assistant(Some("rate_limit"))?;
             worker.result("error_during_execution", 1, None)?;
         }
-        Scenario::AuthFailure => {
+        Scenario::AuthFailure | Scenario::NoLogin => {
             worker.assistant(Some("authentication_failed"))?;
             worker.result("error_during_execution", 1, None)?;
         }

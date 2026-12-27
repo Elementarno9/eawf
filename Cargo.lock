@@ -555,7 +555,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "eawf-cli"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-config"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "eawf-model",
  "insta",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-git"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "eawf-layout",
  "eawf-model",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-hook"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "eawf-layout",
  "eawf-testkit",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-hub"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "anyhow",
  "eawf-config",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-jail"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "eawf-hook",
  "eawf-layout",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-jail-probe"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "eawf-model",
  "serde_json",
@@ -656,15 +656,15 @@ dependencies = [
 
 [[package]]
 name = "eawf-jail-relay"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 
 [[package]]
 name = "eawf-layout"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 
 [[package]]
 name = "eawf-model"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "insta",
  "proptest",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-platform"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "libc",
  "thiserror",
@@ -687,11 +687,11 @@ dependencies = [
 
 [[package]]
 name = "eawf-reflect"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 
 [[package]]
 name = "eawf-release"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "base64 0.23.1",
  "eawf-git",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-rules"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "eawf-layout",
  "eawf-model",
@@ -719,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-store"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "eawf-config",
  "eawf-layout",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-testkit"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "eawf-hub",
  "eawf-layout",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "eawf-ui"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -3046,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0-dev.4"
+version = "0.1.0-dev.5"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

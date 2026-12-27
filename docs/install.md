@@ -2,9 +2,9 @@
 
 Eä is an agent-driven development framework. You install three programs: `eawf`, the command line; `eawfd`, the hub daemon that keeps the project state and runs in the background; and `eawf-hook`, the small program that draws the Claude Code status line and that the Claude Code and Codex plugins call once they ship. On Linux you also get `eawf-jail-relay`, a helper that `eawfd` starts inside the jail of a confined Run and that you never run yourself. Beside the programs stands the folder `worker-claude`, the Claude worker: `worker-claude.mjs`, a program `eawfd` starts with Node, and `package-lock.json`, from which `eawf setup` installs the Claude Agent SDK it needs. Keep the folder beside `eawfd`: without it no Run starts on the Agent SDK.
 
-## What 0.1.0-dev.4 does
+## What 0.1.0-dev.5 does
 
-0.1.0-dev.4 is the first pre-release that starts agents. `eawfd` keeps the registry of your repositories and one store per repository, and runs workers: `eawf run dispatch <TASK>` starts a Run (one agent working on one Task) on a Claude or Codex worker inside the agent jail. `eawf` creates a project with `eawf init`, imports a repository that eawf 0.7.4 manages with `eawf import`, and reads and changes Tracks, Milestones, Batches, Tasks and Runs through the hub. `eawf setup` checks and prepares a machine for worker Runs. `eawf-hook` draws the status line; called as a hook, it also guards a managed repository against data-loss commands, but no plugin installs it as a hook yet.
+`eawfd` keeps the registry of your repositories and one store per repository, and runs workers: `eawf run dispatch <TASK>` starts a Run (one agent working on one Task) on a Claude or Codex worker inside the agent jail. `eawf` creates a project with `eawf init`, imports a repository that eawf 0.7.4 manages with `eawf import`, and reads and changes Tracks, Milestones, Batches, Tasks and Runs through the hub. `eawf setup` checks and prepares a machine for worker Runs. `eawf-hook` draws the status line; called as a hook, it also guards a managed repository against data-loss commands, but no plugin installs it as a hook yet.
 
 Worker Runs start on Linux, macOS and Windows. On Linux the jail needs bubblewrap (`/usr/bin/bwrap`). On macOS it is `/usr/bin/sandbox-exec`, which macOS ships, and a Run also needs the Command Line Tools for their `git`: install them with `xcode-select --install`. On Windows it is an MXC (Microsoft Execution Containers) process container, which Windows 11 provides from the builds that [What a Run needs on Windows](#what-a-run-needs-on-windows) lists, and a Run also needs Node and Git for Windows. See [Known limitations](limitations.md) for what is missing.
 
@@ -26,11 +26,11 @@ No other platform is supported, including macOS on Intel. Each platform ships on
 | `latest` | the newest stable release, such as `0.1.0` | `latest` |
 | `next` | the newest release, pre-release or stable, so it is never older than `latest` | `next` |
 
-Until 0.1.0 is released there is no stable release, so `latest` finds nothing. Install a pre-release by its version, as the script commands below do, or with npm from `next`. Replace `<version>` with the version you want, for example `0.1.0-dev.4`.
+Until 0.1.0 is released there is no stable release, so `latest` finds nothing. Install a pre-release by its version, as the script commands below do, or with npm from `next`. Replace `<version>` with the version you want, for example `0.1.0-dev.5`.
 
 ## Install paths
 
-Take the install script from the release you install, and give it that version, as the commands below do. Each script knows the files of its own release: one from 0.1.0-dev.3 installs 0.1.0-dev.4 without `worker-claude` and `eawf-jail-relay`, and one from 0.1.0-dev.4 refuses 0.1.0-dev.3, which has no such folder, and installs nothing. A pre-release script run with `--channel next` (`-Channel next` on Windows) takes the newest release, which may be a later one than its own.
+Take the install script from the release you install, and give it that version, as the commands below do. Each script knows the files of its own release: one from 0.1.0-dev.3 installs 0.1.0-dev.5 without `worker-claude` and `eawf-jail-relay`, and one from 0.1.0-dev.5 refuses 0.1.0-dev.3, which has no such folder, and installs nothing. A pre-release script run with `--channel next` (`-Channel next` on Windows) takes the newest release, which may be a later one than its own.
 
 ### Install script on Linux and macOS
 
@@ -151,13 +151,13 @@ Hub-launched Runs on Windows are on by default. Eä runs each worker in a Window
 - For Codex workers, `codex.exe` in a folder on that `PATH`. npm puts only the script `codex.cmd` there, which the container cannot start: the hub refuses it with `driver_not_certified` until you add the folder of the `codex.exe` inside the npm package to `PATH`, or install Codex as a program.
 - For Codex workers, Windows Developer Mode, which is off unless you turned it on. The Run reaches the Codex login file through a symbolic link, and Windows lets an ordinary account make one only in Developer Mode. Without it every Codex Run ends FAILED with `run_home_unavailable`. Turn it on in the Windows settings; an API key is no way around it, see [Known limitations](limitations.md).
 
-### What 0.1.0-dev.4 does on Windows
+### What 0.1.0-dev.5 does on Windows
 
-0.1.0-dev.4 starts worker Runs on Windows as described above. Two of the commands named there are not in it yet: its `eawf doctor` does not check variable names, and it has no `eawf setup --uninstall`. The hub listens on a named pipe that only your user can open; [Known limitations](limitations.md) lists what this build does not do on Windows yet. To remove the `Path` entry with this build, follow [Uninstall](#uninstall).
+0.1.0-dev.5 starts worker Runs on Windows as described above. Two of the commands named there are not in it yet: its `eawf doctor` does not check variable names, and it has no `eawf setup --uninstall`. The hub listens on a named pipe that only your user can open; [Known limitations](limitations.md) lists what this build does not do on Windows yet. To remove the `Path` entry with this build, follow [Uninstall](#uninstall).
 
 ## Uninstall
 
-0.1.0-dev.4 has no uninstall command. Remove what it wrote in four steps, for each instance you used; `<instance>` is `default` for the published binaries and `dev` for a source build, unless you selected another (see [Instances](#instances)).
+0.1.0-dev.5 has no uninstall command. Remove what it wrote in four steps, for each instance you used; `<instance>` is `default` for the published binaries and `dev` for a source build, unless you selected another (see [Instances](#instances)).
 
 First stop the hub and take it away from the service manager:
 

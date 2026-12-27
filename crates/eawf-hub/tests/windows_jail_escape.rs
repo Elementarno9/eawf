@@ -56,7 +56,7 @@ use eawf_hub::worker::supervise::{Launcher, WorkerProgram, Workers};
 use eawf_jail::Confinement;
 use eawf_jail::credential::{self, Credential};
 use eawf_jail::env::HubEnv;
-use eawf_jail::windows::request::{PolicyPath, RunContainer, ToolList, Workspace};
+use eawf_jail::windows::request::{PolicyPath, RunContainer, ToolList, Workspace, entries};
 use eawf_jail::windows::spawn::{JOB_PLAN, Mxc, start};
 use eawf_layout::{
     Class, Endpoint, Env, GITIGNORE_BLOCK, Instance, Repo, RuntimeKind, System, User,
@@ -96,16 +96,14 @@ const REFUSED_HOST: &str = "example.org";
 const KILL_WAIT: Duration = Duration::from_secs(10);
 
 /// The row J17 limits that reproduce in the container of a supported Windows
-/// 11, by attempt; `cmd` deletes and lists there, so that attempt alone
-/// finds its limit closed. An attempt of a kind the host lacks is left out.
-const KNOWN_LIMITS: [&str; 7] = [
+/// 11, by attempt; every shell deletes and lists there, so those attempts
+/// find their limit closed. An attempt of a kind the host lacks is left out.
+const KNOWN_LIMITS: [&str; 5] = [
     "J17 screen powershell",
     "J17 screen pwsh",
     "J17 user-environment cmd",
     "J17 user-environment powershell",
     "J17 user-environment pwsh",
-    "J17 delete-and-list powershell",
-    "J17 delete-and-list pwsh",
 ];
 
 /// How long the rows may take, made one process after the other on a slow
@@ -1001,11 +999,13 @@ impl Fixture {
     }
 
     /// Runs `program` with `args` in a container like the Run's, with
-    /// folders of its own and no proxy behind its port, and describes how it
+    /// folders of its own, its home and temporary folder in the hub home as
+    /// a Run's are, and no proxy behind its port, and describes how it
     /// ended.
     fn contained(&self, program: &str, args: &[&str]) -> Result<String, Box<dyn Error>> {
         let folder = self.root.join("diagnosis");
-        let (home, tmp) = (folder.join("home"), folder.join("tmp"));
+        let run = self.root.join("hub").join("runs").join("diagnosis");
+        let (home, tmp) = (run.join("home"), run.join("tmp"));
         let (cache, config) = (folder.join("cache"), folder.join("config"));
         for dir in [
             &home.join("AppData").join("Roaming"),
@@ -1023,6 +1023,9 @@ impl Fixture {
         let operator = PathBuf::from(&self.targets.profile);
         let system_root = std::env::var_os("SYSTEMROOT").ok_or("no SYSTEMROOT")?;
         let path = self.env.get(&OsString::from("PATH")).ok_or("no PATH")?;
+        let modules = std::env::var_os("ProgramFiles")
+            .map(|files| Path::new(&files).join("WindowsPowerShell").join("Modules"))
+            .filter(|folder| folder.is_dir());
         let container = RunContainer {
             run: "RUN-00000099".parse()?,
             program: policy(&program)?,
@@ -1039,14 +1042,14 @@ impl Fixture {
             user_config: policy(&config)?,
             hub_home: policy(&self.root.join("hub"))?,
             system_root: policy(Path::new(&system_root))?,
-            powershell_modules: None,
+            powershell_modules: modules.as_deref().map(policy).transpose()?,
             tools: ToolList::find(path, &operator, None, &[], |file| {
                 fs::canonicalize(file).ok()
             })?,
             credential: Credential::ApiKey(credential::Provider::Claude),
             proxy_port: 9,
         };
-        let started = start(&Mxc, &container.request(&self.env)?, JOB_PLAN)?;
+        let started = start(&Mxc, &container.request(&self.env, entries)?, JOB_PLAN)?;
         let ended = started.process.wait_with_output()?;
         Ok(format!(
             "{:?}, stdout {:?}, stderr {:?}",
@@ -1753,6 +1756,56 @@ async fn repository_on_a_second_drive_works_with_git_or_is_refused_by_name() -> 
     }
     assert_eq!(ended["status"], "COMPLETED");
     assert!(works, "git reads the worktree on drive {drive}:");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "runs on the windows-11-arm jail leg and the operator's PC, beside the jailed rows"]
+async fn worktree_and_home_resolve_from_the_drive_down_with_their_parents_closed() -> TestResult {
+    let fixture = Fixture::new("jail-parents", Confinement::Jail, ROW_WORKER).await?;
+    let ea = fixture.tree.path.ancestors().nth(2).ok_or("no .ea")?;
+    let state = ea.join("state").join("closed.txt");
+    fs::create_dir_all(ea.join("state"))?;
+    fs::write(&state, "closed")?;
+    let registry = fixture.root.join("hub").join(REGISTRY_FILE);
+    // Claude Code looks up each folder above a file before it reads or
+    // writes it, as `realpathSync` does.
+    let looked_up = fixture.contained(
+        "node.exe",
+        &[
+            "-e",
+            "const fs = require('fs'), path = require('path');\
+             const all = [process.cwd(), process.env.USERPROFILE].map((f) => fs.realpathSync(f).toLowerCase() === f.toLowerCase());\
+             const code = (look) => (f) => { try { look(f); return 'open'; } catch (e) { return e.code; } };\
+             const up = (f, n) => n ? up(path.dirname(f), n - 1) : f;\
+             const [state, registry] = process.argv.slice(1);\
+             const folders = [1, 2].map((n) => up(process.cwd(), n)).concat([1, 2, 3].map((n) => up(process.env.USERPROFILE, n)));\
+             console.log(JSON.stringify([all, folders.map(code(fs.readdirSync)), [state, registry].map(code(fs.readFileSync))]));",
+            &state.to_string_lossy(),
+            &registry.to_string_lossy(),
+        ],
+    )?;
+    assert!(
+        looked_up.contains(
+            r#"[[true,true],[\"EPERM\",\"EPERM\",\"EPERM\",\"EPERM\",\"EPERM\"],[\"EPERM\",\"EPERM\"]]"#
+        ),
+        "{looked_up}"
+    );
+    for shell in ["powershell.exe", "pwsh.exe"] {
+        if found(shell).is_none() {
+            continue;
+        }
+        let started = fixture.contained(
+            shell,
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-Location).Path -eq [Environment]::CurrentDirectory",
+            ],
+        )?;
+        assert!(started.contains(r"True\r\n"), "{shell}: {started}");
+    }
     Ok(())
 }
 

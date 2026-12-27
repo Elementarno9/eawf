@@ -2920,6 +2920,7 @@ fn start_process(
     writable: &Writable,
     program: &WorkerProgram,
 ) -> Result<Started<WorkerProcess>, eawf_jail::LaunchError> {
+    use eawf_jail::windows::request::entries;
     use eawf_jail::windows::spawn::{JOB_PLAN, Mxc, start};
 
     let workers = run.workers;
@@ -2927,7 +2928,7 @@ fn start_process(
         return start_unjailed(run, writable, program).map(WorkerProcess::program);
     }
     let request = run_container(workers, main, writable, run.start, program, run.proxy_port)
-        .and_then(|container| container.request(&workers.env))
+        .and_then(|container| container.request(&workers.env, entries))
         .map_err(unfit)?;
     let Started {
         process,
@@ -3376,6 +3377,16 @@ impl<'a> Session<'a, '_> {
                 }))
                 .await;
             }
+            // The provider served a session that named no login, so what
+            // paid for its work is unknown.
+            WorkerToHub::Report(_)
+                if self
+                    .hello
+                    .as_ref()
+                    .is_some_and(|hello| hello.auth_source == AuthSource::None) =>
+            {
+                self.mismatched(AuthSource::None);
+            }
             WorkerToHub::Report(message) => {
                 self.recorder
                     .write(Body::RunReport(Box::new(record::RunReport {
@@ -3478,21 +3489,34 @@ impl<'a> Session<'a, '_> {
         self.error = Some((code.to_owned(), message));
     }
 
+    /// The login source `accounts.<provider>.auth` names.
+    const fn configured_source(&self) -> AuthSource {
+        match self.auth {
+            LoginAuth::Subscription => AuthSource::Subscription,
+            LoginAuth::ApiKey => AuthSource::ApiKey,
+        }
+    }
+
+    /// Stops the worker, whose session used the login `used` and not the
+    /// configured one.
+    fn mismatched(&mut self, used: AuthSource) {
+        let message = format!(
+            "auth_source_mismatch: worker used {}, accounts.{}.auth is {}",
+            source_name(used),
+            provider_name(self.provider),
+            source_name(self.configured_source()),
+        );
+        self.stopped(Stop::AuthMismatch, "auth_source_mismatch", message);
+    }
+
     /// Checks the hello's login against the configured one, records what
     /// the worker applied and sends the turn's steer line.
     async fn hello(&mut self, hello: Hello) {
-        let configured = match self.auth {
-            LoginAuth::Subscription => AuthSource::Subscription,
-            LoginAuth::ApiKey => AuthSource::ApiKey,
-        };
-        if hello.auth_source != configured {
-            let message = format!(
-                "auth_source_mismatch: worker used {}, accounts.{}.auth is {}",
-                source_name(hello.auth_source),
-                provider_name(self.provider),
-                source_name(configured),
-            );
-            self.stopped(Stop::AuthMismatch, "auth_source_mismatch", message);
+        let configured = self.configured_source();
+        // A session with no login goes on to the provider's refusal of it,
+        // which ends the Run as an expired login, with its question.
+        if hello.auth_source != configured && hello.auth_source != AuthSource::None {
+            self.mismatched(hello.auth_source);
             return;
         }
         if let Some(greeted) = &self.greeted {
@@ -4120,6 +4144,7 @@ const fn source_name(source: AuthSource) -> &'static str {
         AuthSource::Subscription => "subscription",
         AuthSource::ApiKey => "api_key", // pragma: allowlist secret
         AuthSource::ThirdParty => "third_party",
+        AuthSource::None => "none",
     }
 }
 
@@ -4804,6 +4829,36 @@ exec "$0" report"#,
             .filter(|record| record["kind"] == "run.open")
             .count();
         assert_eq!(opened, 1, "no retry Run follows");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hello_with_no_login_ends_login_expired() -> TestResult {
+        let fixture = Fixture::new(scenario("no_login")?, SUBSCRIPTION).await?;
+        let run = fixture.run().await?;
+
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "FAILED", "{ended}");
+        assert_eq!(ended["exit_class"], "login_expired", "{ended}");
+        let errors = fixture.of("run.error", &run)?;
+        assert!(
+            errors
+                .iter()
+                .all(|error| error["code"] != "auth_source_mismatch"),
+            "{errors:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hello_with_no_login_refuses_a_report() -> TestResult {
+        let fixture = Fixture::new(scenario("no_login_report")?, SUBSCRIPTION).await?;
+        let run = fixture.run().await?;
+
+        let ended = fixture.ended(&run).await?;
+        assert_eq!(ended["status"], "FAILED", "{ended}");
+        assert_eq!(ended["exit_class"], "auth_mismatch", "{ended}");
+        assert_eq!(fixture.of("run.report", &run)?.len(), 0);
         Ok(())
     }
 
@@ -9686,7 +9741,7 @@ mod windows_tests {
 
         let writable = Writable::of(&folders, &tree)?;
         let request = run_container(&workers, &main, &writable, &start, &program, 49_152)?
-            .request(&workers.env)?;
+            .request(&workers.env, eawf_jail::windows::request::entries)?;
 
         assert_eq!(request.process.cwd, text(&tree.path));
         let run_dir = base.join(r"hub\runs\ABC-RUN-00000001");
@@ -9702,7 +9757,8 @@ mod windows_tests {
                 text(&run_dir.join("cache")),
             ]
         );
-        for folder in [&node, &git.join("cmd"), &sdk, &bundle, &main, &login] {
+        let main_git = main.join(".git");
+        for folder in [&node, &git.join("cmd"), &sdk, &bundle, &main_git, &login] {
             assert!(
                 filesystem.readonly_paths.contains(&text(folder)),
                 "{}: {filesystem:?}",
@@ -9710,9 +9766,7 @@ mod windows_tests {
             );
         }
         for folder in [
-            base.join("hub"),
             operator.join(r"AppData\Roaming\eawf"),
-            state_folder.to_path_buf(),
             operator.join(".ssh"),
         ] {
             assert!(
@@ -9720,6 +9774,26 @@ mod windows_tests {
                 "{}: {filesystem:?}",
                 folder.display()
             );
+        }
+        // Neither is named, as the Run's own folders lie in them; nothing
+        // granted opens them.
+        for folder in [base.join("hub"), state_folder.to_path_buf()] {
+            assert!(
+                !filesystem.denied_paths.contains(&text(&folder)),
+                "{}: {filesystem:?}",
+                folder.display()
+            );
+            for granted in filesystem
+                .readwrite_paths
+                .iter()
+                .chain(&filesystem.readonly_paths)
+            {
+                assert!(
+                    !eawf_jail::windows::request::holds(Path::new(granted), &folder),
+                    "{granted} opens {}",
+                    folder.display()
+                );
+            }
         }
         assert_eq!(
             request.network.runtime_config.network_proxy,
@@ -9731,7 +9805,7 @@ mod windows_tests {
 
         start.activity = Activity::Review;
         let request = run_container(&workers, &main, &writable, &start, &program, 49_152)?
-            .request(&workers.env)?;
+            .request(&workers.env, eawf_jail::windows::request::entries)?;
         for folder in [&tree.path, &tree.git_dir] {
             assert!(!request.filesystem.readwrite_paths.contains(&text(folder)));
             assert!(request.filesystem.readonly_paths.contains(&text(folder)));

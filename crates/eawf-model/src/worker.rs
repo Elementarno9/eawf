@@ -101,6 +101,9 @@ pub enum AuthSource {
     /// Any other credential, such as a cloud provider's; it never equals a
     /// configured login, so the hub ends the Run `auth_mismatch`.
     ThirdParty,
+    /// No login: the program found no sign-in it can use, so its provider
+    /// refuses the first turn.
+    None,
 }
 
 /// The prompt cache lifetime.

@@ -178,7 +178,7 @@ pub fn backup(repo: &Repo) -> CheckReport {
     if has_state(repo) {
         CheckReport::warn(
             BACKUP,
-            "plan and criterion text never exported; the export verb is planned for 0.1.0-dev.6"
+            "plan and criterion text never exported; the export verb is planned for 0.1.0-dev.7"
                 .to_owned(),
         )
     } else {
@@ -626,7 +626,7 @@ mod tests {
         assert_eq!(report.status, CheckStatus::Warn, "{report:?}");
         assert_eq!(
             report.message,
-            "plan and criterion text never exported; the export verb is planned for 0.1.0-dev.6"
+            "plan and criterion text never exported; the export verb is planned for 0.1.0-dev.7"
         );
         assert_eq!(report.remediation, None);
         Ok(())

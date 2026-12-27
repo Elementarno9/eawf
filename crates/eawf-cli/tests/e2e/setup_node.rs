@@ -291,11 +291,13 @@ fn setup_node_passing_npm_installs_through_a_temporary_folder_renamed_read_only(
     world.node("v22.22.1")?;
     let log = world.path("npm.log");
     let seen = world.path("seen-lock.json");
+    let manifest = world.path("seen-package.json");
     let own = own_platform();
     world.stub(
         "npm",
         &format!(
-            "echo \"$(pwd) $*\" >> '{log}'\ncp package-lock.json '{seen}'\nmkdir -p node_modules/{SDK} node_modules/{own}\necho '{{}}' > node_modules/{SDK}/package.json\necho claude > node_modules/{own}/claude\nln -s ../{SDK} node_modules/link\n",
+            "[ -f package.json ] || {{ echo 'npm error code EUSAGE' >&2; exit 1; }}\ncp package.json '{manifest}'\necho \"$(pwd) $*\" >> '{log}'\ncp package-lock.json '{seen}'\nmkdir -p node_modules/{SDK} node_modules/{own}\necho '{{}}' > node_modules/{SDK}/package.json\necho claude > node_modules/{own}/claude\nln -s ../{SDK} node_modules/link\n",
+            manifest = manifest.display(),
             log = log.display(),
             seen = seen.display(),
         ),
@@ -322,6 +324,10 @@ fn setup_node_passing_npm_installs_through_a_temporary_folder_renamed_read_only(
     };
     let (cwd, args) = call.split_once(' ').ok_or("no npm arguments")?;
     assert_eq!(args, "ci --ignore-scripts --omit=dev");
+    // A current npm refuses a folder without the package it installs.
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    let bundled: Value = serde_json::from_slice(&world.lock)?;
+    assert_eq!(manifest, bundled["packages"][""]);
     let cwd = Path::new(cwd);
     assert_eq!(
         cwd.parent().map(Path::to_path_buf),
@@ -341,6 +347,9 @@ fn setup_node_passing_npm_installs_through_a_temporary_folder_renamed_read_only(
         .filter(|key| key.contains(&format!("{SDK}-")))
         .collect();
     assert_eq!(platforms, [&format!("node_modules/{own}")]);
+    // A current npm refuses a lockfile whose SDK names a package it lacks.
+    let named = &seen["packages"][format!("node_modules/{SDK}")]["optionalDependencies"];
+    assert_eq!(named, &json!({own.as_str(): VERSION}));
     assert_eq!(fs::read(folder.join("package-lock.json"))?, world.lock);
 
     // Read-only, folders and files alike.

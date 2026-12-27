@@ -444,7 +444,7 @@ fn doctor_checks_warn_backup_without_an_export_and_exit_0() -> TestResult {
     assert_eq!(check["status"], "warn", "{check}");
     assert_eq!(
         check["message"],
-        "plan and criterion text never exported; the export verb is planned for 0.1.0-dev.6"
+        "plan and criterion text never exported; the export verb is planned for 0.1.0-dev.7"
     );
     assert_eq!(code, Some(0));
 
@@ -453,7 +453,7 @@ fn doctor_checks_warn_backup_without_an_export_and_exit_0() -> TestResult {
     let stdout = String::from_utf8(output.stdout)?;
     assert_eq!(
         stdout,
-        "warn backup: plan and criterion text never exported; the export verb is planned for 0.1.0-dev.6\n"
+        "warn backup: plan and criterion text never exported; the export verb is planned for 0.1.0-dev.7\n"
     );
     Ok(())
 }

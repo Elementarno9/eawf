@@ -34,6 +34,9 @@ const BUNDLE_DIR: &str = "worker-claude";
 /// The lockfile's name, in the worker bundle and in every SDK folder.
 const LOCKFILE: &str = "package-lock.json";
 
+/// The package description npm wants beside the lockfile.
+const MANIFEST: &str = "package.json";
+
 /// The Agent SDK package, whose version names the SDK folder and whose
 /// optional dependencies are its per-platform packages.
 const SDK_PACKAGE: &str = "@anthropic-ai/claude-agent-sdk";
@@ -203,7 +206,8 @@ fn apply(context: &Context, option: &str) -> Result<Outcome, String> {
     }
     fs::create_dir_all(&partial)
         .map_err(|error| format!("cannot create {}: {error}", partial.display()))?;
-    let installed = install(&npm, &partial, &lock, &bundle.bytes)
+    let manifest = &bundle.lock["packages"][""];
+    let installed = install(&npm, &partial, manifest, &lock, &bundle.bytes)
         .and_then(|()| fs::rename(&partial, &folder).map_err(|error| error.to_string()));
     if let Err(error) = installed {
         // The install's own error is the one reported.
@@ -228,13 +232,24 @@ fn writable_command(folder: &Path) -> String {
 }
 
 /// Runs npm in `partial` over the lockfile `lock`, then writes the
-/// bundled lockfile `bundled` in its place.
+/// bundled lockfile `bundled` in its place. npm 11.12 and later refuse
+/// `npm ci` in a folder without a `package.json`, so the package `manifest`
+/// the lockfile describes at its root is written beside it.
 ///
 /// # Errors
 ///
 /// Returns npm's exit status with what it printed on stderr, or the I/O
 /// error of a file that cannot be written or an npm that does not start.
-fn install(npm: &Path, partial: &Path, lock: &[u8], bundled: &[u8]) -> Result<(), String> {
+fn install(
+    npm: &Path,
+    partial: &Path,
+    manifest: &Value,
+    lock: &[u8],
+    bundled: &[u8],
+) -> Result<(), String> {
+    let file = partial.join(MANIFEST);
+    fs::write(&file, manifest.to_string())
+        .map_err(|error| format!("cannot write {}: {error}", file.display()))?;
     let file = partial.join(LOCKFILE);
     fs::write(&file, lock).map_err(|error| format!("cannot write {}: {error}", file.display()))?;
     let output = command(npm)
@@ -324,6 +339,14 @@ fn platform_lock(bundle: &Bundle) -> Result<Vec<u8>, String> {
     if let Some(packages) = lock["packages"].as_object_mut() {
         for name in platforms.iter().filter(|name| **name != own) {
             packages.remove(&format!("node_modules/{name}"));
+            // A current npm refuses a lockfile that lacks a package another
+            // one names, so the SDK names its own platform's only.
+            if let Some(named) = packages
+                .get_mut(&format!("node_modules/{SDK_PACKAGE}"))
+                .and_then(|sdk| sdk["optionalDependencies"].as_object_mut())
+            {
+                named.remove(name);
+            }
         }
     }
     serde_json::to_vec_pretty(&lock).map_err(|error| error.to_string())

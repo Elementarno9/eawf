@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use eawf_release::ReleaseVersion;
 use eawf_release::preflight::changelog_section;
 
-const VERSION: &str = "0.1.0-dev.4";
+const VERSION: &str = "0.1.0-dev.5";
 
 fn workspace_root() -> Result<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -65,11 +65,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The release planned to build the rules, memory, skill, plugin,
 /// question and git verbs.
-pub const DEV5: &str = "0.1.0-dev.5";
+pub const DEV6: &str = "0.1.0-dev.6";
 
 /// The release planned to build the release, console, reflect and export
 /// verbs.
-pub const DEV6: &str = "0.1.0-dev.6";
+pub const DEV7: &str = "0.1.0-dev.7";
 
 /// What a handler knows about the command line that reached it.
 #[derive(Debug)]

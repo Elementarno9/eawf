@@ -1085,13 +1085,13 @@ fn workflow_dist_checks_the_worker_bundle_inside_each_platform_tarball() -> Resu
         let folder = scratch.path().join("dist");
         fs::create_dir(&folder)?;
         fs::write(
-            folder.join("elementarno-eawf-0.1.0-dev.4.tgz"),
+            folder.join("elementarno-eawf-0.1.0-dev.5.tgz"),
             tarball(&[("package/bin/eawf.js", "launcher")])?,
         )?;
         for platform in PLATFORMS {
             let files = if platform == odd { files } else { whole };
             if !files.is_empty() {
-                let name = format!("elementarno-eawf-{platform}-0.1.0-dev.4.tgz");
+                let name = format!("elementarno-eawf-{platform}-0.1.0-dev.5.tgz");
                 fs::write(folder.join(name), tarball(files)?)?;
             }
         }
@@ -1550,7 +1550,7 @@ const JAIL_TEST: &str = "windows_jail_escape";
 /// dispatched Run, J-2, the same rows with the jail off, and the Runs that
 /// try the protected paths, a process left behind, a swapped folder, a
 /// second drive and the Codex login.
-const JAIL_ROW_TESTS: [&str; 7] = [
+const JAIL_ROW_TESTS: [&str; 8] = [
     "codex_run_reads_its_login_through_the_home_link_and_cannot_write_it",
     "jail_off_fails_exactly_rows_j2_to_j12_j15_and_j16",
     "protected_paths_change_and_open_only_with_the_jail_off",
@@ -1558,6 +1558,7 @@ const JAIL_ROW_TESTS: [&str; 7] = [
     "rows_hold_inside_the_mxc_container_of_the_hub_run_launch",
     "run_ends_with_the_process_it_left_holding_its_output",
     "second_launch_never_opens_the_target_of_a_junction_the_first_put_in_place",
+    "worktree_and_home_resolve_from_the_drive_down_with_their_parents_closed",
 ];
 
 /// The names of the test functions in `source` and whether each is ignored.

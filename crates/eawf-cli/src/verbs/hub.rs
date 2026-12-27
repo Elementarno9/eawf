@@ -29,7 +29,7 @@ use eawf_model::protocol::{HubState, PROTOCOL, PingParams, StatusParams};
 use eawf_platform::supervisor::HubService;
 use serde_json::{Value, json};
 
-use super::{DEV5, Invocation, VERSION, word_not_built};
+use super::{DEV6, Invocation, VERSION, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call::{self, Hub, Retry};
 use crate::usage::{Failure, UsageError};
@@ -283,7 +283,7 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
         Command::Stop(Stop { retry }) => stop(&target, invocation, retry),
         Command::Restart => restart(&target, invocation),
         Command::Logs(Logs { tail: Some(_) }) => {
-            Err(word_not_built(invocation, "--tail", DEV5).into())
+            Err(word_not_built(invocation, "--tail", DEV6).into())
         }
         Command::Logs(Logs { tail: None }) => logs(&target),
         Command::Ping => ping(&target, invocation),

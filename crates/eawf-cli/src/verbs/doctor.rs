@@ -8,7 +8,7 @@ use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_store::doctor::{self, CheckReport, CheckStatus};
 use serde::Serialize;
 
-use super::{DEV5, Invocation, VERSION, not_built};
+use super::{DEV6, Invocation, VERSION, not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call;
 use crate::usage::{Failure, UsageError};
@@ -100,7 +100,7 @@ struct DoctorResult {
 /// cannot be read for the `modes` check.
 pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     match args.command {
-        Some(Command::Hooks) => Err(not_built(invocation, DEV5).into()),
+        Some(Command::Hooks) => Err(not_built(invocation, DEV6).into()),
         None => run(args.check.as_deref(), args.fix, invocation),
     }
 }

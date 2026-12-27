@@ -205,7 +205,7 @@ test("hello: maps each measured account to its auth_source", async (t) => {
     ["API key helper", { apiKeySource: "apiKeyHelper", apiProvider: "firstParty" }, "api_key"], // pragma: allowlist secret
     ["bearer token", { tokenSource: "ANTHROPIC_AUTH_TOKEN", apiProvider: "firstParty" }, "third_party"],
     ["cloud provider", { apiProvider: "bedrock" }, "third_party"],
-    ["no login", { tokenSource: "none", apiProvider: "firstParty" }, "third_party"],
+    ["no login", { tokenSource: "none", apiProvider: "firstParty" }, "none"],
   ];
   for (const [name, account, expected] of cases) {
     await t.test(name, (t) => {

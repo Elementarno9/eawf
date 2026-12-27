@@ -58,7 +58,7 @@ const fn expect(scenario: &'static str, turns: usize, result: Option<&'static st
 
 /// Every scenario but `sleep`, which [`sleep_forwards_hub_messages_until_cancel`]
 /// converses with.
-const SCENARIOS: [Expected; 13] = [
+const SCENARIOS: [Expected; 15] = [
     Expected {
         report: true,
         ..expect("report", 1, Some("success"))
@@ -89,6 +89,16 @@ const SCENARIOS: [Expected; 13] = [
     Expected {
         assistant_error: Some("authentication_failed"),
         ..expect("auth_failure", 1, Some("error_during_execution"))
+    },
+    Expected {
+        auth: AuthSource::None,
+        assistant_error: Some("authentication_failed"),
+        ..expect("no_login", 1, Some("error_during_execution"))
+    },
+    Expected {
+        auth: AuthSource::None,
+        report: true,
+        ..expect("no_login_report", 1, Some("success"))
     },
     Expected {
         status: 3,

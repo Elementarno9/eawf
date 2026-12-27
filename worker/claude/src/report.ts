@@ -30,8 +30,8 @@ export class NoReportError extends Error {
  * login stored by `/login` carries a `subscriptionType` and no
  * `tokenSource`; an API key outranks a plan login stored beside it, so
  * `apiKeySource` is read first; any credential that is neither, such as a
- * bearer token, a cloud provider or no login at all, is `third_party`,
- * which never equals a configured login.
+ * bearer token or a cloud provider, is `third_party`, which never equals a
+ * configured login. No usable login at all is `none`.
  *
  * @param account What `accountInfo()` returned.
  * @returns The login.
@@ -49,7 +49,7 @@ function authSource(account: AccountInfo): AuthSource {
   if (account.tokenSource === undefined && account.subscriptionType !== undefined) {
     return "subscription";
   }
-  return "third_party";
+  return account.tokenSource === "none" ? "none" : "third_party";
 }
 
 /**
