@@ -22,7 +22,7 @@ use eawf_model::domain::{CreateRequest, EditFields, EditRequest, EditTarget, Mut
 use eawf_model::entity_read::{EntityGroup, EntityListParams, EntityShowParams};
 use eawf_model::error::{DomainError, ErrorCode, ExitCode, RefusalEnvelope, render_json};
 use eawf_model::keys::ProjectCode;
-use eawf_model::projection::RouteReadParams;
+use eawf_model::projection::{ERROR_OUTPUT_FACT, RouteReadParams};
 use eawf_model::protocol::HubExecutable;
 use eawf_model::question::{Gate, Question, QuestionStatus};
 use eawf_model::question_read::{OpenedSet, QuestionView};
@@ -807,7 +807,8 @@ pub fn rows_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
 }
 
 /// Renders a `projection.read` answer: the rows of `only`, or every row
-/// with its collection.
+/// with its collection. The error output of a Run follows its row without
+/// control characters, as a worker chose its text.
 fn projection_text(answer: &Answer, only: Option<&str>, out: &mut dyn Write) -> io::Result<()> {
     let Answer::Projection(projection) = answer else {
         return writeln!(out, "{}", compact(answer));
@@ -822,6 +823,13 @@ fn projection_text(answer: &Answer, only: Option<&str>, out: &mut dyn Write) -> 
             write!(out, "{}  ", row.collection)?;
         }
         row_line(out, &row.key, status, row.title.as_deref())?;
+        if let Some(text) = row.facts.get(ERROR_OUTPUT_FACT) {
+            writeln!(out, "error output:")?;
+            for line in text.lines() {
+                let line: String = line.chars().filter(|c| !c.is_control()).collect();
+                writeln!(out, "  {line}")?;
+            }
+        }
     }
     Ok(())
 }

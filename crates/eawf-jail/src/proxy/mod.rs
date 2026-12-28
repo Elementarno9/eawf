@@ -10,8 +10,10 @@
 //! the header `X-Eawf-Denial: <rule_id> host=<host>`. Every decision
 //! reaches the Run's decision record before the client sees its answer, and
 //! an allow before the proxy connects to the host: one that could not be
-//! recorded gets the 403 too, with the reason as its body.
+//! recorded gets the 403 too, with the reason as its body. An allowed host
+//! that cannot be reached, or does not answer in time, gets status 502.
 
+mod connect;
 pub mod host;
 pub mod rules;
 pub mod server;

@@ -27,7 +27,7 @@ use eawf_hook::rules::{RuleId, Tier};
 use eawf_jail::Confinement;
 use eawf_jail::activity::Activity;
 use eawf_jail::credential::{Credential, CredentialError, Login, Provider as Family};
-use eawf_jail::env::HubEnv;
+use eawf_jail::env::{HubEnv, RunEnv, jail_env};
 use eawf_jail::policy::{JailPolicy, Profile};
 use eawf_jail::proxy::server::{DecisionSink, HostReview, ProxyHandle};
 #[cfg(any(windows, test))]
@@ -55,7 +55,7 @@ use serde_json::Value;
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, ReadBuf,
 };
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
@@ -72,6 +72,7 @@ use crate::repo_state::RepoState;
 use crate::route::{Availability, Cause, Launch};
 use crate::scheduler::queue::Scheduler;
 use crate::server::Hub;
+use crate::worker::error_output::{self, ErrorOutput, Secrets};
 use crate::worker::exit::{self, After, Ended, Exit, Observed, OomWatch, Stop};
 use crate::worker::sdk_folder::SdkMissing;
 use crate::worker::{claude_sdk, cli, codex, login};
@@ -1568,6 +1569,9 @@ struct Ending {
     error: Option<(String, String)>,
     /// The worker's report, once one arrived.
     report: Option<AgentReport>,
+    /// The last lines of the worker's error output, cleared of secrets, when
+    /// the Run did not complete and it printed any.
+    error_output: Option<String>,
 }
 
 impl Ending {
@@ -1580,6 +1584,7 @@ impl Ending {
             request: None,
             error: Some((code.to_owned(), message)),
             report: None,
+            error_output: None,
         }
     }
 
@@ -1593,6 +1598,7 @@ impl Ending {
             request: Some(request),
             error: None,
             report: None,
+            error_output: None,
         }
     }
 }
@@ -1762,6 +1768,21 @@ impl Recorder<'_> {
             diagnostic_ref: None,
         }))
         .await;
+    }
+
+    /// Writes `text`, the end of the worker's error output cleared of
+    /// secrets, in as many rows as it takes.
+    async fn error_output(&self, text: &str) {
+        for message in error_output::messages(text) {
+            self.write(Body::RunError(RunError {
+                run: self.run.clone(),
+                code: error_output::CODE.to_owned(),
+                class: ErrorSide::Worker,
+                message,
+                diagnostic_ref: None,
+            }))
+            .await;
+        }
     }
 
     /// Writes the one row of the Run that names `limit`, a limit the jail
@@ -2044,6 +2065,9 @@ async fn supervise_run(
     if let Some((code, message)) = ending.error.clone() {
         recorder.error(code, message).await;
     }
+    if let Some(text) = &ending.error_output {
+        recorder.error_output(text).await;
+    }
     recorder.status(ending.status, Some(&ending)).await;
     status.send_replace(ending.status);
     (ending, left)
@@ -2317,6 +2341,11 @@ async fn work(
         status: settled.status,
         exit_class: settled.exit_class,
         salvaged: settled.salvaged,
+        // Of a Run whose salvage turn printed nothing, the capped turn's.
+        error_output: turn
+            .error_output
+            .or(ending.error_output)
+            .filter(|_| settled.status != RunStatus::Completed),
         ..turn
     };
     commit(run, &main, &tree, &mut ending, controls).await;
@@ -2520,7 +2549,7 @@ async fn attempt(
     let known_limit = known_limit.or_else(|| run.workers.forced_limit.clone());
     run.recorder.phase(RunPhaseName::Spawned, None).await;
     run.recorder.known_limit(known_limit.as_ref()).await;
-    let (stdin, stdout) = match worker.streams() {
+    let (stdin, stdout, stderr) = match worker.streams() {
         Ok(streams) => streams,
         Err(message) => {
             worker.kill().await;
@@ -2530,6 +2559,7 @@ async fn attempt(
             );
         }
     };
+    let error_output = ErrorOutput::read(stderr, secrets(run, &writable, &credential));
     // A driver's session reads and writes the pipes on a task of its own,
     // which the cut ends too.
     let (stdin, input) = cuttable(stdin);
@@ -2619,7 +2649,28 @@ async fn attempt(
     // The report seals only once each refusal of a review that ended with the
     // worker is written or counted against it.
     run.reviews.idle().await;
-    session.ending(ended).await
+    let (mut ending, left) = session.ending(ended).await;
+    if ending.status != RunStatus::Completed {
+        ending.error_output = error_output.ended().await;
+    }
+    (ending, left)
+}
+
+/// Returns the secrets of the environment a worker of `run` starts with, in
+/// the folders `writable` and signed in with `credential`.
+fn secrets(run: &RunContext<'_>, writable: &Writable, credential: &Credential) -> Secrets {
+    Secrets::of(&jail_env(
+        &run.workers.env,
+        &RunEnv {
+            run: &run.start.run,
+            credential,
+            home: &writable.home,
+            tmp: &writable.tmp,
+            // The back end's own, and no secret.
+            path: "".as_ref(),
+            toolchain_cache: &writable.cache,
+        },
+    ))
 }
 
 /// Builds the `claude -p` program of the `cli` Run `run`, playing `turn` in
@@ -2651,16 +2702,27 @@ async fn cli_launch(
     let mut status = start_process(run, main, writable, credential, &program)
         .map_err(|error| unjailed(error.to_string()))?
         .process;
+    let mut error_output = None;
     let login = match status.streams() {
         // The program reads no input, so its input closes at once.
-        Ok((_, printed)) => tokio::select! {
-            login = cli::adapter::login(printed, run.start.auth) => login.map_err(refused),
-            stamp = controls.cancelled() => Err(Box::new(Ending::cancelled(stamp))),
-        },
+        Ok((_, printed, stderr)) => {
+            let secrets = secrets(run, writable, credential);
+            error_output = Some(ErrorOutput::read(stderr, secrets));
+            tokio::select! {
+                login = cli::adapter::login(printed, run.start.auth) => login.map_err(refused),
+                stamp = controls.cancelled() => Err(Box::new(Ending::cancelled(stamp))),
+            }
+        }
         Err(message) => Err(unjailed(message)),
     };
     status.kill().await;
-    let login = login?;
+    let login = match (login, error_output) {
+        (Err(mut ending), Some(error_output)) => {
+            ending.error_output = error_output.ended().await;
+            return Err(ending);
+        }
+        (login, _) => login?,
+    };
     let (home, _) = cli_run_paths(run.workers, run.folders);
     let kind = match (turn.salvage, turn.resume) {
         (true, _) => cli::argv::TurnKind::Salvage,
@@ -2768,7 +2830,7 @@ fn start_process(
         credential: credential.clone(),
         ..run_jail(workers, main, folders, writable, bound, program, relay)
     };
-    eawf_jail::launch(
+    eawf_jail::linux::launch_worker(
         &jail,
         &workers.env,
         &program.program,
@@ -3097,8 +3159,6 @@ fn start_unjailed(
 ) -> Result<Child, eawf_jail::LaunchError> {
     use std::process::Stdio;
 
-    use eawf_jail::env::{RunEnv, jail_env};
-
     let env = &run.workers.env;
     let path = variable(env, "PATH").map_or_else(
         || std::env::var_os("PATH").unwrap_or_default(),
@@ -3123,7 +3183,7 @@ fn start_unjailed(
         .current_dir(&writable.worktree)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| eawf_jail::LaunchError::JailUnavailable {
             backend: eawf_jail::Backend::Mxc,
@@ -3232,7 +3292,7 @@ fn run_container(
 /// The input a worker reads the hub's lines from.
 type WorkerInput = Box<dyn AsyncWrite + Send + Unpin>;
 
-/// The output the hub reads a worker's protocol from.
+/// The output the hub reads a worker's protocol, or its error output, from.
 type WorkerOutput = Box<dyn AsyncRead + Send + Unpin>;
 
 /// The senders whose drop cuts a worker's input and output pipe: see
@@ -3431,10 +3491,11 @@ impl<'a> Session<'a, '_> {
             .get_or_insert_with(|| Instant::now() + EXIT_GRACE);
     }
 
-    /// Acts on the worker's stall: sends its one steer, or kills it at its
-    /// wall time. A Run whose login is rate-limited is killed with no stop,
-    /// so it ends by the rate limit it observed and is retried after the
-    /// pause; any other is stopped as cancelled.
+    /// Acts on the worker's stall: sends its one steer, or kills it when it
+    /// left that unanswered past its wall time. A Run whose login is
+    /// rate-limited is killed with no stop, so it ends by the rate limit it
+    /// observed and is retried after the pause; any other is stopped as
+    /// cancelled.
     ///
     /// Returns whether the worker was killed.
     async fn stalled(&mut self, worker: &mut WorkerProcess) -> bool {
@@ -3447,11 +3508,12 @@ impl<'a> Session<'a, '_> {
                     text,
                 };
                 self.send(&HubToWorker::Control(steer)).await;
+                self.stall.steer_sent();
                 false
             }
             Fired::Cancel => {
                 if until.is_none() {
-                    let message = "stall_wall_time: the Run sent no event until its wall time";
+                    let message = "stall_wall_time: the Run sent no event after its reminder and is past its wall time";
                     self.stopped(Stop::Cancelled, "stall_wall_time", message.to_owned());
                 }
                 worker.kill().await;
@@ -3849,6 +3911,7 @@ impl<'a> Session<'a, '_> {
             request: self.cancel.filter(|_| stop == Some(Stop::Cancelled)),
             error,
             report: self.report,
+            error_output: None,
         };
         let left = Left {
             session: self.provider_session,
@@ -3985,23 +4048,25 @@ impl WorkerProcess {
         }
     }
 
-    /// Takes the hub's ends of the worker's input and output. The error
-    /// output of a container is read and dropped, as nothing else empties
-    /// its pipe and a worker that fills it would stop.
+    /// Takes the hub's ends of the worker's input, output and error output.
+    /// The caller reads the last from here on, as nothing else empties its
+    /// pipe and a worker that fills it would stop.
     ///
     /// # Errors
     ///
     /// Returns why the hub cannot use the streams.
-    fn streams(&mut self) -> Result<(WorkerInput, WorkerOutput), String> {
+    fn streams(&mut self) -> Result<(WorkerInput, WorkerOutput, WorkerOutput), String> {
         let unpiped = || "the worker's standard streams are not piped".to_owned();
         let text = |error: std::io::Error| error.to_string();
         match &mut self.process {
             Process::Program(child) => {
                 let stdin = child.stdin.take().ok_or_else(unpiped)?;
                 let stdout = child.stdout.take().ok_or_else(unpiped)?;
+                let stderr = child.stderr.take().ok_or_else(unpiped)?;
                 Ok((
                     Box::new(ChildStdin::from_std(stdin).map_err(text)?),
                     Box::new(ChildStdout::from_std(stdout).map_err(text)?),
+                    Box::new(ChildStderr::from_std(stderr).map_err(text)?),
                 ))
             }
             #[cfg(windows)]
@@ -4009,14 +4074,11 @@ impl WorkerProcess {
                 let container = container.as_mut().ok_or_else(unpiped)?;
                 let stdin = container.take_stdin().ok_or_else(unpiped)?;
                 let stdout = container.take_stdout().ok_or_else(unpiped)?;
-                let mut stderr = container.take_stderr().ok_or_else(unpiped)?;
-                std::thread::Builder::new()
-                    .name("eawf-worker-err".to_owned())
-                    .spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()))
-                    .map_err(text)?;
+                let stderr = container.take_stderr().ok_or_else(unpiped)?;
                 Ok((
                     Box::new(bridge_input(stdin).map_err(text)?),
                     Box::new(bridge_output(stdout).map_err(text)?),
+                    Box::new(bridge_output(stderr).map_err(text)?),
                 ))
             }
         }
@@ -4628,7 +4690,11 @@ pub(crate) mod tests {
         }
 
         /// Calls `method` with `params` from the main checkout.
-        async fn call(&self, method: &str, mut params: Value) -> Result<Value, Box<dyn Error>> {
+        pub(crate) async fn call(
+            &self,
+            method: &str,
+            mut params: Value,
+        ) -> Result<Value, Box<dyn Error>> {
             params["cwd"] = json!(self.main);
             Ok(self
                 .hub
@@ -6246,6 +6312,11 @@ cat > /dev/null
             standing(|| written().iter().any(&select)).await;
         }
 
+        /// How many stalls are recorded so far.
+        fn stalls(&self) -> Result<usize, Box<dyn Error>> {
+            Ok(self.fixture.of("run.stall", &self.run)?.len())
+        }
+
         /// The entry of the worker in `/proc`.
         fn worker(&self) -> Result<PathBuf, Box<dyn Error>> {
             let pid = fs::read_to_string(self.marks.path().join("pid"))?;
@@ -6452,6 +6523,92 @@ exec sleep 600"#,
 
     /// `SUBSCRIPTION` with the shortest stall mark the settings take.
     const STALLS_SOON: &str = "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"subscription\"\n[providers.claude]\nstall_seconds = 60\n";
+
+    /// `SUBSCRIPTION` with a wall time as short as the settings take, and a
+    /// stall mark at that same time.
+    const STALLS_AT_WALL: &str = "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"subscription\"\n[providers.claude]\nstall_seconds = 300\nwall_seconds = 300\n";
+
+    #[tokio::test]
+    async fn run_that_stalls_past_its_wall_time_goes_on_when_it_answers_the_reminder() -> TestResult
+    {
+        let script = r#"
+"$0" no_report < /dev/null | head -n 1
+while [ ! -e "$1/go" ]; do sleep 0.02; done
+printf '{"kind":"event","payload":{"type":"noise"}}\n'
+exec sleep 600"#;
+        let worker = Stopped::run(script, STALLS_AT_WALL).await?;
+        worker
+            .recorded("run.phase", |data| data["phase"] == "hello")
+            .await;
+        acts().await;
+        passes(Duration::from_secs(301)).await;
+        standing(|| worker.stalls().is_ok_and(|stalls| stalls >= 1)).await;
+        acts().await;
+        passes(Duration::from_secs(298)).await;
+        assert_eq!(
+            worker.stalls()?,
+            1,
+            "cancelled before the reminder's time ended"
+        );
+
+        fs::write(worker.marks.path().join("go"), "")?;
+        worker
+            .recorded("run.phase", |data| data["phase"] == "first_event")
+            .await;
+        acts().await;
+        passes(Duration::from_secs(298)).await;
+        assert_eq!(worker.stalls()?, 1, "the answer did not end the silence");
+        passes(Duration::from_secs(3)).await;
+        standing(|| worker.stalls().is_ok_and(|stalls| stalls >= 2)).await;
+        acts().await;
+        passes(Duration::from_secs(298)).await;
+        assert_eq!(worker.stalls()?, 2, "cancelled with the second reminder");
+        passes(Duration::from_secs(3)).await;
+        standing(|| worker.stalls().is_ok_and(|stalls| stalls >= 3)).await;
+
+        tokio::time::resume();
+        let ended = worker.fixture.ended(&worker.run).await?;
+        assert_eq!(ended["status"], "CANCELLED", "{ended}");
+        Ok(())
+    }
+
+    /// The worker fills its own input, so the reminder waits for
+    /// `WRITE_GRACE` and is given up.
+    #[tokio::test]
+    async fn run_that_stalls_has_its_time_from_when_the_unread_reminder_was_given_up() -> TestResult
+    {
+        let script = r#"
+exec 3<&0
+"$0" no_report < /dev/null | head -n 1
+for size in 4096 1; do
+  while printf "%${size}s" x | dd of=/dev/fd/3 oflag=nonblock conv=nocreat,notrunc bs="$size" count=1 2> /dev/null; do :; done
+done
+: > "$1/full"
+exec sleep 600"#;
+        let worker = Stopped::run(script, STALLS_AT_WALL).await?;
+        worker.marked("full").await;
+        worker
+            .recorded("run.phase", |data| data["phase"] == "hello")
+            .await;
+        acts().await;
+        passes(Duration::from_secs(301)).await;
+        standing(|| worker.stalls().is_ok_and(|stalls| stalls >= 1)).await;
+        acts().await;
+        passes(super::WRITE_GRACE + TICK).await;
+        worker
+            .recorded("run.error", |data| data["code"] == "write_timeout")
+            .await;
+        acts().await;
+        passes(Duration::from_secs(298)).await;
+        assert_eq!(worker.stalls()?, 1, "the wait to write counted as silence");
+        passes(Duration::from_secs(3)).await;
+        standing(|| worker.stalls().is_ok_and(|stalls| stalls >= 2)).await;
+
+        tokio::time::resume();
+        let ended = worker.fixture.ended(&worker.run).await?;
+        assert_eq!(ended["status"], "CANCELLED", "{ended}");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_cancelled_worker_that_stays_silent_is_not_stalled() -> TestResult {
@@ -7836,11 +7993,6 @@ tail -n +2 '{0}/lines'"#,
             })
         }
 
-        /// The stalls recorded so far.
-        fn stalls(&self) -> Result<usize, Box<dyn Error>> {
-            Ok(self.run.fixture.of("run.stall", &self.run.run)?.len())
-        }
-
         /// Cancels the Run and waits for its end.
         async fn end(self) -> TestResult {
             let sending = self.run.cancel()?;
@@ -7875,12 +8027,12 @@ tail -n +2 '{0}/lines'"#,
         acts().await;
 
         passes(Duration::from_secs(200)).await;
-        assert_eq!(silent.stalls()?, 0, "stalled as it waits for the hub");
+        assert_eq!(silent.run.stalls()?, 0, "stalled as it waits for the hub");
         reviewer.0.add_permits(1);
         standing(|| connection.is_finished()).await;
         acts().await;
         passes(Duration::from_secs(50)).await;
-        assert_eq!(silent.stalls()?, 0, "the wait counted as silence");
+        assert_eq!(silent.run.stalls()?, 0, "the wait counted as silence");
         passes(Duration::from_secs(11)).await;
         silent.run.recorded("run.stall", |_| true).await;
         silent.end().await
@@ -7894,7 +8046,7 @@ tail -n +2 '{0}/lines'"#,
             let connection = silent.asks();
             standing(|| connection.is_finished()).await;
             acts().await;
-            assert_eq!(silent.stalls()?, 0, "stalled before the mark");
+            assert_eq!(silent.run.stalls()?, 0, "stalled before the mark");
             passes(Duration::from_secs(50)).await;
         }
         silent.run.recorded("run.stall", |_| true).await;
@@ -7908,7 +8060,7 @@ tail -n +2 '{0}/lines'"#,
     -> TestResult {
         let reviewer = slow(0);
         let script = format!("{TOLD}exec sleep 600");
-        let layer = strict_stalls_soon("wall_seconds = 400\n");
+        let layer = strict_stalls_soon("wall_seconds = 450\n");
         let silent = Silent::new(&script, &layer, reviewer.clone()).await?;
         let _first = silent.asks();
         standing(|| reviewer.1.load(super::Ordering::SeqCst) == 1).await;
@@ -7919,12 +8071,14 @@ tail -n +2 '{0}/lines'"#,
         passes(Duration::from_secs(101)).await;
         standing(|| reviewer.1.load(super::Ordering::SeqCst) == 2).await;
         passes(Duration::from_secs(54)).await;
-        assert_eq!(silent.stalls()?, 0, "stalled before the bound");
+        assert_eq!(silent.run.stalls()?, 0, "stalled before the bound");
         passes(Duration::from_secs(10)).await;
-        standing(|| silent.stalls().is_ok_and(|stalls| stalls == 1)).await;
+        standing(|| silent.run.stalls().is_ok_and(|stalls| stalls == 1)).await;
 
-        passes(Duration::from_secs(40)).await;
-        standing(|| silent.stalls().is_ok_and(|stalls| stalls == 2)).await;
+        passes(Duration::from_secs(84)).await;
+        assert_eq!(silent.run.stalls()?, 1, "cancelled before the wall time");
+        passes(Duration::from_secs(2)).await;
+        standing(|| silent.run.stalls().is_ok_and(|stalls| stalls == 2)).await;
         tokio::time::resume();
         let ended = silent.run.fixture.ended(&silent.run.run).await?;
         assert_eq!(ended["status"], "CANCELLED", "{ended}");
@@ -8581,7 +8735,7 @@ tail -n +2 '{dir}/lines'
 
     /// Every file below `folder` whose bytes hold `text`; links are not
     /// followed.
-    fn files_with(folder: &Path, text: &str) -> std::io::Result<Vec<PathBuf>> {
+    pub(crate) fn files_with(folder: &Path, text: &str) -> std::io::Result<Vec<PathBuf>> {
         let mut found = Vec::new();
         let mut folders = vec![folder.to_path_buf()];
         while let Some(folder) = folders.pop() {

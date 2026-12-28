@@ -1,12 +1,18 @@
 //! Where a directory sits in git: its common and own git directories, the
-//! branch the remote names as its default and the hosts of `origin`.
+//! branch the remote names as its default and the hosts of `origin`; and the
+//! commit a branch is at.
 
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
+use std::time::Duration;
 
 use crate::run::{self, GitError};
 
 /// The exit status `git` gives when the directory is in no repository.
 const NOT_A_REPOSITORY: i32 = 128;
+
+/// The exit status `git rev-parse --verify --quiet` gives for a name it
+/// cannot resolve.
+const NOT_RESOLVED: i32 = 1;
 
 /// The exit status `git config --get-all` gives when no file sets the key.
 const NO_SUCH_KEY: i32 = 1;
@@ -92,6 +98,69 @@ pub fn origin_default_branch(dir: &Path) -> Result<Option<String>, GitError> {
         .strip_prefix("origin/")
         .filter(|branch| !branch.is_empty())
         .map(str::to_owned))
+}
+
+/// Returns the commit the branch `reference`, as `refs/heads/main`, is at in
+/// the repository of `dir`; `None` when there is no such branch, as before
+/// its first commit. Each git call takes at most `limit`.
+///
+/// # Errors
+///
+/// Returns [`GitError::Failed`] with git's reason when the branch is there and
+/// its commit cannot be read, [`GitError::TimedOut`] when git does not end and
+/// [`GitError::Spawn`] when it cannot be started.
+pub fn branch_commit(
+    dir: &Path,
+    reference: &str,
+    limit: Duration,
+) -> Result<Option<String>, GitError> {
+    let call = |args: &[&str]| run::within(dir, args, limit, None).map(|out| run::decoded(&out));
+    let commit = format!("{reference}^{{commit}}");
+    let parse = ["rev-parse", "--verify", "--quiet", &commit];
+    let parsed = call(&parse)?;
+    match parsed.status {
+        Some(0) => return Ok(Some(parsed.stdout.trim().to_owned())),
+        Some(NOT_RESOLVED) => {}
+        _ => return Err(run::failed(&parse, &parsed)),
+    }
+    // That status is also the one of a branch whose file or commit cannot be
+    // read. The list of names has or warns for those and does neither for no
+    // branch.
+    let list = ["for-each-ref", "--format=%(refname)", reference];
+    let mut listed = call(&list)?;
+    if listed.status == Some(0) {
+        // It also reads the branches whose names begin with this one.
+        let warnings = listed.stderr.lines();
+        let warnings: Vec<_> = warnings
+            .filter(|line| !is_of_another(line, reference))
+            .collect();
+        listed.stderr = warnings.join("\n");
+    }
+    if listed.status != Some(0) || !listed.stderr.is_empty() {
+        return Err(run::failed(&list, &listed));
+    }
+    if !listed.stdout.lines().any(|name| name == reference) {
+        return Ok(None);
+    }
+    // The full list reads the commits too and says which one it cannot.
+    let list = ["for-each-ref", reference];
+    let listed = call(&list)?;
+    Err(if listed.status == Some(0) {
+        run::failed(&parse, &parsed)
+    } else {
+        run::failed(&list, &listed)
+    })
+}
+
+/// Whether the line `warning` of git's error output names a reference and
+/// none that it names is `reference`.
+fn is_of_another(warning: &str, reference: &str) -> bool {
+    let mut names = warning
+        .split_whitespace()
+        .map(|word| word.trim_matches(|end| matches!(end, '\'' | '"' | ':' | ',')))
+        .filter(|word| word.starts_with("refs/"))
+        .peekable();
+    names.peek().is_some() && names.all(|name| name != reference)
 }
 
 /// Returns the host of every URL of `origin`, each once: those it fetches
@@ -224,7 +293,8 @@ mod tests {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
-    use super::{GitError, origin_hosts};
+    use super::{GitError, branch_commit, origin_hosts};
+    use crate::run::{self, CALL_LIMIT};
 
     type TestResult = Result<(), Box<dyn Error>>;
 
@@ -241,6 +311,62 @@ mod tests {
             .status()?;
         if !status.success() {
             return Err(format!("git {} failed", args.join(" ")).into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn branch_commit_tells_a_missing_branch_from_one_git_cannot_read() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        let read = |name: &str| branch_commit(dir, &format!("refs/heads/{name}"), CALL_LIMIT);
+        assert!(read("main").is_err(), "no repository");
+        git(dir, &["init", "--quiet", "--initial-branch=main"])?;
+        assert_eq!(read("main")?, None, "no commit yet");
+        git(dir, &["config", "user.name", "eawf fixture"])?;
+        git(dir, &["config", "user.email", ""])?;
+        git(dir, &["commit", "--quiet", "--allow-empty", "-m", "one"])?;
+        let commit = run::checked(dir, &["rev-parse", "HEAD"])?;
+        assert_eq!(read("main")?.as_deref(), Some(commit.trim()));
+        git(dir, &["branch", "folder/inner"])?;
+        assert_eq!(read("folder")?, None, "a folder of branches is none");
+
+        std::fs::write(dir.join("file"), "text")?;
+        let blob = run::checked(dir, &["hash-object", "-w", "file"])?;
+        let lost = "1234567890".repeat(4);
+        for (name, holds, reason) in [
+            ("lost", lost.as_str(), lost.as_str()),
+            ("junk", "junk", "refs/heads/junk"),
+            ("blob", blob.trim(), "blob"),
+        ] {
+            std::fs::write(dir.join(".git/refs/heads").join(name), format!("{holds}\n"))?;
+            let refused = read(name);
+            assert!(
+                matches!(&refused, Err(GitError::Failed { stderr, .. })
+                    if stderr.contains(reason)),
+                "{name}: {refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn branch_commit_ignores_the_branches_beside_a_missing_one() -> TestResult {
+        let lost = "1234567890".repeat(4);
+        for beside in ["main/inner", "main-other"] {
+            for holds in ["junk", lost.as_str()] {
+                let root = tempfile::tempdir()?;
+                let dir = root.path();
+                git(dir, &["init", "--quiet", "--initial-branch=other"])?;
+                let file = dir.join(".git/refs/heads").join(beside);
+                std::fs::create_dir_all(file.parent().ok_or("no folder")?)?;
+                std::fs::write(file, format!("{holds}\n"))?;
+                let found = branch_commit(dir, "refs/heads/main", CALL_LIMIT)
+                    .map_err(|error| format!("{beside} {holds}: {error}"))?;
+                assert_eq!(found, None, "{beside} {holds}");
+                let read = branch_commit(dir, &format!("refs/heads/{beside}"), CALL_LIMIT);
+                assert!(read.is_err(), "{beside} {holds}: {read:?}");
+            }
         }
         Ok(())
     }

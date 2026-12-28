@@ -1496,3 +1496,136 @@ mod proxy_endpoint {
         Ok(())
     }
 }
+
+mod connect_limit {
+    use std::io::{self, ErrorKind, Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::super::connect::Connector;
+    use super::{
+        Activity, Dial, GrantAll, Profile, Proxy, ProxyHandle, Recorder, RunEgress, Stream,
+        TestResult, connect, read_reply, rules, scratch,
+    };
+
+    /// Longer than any step takes, unless a limit does not hold.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    const SHORT: Duration = Duration::from_millis(200);
+
+    const ESTABLISHED: &str = "HTTP/1.1 200 Connection Established\r\n\r\n";
+
+    /// Returns a public address, the last group of which is `last`: 1 is one
+    /// that answers.
+    fn address(last: u16) -> SocketAddr {
+        SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, last], 443))
+    }
+
+    /// Reaches an upstream that echoes at `address(1)`, and gets no answer
+    /// from any other address.
+    fn open(to: &SocketAddr, limit: Duration) -> io::Result<TcpStream> {
+        if *to != address(1) {
+            std::thread::sleep(limit);
+            return Err(ErrorKind::TimedOut.into());
+        }
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let stream = TcpStream::connect_timeout(&upstream.local_addr()?, limit)?;
+        std::thread::spawn(move || {
+            let (far, _) = upstream.accept()?;
+            io::copy(&mut &far, &mut &far)
+        });
+        Ok(stream)
+    }
+
+    /// Asks a proxy with the limits `each` and `total` for a host with the
+    /// addresses `dial` resolves to.
+    fn ask(
+        dial: Dial,
+        each: Duration,
+        total: Duration,
+    ) -> Result<(ProxyHandle, Stream, PathBuf), Box<dyn std::error::Error>> {
+        let dir = scratch()?;
+        let proxy = Proxy::bind(&dir.join("proxy.sock"))?.serve_with(
+            RunEgress {
+                rules: rules(Activity::Implement, Profile::Standard, None),
+                grants: Arc::new(GrantAll),
+                quota: Arc::default(),
+                sink: Arc::new(Recorder::default()),
+                review: None,
+                dial,
+            },
+            Connector { open, each, total },
+        )?;
+        let client = connect(
+            proxy.endpoint(),
+            "CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n",
+        )?;
+        client.set_read_timeout(Some(PATIENCE))?;
+        Ok((proxy, client, dir))
+    }
+
+    /// Stops `proxy` and removes its folder.
+    fn end(proxy: ProxyHandle, dir: &Path) -> TestResult {
+        proxy.stop();
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Reads as much as `expected` is long, and finds it there.
+    fn expect(client: &mut Stream, expected: &str) -> TestResult {
+        let mut got = vec![0_u8; expected.len()];
+        client.read_exact(&mut got)?;
+        assert_eq!(String::from_utf8_lossy(&got), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn of_a_silent_first_address_leads_to_the_second() -> TestResult {
+        let dial = Dial::System(|_, _| Ok(vec![address(2), address(1)]));
+        let asked = Instant::now();
+        let (proxy, mut client, dir) = ask(dial, SHORT, PATIENCE)?;
+        expect(&mut client, ESTABLISHED)?;
+        assert!(asked.elapsed() >= SHORT, "the first address had its time");
+        client.write_all(b"ping")?;
+        expect(&mut client, "ping")?;
+        end(proxy, &dir)
+    }
+
+    /// Without the total, the many addresses would take 20 seconds and the
+    /// single one 10.
+    #[test]
+    fn of_all_addresses_together_ends_in_a_502() -> TestResult {
+        let many = Dial::System(|_, _| Ok((2..102).map(address).collect()));
+        let one = Dial::System(|_, _| Ok(vec![address(2)]));
+        for (dial, each) in [(many, SHORT), (one, PATIENCE)] {
+            let total = SHORT * 3 / 2;
+            let asked = Instant::now();
+            let (proxy, mut client, dir) = ask(dial, each, total)?;
+            let reply = read_reply(&mut client)?;
+            let took = asked.elapsed();
+            assert!(reply.starts_with("HTTP/1.1 502 "), "{reply}");
+            assert!((total..PATIENCE / 2).contains(&took), "{took:?}");
+            end(proxy, &dir)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_end_a_silent_tunnel() -> TestResult {
+        let dial = Dial::System(|_, _| Ok(vec![address(1)]));
+        let (proxy, mut client, dir) = ask(dial, SHORT, SHORT)?;
+        expect(&mut client, ESTABLISHED)?;
+        std::thread::sleep(SHORT * 3);
+        client.write_all(b"ping")?;
+        expect(&mut client, "ping")?;
+        end(proxy, &dir)
+    }
+
+    #[test]
+    fn of_a_run_is_10_seconds_an_address_and_30_together() {
+        assert_eq!(Connector::SYSTEM.each, Duration::from_secs(10));
+        assert_eq!(Connector::SYSTEM.total, Duration::from_secs(30));
+    }
+}

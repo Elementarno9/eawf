@@ -2,9 +2,10 @@
 //!
 //! A live worker Run that has sent no line for its provider's
 //! `stall_seconds` is stalled: the supervisor steers it once, and cancels
-//! it when it is still silent at its `wall_seconds` after launch. The time
-//! it waits for a reviewer Run is no silence, up to a limit. Each of
-//! the two steps writes one `run.stall` record of the silence so far.
+//! it when it is still silent at its `wall_seconds` after launch, but no
+//! sooner than one more `stall_seconds` after the steer. The time it waits
+//! for a reviewer Run is no silence, up to a limit. Each of the two steps
+//! writes one `run.stall` record of the silence so far.
 //! `runtime.run.stalls.read` lists the stalls that stand.
 
 use std::collections::BTreeMap;
@@ -108,7 +109,8 @@ impl Stalls {
 pub(crate) enum Fired {
     /// Send the worker this steer with priority `next`.
     Steer(String),
-    /// Cancel the Run: it is still silent at its wall time.
+    /// Cancel the Run: it is past its wall time and left its steer
+    /// unanswered for a stall time.
     Cancel,
 }
 
@@ -122,7 +124,7 @@ pub(crate) struct StallWatch<'a> {
     run: RunKey,
     task: TaskKey,
     stall: Duration,
-    /// When the Run is cancelled while its stall stands.
+    /// The Run's wall time, before which no stall cancels it.
     wall_at: Instant,
     /// When the worker's last line arrived.
     heard_at: Instant,
@@ -133,8 +135,8 @@ pub(crate) struct StallWatch<'a> {
     /// The time spent waiting for reviewer Runs since the last line and
     /// before `review_since`, at most [`REVIEW_LIMIT`].
     reviewed: Duration,
-    /// Whether the standing silence was steered already.
-    steered: bool,
+    /// When the standing silence was steered; `None` before that.
+    steered_at: Option<Instant>,
 }
 
 impl<'a> StallWatch<'a> {
@@ -171,7 +173,8 @@ impl<'a> StallWatch<'a> {
 
     /// The stall clock of the attempt of `run`, working `task` in the
     /// repository `project`, starting now: stalled after `stall` of
-    /// silence, cancelled at `wall` after now while stalled.
+    /// silence, and cancelled when still silent `stall` after its steer, but
+    /// not before `wall` from now.
     fn with(
         stalls: &'a Stalls,
         project: ProjectCode,
@@ -191,21 +194,27 @@ impl<'a> StallWatch<'a> {
             heard_time: SystemTime::now(),
             review_since: None,
             reviewed: Duration::ZERO,
-            steered: false,
+            steered_at: None,
         }
     }
 
     /// When [`StallWatch::fire`] is due: the stall mark of the silence, and
-    /// once it was steered, the wall time, but not before the mark. A request
-    /// that waits for a reviewer Run now may use up what is left out.
+    /// once it was steered, the wall time, but not before the worker had a
+    /// stall time to answer the steer. A request that waits for a reviewer
+    /// Run now may use up what is left out of the silence.
     pub(crate) fn due(&self) -> Instant {
-        let left_out = self.review_since.map_or(self.reviewed, |_| REVIEW_LIMIT);
-        let mark = self.heard_at + self.stall + left_out;
-        if self.steered {
-            self.wall_at.max(mark)
-        } else {
-            mark
+        if let Some(steered_at) = self.steered_at {
+            return self.wall_at.max(steered_at + self.stall);
         }
+        let left_out = self.review_since.map_or(self.reviewed, |_| REVIEW_LIMIT);
+        self.heard_at + self.stall + left_out
+    }
+
+    /// Takes in that the steer [`StallWatch::fire`] asked for was sent or
+    /// given up just now: the worker's time to answer it runs from here, as
+    /// a full input can hold the steer back.
+    pub(crate) fn steer_sent(&mut self) {
+        self.steered_at = Some(Instant::now());
     }
 
     /// Takes in a line of the worker: the silence ends, and so does its
@@ -215,8 +224,7 @@ impl<'a> StallWatch<'a> {
         self.heard_time = SystemTime::now();
         self.review_since = self.review_since.map(|_| self.heard_at);
         self.reviewed = Duration::ZERO;
-        if self.steered {
-            self.steered = false;
+        if self.steered_at.take().is_some() {
             self.stalls.clear(&self.project, &self.run);
         }
     }
@@ -226,10 +234,10 @@ impl<'a> StallWatch<'a> {
     /// left out of its silence, however many wait at once, but no more than
     /// [`REVIEW_LIMIT`] between two of its lines: a request is no line, and a
     /// silent worker's processes can go on sending them. A silence already
-    /// steered runs on to the wall time.
+    /// steered runs on to its cancel.
     pub(crate) fn awaits_review(&mut self, waiting: bool) {
         match (waiting, self.review_since) {
-            (true, None) if !self.steered => self.review_since = Some(Instant::now()),
+            (true, None) if self.steered_at.is_none() => self.review_since = Some(Instant::now()),
             (false, Some(since)) => {
                 self.reviewed = REVIEW_LIMIT.min(self.reviewed + since.elapsed());
                 self.review_since = None;
@@ -268,10 +276,10 @@ impl<'a> StallWatch<'a> {
                 tracing::error!(run = self.run.as_str(), %error, "the run.stall record was not written");
             }
         }
-        if self.steered {
+        if self.steered_at.is_some() {
             return Fired::Cancel;
         }
-        self.steered = true;
+        self.steered_at = Some(Instant::now());
         if let Some(since) = utc_timestamp(self.heard_time) {
             self.stalls.stand(
                 &self.project,
@@ -330,11 +338,12 @@ mod tests {
 
     use eawf_model::keys::{RunKey, TaskKey};
     use serde_json::json;
+    use tokio::time::Instant;
 
     use super::{Fired, REVIEW_LIMIT, StallWatch, Stalls};
     use crate::repo_state::RepoState;
     use crate::resolve::repo_for;
-    use crate::scheduler::queue::testing::{Fixture, SUBSCRIPTION, TestResult, task};
+    use crate::scheduler::queue::testing::{Fixture, SUBSCRIPTION, TestResult, stop_clock, task};
 
     /// The stall mark of the watches below.
     const STALL: Duration = Duration::from_millis(100);
@@ -421,7 +430,7 @@ mod tests {
         watch.awaits_review(true);
         tokio::time::advance(Duration::from_secs(200)).await;
         watch.heard();
-        let heard = tokio::time::Instant::now();
+        let heard = Instant::now();
         assert_eq!(watch.due(), heard + STALL + REVIEW_LIMIT);
         tokio::time::advance(Duration::from_secs(200)).await;
         watch.awaits_review(false);
@@ -433,7 +442,7 @@ mod tests {
     async fn two_waits_in_one_silence_are_left_out_for_the_review_limit_in_total() -> TestResult {
         let stalls = Stalls::default();
         let mut watch = StallWatch::with(&stalls, "ABC".parse()?, keys()?, STALL, WALL);
-        let heard = tokio::time::Instant::now();
+        let heard = Instant::now();
         for _ in 0..2 {
             watch.awaits_review(true);
             tokio::time::advance(Duration::from_secs(200)).await;
@@ -448,9 +457,9 @@ mod tests {
     async fn a_steered_silence_keeps_its_wall_time_when_a_request_waits() -> TestResult {
         let stalls = Stalls::default();
         let mut watch = StallWatch::with(&stalls, "ABC".parse()?, keys()?, STALL, WALL);
-        let launched = tokio::time::Instant::now();
+        let launched = Instant::now();
         tokio::time::advance(STALL).await;
-        watch.steered = true;
+        watch.steer_sent();
         watch.awaits_review(true);
         assert_eq!(watch.due(), launched + WALL);
         Ok(())
@@ -474,18 +483,39 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn wall_time_before_the_mark_cancels_only_after_the_steer() -> TestResult {
+    #[tokio::test]
+    async fn run_reminded_after_its_wall_time_has_one_more_stall_time_each_time() -> TestResult {
         let fixture = Fixture::new("report", SUBSCRIPTION, 1, u64::MAX >> 20).await?;
         let state = repository(&fixture).await?;
         let stalls = Stalls::default();
-        let mut watch = StallWatch::with(&stalls, state.project().clone(), keys()?, WALL, STALL);
-        let mark = watch.due();
-        tokio::time::sleep_until(mark).await;
+        let _still = stop_clock();
+        let mut watch = StallWatch::with(&stalls, state.project().clone(), keys()?, STALL, STALL);
+        for _ in 0..2 {
+            tokio::time::advance(STALL).await;
+            assert!(matches!(watch.fire(&state, None).await, Fired::Steer(_)));
+            assert_eq!(watch.due(), Instant::now() + STALL);
+            watch.heard();
+        }
+        tokio::time::advance(STALL).await;
         assert!(matches!(watch.fire(&state, None).await, Fired::Steer(_)));
-        // The wall time is past, so the cancel is due at once.
-        assert_eq!(watch.due(), mark);
+        tokio::time::advance(STALL).await;
         assert_eq!(watch.fire(&state, None).await, Fired::Cancel);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_reminded_just_before_its_wall_time_is_cancelled_a_stall_time_later() -> TestResult
+    {
+        let fixture = Fixture::new("report", SUBSCRIPTION, 1, u64::MAX >> 20).await?;
+        let state = repository(&fixture).await?;
+        let stalls = Stalls::default();
+        let _still = stop_clock();
+        let wall = STALL + Duration::from_millis(1);
+        let mut watch = StallWatch::with(&stalls, state.project().clone(), keys()?, STALL, wall);
+        let reminded = watch.due();
+        tokio::time::advance(STALL).await;
+        assert!(matches!(watch.fire(&state, None).await, Fired::Steer(_)));
+        assert_eq!(watch.due(), reminded + STALL);
         Ok(())
     }
 

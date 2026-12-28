@@ -14,6 +14,7 @@ use eawf_platform::read;
 
 use crate::closed;
 use crate::hold;
+use crate::repo;
 use crate::run::{self, GitError};
 
 /// The call printing the branch a tree has checked out, by its full name; it
@@ -152,6 +153,43 @@ pub enum WorktreeError {
     Detached {
         /// The main checkout.
         main: PathBuf,
+    },
+    /// The branch the Task branch starts from is gone or has no commit yet.
+    #[error("the branch {base}, from which the worktree would start, is gone or has no commit")]
+    NoCommit {
+        /// The branch.
+        base: String,
+    },
+    /// There is no worktree of the Task, but a branch with the name of the
+    /// one it would be made on.
+    #[error(
+        "a branch named '{branch}' already exists and has no Task worktree; rename or delete it, then dispatch the Task again"
+    )]
+    BranchExists {
+        /// The branch.
+        branch: String,
+    },
+    /// git made the worktree and said so, but not at the commit it was to
+    /// start at.
+    #[error("the new worktree {} is not at its start commit {commit}: {found}", .path.display())]
+    NotAtStart {
+        /// The worktree's folder.
+        path: PathBuf,
+        /// The commit.
+        commit: String,
+        /// Where it is, or why git cannot say.
+        found: String,
+    },
+    /// The worktree was not made, and what the call left of it could not be
+    /// removed.
+    #[error("{failed}; what was made of the worktree {} is left, as it cannot be removed: {left}", .path.display())]
+    NotCleared {
+        /// The worktree's folder.
+        path: PathBuf,
+        /// Why the worktree was not made.
+        failed: Box<WorktreeError>,
+        /// Why it could not be removed.
+        left: Box<WorktreeError>,
     },
     /// The folder exists but is not a linked worktree of the repository.
     #[error("{} exists and is not a linked worktree", .path.display())]
@@ -294,7 +332,13 @@ fn base(branch: &str, task: &TaskKey) -> String {
 /// # Errors
 ///
 /// Returns [`WorktreeError::Detached`] when the branch must be named from
-/// `main` and `main` has no branch checked out, [`WorktreeError::NotAWorktree`] when `path` exists but is not a
+/// `main` and `main` has no branch checked out, [`WorktreeError::NoCommit`]
+/// when that branch has no commit or is gone before the worktree is made,
+/// [`WorktreeError::BranchExists`] when the Task branch is there without its
+/// worktree, [`WorktreeError::NotAtStart`] when git made the worktree
+/// elsewhere than at the commit of its base, [`WorktreeError::NotCleared`]
+/// when a worktree that was not made cannot be removed again,
+/// [`WorktreeError::NotAWorktree`] when `path` exists but is not a
 /// linked worktree, [`WorktreeError::Held`] when a git of an earlier hub is
 /// still at work on it, [`WorktreeError::Resetting`] when this process holds
 /// it, [`WorktreeError::Left`] when it was left for the operator,
@@ -304,9 +348,9 @@ fn base(branch: &str, task: &TaskKey) -> String {
 /// worktree, its HEAD among them, does not hold, a file git opens for the
 /// worktree is no regular file or, before a worktree is added, a file of
 /// another Task's that would hold git up cannot be set aside, and
-/// [`WorktreeError::Git`] when git cannot be started or does not end, the branch cannot be recorded
-/// or `git worktree add` fails, as for a branch that exists already. What a
-/// failed call made is removed, now or by the next one.
+/// [`WorktreeError::Git`] when git cannot be started or does not end, cannot
+/// read a branch or its commit, cannot record the branch or fails to make the
+/// worktree. What a failed call made is removed, now or by the next one.
 pub fn ensure(main: &Path, path: &Path, task: &TaskKey) -> Result<TaskWorktree, WorktreeError> {
     let was_there = path.exists();
     let tree = ensure_left(main, path, task)?;
@@ -429,8 +473,7 @@ fn ensure_within(
         // record without a worktree is written over by the next one.
         record(&adding, main, task, BRANCH, &branch)?;
         let started = start(&adding, main, task, &branch)?;
-        let made = add(main, path, task, &branch, started.as_deref(), limit, adding);
-        made?;
+        add(main, path, task, &branch, &started, limit, adding)?;
         listed_git_dir(main, path)?
     };
     // The jail binds every pointer file read-only, so each must exist; git
@@ -471,28 +514,30 @@ fn ensure_within(
 
 /// Adds the worktree `path` of `task` on the new branch `branch` in the turn
 /// `adding`, then checks out its files, each call for at most `limit`. The
-/// branch and the files are those of `started`, which [`start`] returned:
+/// branch and the files are those of `commit`, which [`start`] returned:
 /// the main checkout may get a commit meanwhile, and the files of another
 /// one than the branch is at would undo it in the Task's commit.
 ///
 /// # Errors
 ///
-/// Returns [`GitError`] when a call fails or does not end; what it made is
-/// removed as [`clear_failed`] says.
+/// Returns [`WorktreeError::Git`] when a call fails or does not end,
+/// [`WorktreeError::NotAtStart`] when the worktree is not at `commit` after
+/// all, and [`WorktreeError::NoCommit`] when the base is gone by then. What it
+/// made is removed as [`clear_failed`] says.
 fn add(
     main: &Path,
     path: &Path,
     task: &TaskKey,
     branch: &str,
-    started: Option<&str>,
+    commit: &str,
     limit: Duration,
     adding: Alone,
-) -> Result<(), GitError> {
+) -> Result<(), WorktreeError> {
     // git creates the missing parent folders of the new worktree. Its files
     // come after, as they may take long and the next worktree of the
     // repository need not wait for them.
     let reason = lock_reason(task);
-    let mut add: Vec<&std::ffi::OsStr> = vec![
+    let add: [&std::ffi::OsStr; 10] = [
         "worktree".as_ref(),
         "add".as_ref(),
         "--no-checkout".as_ref(),
@@ -502,36 +547,90 @@ fn add(
         "-b".as_ref(),
         branch.as_ref(),
         path.as_os_str(),
+        commit.as_ref(),
     ];
-    // Without a commit git finds none there, and fails; left out, it would
-    // take what the main checkout has checked out by now.
-    let base = base(branch, task);
-    add.push(started.unwrap_or(&base).as_ref());
     let made = closed::making(path, main, &add, limit);
     drop(adding);
-    // Without a commit there is nothing to check out.
-    let Some(commit) = started else {
-        return made.map(drop);
-    };
     // Closed too, as a filter or a hook may be a script of the branch, which
     // earlier Runs wrote.
-    let made =
-        made.and_then(|_| closed::checked(path, &["read-tree", "--reset", "-u", commit], limit));
-    if let Err(error) = &made {
-        clear_failed(main, path, task, commit, error);
-    }
-    made.map(drop)
+    made.and_then(|_| closed::checked(path, &["read-tree", "--reset", "-u", commit], limit))
+        .map_err(WorktreeError::from)
+        .and_then(|_| at_start(path, commit, limit))
+        // Recovery goes back to the base, so one deleted since its commit was
+        // read is refused like one that was never there.
+        .and_then(|()| base_commit(main, task, branch, limit))
+        .map(drop)
+        .map_err(|failed| clear_failed(main, path, task, commit, failed))
 }
 
-/// Removes what the git call that failed with `error` left of the new
+/// Checks that the new worktree `path` has `commit` checked out and that git
+/// can read it, whatever status `git worktree add` gave.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::NotAtStart`] when it does not and
+/// [`WorktreeError::Git`] when git cannot be started or does not end.
+fn at_start(path: &Path, commit: &str, limit: Duration) -> Result<(), WorktreeError> {
+    let args = ["rev-parse", "--verify", "HEAD^{commit}"];
+    let head = run::decoded(&closed::closed(path, &args, limit)?);
+    let found = match (head.status, head.stdout.trim()) {
+        (Some(0), at) if at == commit => return Ok(()),
+        (Some(0), at) => format!("it is at {at}"),
+        _ => format!("git reads no commit there: {}", head.stderr),
+    };
+    Err(WorktreeError::NotAtStart {
+        path: path.to_path_buf(),
+        commit: commit.to_owned(),
+        found,
+    })
+}
+
+/// Returns the commit the [`base`] of the branch `branch` of `task` is at.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::NoCommit`] when it has none or is gone, and
+/// [`WorktreeError::Git`] when git cannot read it.
+fn base_commit(
+    main: &Path,
+    task: &TaskKey,
+    branch: &str,
+    limit: Duration,
+) -> Result<String, WorktreeError> {
+    let base = base(branch, task);
+    repo::branch_commit(main, &base, limit)?.ok_or_else(|| WorktreeError::NoCommit {
+        base: base.strip_prefix(HEADS).unwrap_or(&base).to_owned(),
+    })
+}
+
+/// Removes what an [`add`] that failed with `failed` left of the new
 /// worktree `path` of `task`, whose branch started at `commit`. It stays
 /// while a process of that call may still write there, for the next
-/// [`ensure`] to remove once none does.
-fn clear_failed(main: &Path, path: &Path, task: &TaskKey, commit: &str, error: &GitError) {
-    if !matches!(error, GitError::TimedOut { gone: false, .. }) {
-        // Its own failure is met again by the next call, which also
-        // takes the record back.
-        let _ = remove_unfinished(main, path, task, commit);
+/// [`ensure`] to remove once none does. The next one also takes the record
+/// back.
+///
+/// Returns `failed`, in a [`WorktreeError::NotCleared`] when the removal
+/// failed too.
+fn clear_failed(
+    main: &Path,
+    path: &Path,
+    task: &TaskKey,
+    commit: &str,
+    failed: WorktreeError,
+) -> WorktreeError {
+    if matches!(
+        failed,
+        WorktreeError::Git(GitError::TimedOut { gone: false, .. })
+    ) {
+        return failed;
+    }
+    match remove_unfinished(main, path, task, commit) {
+        Ok(()) => failed,
+        Err(left) => WorktreeError::NotCleared {
+            path: path.to_path_buf(),
+            failed: Box::new(failed),
+            left: Box::new(left),
+        },
     }
 }
 
@@ -571,9 +670,8 @@ fn recorded(main: &Path, task: &TaskKey, field: &str) -> Result<Option<String>, 
 }
 
 /// Returns what the git call `args` prints in the repository of `main`,
-/// trimmed; `None` when it exits 1, as `git config`, `rev-parse --verify`,
-/// `show-ref --verify` and `symbolic-ref` do, the last three with `--quiet`,
-/// for what does not exist.
+/// trimmed; `None` when it exits 1, as `git config`, `rev-parse --verify` and
+/// `symbolic-ref` do, the last two with `--quiet`, for what does not exist.
 ///
 /// # Errors
 ///
@@ -595,7 +693,7 @@ fn answer(main: &Path, args: &[&str]) -> Result<Option<String>, GitError> {
 /// # Errors
 ///
 /// Returns [`GitError`] when git cannot be started or cannot write the
-/// configuration, as while another program writes it.
+/// configuration, as when another program holds its lock for too long.
 fn record(
     _adding: &Alone,
     main: &Path,
@@ -613,27 +711,28 @@ fn record(
 /// hub.
 ///
 /// Returns the commit the branch starts at, that of its [`base`] whatever
-/// `main` has checked out by now; `None`, with nothing recorded, when the
-/// branch exists or its base has no commit, as git makes nothing then.
+/// `main` has checked out by now.
 ///
 /// # Errors
 ///
-/// As [`record`] and [`answer`].
+/// With nothing recorded: [`WorktreeError::BranchExists`] when the branch does,
+/// [`WorktreeError::NoCommit`] when its base has no commit, and
+/// [`WorktreeError::Git`] when git cannot read either or as [`record`].
 fn start(
     adding: &Alone,
     main: &Path,
     task: &TaskKey,
     branch: &str,
-) -> Result<Option<String>, GitError> {
+) -> Result<String, WorktreeError> {
     let reference = format!("{HEADS}{branch}");
-    let exists = answer(main, &["show-ref", "--verify", "--quiet", &reference])?;
-    let commit = format!("{}^{{commit}}", base(branch, task));
-    let head = answer(main, &["rev-parse", "--verify", "--quiet", &commit])?;
-    let (None, Some(commit)) = (exists, head) else {
-        return Ok(None);
-    };
+    if repo::branch_commit(main, &reference, run::CALL_LIMIT)?.is_some() {
+        return Err(WorktreeError::BranchExists {
+            branch: branch.to_owned(),
+        });
+    }
+    let commit = base_commit(main, task, branch, run::CALL_LIMIT)?;
     record(adding, main, task, STARTED, &commit)?;
-    Ok(Some(commit))
+    Ok(commit)
 }
 
 /// Takes back what [`start`] recorded for `task`, in a turn of [`ADDING`] of
@@ -1507,11 +1606,11 @@ mod tests {
         fs::write(heads.join("main"), format!("{folder}{object}\n"))?;
         let base = super::start(&adding, &main, &task, "main-abc-0001");
 
-        for (failed, call) in [(branch, "show-ref"), (base, "rev-parse")] {
+        for (failed, reason) in [(branch, "missing object"), (base, object)] {
             assert!(
-                matches!(&failed, Err(super::GitError::Failed { command, .. })
-                    if command.starts_with(call)),
-                "{call}: {failed:?}"
+                matches!(&failed, Err(WorktreeError::Git(super::GitError::Failed { stderr, .. }))
+                    if stderr.contains(reason)),
+                "{reason}: {failed:?}"
             );
         }
         assert_eq!(super::recorded(&main, &task, super::STARTED)?, None);
@@ -1530,13 +1629,219 @@ mod tests {
         for _ in 0..2 {
             let failed = ensure(&main, &path, &task);
             assert!(
-                matches!(&failed, Err(WorktreeError::Git(super::GitError::Failed { command, .. }))
-                    if command.contains("worktree add")),
+                matches!(&failed, Err(WorktreeError::NoCommit { base }) if base == "main"),
                 "{failed:?}"
             );
             assert_eq!(super::recorded(&main, &task, super::STARTED)?, None);
-            assert!(!path.exists());
+            nothing_made(&main, &path, "main-abc-0001")?;
         }
+        Ok(())
+    }
+
+    /// Checks that no folder, git directory or branch is left of the
+    /// worktree `path` on `branch`.
+    fn nothing_made(main: &Path, path: &Path, branch: &str) -> TestResult {
+        assert!(!path.exists(), "the folder is left");
+        let name = path.file_name().ok_or("no name")?;
+        assert!(!super::linked(main).join(name).exists(), "its git is left");
+        let reference = format!("refs/heads/{branch}");
+        assert!(
+            git(main, &["show-ref", "--verify", &reference]).is_err(),
+            "the branch is left"
+        );
+        Ok(())
+    }
+
+    /// Returns the file of the object `name` of the repository `main`.
+    fn object(main: &Path, name: &str) -> Result<PathBuf, Box<dyn Error>> {
+        let id = crate::run::checked(main, &["rev-parse", name])?;
+        let (folder, file) = id.trim().split_at(2);
+        Ok(main.join(".git").join("objects").join(folder).join(file))
+    }
+
+    /// The base is deleted, alone or with its commit, once that was read.
+    #[test]
+    fn a_base_that_vanishes_before_the_add_leaves_no_worktree() -> TestResult {
+        for with_commit in [false, true] {
+            let root = tempfile::tempdir()?;
+            let main = plain_root(&root)?.join("main");
+            repository(&main, "main")?;
+            git(&main, &["checkout", "--quiet", "-b", "feature"])?;
+            git(&main, &["commit", "--quiet", "--allow-empty", "-m", "two"])?;
+            let commit = object(&main, "feature")?;
+            git(&main, &["checkout", "--quiet", "main"])?;
+            let trees = main.join("trees");
+            let other = ensure(&main, &trees.join("abc-0002"), &"ABC-0002".parse()?)?;
+            fs::write(other.path.join("file"), "uncommitted\n")?;
+            let (task, path) = ("ABC-0001".parse()?, trees.join("abc-0001"));
+            let branch = "feature-abc-0001";
+            let adding = super::Alone::with(&main, super::ADDING);
+            super::record(&adding, &main, &task, super::BRANCH, branch)?;
+            let started = super::start(&adding, &main, &task, branch)?;
+
+            git(&main, &["branch", "--quiet", "-D", "feature"])?;
+            if with_commit {
+                // Windows removes no file that is read-only.
+                fs::rename(&commit, root.path().join("lost"))?;
+            }
+            let limit = Duration::from_secs(20);
+            let added = super::add(&main, &path, &task, branch, &started, limit, adding);
+
+            if with_commit {
+                assert!(matches!(&added, Err(WorktreeError::Git(_))), "{added:?}");
+            } else {
+                assert!(
+                    matches!(&added, Err(WorktreeError::NoCommit { base }) if base == "feature"),
+                    "{added:?}"
+                );
+            }
+            nothing_made(&main, &path, branch)?;
+            assert_eq!(
+                fs::read_to_string(other.path.join("file"))?,
+                "uncommitted\n"
+            );
+            assert_eq!(ensure(&main, &other.path, &"ABC-0002".parse()?)?, other);
+        }
+        Ok(())
+    }
+
+    /// git adds a worktree without files whatever its commit holds.
+    #[test]
+    fn a_start_commit_with_no_tree_to_read_leaves_no_worktree() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let main = plain_root(&root)?.join("main");
+        repository(&main, "main")?;
+        let task: TaskKey = "ABC-0001".parse()?;
+        let path = main.join("trees").join("abc-0001");
+        let tree = object(&main, "main^{tree}")?;
+        let lost = root.path().join("lost");
+        fs::rename(&tree, &lost)?;
+
+        let refused = ensure(&main, &path, &task);
+
+        assert!(
+            matches!(&refused, Err(WorktreeError::Git(super::GitError::Failed { command, .. }))
+                if command.starts_with("read-tree")),
+            "{refused:?}"
+        );
+        nothing_made(&main, &path, "main-abc-0001")?;
+        fs::rename(&lost, &tree)?;
+        ensure(&main, &path, &task)?;
+        assert!(path.join("file").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn a_worktree_that_cannot_be_removed_again_names_both_failures() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let main = plain_root(&root)?.join("main");
+        repository(&main, "main")?;
+        let task: TaskKey = "ABC-0001".parse()?;
+        let path = main.join("trees").join("abc-0001");
+        let tree = object(&main, "main^{tree}")?;
+        let lost = root.path().join("lost");
+        fs::rename(&tree, &lost)?;
+        let lock = main.join(".git").join("packed-refs.lock");
+        fs::write(&lock, "")?;
+
+        let refused = ensure(&main, &path, &task).unwrap_err();
+
+        assert!(
+            matches!(&refused, WorktreeError::NotCleared { path: named, .. } if *named == path),
+            "{refused:?}"
+        );
+        let text = refused.to_string();
+        for fault in ["read-tree", "packed-refs.lock"] {
+            assert!(text.contains(fault), "{fault}: {text}");
+        }
+        fs::remove_file(&lock)?;
+        fs::rename(&lost, &tree)?;
+        ensure(&main, &path, &task)?;
+        assert!(path.join("file").is_file(), "the next call removes it");
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_worktree_must_be_at_its_start_commit() -> TestResult {
+        let (_root, main, tree, _other) = trees()?;
+        let limit = Duration::from_secs(20);
+        let started = crate::run::checked(&main, &["rev-parse", "main"])?;
+        super::at_start(&tree.path, started.trim(), limit)?;
+
+        let commit = ["commit", "--quiet", "--allow-empty", "-m", "two"];
+        git(&tree.path, &commit)?;
+        let moved = crate::run::checked(&tree.path, &["rev-parse", "HEAD"])?;
+        git(&main, &["branch", "--quiet", "keep", &tree.branch])?;
+        let ahead = super::at_start(&tree.path, started.trim(), limit);
+        git(&tree.path, &["symbolic-ref", "HEAD", "refs/heads/unborn"])?;
+        let unborn = super::at_start(&tree.path, started.trim(), limit);
+
+        for (refused, reason) in [(ahead, moved.trim()), (unborn, "no commit")] {
+            assert!(
+                matches!(&refused, Err(WorktreeError::NotAtStart { found, .. })
+                    if found.contains(reason)),
+                "{reason}: {refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Names the main checkout to the copy of a test that runs with a stub
+    /// git on its `PATH`.
+    #[cfg(unix)]
+    const LOSING_GIT_MAIN: &str = "EAWF_TEST_LOSING_GIT_MAIN";
+
+    /// Runs again in a process whose git succeeds at `worktree add` and
+    /// loses the new branch at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_added_without_its_commit_is_removed() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if let Some(main) = std::env::var_os(LOSING_GIT_MAIN) {
+            let main = PathBuf::from(main);
+            let path = main.join("trees").join("abc-0001");
+            let refused = ensure(&main, &path, &"ABC-0001".parse()?);
+            assert!(
+                matches!(&refused, Err(WorktreeError::NotAtStart { .. })),
+                "{refused:?}"
+            );
+            return nothing_made(&main, &path, "main-abc-0001");
+        }
+        let root = tempfile::tempdir()?;
+        let main = plain_root(&root)?.join("main");
+        repository(&main, "main")?;
+        let path = std::env::var_os("PATH").ok_or("no PATH")?;
+        let real = std::env::split_paths(&path)
+            .map(|folder| folder.join("git"))
+            .find(|git| git.is_file())
+            .ok_or("no git on PATH")?;
+        let stub = root.path().join("git");
+        let script = format!(
+            "#!/bin/sh\n'{}' \"$@\" || exit\ncase \"$*\" in *'worktree add'*)\n  rm '{}' ;;\nesac\n",
+            real.display(),
+            main.join(".git/refs/heads/main-abc-0001").display()
+        );
+        fs::write(&stub, script)?;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+        let folders =
+            std::iter::once(root.path().to_path_buf()).chain(std::env::split_paths(&path));
+        let output = Command::new(std::env::current_exe()?)
+            .args([
+                "worktree::tests::a_worktree_added_without_its_commit_is_removed",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("PATH", std::env::join_paths(folders)?)
+            .env(LOSING_GIT_MAIN, &main)
+            .stdin(Stdio::null())
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 
@@ -2262,13 +2567,20 @@ mod tests {
         let task: TaskKey = "ABC-0001".parse()?;
         let path = main.join("trees").join("abc-0001");
         let adding = super::Alone::with(&main, super::ADDING);
-        let started = super::start(&adding, &main, &task, "main-abc-0001")?.ok_or("no commit")?;
+        let started = super::start(&adding, &main, &task, "main-abc-0001")?;
         fs::write(main.join("file"), "two\n")?;
         git(&main, &["commit", "--quiet", "-a", "-m", "two"])?;
 
         let limit = Duration::from_secs(20);
-        let commit = Some(started.as_str());
-        super::add(&main, &path, &task, "main-abc-0001", commit, limit, adding)?;
+        super::add(
+            &main,
+            &path,
+            &task,
+            "main-abc-0001",
+            &started,
+            limit,
+            adding,
+        )?;
 
         let branch = fs::read_to_string(main.join(".git/refs/heads/main-abc-0001"))?;
         assert_eq!(branch.trim(), started);
@@ -2296,37 +2608,20 @@ mod tests {
 
         let adding = super::Alone::with(&main, super::ADDING);
         let started = super::start(&adding, &main, &task, branch)?;
-        super::add(
-            &main,
-            &path,
-            &task,
-            branch,
-            started.as_deref(),
-            limit,
-            adding,
-        )?;
+        super::add(&main, &path, &task, branch, &started, limit, adding)?;
 
-        assert_eq!(started.as_deref(), Some(feature.trim()));
+        assert_eq!(started, feature.trim());
         let made = fs::read_to_string(main.join(".git/refs/heads").join(branch))?;
         assert_eq!(made, feature);
         assert_eq!(fs::read_to_string(path.join("file"))?, "one\n");
 
         // The first branch may be gone by then.
-        let (task, path) = ("ABC-0002".parse()?, main.join("trees").join("abc-0002"));
         let adding = super::Alone::with(&main, super::ADDING);
-        let started = super::start(&adding, &main, &task, "gone-abc-0002")?;
-        let branch = "gone-abc-0002";
-        let added = super::add(
-            &main,
-            &path,
-            &task,
-            branch,
-            started.as_deref(),
-            limit,
-            adding,
+        let gone = super::start(&adding, &main, &"ABC-0002".parse()?, "gone-abc-0002");
+        assert!(
+            matches!(&gone, Err(WorktreeError::NoCommit { base }) if base == "gone"),
+            "{gone:?}"
         );
-        assert!(added.is_err(), "{started:?}");
-        assert!(!path.exists());
         Ok(())
     }
 
@@ -2541,11 +2836,16 @@ mod tests {
             gone,
         };
 
-        super::clear_failed(&main, &tree.path, &task, head.trim(), &killed(false));
+        let clear = |gone| {
+            let failed = WorktreeError::Git(killed(gone));
+            let error = super::clear_failed(&main, &tree.path, &task, head.trim(), failed.clone());
+            assert_eq!(error, failed);
+        };
+        clear(false);
         assert!(tree.path.join("file").is_file(), "it may still be written");
         assert!(tree.git_dir.join("locked").is_file());
 
-        super::clear_failed(&main, &tree.path, &task, head.trim(), &killed(true));
+        clear(true);
         assert!(!tree.path.exists());
         assert!(!tree.git_dir.exists());
         Ok(())
@@ -2598,10 +2898,7 @@ mod tests {
         let refused = ensure(&main, &tree.path, &"ABC-0001".parse()?);
 
         assert!(
-            matches!(
-                &refused,
-                Err(WorktreeError::Git(super::GitError::Failed { .. }))
-            ),
+            matches!(&refused, Err(WorktreeError::BranchExists { .. })),
             "{refused:?}"
         );
         assert_eq!(fs::read_to_string(&branch)?, head);
@@ -2984,10 +3281,8 @@ mod tests {
         for _ in 0..2 {
             let refused = ensure(&main, &path, &task);
             assert!(
-                matches!(
-                    &refused,
-                    Err(WorktreeError::Git(super::GitError::Failed { .. }))
-                ),
+                matches!(&refused, Err(WorktreeError::BranchExists { branch })
+                    if branch == "main-abc-0001"),
                 "{refused:?}"
             );
             assert_eq!(fs::read_to_string(&branch)?, head);

@@ -26,6 +26,27 @@ const CONFIG_WAITS: [Duration; 5] = [
     Duration::from_millis(200),
 ];
 
+/// How long a call waits for the lock another program holds on the
+/// configuration file it writes, unless its own limit is shorter.
+const LOCK_LIMIT: Duration = Duration::from_secs(5);
+
+/// The waits before such a call runs again. Together with the runs between
+/// them they end just before [`LOCK_LIMIT`].
+const LOCK_WAITS: [Duration; 12] = [
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(300),
+    Duration::from_millis(400),
+    Duration::from_millis(500),
+    Duration::from_millis(600),
+    Duration::from_millis(700),
+    Duration::from_millis(800),
+    Duration::from_millis(900),
+];
+
 /// The status git exits with when it dies.
 const DIED: i32 = 128;
 
@@ -94,7 +115,7 @@ pub(crate) struct Output {
 ///
 /// Returns [`GitError::Spawn`] when git cannot be started and
 /// [`GitError::Failed`] when a read of the configuration missed a file, as
-/// [`past_a_replaced_config`] says.
+/// [`past_a_busy_config`] says.
 pub(crate) fn output<I, S>(dir: &Path, args: I) -> Result<Output, GitError>
 where
     I: IntoIterator<Item = S>,
@@ -103,7 +124,7 @@ where
     let args: Vec<S> = args.into_iter().collect();
     let mut call = git(dir, &args);
     call.stdin(Stdio::null());
-    let output = past_a_replaced_config(&args, Duration::MAX, || {
+    let output = past_a_busy_config(&args, Duration::MAX, || {
         call.output().map_err(|error| spawn_failed(&error))
     })?;
     Ok(decoded(&output))
@@ -116,18 +137,46 @@ fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Command {
     // the locale but for the language of their messages.
     #[cfg(windows)]
     git.env("LANGUAGE", "C");
-    // So does [`missed_a_file`], on every system. A read starts no program.
-    if reads_config(args) {
+    // So do [`missed_a_file`] and [`config_locked`], on every system. A
+    // `git config` starts no program.
+    if is_config(args) {
         git.env("LC_ALL", "C");
     }
     git.arg("-C").arg(dir).args(args);
     git
 }
 
+/// Whether `args` are those of a `git config`.
+fn is_config<S: AsRef<OsStr>>(args: &[S]) -> bool {
+    args.first().is_some_and(|arg| arg.as_ref() == "config")
+}
+
 /// Whether `args` are those of a `git config` that prints settings.
 fn reads_config<S: AsRef<OsStr>>(args: &[S]) -> bool {
     let is_get = |arg: &S| arg.as_ref().as_encoded_bytes().starts_with(b"--get");
-    args.first().is_some_and(|arg| arg.as_ref() == "config") && args.iter().any(is_get)
+    is_config(args) && args.iter().any(is_get)
+}
+
+/// Runs `call`, the git call of `args` that has `limit`, as
+/// [`past_a_replaced_config`], and again while [`config_locked`], for at most
+/// [`LOCK_LIMIT`]. The lock is never removed, as its holder may live.
+///
+/// Returns what the last run gave back.
+///
+/// # Errors
+///
+/// As [`past_a_replaced_config`].
+fn past_a_busy_config<S: AsRef<OsStr>>(
+    args: &[S],
+    limit: Duration,
+    mut call: impl FnMut() -> Result<std::process::Output, GitError>,
+) -> Result<std::process::Output, GitError> {
+    let started = Instant::now();
+    let locked = |output: &std::process::Output| config_locked(args, output);
+    repeated(&LOCK_WAITS, limit.min(LOCK_LIMIT), locked, || {
+        let left = limit.saturating_sub(started.elapsed());
+        past_a_replaced_config(args, left, &mut call)
+    })
 }
 
 /// Runs `call`, the git call of `args` that has `limit`, on Windows as
@@ -161,8 +210,8 @@ fn past_a_replaced_config<S: AsRef<OsStr>>(
 /// Runs `call`, and again after each of `waits` while its output is `refused`
 /// and `limit` has not passed. This is safe for every command that dies as
 /// [`config_refused`] says, as git reads its configuration before it changes
-/// anything, for one that only reads, and for one [`write_refused`] is true
-/// of.
+/// anything, for one that only reads, and for one [`write_refused`] or
+/// [`config_locked`] is true of.
 ///
 /// Returns what the last run gave back.
 ///
@@ -224,11 +273,25 @@ fn config_refused(output: &std::process::Output) -> bool {
 /// as it was, and no lock is left. A malformed file has status 3 too, and the
 /// lock of another writer 255, both without these words.
 fn write_refused<S: AsRef<OsStr>>(args: &[S], output: &std::process::Output) -> bool {
-    args.first().is_some_and(|arg| arg.as_ref() == "config")
+    is_config(args)
         && matches!(output.status.code(), Some(3 | 4 | 255))
         && String::from_utf8_lossy(&output.stderr)
             .lines()
             .any(|line| line.ends_with(": Permission denied"))
+}
+
+/// Whether `output` is of the `git config` call `args` that found the file it
+/// writes locked by another program. git takes that lock before it changes
+/// anything. Another command that prints these words may have changed
+/// something by then: `git worktree add` writes the configuration after it
+/// made the branch.
+fn config_locked<S: AsRef<OsStr>>(args: &[S], output: &std::process::Output) -> bool {
+    is_config(args)
+        && output.status.code() == Some(255)
+        && String::from_utf8_lossy(&output.stderr).lines().any(|line| {
+            line.starts_with("error: could not lock config file ")
+                && line.ends_with(": File exists")
+        })
 }
 
 /// Decodes what a call gave back.
@@ -262,7 +325,7 @@ pub(crate) fn within<S: AsRef<OsStr>>(
     input: Option<&File>,
 ) -> Result<std::process::Output, GitError> {
     let deadline = Instant::now() + limit;
-    past_a_replaced_config(args, limit, || once(dir, args, (limit, deadline), input))
+    past_a_busy_config(args, limit, || once(dir, args, (limit, deadline), input))
 }
 
 /// One run of [`within`], whose `limit` ends at `deadline`.
@@ -396,8 +459,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        CALL_LIMIT, CONFIG_WAITS, GitError, config_refused, git, missed_a_file, reads_config,
-        repeated, within, write_refused,
+        CALL_LIMIT, CONFIG_WAITS, GitError, LOCK_LIMIT, LOCK_WAITS, config_locked, config_refused,
+        git, missed_a_file, past_a_busy_config, reads_config, repeated, within, write_refused,
     };
 
     /// A repository whose configuration no git can open until this is
@@ -740,6 +803,151 @@ mod tests {
         assert!(freed.join().is_ok());
         assert_eq!(written.status, Some(0), "{}", written.stderr);
         Ok(())
+    }
+
+    /// The setting the tests of a held configuration lock write.
+    const SET: [&str; 5] = ["config", "--local", "--replace-all", "abc.setting", "one"];
+
+    /// Makes a repository in `dir` whose configuration another program has
+    /// locked. Returns the lock.
+    fn locked(dir: &Path) -> Result<std::path::PathBuf, Box<dyn Error>> {
+        let made = within(dir, &["init", "--quiet"], CALL_LIMIT, None)?;
+        assert!(made.status.success(), "{made:?}");
+        let lock = dir.join(".git").join("config.lock");
+        fs::write(&lock, "theirs")?;
+        Ok(lock)
+    }
+
+    #[test]
+    fn config_lock_released_after_one_second_lets_the_call_succeed() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let lock = locked(dir.path())?;
+        let started = Instant::now();
+        let freed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            fs::remove_file(lock)
+        });
+
+        let written = super::output(dir.path(), SET)?;
+
+        assert_eq!(written.status, Some(0), "{}", written.stderr);
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert!(freed.join().is_ok_and(|removed| removed.is_ok()));
+        let read = super::output(dir.path(), ["config", "--get-all", "abc.setting"])?;
+        assert_eq!(read.stdout, "one\n");
+        Ok(())
+    }
+
+    #[test]
+    fn config_lock_that_stays_fails_in_the_callers_time_with_gits_words()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let lock = locked(dir.path())?;
+        // Far less than the hub waits for a lock where the caller has time.
+        let limit = Duration::from_secs(1);
+        let started = Instant::now();
+
+        let refused = past_a_busy_config(&SET, limit, || {
+            git(dir.path(), &SET)
+                .output()
+                .map_err(|error| super::spawn_failed(&error))
+        })?;
+
+        assert!(started.elapsed() >= Duration::from_millis(100), "it waited");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(refused.status.code(), Some(255), "{refused:?}");
+        let text = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(text.contains("could not lock config file"), "{text}");
+        assert_eq!(fs::read_to_string(&lock)?, "theirs");
+        Ok(())
+    }
+
+    #[test]
+    fn config_lock_waits_grow_and_end_within_five_seconds() {
+        assert_eq!(LOCK_LIMIT, Duration::from_secs(5));
+        assert!(LOCK_WAITS.is_sorted_by(|one, next| one < next));
+        let whole: Duration = LOCK_WAITS.iter().sum();
+        assert!(whole < LOCK_LIMIT && whole > LOCK_LIMIT * 9 / 10);
+    }
+
+    #[test]
+    fn config_lock_is_the_only_file_that_exists_a_call_waits_for() -> Result<(), Box<dyn Error>> {
+        for file in [
+            ".git/config",
+            "C:/abc/.git/config",
+            "/abc d/config.worktree",
+        ] {
+            let held = printed(
+                255,
+                &format!("error: could not lock config file {file}: File exists\n"),
+            );
+            assert!(config_locked(&SET, &held), "{file}");
+            assert!(!config_locked(&["worktree", "add"], &held), "{file}");
+        }
+        for (code, stderr) in [
+            (
+                255,
+                "error: could not lock config file .git/config: No such file or directory\n",
+            ),
+            (
+                128,
+                "fatal: Unable to create '.git/index.lock': File exists.\n",
+            ),
+            (
+                255,
+                "error: Unable to create '.git/refs/heads/made.lock': File exists.\n",
+            ),
+            (3, "error: invalid config file .git/config\n"),
+            (5, ""),
+        ] {
+            let runs = Cell::new(0);
+            past_a_busy_config(&SET, CALL_LIMIT, || {
+                runs.set(runs.get() + 1);
+                Ok(printed(code, stderr))
+            })?;
+            assert_eq!(runs.get(), 1, "{stderr}");
+        }
+        Ok(())
+    }
+
+    /// A second run would say that the branch exists.
+    #[test]
+    fn config_lock_met_after_a_branch_was_made_is_not_retried() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let lock = locked(dir.path())?;
+        fs::remove_file(&lock)?;
+        let ran = |args: &[&str]| within(dir.path(), args, CALL_LIMIT, None);
+        let settings = ["-c", "user.name=eawf fixture", "-c", "user.email="];
+        let commit = ["commit", "--quiet", "--allow-empty", "-m", "one"];
+        for args in [
+            &[&settings[..], &commit].concat()[..],
+            &["config", "branch.autoSetupMerge", "always"],
+            &["branch", "base"],
+        ] {
+            let done = ran(args)?;
+            assert!(done.status.success(), "{done:?}");
+        }
+        fs::write(&lock, "theirs")?;
+
+        let tree = dir.path().join("tree");
+        let tree = tree.to_string_lossy();
+        let failed = ran(&["worktree", "add", "-b", "made", &tree, "base"])?;
+
+        let text = String::from_utf8_lossy(&failed.stderr).into_owned();
+        assert!(!failed.status.success(), "{text}");
+        assert!(text.contains("could not lock config file"), "{text}");
+        assert!(!text.contains("already exists"), "{text}");
+        assert!(ran(&["rev-parse", "--verify", "made"])?.status.success());
+        Ok(())
+    }
+
+    #[test]
+    fn config_lock_words_are_gits_own_in_every_locale() {
+        for args in [&SET[..], &["config", "--get", "abc.setting"]] {
+            let call = git(Path::new("."), args);
+            let locale = call.get_envs().find(|(name, _)| *name == "LC_ALL");
+            assert_eq!(locale, Some(("LC_ALL".as_ref(), Some("C".as_ref()))));
+        }
     }
 
     #[test]

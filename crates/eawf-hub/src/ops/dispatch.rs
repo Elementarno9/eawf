@@ -6,7 +6,8 @@
 //! records the new QUEUED Run under the request's key and starts its
 //! supervisor; a route no worker can take is answered with the operator's
 //! session instead. `runtime.run.control.request` passes a steer, an
-//! interrupt or a cancel on to a live Run of this hub.
+//! interrupt or a cancel on to a live Run of this hub, and ends a cancelled
+//! Run that has no worker itself.
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -579,15 +580,16 @@ async fn start_on(
 }
 
 /// Sends the control `request` names to its live Run. A cancel ends a Run
-/// that has no worker yet at once: one that waits for admission, and a
-/// QUEUED one this hub could not launch after a restart.
+/// that has no worker at once: one that waits for admission, a QUEUED one
+/// this hub could not launch after a restart, and one whose record alone
+/// says RUNNING.
 ///
 /// # Errors
 ///
 /// Refuses a key that sent another request with `idempotency_conflict`;
 /// a Run that is not live on this hub with `illegal_transition`, naming
-/// its status, but for a cancel of a QUEUED one; an unknown Run with
-/// `identity_not_found`; and a store failure with its code.
+/// its status, but for a cancel that [`cancelled`] acts on; an unknown Run
+/// with `identity_not_found`; and a store failure with its code.
 async fn controlled(
     hub: &Arc<Hub>,
     request: RunControlParams,
@@ -666,9 +668,13 @@ async fn controlled(
 }
 
 /// Cancels the Run `run` of `state`, requested as `stamp`: a live one
-/// through its controls, a waiting one by ending it here, and a QUEUED or
-/// INTERRUPTED one no part of this hub holds by ending it in the store, once
-/// the Run home it kept is gone.
+/// through its controls, a waiting one by ending it here, and a QUEUED,
+/// INTERRUPTED or RUNNING one no part of this hub holds by ending it in the
+/// store, once the Run home it kept is gone. The worktree of its Task stays
+/// as it is, as after the cancel of a live Run.
+///
+/// A RUNNING one is left alone while a process of it may still be there, as
+/// [`queue::is_worker_gone`] says.
 ///
 /// Returns what the cancel reached, or why it reached nothing.
 ///
@@ -686,36 +692,67 @@ async fn cancelled(
         hub.workers
             .send(run, state.project(), stamp, RunControl::Cancel)
     };
+    let mut live = hub.workers.live_runs();
     let mut sending = send();
-    if matches!(sending, Err(NotSent::NotLive)) {
+    let mut is_worker_gone = false;
+    while matches!(sending, Err(NotSent::NotLive)) {
         // A Run registers under the guard, so one that is not live here
         // stays so until the guard drops.
         let alone = state.mutating().await;
+        live.mark_unchanged();
         sending = send();
-        if matches!(sending, Err(NotSent::NotLive)) {
-            let runs = state.load_runs_locked(&alone).await.map_err(refused)?;
-            let status = state.read(|index| run_status(index, run, runs));
-            if let Some(status) = status
-                && state.read(|index| prior(index, stamp, runs))?.is_some()
-            {
-                // The same request ended it while this one waited.
-                return Ok(Ok(Sent {
-                    status,
-                    replayed: true,
-                }));
-            }
-            if matches!(status, Some(RunStatus::Queued | RunStatus::Interrupted)) {
-                hub.workers.remove_run_home(state.project(), run).await;
-                let status = queue::cancel_unstarted(state, &alone, run, Some(stamp))
-                    .await
-                    .map_err(refused)?;
-                queue::clear(state, run, "was cancelled").await;
-                return Ok(Ok(Sent {
-                    status,
-                    replayed: false,
-                }));
-            }
+        if !matches!(sending, Err(NotSent::NotLive)) {
+            break;
         }
+        let runs = state.load_runs_locked(&alone).await.map_err(refused)?;
+        let status = state.read(|index| run_status(index, run, runs));
+        if let Some(status) = status
+            && state.read(|index| prior(index, stamp, runs))?.is_some()
+        {
+            // The same request ended it while this one waited.
+            return Ok(Ok(Sent {
+                status,
+                replayed: true,
+            }));
+        }
+        match status {
+            // Its supervisor takes no control any more, but may still write
+            // its ending or hand its Run home to a retry.
+            Some(RunStatus::Running) if hub.workers.is_live(state.project(), run) => {
+                drop(alone);
+                live.changed()
+                    .await
+                    .map_err(|error| Refusal::Internal(format!("the live Runs: {error}")))?;
+                continue;
+            }
+            // It stays without a supervisor when the guard drops: only a Run
+            // that waits to start or to resume gets one.
+            Some(RunStatus::Running) if !is_worker_gone => {
+                drop(alone);
+                is_worker_gone = queue::is_worker_gone(&hub.workers, state.project(), run).await;
+                if !is_worker_gone {
+                    break;
+                }
+                continue;
+            }
+            Some(RunStatus::Queued | RunStatus::Interrupted | RunStatus::Running) => {}
+            Some(
+                RunStatus::Suspended
+                | RunStatus::Completed
+                | RunStatus::Failed
+                | RunStatus::Cancelled,
+            )
+            | None => break,
+        }
+        hub.workers.remove_run_home(state.project(), run).await;
+        let status = queue::cancel_unstarted(state, &alone, run, Some(stamp))
+            .await
+            .map_err(refused)?;
+        queue::clear(state, run, "was cancelled").await;
+        return Ok(Ok(Sent {
+            status,
+            replayed: false,
+        }));
     }
     let sending = match sending {
         Ok(sending) => sending,

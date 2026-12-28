@@ -471,7 +471,8 @@ fn system_roots(argv: &mut Vec<OsString>) {
 /// Starts `program` with `args` as the Run `jail` describes: inside the
 /// bubblewrap jail, or, with [`Confinement::Off`], with the Run's folders
 /// and environment and no jail. Standard input and output are piped, as
-/// the worker protocol runs over them; standard error is discarded.
+/// the worker protocol runs over them; standard error is discarded, as
+/// only [`launch_worker`] has a reader for it.
 ///
 /// `hub` is the hub's own environment, read by name only.
 ///
@@ -487,6 +488,34 @@ pub fn launch(
     args: &[OsString],
     confinement: Confinement,
 ) -> Result<Child, LaunchError> {
+    start(jail, hub, program, args, (confinement, Stdio::null()))
+}
+
+/// [`launch`] for a worker, with standard error piped too. The caller reads
+/// it until it closes, as a worker that fills the pipe stops.
+///
+/// # Errors
+///
+/// As [`launch`].
+pub fn launch_worker(
+    jail: &RunJail,
+    hub: &HubEnv,
+    program: &OsStr,
+    args: &[OsString],
+    confinement: Confinement,
+) -> Result<Child, LaunchError> {
+    start(jail, hub, program, args, (confinement, Stdio::piped()))
+}
+
+/// Starts `program` with `args` as [`launch`] does, confined as given, its
+/// standard error going to `errors`.
+fn start(
+    jail: &RunJail,
+    hub: &HubEnv,
+    program: &OsStr,
+    args: &[OsString],
+    (confinement, errors): (Confinement, Stdio),
+) -> Result<Child, LaunchError> {
     let mut command = match confinement {
         Confinement::Jail => jail.command(hub, program, args)?,
         #[cfg(feature = "jail-off")]
@@ -495,7 +524,7 @@ pub fn launch(
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(errors)
         .spawn()
         .map_err(|error| LaunchError::JailUnavailable {
             backend: Backend::Bwrap,

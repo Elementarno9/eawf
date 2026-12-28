@@ -15,6 +15,10 @@ pub const PRODUCER: &str = "eawf.kernel.projection";
 /// Why a row's status reads as unknown.
 pub const MISSING_STATUS_REASON: &str = "the stored row states no status";
 
+/// The fact of a Run's row in `run.detail` that holds the last lines of its
+/// worker's error output, read with the Run's key.
+pub const ERROR_OUTPUT_FACT: &str = "error_output";
+
 /// The parameters of `projection.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

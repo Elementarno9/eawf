@@ -520,8 +520,9 @@ impl RunSandbox {
 /// `sandbox-exec` with its seatbelt profile, or, with
 /// [`Confinement::Off`], with the Run's folders and environment and no
 /// jail. The process leads a process group of its own. Standard input and
-/// output are piped, as the worker protocol runs over them; standard error
-/// is discarded, and the program inherits no other open file: it would keep a
+/// output are piped, as the worker protocol runs over them, and so is standard
+/// error, which the caller reads until it closes, as a worker that fills the
+/// pipe stops. The program inherits no other open file: it would keep a
 /// pipe the hub makes for another program at that moment open for as long as
 /// the Run lasts. The hub's other children, as git, end soon and give back
 /// what they inherit.
@@ -549,7 +550,7 @@ pub fn launch_run(
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     eawf_platform::process::inherit_only_streams(&mut command)
         .and_then(|()| command.spawn())
         .map_err(|error| LaunchError::JailUnavailable {

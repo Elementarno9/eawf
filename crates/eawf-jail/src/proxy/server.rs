@@ -21,6 +21,7 @@ use eawf_model::run::RunBinding;
 use crate::activity::Activity;
 use crate::policy::{JailPolicy, Profile};
 use crate::provider::Provider;
+use crate::proxy::connect::Connector;
 use crate::proxy::host::{Host, is_local_address};
 use crate::proxy::rules::{
     EgressDecision, EgressRules, Grants, HostClass, ResearchQuota, Verdict, malformed,
@@ -203,6 +204,19 @@ impl Proxy {
     ///
     /// Returns the error of starting the thread.
     pub fn serve(self, egress: RunEgress) -> io::Result<ProxyHandle> {
+        self.serve_with(egress, Connector::SYSTEM)
+    }
+
+    /// [`Proxy::serve`], connecting to allowed hosts with `connector`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Proxy::serve`].
+    pub(super) fn serve_with(
+        self,
+        egress: RunEgress,
+        connector: Connector,
+    ) -> io::Result<ProxyHandle> {
         let connections = Arc::new(Connections::default());
         let endpoint = self.endpoint.clone();
         let open = Arc::clone(&connections);
@@ -210,7 +224,7 @@ impl Proxy {
         let listener = self.listener;
         let thread = thread::Builder::new()
             .name("eawf-egress-proxy".to_owned())
-            .spawn(move || accept_loop(&listener, &open, &egress))?;
+            .spawn(move || accept_loop(&listener, &open, &egress, connector))?;
         Ok(ProxyHandle {
             endpoint,
             connections,
@@ -353,7 +367,12 @@ impl Drop for ProxyHandle {
     }
 }
 
-fn accept_loop(listener: &Listener, connections: &Arc<Connections>, egress: &Arc<RunEgress>) {
+fn accept_loop(
+    listener: &Listener,
+    connections: &Arc<Connections>,
+    egress: &Arc<RunEgress>,
+    connector: Connector,
+) {
     loop {
         let accepted = listener.accept().map(|(client, _)| client);
         if connections.is_stopped() {
@@ -369,7 +388,7 @@ fn accept_loop(listener: &Listener, connections: &Arc<Connections>, egress: &Arc
                 let spawned = thread::Builder::new()
                     .name("eawf-egress-connection".to_owned())
                     .spawn(move || {
-                        let _ = handle(&client, &egress, &held.connections);
+                        let _ = handle(&client, &egress, &held.connections, connector);
                     });
                 // A thread that does not start drops its connection, so
                 // the client sees it close; nothing was decided.
@@ -386,7 +405,12 @@ struct Target {
     port: Option<u16>,
 }
 
-fn handle(client: &Stream, egress: &RunEgress, connections: &Arc<Connections>) -> io::Result<()> {
+fn handle(
+    client: &Stream,
+    egress: &RunEgress,
+    connections: &Arc<Connections>,
+    connector: Connector,
+) -> io::Result<()> {
     client.set_read_timeout(Some(HEAD_TIMEOUT))?;
     let mut reader = BufReader::new(client);
     let mut writer = client;
@@ -430,7 +454,7 @@ fn handle(client: &Stream, egress: &RunEgress, connections: &Arc<Connections>) -
         writer.write_all(reply.as_bytes())?;
         return writer.shutdown(Shutdown::Write);
     }
-    let Ok(upstream) = TcpStream::connect(&addresses[..]) else {
+    let Some(upstream) = connector.connect(&addresses) else {
         return writer.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
     };
     let upstream = Arc::new(upstream);

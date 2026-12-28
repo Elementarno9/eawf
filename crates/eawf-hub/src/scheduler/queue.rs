@@ -802,6 +802,24 @@ pub(crate) async fn cancel_unstarted(
     Ok(RunStatus::Cancelled)
 }
 
+/// Whether no process of the Run `run` of the repository `project` is left,
+/// when its record says RUNNING and `workers` has no supervisor for it.
+///
+/// A supervisor removes the Run home once its worker is gone, so without
+/// one there is no process. A Run home that stands is of a Run an earlier
+/// hub left and this one could not recover, or could not be removed: what
+/// [`crate::recovery::reap`] does not know to be gone may still use it. That
+/// may take a while, so the caller holds no lock.
+pub(crate) async fn is_worker_gone(
+    workers: &supervise::Workers,
+    project: &ProjectCode,
+    run: &RunKey,
+) -> bool {
+    let home = tokio::fs::symlink_metadata(workers.run_home(project, run)).await;
+    home.is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        || crate::recovery::reap(&workers.instance, project, run).await
+}
+
 /// Clears the `admission_waiting` notice of `run`, if one stands, which this
 /// hub or the last one filed; `what` names the end of the wait, such as
 /// `started`. A notice that cannot be cleared is logged.
@@ -1505,6 +1523,381 @@ mod run_tests {
         std::fs::write(&config, sound)?;
         fixture.restart().await?;
         reaches(&fixture, &run, "COMPLETED").await?;
+        Ok(())
+    }
+}
+
+/// The cancel of a Run whose record says RUNNING while no supervisor of this
+/// hub has it.
+#[cfg(test)]
+mod cancel_tests {
+    use std::error::Error;
+    use std::fs;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use eawf_model::keys::RunKey;
+    use eawf_model::run::{RunBinding, RunExitClass, RunRecord};
+    use eawf_model::status::RunStatus;
+    use eawf_store::log::NewRecord;
+    use eawf_store::record::{Body, EntityCreated, EntityRow, RequestStamp, RunStatusSet};
+    use serde_json::{Value, json};
+
+    use super::testing::{Fixture, SUBSCRIPTION, TestResult, WAIT, task};
+    use crate::repo_state::RepoState;
+
+    /// Memory no admission refuses, in MB.
+    const PLENTY_MB: u64 = 1 << 30;
+
+    /// The Run each test cancels.
+    const RUN: &str = "RUN-00000001";
+
+    /// How long a cancel that must not answer yet is watched. One that
+    /// answers too early fails the test; no other step waits on it.
+    const NO_ANSWER: Duration = Duration::from_millis(500);
+
+    async fn write(state: &RepoState, body: Body) -> TestResult {
+        state
+            .submit(NewRecord {
+                actor: "hub".to_owned(),
+                body,
+            })?
+            .await?;
+        Ok(())
+    }
+
+    /// A hub over one Task and the state of its repository, which holds the
+    /// Run [`RUN`] of the Task with a last status of RUNNING.
+    async fn running() -> Result<(Fixture, Arc<RepoState>, RunKey), Box<dyn Error>> {
+        let fixture = Fixture::new("report", SUBSCRIPTION, 1, PLENTY_MB).await?;
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let run: RunKey = RUN.parse()?;
+        let created = EntityCreated {
+            request: RequestStamp::new("runtime.task.dispatch", RUN, &json!({}))?,
+            entity: EntityRow::Run(RunRecord {
+                key: run.clone(),
+                binding: RunBinding::Task(task(1).parse()?),
+                status: RunStatus::Queued,
+                exit_class: None,
+                salvaged: false,
+                retry_of: None,
+                interrupted_cause: None,
+                worktree_disposition: None,
+            }),
+        };
+        write(&state, Body::EntityCreated(created)).await?;
+        let set = RunStatusSet::moved(run.clone(), RunStatus::Running, None);
+        write(&state, Body::RunStatus(set)).await?;
+        Ok((fixture, state, run))
+    }
+
+    /// The statuses recorded of `run`, in order.
+    fn moves(fixture: &Fixture, run: &str) -> Result<Vec<Value>, Box<dyn Error>> {
+        let mut moves = fixture.of("run.status")?;
+        moves.retain(|set| set["run"] == run);
+        Ok(moves)
+    }
+
+    /// Checks that `moves` are RUNNING and one CANCELLED.
+    fn cancelled_once(moves: &[Value]) {
+        let statuses: Vec<_> = moves.iter().map(|set| &set["status"]).collect();
+        assert_eq!(statuses, ["RUNNING", "CANCELLED"], "{moves:?}");
+        assert_eq!(moves[1]["exit_class"], "cancelled", "{moves:?}");
+        assert_eq!(
+            moves[1]["request"]["idempotency_key"],
+            format!("cancel-{RUN}"),
+            "{moves:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_of_a_running_run_without_a_worker_ends_it_once_and_frees_its_task() -> TestResult
+    {
+        let (fixture, state, _) = running().await?;
+        let tree = eawf_git::worktree::ensure(
+            &fixture.main,
+            &fixture.worktree(&task(1)),
+            &task(1).parse()?,
+        )?;
+        let unsaved = tree.path.join("unsaved.txt");
+        fs::write(&unsaved, "unsaved\n")?;
+
+        let (first, second) = tokio::join!(fixture.cancel(RUN), fixture.cancel(RUN));
+
+        let (first, second) = (first?, second?);
+        assert_eq!(first["status"], "CANCELLED", "{first}");
+        assert_eq!(second["status"], "CANCELLED", "{second}");
+        assert_ne!(first["replayed"], second["replayed"]);
+        let other = fixture
+            .call(
+                "runtime.run.control.request",
+                json!({"run": RUN, "control": "cancel", "idempotency_key": "another"}),
+            )
+            .await?;
+        assert_eq!(other["errors"][0]["code"], "illegal_transition", "{other}");
+        let again = fixture.cancel(RUN).await?;
+        assert_eq!(again["status"], "CANCELLED", "{again}");
+        assert_eq!(again["replayed"], true, "{again}");
+        cancelled_once(&moves(&fixture, RUN)?);
+        assert_eq!(fs::read_to_string(&unsaved)?, "unsaved\n");
+
+        drop(state);
+        let next = fixture.dispatch(&task(1)).await?;
+        assert_eq!(next["run"], "RUN-00000002", "{next}");
+        let mut live = fixture.hub.workers.live_runs();
+        tokio::time::timeout(WAIT, live.wait_for(|count| *count == 0)).await??;
+        // The jail-off back end the worker starts on runs on Linux only.
+        if cfg!(target_os = "linux") {
+            let ended = moves(&fixture, "RUN-00000002")?.pop();
+            assert_eq!(ended.ok_or("no ending")?["status"], "COMPLETED");
+        }
+        assert_eq!(fs::read_to_string(&unsaved)?, "unsaved\n");
+        Ok(())
+    }
+
+    /// Only on Linux can the hub find what an earlier one left running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_removes_a_run_home_only_once_no_process_can_use_it() -> TestResult {
+        let (fixture, _state, _) = running().await?;
+        let home = fixture.run_home(RUN);
+        fs::create_dir_all(home.join("home"))?;
+
+        let answer = fixture.cancel(RUN).await?;
+
+        if cfg!(target_os = "linux") {
+            assert_eq!(answer["status"], "CANCELLED", "{answer}");
+            assert!(!home.exists(), "the Run home stays after its Run ended");
+            cancelled_once(&moves(&fixture, RUN)?);
+        } else {
+            let error = &answer["errors"][0];
+            assert_eq!(error["code"], "illegal_transition", "{answer}");
+            assert!(error.to_string().contains("restart the hub"), "{answer}");
+            assert!(home.join("home").is_dir());
+            assert_eq!(moves(&fixture, RUN)?.len(), 1);
+        }
+        Ok(())
+    }
+
+    /// A process an earlier hub left in the scope of [`RUN`], killed however
+    /// the test ends.
+    #[cfg(target_os = "linux")]
+    struct Left(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Left {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Asked to end, says `t` and ends only once its input closes.
+    #[cfg(target_os = "linux")]
+    const STUBBORN: &str = "trap 'echo t; read x; exit 1' TERM; echo u; sleep 300 & wait";
+
+    #[cfg(target_os = "linux")]
+    impl Left {
+        /// Starts the shell `script`, which says `u` first, and waits for
+        /// that, so it runs in its scope then.
+        fn start(fixture: &Fixture, script: &str) -> Result<Self, Box<dyn Error>> {
+            use std::process::Stdio;
+
+            let instance = &fixture.hub.workers.instance;
+            let scope = eawf_jail::scope_unit(instance, &"ABC".parse()?, &RUN.parse()?, 1);
+            let mut left = Self(
+                eawf_layout::process::command(eawf_jail::linux::SYSTEMD_RUN)
+                    .args(["--user", "--scope", "--quiet"])
+                    .arg(format!("--unit={scope}"))
+                    .args(["/bin/sh", "-c", script])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()?,
+            );
+            let mut output = left.0.stdout.take().ok_or("no output")?;
+            assert_eq!(said(&mut output)?, *b"u\n");
+            left.0.stdout = Some(output);
+            Ok(left)
+        }
+
+        /// Waits until a [`STUBBORN`] one was asked to end.
+        async fn asked(&mut self) -> TestResult {
+            let mut output = self.0.stdout.take().ok_or("no output")?;
+            let asked = tokio::task::spawn_blocking(move || said(&mut output)).await??;
+            assert_eq!(asked, *b"t\n");
+            Ok(())
+        }
+    }
+
+    /// The next line of `output`, of one character.
+    #[cfg(target_os = "linux")]
+    fn said(output: &mut std::process::ChildStdout) -> std::io::Result<[u8; 2]> {
+        let mut line = [0; 2];
+        std::io::Read::read_exact(output, &mut line)?;
+        Ok(line)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_ends_the_worker_an_earlier_hub_left_before_its_run_home_goes() -> TestResult {
+        let (fixture, state, _) = running().await?;
+        let home = fixture.run_home(RUN);
+        fs::create_dir_all(home.join("home"))?;
+        let mut left = Left::start(&fixture, STUBBORN)?;
+        let mut cancel = Box::pin(fixture.cancel(RUN));
+        tokio::select! {
+            answer = &mut cancel => return Err(format!("answered too early: {answer:?}").into()),
+            asked = left.asked() => asked?,
+        }
+
+        // The worker still ends, and no other change waits for that.
+        let alone = tokio::time::timeout(Duration::from_secs(5), state.mutating()).await;
+        drop(alone.map_err(|_| "the stop holds the lock of the repository")?);
+        assert!(home.is_dir(), "its Run home went before the worker");
+        assert_eq!(moves(&fixture, RUN)?.len(), 1);
+
+        drop(left.0.stdin.take());
+        let answer = tokio::time::timeout(WAIT, cancel).await??;
+        assert_eq!(answer["status"], "CANCELLED", "{answer}");
+        assert!(!left.0.wait()?.success());
+        assert!(!home.exists(), "the Run home stays after its Run ended");
+        cancelled_once(&moves(&fixture, RUN)?);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_decides_again_after_the_stop_of_a_worker() -> TestResult {
+        let (fixture, state, run) = running().await?;
+        let home = fixture.run_home(RUN);
+        fs::create_dir_all(home.join("home"))?;
+        let mut left = Left::start(&fixture, STUBBORN)?;
+        let mut cancel = Box::pin(fixture.cancel(RUN));
+        tokio::select! {
+            answer = &mut cancel => return Err(format!("answered too early: {answer:?}").into()),
+            asked = left.asked() => asked?,
+        }
+        let mut set = RunStatusSet::moved(run, RunStatus::Failed, None);
+        set.exit_class = Some(RunExitClass::Crash);
+        write(&state, Body::RunStatus(set)).await?;
+
+        drop(left.0.stdin.take());
+        let answer = tokio::time::timeout(WAIT, cancel).await??;
+        let error = &answer["errors"][0];
+        assert_eq!(error["code"], "illegal_transition", "{answer}");
+        let moves = moves(&fixture, RUN)?;
+        assert_eq!(moves.len(), 2, "{moves:?}");
+        assert_eq!(moves[1]["status"], "FAILED", "{moves:?}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancel_gives_up_on_a_worker_that_does_not_end() -> TestResult {
+        let (fixture, _state, _) = running().await?;
+        let home = fixture.run_home(RUN);
+        fs::create_dir_all(home.join("home"))?;
+        let mut left = Left::start(&fixture, STUBBORN)?;
+        let mut cancel = Box::pin(fixture.cancel(RUN));
+        tokio::select! {
+            answer = &mut cancel => return Err(format!("answered too early: {answer:?}").into()),
+            asked = left.asked() => asked?,
+        }
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(101)).await;
+        let answer = cancel.await?;
+
+        assert!(left.0.try_wait()?.is_none(), "the worker ended");
+        let error = &answer["errors"][0];
+        assert_eq!(error["code"], "illegal_transition", "{answer}");
+        assert!(error.to_string().contains("restart the hub"), "{answer}");
+        assert!(home.join("home").is_dir());
+        assert_eq!(moves(&fixture, RUN)?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_waits_for_a_supervisor_that_takes_no_control_any_more() -> TestResult {
+        for writes_its_ending in [true, false] {
+            let (fixture, state, run) = running().await?;
+            let channels = fixture.hub.workers.register(&run, state.project());
+            // The supervisor is past its worker, and its ending is not
+            // written.
+            drop(channels.controls);
+            let home = fixture.run_home(RUN);
+            fs::create_dir_all(&home)?;
+            let mut cancel = Box::pin(fixture.cancel(RUN));
+
+            let early = tokio::time::timeout(NO_ANSWER, &mut cancel).await;
+            assert!(early.is_err(), "answered before the supervisor: {early:?}");
+            assert!(home.is_dir(), "the supervisor may still move its home");
+            fs::remove_dir(&home)?;
+            if writes_its_ending {
+                let _alone = state.mutating().await;
+                let mut set = RunStatusSet::moved(run.clone(), RunStatus::Failed, None);
+                set.exit_class = Some(RunExitClass::Crash);
+                write(&state, Body::RunStatus(set)).await?;
+            }
+            drop(channels.entry);
+
+            let answer = tokio::time::timeout(WAIT, cancel).await??;
+            let moves = moves(&fixture, RUN)?;
+            if writes_its_ending {
+                assert_eq!(
+                    answer["errors"][0]["code"], "illegal_transition",
+                    "{answer}"
+                );
+                assert_eq!(moves.len(), 2, "{moves:?}");
+                assert_eq!(moves[1]["status"], "FAILED", "{moves:?}");
+            } else {
+                assert_eq!(answer["status"], "CANCELLED", "{answer}");
+                cancelled_once(&moves);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_goes_to_the_supervisor_that_registers_before_it_has_the_lock() -> TestResult {
+        let (fixture, state, run) = running().await?;
+        let alone = state.mutating().await;
+        let mut cancel = Box::pin(fixture.cancel(RUN));
+        // The cancel found no live Run and now waits for the lock.
+        let early = tokio::time::timeout(NO_ANSWER, &mut cancel).await;
+        assert!(early.is_err(), "answered without the lock: {early:?}");
+
+        let mut channels = fixture.hub.workers.register(&run, state.project());
+        drop(alone);
+        let early = tokio::time::timeout(NO_ANSWER, &mut cancel).await;
+        assert!(early.is_err(), "answered for the supervisor: {early:?}");
+        let request = channels.controls.take_cancel();
+        assert!(request.is_some(), "the supervisor got no cancel");
+        assert_eq!(moves(&fixture, RUN)?.len(), 1);
+        let mut set = RunStatusSet::moved(run, RunStatus::Cancelled, request);
+        set.exit_class = Some(RunExitClass::Cancelled);
+        write(&state, Body::RunStatus(set)).await?;
+        channels.status.send_replace(RunStatus::Cancelled);
+
+        let answer = tokio::time::timeout(WAIT, cancel).await??;
+        assert_eq!(answer["status"], "CANCELLED", "{answer}");
+        cancelled_once(&moves(&fixture, RUN)?);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_of_a_run_that_starts_is_one_ending_of_its_supervisor() -> TestResult {
+        let fixture = Fixture::new("sleep", SUBSCRIPTION, 1, PLENTY_MB).await?;
+        let dispatched = fixture.dispatch(&task(1)).await?;
+        assert_eq!(dispatched["run"], RUN, "{dispatched}");
+
+        let answer = fixture.cancel(RUN).await?;
+
+        assert_eq!(answer["status"], "CANCELLED", "{answer}");
+        cancelled_once(&moves(&fixture, RUN)?);
+        assert!(!fixture.run_home(RUN).exists());
         Ok(())
     }
 }

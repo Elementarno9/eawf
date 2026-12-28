@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use eawf_layout::{Class, Repo};
+use eawf_layout::{Class, Repo, RuntimeKind};
 use eawf_model::entity_read::{
     ActionDetail, BatchDetail, CriterionText, EntityDetail, EntityGroup, EntityListParams,
     EntityListResult, EntityRecord, EntityShowParams, EntityShowResult, EntitySummary,
@@ -19,10 +19,10 @@ use eawf_model::entity_read::{
 use eawf_model::error::{DomainError, ErrorCode, RefusedStatus};
 use eawf_model::keys::ProjectCode;
 use eawf_model::plan::EffortBucket;
-use eawf_model::projection::RouteReadParams;
+use eawf_model::projection::{ERROR_OUTPUT_FACT, RouteProjection, RouteReadParams};
 use eawf_model::protocol::{NativeStatus, PROTOCOL, StatusParams, StatusResult};
 use eawf_model::seal::{Seal, UtcTimestamp};
-use eawf_model::status::{Lifecycle as _, MilestoneStatus, TaskStatus};
+use eawf_model::status::{Lifecycle as _, MilestoneStatus, RunStatus, TaskStatus};
 use eawf_model::urn::{EntityKey, Urn, UrnTarget};
 use serde::{Deserialize as _, Serialize};
 use serde_json::{Value, json};
@@ -35,7 +35,9 @@ use crate::repo_state::{Phase, RepoState};
 use crate::resolve::repo_for;
 use crate::routes::{self, Owner};
 use crate::server::Hub;
-use eawf_store::record::EntityRow;
+use crate::worker::error_output;
+use eawf_store::log::replay_runs;
+use eawf_store::record::{Body, EntityRow, Payload};
 
 /// The methods this module serves.
 pub const METHODS: &[Method] = &[
@@ -919,15 +921,63 @@ fn projection(call: Call) -> Reply {
                         return answer("projection.read", Outcome::<()>::Err(refusal));
                     }
                 };
-                let outcome = read_index(state, move |index, project, runs| {
+                let one_run = read.route == "run.detail" && read.key.is_some();
+                let mut outcome = read_index(Arc::clone(&state), move |index, project, runs| {
                     routes::entity::read(index, project, &read, runs)
                 })
                 .await?;
+                if let Ok(shown) = &mut outcome
+                    && one_run
+                {
+                    add_error_output(&state, shown).await?;
+                }
                 answer("projection.read", outcome.map_err(Refusal::Domain))
             }
             Owner::Aggregate => routes::aggregate::read(&call.hub, read).await,
         }
     })
+}
+
+/// Adds the recorded error output of its worker to the row of each Run in
+/// `shown` that ended without completing. The index keeps no such text, so
+/// the repository's run log is read for it.
+///
+/// # Errors
+///
+/// Returns [`RpcError::Internal`] when the log cannot be read.
+async fn add_error_output(state: &RepoState, shown: &mut RouteProjection) -> Result<(), RpcError> {
+    let ended = [RunStatus::Failed, RunStatus::Cancelled].map(RunStatus::as_str);
+    for row in &mut shown.rows {
+        if !row
+            .status
+            .value
+            .as_deref()
+            .is_some_and(|s| ended.contains(&s))
+        {
+            continue;
+        }
+        let log = state.repo().runtime_path(RuntimeKind::Log);
+        let run = row.key.clone();
+        let text = tokio::task::spawn_blocking(move || {
+            let mut text = String::new();
+            replay_runs(&log, |record| {
+                if let Payload::Inline(Body::RunError(error)) = record.payload
+                    && error.code == error_output::CODE
+                    && error.run.as_str() == run
+                {
+                    text.push_str(&error.message);
+                }
+            })
+            .map(|()| text)
+        })
+        .await
+        .map_err(|error| RpcError::Internal(error.to_string()))?
+        .map_err(|error| RpcError::Internal(error.to_string()))?;
+        if !text.is_empty() {
+            row.facts.insert(ERROR_OUTPUT_FACT.to_owned(), text);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

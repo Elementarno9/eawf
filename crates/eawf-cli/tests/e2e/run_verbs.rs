@@ -1,5 +1,5 @@
-//! The worker Run verbs through the built binary. `eawf run dispatch` and
-//! `eawf run cancel` run against a stand-in hub on a test home's socket,
+//! The worker Run verbs through the built binary. `eawf run dispatch`,
+//! `eawf run show` and `eawf run cancel` run against a stand-in hub on a test home's socket,
 //! which answers the connect ping ready and each verb's call with the
 //! answer the hub gives in that case and hands back the request it read,
 //! so each test proves the request the verb sends, its exit status and its
@@ -7,6 +7,7 @@
 //! repository's log, with no hub.
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -19,6 +20,7 @@ use eawf_layout::process::command;
 use eawf_layout::{Class, Endpoint, Instance, Repo, RuntimeKind};
 use eawf_model::error::{DomainError, ErrorCode, ExitCode, RefusalEnvelope};
 use eawf_model::keys::RunKey;
+use eawf_model::projection::{ERROR_OUTPUT_FACT, ProjectionRow, RouteProjection, TruthField};
 use eawf_model::runtime_ops::{RunControlAnswer, RunControlKind};
 use eawf_model::seal::Outcome;
 use eawf_model::status::RunStatus;
@@ -265,6 +267,49 @@ fn cancel_ends_cancelled() -> TestResult {
             "idempotency_key": "cancel-1",
         })
     );
+    Ok(())
+}
+
+/// The answer of `run show` for a Run whose worker crashed and printed two
+/// lines, with control characters a hub would have removed.
+fn crashed(_request: &Value) -> TestResult<Value> {
+    Ok(serde_json::to_value(RouteProjection {
+        route: "run.detail".to_owned(),
+        cursor: "0".to_owned(),
+        rows: vec![ProjectionRow {
+            key: RUN.to_owned(),
+            urn: None,
+            collection: "run".to_owned(),
+            revision: 2,
+            status: TruthField::status(Some("FAILED"), None, 2),
+            title: None,
+            parent_key: None,
+            assignee_ref: None,
+            suspension_reason: None,
+            facts: BTreeMap::from([(
+                ERROR_OUTPUT_FACT.to_owned(),
+                "cannot start:\n  \u{1b}[31mno form\u{7}\r\u{9b}2K".to_owned(),
+            )]),
+        }],
+    })?)
+}
+
+#[test]
+fn show_prints_the_error_output_of_a_crashed_run_without_control_characters() -> TestResult {
+    let repo = TempDir::new()?;
+    managed_repo(repo.path())?;
+    let home = TestHome::new()?;
+    let hub = stand_in_hub(&home, 1, crashed)?;
+
+    let output = run(eawf(&home, repo.path(), &["run", "show", RUN]))?;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        format!("run  {RUN}  FAILED  \nerror output:\n  cannot start:\n    [31mno form2K\n")
+    );
+    let requests = hub.join().map_err(|_| "the hub thread panicked")??;
+    assert_eq!(requests[0]["params"]["key"], RUN, "{requests:?}");
     Ok(())
 }
 

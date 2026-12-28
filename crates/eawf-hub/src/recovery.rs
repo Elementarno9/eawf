@@ -395,13 +395,13 @@ async fn recover_from(
     };
     let instance = hub.workers.instance.clone();
     let project = state.project().clone();
-    // A stop may take 90 s, so all of them run side by side.
+    // A stop may take [`STOP_LIMIT`], so all of them run side by side.
     let reaps: Vec<JoinHandle<bool>> = interrupted
         .iter()
         .map(|interrupted| {
             let (instance, project) = (instance.clone(), project.clone());
             let run = interrupted.run.clone();
-            tokio::task::spawn_blocking(move || reap(&instance, &project, &run))
+            tokio::spawn(async move { reap(&instance, &project, &run).await })
         })
         .collect();
     for (interrupted, reaped) in interrupted.iter_mut().zip(reaps) {
@@ -785,10 +785,16 @@ async fn admit(hub: &Arc<Hub>, state: &Arc<RepoState>, starts: Vec<Start>) {
     }
 }
 
+/// How long the stop of a Run's scopes may take: systemd kills what has not
+/// ended 90 s after it was asked to.
+#[cfg(target_os = "linux")]
+const STOP_LIMIT: Duration = Duration::from_secs(100);
+
 /// Stops every transient user scope of the Run `run` of the repository
 /// `project` under `instance` that outlived the hub that launched it, so no
 /// Run resumes or is dispatched again while its old process tree lives. A
-/// scope that is gone needs nothing; a stop that fails is logged.
+/// scope that is gone needs nothing; a stop that fails or runs past
+/// [`STOP_LIMIT`] is logged.
 ///
 /// An earlier build named a scope with no project, so one of those is
 /// stopped for the Run key alone: no hub of this build starts one, so it is
@@ -797,7 +803,11 @@ async fn admit(hub: &Arc<Hub>, state: &Arc<RepoState>, starts: Vec<Start>) {
 /// Returns whether every process of the Run is known to be gone, whichever
 /// name its scope has.
 #[cfg(target_os = "linux")]
-fn reap(instance: &eawf_layout::Instance, project: &ProjectCode, run: &RunKey) -> bool {
+pub(crate) async fn reap(
+    instance: &eawf_layout::Instance,
+    project: &ProjectCode,
+    run: &RunKey,
+) -> bool {
     let pattern = eawf_jail::scope_pattern(instance, project, run);
     // The launch part, nanoseconds since 1970, is matched digit by digit: a
     // `*` also matches the scopes of a project whose code starts as a Run
@@ -807,10 +817,15 @@ fn reap(instance: &eawf_layout::Instance, project: &ProjectCode, run: &RunKey) -
         instance.as_str(),
         "[0-9]".repeat(19)
     );
-    let stopped = eawf_layout::process::command("systemctl")
-        .args(["--user", "stop", &pattern, &unnamed])
-        .stdin(std::process::Stdio::null())
+    let mut stop = eawf_layout::process::command("systemctl");
+    stop.args(["--user", "stop", &pattern, &unnamed])
+        .stdin(std::process::Stdio::null());
+    let stopped = tokio::process::Command::from(stop)
+        .kill_on_drop(true)
         .output();
+    let stopped = tokio::time::timeout(STOP_LIMIT, stopped)
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
     is_gone(run, stopped)
 }
 
@@ -825,7 +840,9 @@ fn is_gone(run: &RunKey, stopped: std::io::Result<std::process::Output>) -> bool
             stderr = %String::from_utf8_lossy(&output.stderr).trim(),
             "the Run's scopes were not stopped"
         ),
-        Err(error) => tracing::warn!(run = run.as_str(), %error, "systemctl did not start"),
+        Err(error) => {
+            tracing::warn!(run = run.as_str(), %error, "systemctl did not start or did not end");
+        }
     }
     false
 }
@@ -833,7 +850,12 @@ fn is_gone(run: &RunKey, stopped: std::io::Result<std::process::Output>) -> bool
 /// Off Linux no record names a Run's process tree yet, so none is reaped or
 /// known to be gone.
 #[cfg(not(target_os = "linux"))]
-const fn reap(_instance: &eawf_layout::Instance, _project: &ProjectCode, _run: &RunKey) -> bool {
+#[expect(clippy::unused_async, reason = "only Linux has scopes to stop")]
+pub(crate) async fn reap(
+    _instance: &eawf_layout::Instance,
+    _project: &ProjectCode,
+    _run: &RunKey,
+) -> bool {
     false
 }
 
@@ -1739,7 +1761,8 @@ struct Save<'a> {
 /// resets the worktree and its Task branch to `target`, the Task's last
 /// committed step, or to the point where the Task branch left the branch it
 /// is named after when the Task has none. When that branch is gone, the
-/// commit the main checkout `main` has checked out stands for it.
+/// commit the main checkout `main` has checked out stands for it. When git
+/// cannot read the commit of the step or of that branch, nothing is changed.
 ///
 /// The worktree's pointer files are checked first, and its HEAD must name
 /// the Task branch. The reset rewrites the index and the files with
@@ -1872,6 +1895,23 @@ fn save_and_reset_branch(
         .strip_suffix(&format!("-{}", task.as_str().to_lowercase()))
         .unwrap_or(&branch);
     let tree = tree.path.as_path();
+    // Before the index is made anew, as a commit git refuses to read is to
+    // leave all of the worktree as the Run did.
+    let target = match target {
+        Some(target) => {
+            let commit = format!("{}^{{commit}}", target.as_str());
+            text(&git(tree, &["rev-parse", "--verify", &commit])?)
+        }
+        None => {
+            let base = match eawf_git::repo::branch_commit(main, base, limit)
+                .map_err(|error| unsaved("git rev-parse", error))?
+            {
+                Some(base) => base,
+                None => text(&git(main, &["rev-parse", "--verify", "HEAD"])?),
+            };
+            text(&git(tree, &["merge-base", &current, &base])?)
+        }
+    };
     // The Run can mark a file in its index as unchanged or as left out, and
     // git then neither saves nor resets it. So the index is made anew, after
     // its names are read: it alone knows an ignored file the Run staged.
@@ -1900,17 +1940,6 @@ fn save_and_reset_branch(
         .partition(|name| name.as_encoded_bytes().ends_with(b"/"));
     eawf_git::add(tree, &["--intent-to-add", "--force"], &untracked, limit)
         .map_err(|error| unsaved("git add", error))?;
-    let target = match target {
-        Some(target) => target.as_str().to_owned(),
-        None => {
-            let base = git(
-                main,
-                &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
-            )
-            .or_else(|_| git(main, &["rev-parse", "--verify", "HEAD"]))?;
-            text(&git(tree, &["merge-base", &current, &text(&base)])?)
-        }
-    };
     // It also writes what it learnt of the files into the new index, so the
     // reset leaves the unchanged ones alone.
     let diff = git(tree, &[&PATCH[..], &[&target]].concat())?;
@@ -3246,7 +3275,7 @@ mod tests {
         let unnamed = format!("eawf-{}-{run}-{launch}", instance.as_str());
         let _survivors = [survivor(&named).await?, survivor(&unnamed).await?];
 
-        assert!(super::reap(instance, &project, &run));
+        assert!(super::reap(instance, &project, &run).await);
 
         assert!(!scope_active(&named)?, "{named} is left");
         assert!(!scope_active(&unnamed)?, "{unnamed} is left");
@@ -4238,6 +4267,90 @@ mod tests {
         }
         assert!(!root.join("gone.txt").exists());
         Ok(())
+    }
+
+    /// Checks another branch out in the main checkout, so its HEAD is not
+    /// the base of the Task branch, and returns the reference of the base.
+    fn leave_the_base(main: &Path) -> Result<String, Box<dyn Error>> {
+        let base = git(main, &["symbolic-ref", "HEAD"])?;
+        git(main, &["checkout", "--quiet", "-b", "elsewhere"])?;
+        Ok(base)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_to_reset_to_that_git_cannot_read_changes_no_file_and_ends_the_run()
+    -> TestResult {
+        const LOST: &str = "1234567890123456789012345678901234567890";
+        // The base of the Task branch, or the commit of a recorded step.
+        for (held, is_step) in [(LOST, false), ("junk", false), (LOST, true)] {
+            let fixture = fixture("report").await?;
+            let state = state(&fixture).await?;
+            let stepped = Stepped::new(&fixture, &state)?;
+            let run = launched(&state, "RUN-00000001", TASK).await?;
+            let named = if is_step {
+                journal::append(
+                    &state,
+                    "BAT-0001".parse()?,
+                    Some(TASK.parse()?),
+                    Some(run.clone()),
+                    BatchStepDone::Committed(CommittedRef {
+                        sha: ObjectId::try_from(held.to_owned())?,
+                        tree: ObjectId::try_from(held.to_owned())?,
+                    }),
+                )
+                .await?;
+                held.to_owned()
+            } else {
+                let base = leave_the_base(&fixture.main)?;
+                fs::write(fixture.main.join(".git").join(&base), format!("{held}\n"))?;
+                base
+            };
+            let root = &stepped.tree.path;
+            fs::write(root.join("staged.txt"), "staged\n")?;
+            git(root, &["add", "staged.txt"])?;
+            let status = git(root, &["status", "--porcelain"])?;
+            let index = fs::read(stepped.tree.git_dir.join("index"))?;
+            kill(&fixture, state).await?;
+
+            boots(&fixture).await?;
+
+            let after = fs::read(stepped.tree.git_dir.join("index"))?;
+            assert!(after == index, "the index is another");
+            assert_eq!(git(root, &["status", "--porcelain"])?, status);
+            assert_eq!(git(root, &["rev-parse", "HEAD"])?, stepped.step);
+            assert!(!state_patch(&fixture.main, run.as_str()).exists());
+            let ended = fixture.ended(run.as_str()).await?;
+            assert_eq!(ended["status"], "FAILED", "{ended}");
+            assert_eq!(ended["worktree_disposition"], "keep", "{ended}");
+            let errors = fixture.of("run.error", run.as_str())?;
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0]["code"], "worktree_not_saved");
+            let message = errors[0]["message"].as_str().unwrap_or_default();
+            assert!(message.contains(&named), "{message}");
+            assert!(retries(&fixture, &run)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_whose_base_is_gone_is_reset_from_the_head_of_main() -> TestResult {
+        let fixture = fixture("report").await?;
+        let state = state(&fixture).await?;
+        let stepped = Stepped::new(&fixture, &state)?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        let base = leave_the_base(&fixture.main)?;
+        git(&fixture.main, &["update-ref", "-d", &base])?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        let ended = fixture.ended(run.as_str()).await?;
+        assert_eq!(ended["worktree_disposition"], "reset_saved", "{ended}");
+        let patch = fs::read_to_string(state_patch(&fixture.main, run.as_str()))?;
+        assert!(patch.contains("+unsaved change"), "{patch}");
+        let retried = fixture.ended("RUN-00000002").await?;
+        assert_eq!(retried["status"], "COMPLETED", "{retried}");
+        stepped.is_reset()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5604,12 +5717,6 @@ mod tests {
         let fixture = fixture("report").await?;
         let state = state(&fixture).await?;
         let run = launched(&state, "RUN-00000001", TASK).await?;
-        // One that RUNS in the store alone may still have its worker.
-        let refused = fixture
-            .control(run.as_str(), json!({"control": "cancel"}), "running")
-            .await;
-        let refused = format!("{refused:?}");
-        assert!(refused.contains("restart the hub"), "{refused}");
         let cause = Some(RunStatusCause::HubRestart);
         status(&state, &run, RunStatus::Interrupted, cause).await?;
         let home = fixture.run_home(run.as_str());
