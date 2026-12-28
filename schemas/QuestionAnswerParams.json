@@ -1,0 +1,112 @@
+{
+  "$defs": {
+    "Channel": {
+      "description": "The surface that carried an answer.",
+      "oneOf": [
+        {
+          "const": "console",
+          "description": "The console.",
+          "type": "string"
+        },
+        {
+          "const": "cli",
+          "description": "`eawf question reply` in a terminal.",
+          "type": "string"
+        },
+        {
+          "const": "claude_ask",
+          "description": "The Claude Code question tool.",
+          "type": "string"
+        },
+        {
+          "const": "mcp_elicitation",
+          "description": "An MCP elicitation form.",
+          "type": "string"
+        }
+      ]
+    },
+    "QuestionKey": {
+      "description": "A question key, `ACT-<NNNN>`.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The request of `question.answer`. It names no principal: the hub seals\nunder the operator identity of the user file.",
+  "properties": {
+    "added_options": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "description": "The labels of the options the operator adds to each question.",
+      "type": "object"
+    },
+    "all_recommended": {
+      "description": "Whether every question that a bulk answer may cover takes its\nrecommended option.",
+      "type": "boolean"
+    },
+    "channel": {
+      "$ref": "#/$defs/Channel",
+      "description": "The surface that carries the answer."
+    },
+    "cwd": {
+      "description": "The absolute working directory of the client, which selects the\nrepository.",
+      "type": "string"
+    },
+    "except": {
+      "description": "The questions the bulk answer leaves out.",
+      "items": {
+        "$ref": "#/$defs/QuestionKey"
+      },
+      "type": "array"
+    },
+    "expected_revision": {
+      "description": "The revision of the set the operator saw.",
+      "format": "uint32",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "idempotency_key": {
+      "description": "The client's name for this request.",
+      "type": "string"
+    },
+    "key": {
+      "description": "The key of the question set, or of one question of it.",
+      "type": "string"
+    },
+    "note": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "The operator's free note on each question.",
+      "type": "object"
+    },
+    "option_ids": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "description": "The ids of the options picked for each question answered.",
+      "type": "object"
+    }
+  },
+  "required": [
+    "cwd",
+    "key",
+    "option_ids",
+    "added_options",
+    "note",
+    "all_recommended",
+    "except",
+    "channel",
+    "expected_revision",
+    "idempotency_key"
+  ],
+  "title": "QuestionAnswerParams",
+  "type": "object"
+}

@@ -31,7 +31,8 @@ use crate::projection::{RouteProjection, RouteReadParams};
 use crate::protocol::{StatusParams, StatusResult};
 use crate::question::{Question, QuestionSet, Resolution};
 use crate::question_read::{
-    QuestionOpenAnswer, QuestionOpenParams, QuestionReadParams, QuestionView,
+    QuestionAnswer, QuestionAnswerParams, QuestionOpenAnswer, QuestionOpenParams,
+    QuestionReadParams, QuestionView,
 };
 use crate::release::{ReleaseShowParams, ReleaseView};
 use crate::repo_ops::{
@@ -131,6 +132,8 @@ pub fn schemas() -> BTreeMap<&'static str, Schema> {
         ("PlanRevisionRow", root::<PlanRevisionRow>()),
         ("ProjectionPatch", root::<ProjectionPatch>()),
         ("Question", root::<Question>()),
+        ("QuestionAnswer", root::<QuestionAnswer>()),
+        ("QuestionAnswerParams", root::<QuestionAnswerParams>()),
         ("QuestionOpenAnswer", root::<QuestionOpenAnswer>()),
         ("QuestionOpenParams", root::<QuestionOpenParams>()),
         ("QuestionReadParams", root::<QuestionReadParams>()),

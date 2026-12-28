@@ -43,7 +43,7 @@ pub const STORED_TYPES: [&str; 15] = [
 /// The schema names of the wire types: requests, answers, envelopes and the
 /// domain error, which cross the API but are never stored, so changing one
 /// is no format change. With [`STORED_TYPES`] they class every dumped type.
-pub const WIRE_TYPES: [&str; 79] = [
+pub const WIRE_TYPES: [&str; 81] = [
     "AgentReport",
     "ApplyPlanParams",
     "ApprovePlanParams",
@@ -75,6 +75,8 @@ pub const WIRE_TYPES: [&str; 79] = [
     "MilestoneCreateDoc",
     "MutationResult",
     "ProjectionPatch",
+    "QuestionAnswer",
+    "QuestionAnswerParams",
     "QuestionOpenAnswer",
     "QuestionOpenParams",
     "QuestionReadParams",

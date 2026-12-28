@@ -41,7 +41,7 @@ A refused command names one or more of these codes in `errors[].code`. The exit 
 | `run_admission_refused` | 3 `STATE_CONFLICT` | Run admission limits refuse the Run. |
 | `auth_source_mismatch` | 3 `STATE_CONFLICT` | The worker login source differs from the configured one. |
 | `login_unset` | 6 `NEEDS_OPERATOR` | No Claude login source is configured. |
-| `login_missing` | 6 `NEEDS_OPERATOR` | Claude Code is not signed in. |
+| `login_missing` | 6 `NEEDS_OPERATOR` | The login a worker needs, a saved Claude token or a Codex login, is missing. |
 | `driver_not_certified` | 3 `STATE_CONFLICT` | The cli driver is not certified for the installed Claude Code. |
 | `worker_sdk_missing` | 4 `DAEMON_UNREACHABLE` | The Claude worker SDK is not installed. |
 | `job_skill_unknown` | 1 `USER_ERROR` | The job names no known skill. |

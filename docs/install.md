@@ -108,13 +108,26 @@ An instance is one independent installation of Eä with its own hub, folders and
 | Folder | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | Configuration | `~/.config/eawf/<instance>` | `~/.config/eawf/<instance>` | `%APPDATA%\eawf\<instance>` |
-| Hub home: the registry, the install record, the hub log and shadow imports | `~/.local/state/eawf/<instance>` | `~/Library/Application Support/eawf/<instance>` | `%LOCALAPPDATA%\eawf\<instance>` |
+| Hub home: the registry, the install record, the Claude token, the hub log and shadow imports | `~/.local/state/eawf/<instance>` | `~/Library/Application Support/eawf/<instance>` | `%LOCALAPPDATA%\eawf\<instance>` |
 | Cache | `~/.cache/eawf/<instance>` | `~/Library/Caches/eawf/<instance>` | `cache` in the hub home |
 | Hub socket folder | `$XDG_RUNTIME_DIR/eawf/<instance>`, else `run` in the hub home | `~/.eawf-run/<instance>`, or `/tmp/eawf-<key>/<instance>` with a key derived from your home folder when the first path is too long for a socket | none: the hub listens on a named pipe |
 
 On Linux, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` replace `~/.config`, `~/.local/state` and `~/.cache` when they are set.
 
 `eawf init` creates a project in the repository you run it in: it writes the `.ea/` files and the managed blocks of `.gitignore` and `.gitattributes`, registers the repository with the hub and commits the result. `eawf import` converts a repository that eawf 0.7.4 manages and stages the result for you to commit, and `eawf import --shadow` builds a read-only copy of its state under the hub home's `shadow/` folder instead, which you can read by running `eawf` commands inside it.
+
+## Claude workers on your plan
+
+When you answer the login question of `eawf setup` with your Claude plan, give Eä a token of its own. Run both commands in your own terminal:
+
+```sh
+claude setup-token
+eawf setup --claude-token
+```
+
+The first signs you in and prints a token that lasts one year. The second asks for that token and does not show what you paste. Paste it as one line: when your terminal wrapped the token, take the line breaks out first. Eä refuses a paste of more than one line, so it never saves half a token. It also refuses an API key, an input that is no terminal, and a call from a Claude Code or Codex session.
+
+Eä keeps the token in the file `claude-token` in the hub home, which only your user can open (on Windows also the system account), and never prints it. The `accounts` row of `eawf setup` names the day you saved it and asks for a new one from 335 days on: run the two commands again. To take the token away from Eä, delete the file. A Claude Run on a plan login starts on this token alone, never on your own Claude Code login, and a new one is used from the next Run on, with no restart.
 
 ## Checking a download by hand
 
@@ -186,7 +199,7 @@ First stop the hub and take it away from the service manager:
   Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'eawf-hub'
   ```
 
-Then delete the instance's folders listed under [Instances](#instances): the configuration folder, the hub home, which holds the registry, the hub log and any shadow import, and the cache folder.
+Then delete the instance's folders listed under [Instances](#instances): the configuration folder, the hub home, which holds the registry, your Claude token, the hub log and any shadow import, and the cache folder.
 
 If `eawf setup` installed the Claude worker's Agent SDK, delete its folder too, once you use no instance any more, as all of them share it. Setup made it read-only, so each command below makes it writable first or removes it all the same:
 

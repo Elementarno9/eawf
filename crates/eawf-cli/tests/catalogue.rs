@@ -534,7 +534,7 @@ const DEV7: &str = "0.1.0-dev.7";
 
 /// A command line reaching the refusal of every verb, flag and argument
 /// this build parses but does not run, with the release it names.
-const UNBUILT: [(&[&str], &str); 78] = [
+const UNBUILT: [(&[&str], &str); 79] = [
     (&["milestone", "purge", "MLS-0001"], DEV6),
     (&["batch", "create"], DEV6),
     (&["batch", "squash"], DEV6),
@@ -544,7 +544,6 @@ const UNBUILT: [(&[&str], &str); 78] = [
     (&["batch", "close-landed"], DEV6),
     (&["task", "prove"], DEV6),
     (&["task", "list", "--status", "PLANNED"], DEV6),
-    (&["question", "reply", "QSET-0001"], DEV6),
     (&["repository", "create"], DEV6),
     (&["hook", "dispatch"], DEV6),
     (&["plugin", "install"], DEV6),
@@ -597,6 +596,8 @@ const UNBUILT: [(&[&str], &str); 78] = [
     (&["config", "check", "--composed"], DEV6),
     (&["lint", "--accept-new"], DEV6),
     (&["track", "edit", "TRK-0001", "--policy", "p"], DEV6),
+    (&["question", "reply", "QSET-0001", "--add", "x"], DEV7),
+    (&["question", "reply", "QSET-0001", "--except", "x"], DEV7),
     (&["run", "show", "RUN-00000001", "--transcript"], DEV7),
     (&["release", "0.1.0"], DEV7),
     (&["ui"], DEV7),
@@ -617,7 +618,7 @@ const UNBUILT: [(&[&str], &str); 78] = [
 
 /// The verbs this build runs, wholly or but for a flag or argument that
 /// [`UNBUILT`] lists.
-const BUILT: [&str; 81] = [
+const BUILT: [&str; 82] = [
     "action list",
     "action show",
     "batch edit",
@@ -658,6 +659,7 @@ const BUILT: [&str; 81] = [
     "plan show",
     "plan submit",
     "question list",
+    "question reply",
     "question show",
     "record append",
     "record evidence",

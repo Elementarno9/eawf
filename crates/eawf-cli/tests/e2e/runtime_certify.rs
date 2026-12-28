@@ -72,7 +72,8 @@ fn fake_claude(root: &Path, listed: &[&str]) -> TestResult<PathBuf> {
          case \"$1\" in\n\
          --version) echo '2.1.355 (Claude Code)'; exit 0;;\n\
          --help) cat '{help}'; exit 0;;\n\
-         auth) echo '{{\"authMethod\":\"claude.ai\"}}'; exit 0;;\n\
+         auth) [ \"$CLAUDE_CODE_OAUTH_TOKEN\" = made-up-token ] || exit 1\n\
+         echo '{{\"authMethod\":\"oauth_token\"}}'; exit 0;;\n\
          esac\n\
          read -r prompt\n\
          cat '{transcript}'\n",
@@ -93,9 +94,12 @@ struct RunningHub {
 }
 
 impl RunningHub {
-    /// Starts the hub of `home` with `PATH` set to `path`, and waits until
-    /// `daemon.ping` answers ready.
+    /// Starts the hub of `home`, which holds a saved Claude token, with
+    /// `PATH` set to `path`, and waits until `daemon.ping` answers ready.
     fn start(home: TestHome, path: OsString) -> TestResult<Self> {
+        let token = &home.roots().claude_token;
+        fs::create_dir_all(token.parent().ok_or("the token file has a folder")?)?;
+        fs::write(token, "made-up-token")?;
         let child = home.eawfd().env("PATH", path).spawn()?;
         let hub = Self { child, home };
         let Endpoint::Socket(socket) = &hub.home.roots().endpoint else {

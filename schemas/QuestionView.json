@@ -644,17 +644,25 @@
       ],
       "type": "object"
     },
-    "LegacyQuestions": {
+    "ListedQuestions": {
       "additionalProperties": false,
-      "description": "The legacy questions of a list.",
+      "description": "The questions of a list.",
       "properties": {
         "legacy": {
           "description": "The rows as the importer stored them: the pending actions, then\nthe open questions, each by key.",
           "items": true,
           "type": "array"
+        },
+        "sets": {
+          "description": "The question sets the hub opened, by key.",
+          "items": {
+            "$ref": "#/$defs/OpenedSet"
+          },
+          "type": "array"
         }
       },
       "required": [
+        "sets",
         "legacy"
       ],
       "type": "object"
@@ -1636,14 +1644,14 @@
   "anyOf": [
     {
       "$ref": "#/$defs/OpenedSet",
-      "description": "A question set the hub opened, read by its key."
+      "description": "A question set the hub opened, read by its key or by the key of one\nof its questions."
     },
     {
       "$ref": "#/$defs/LegacyQuestion",
       "description": "One legacy question, read by key."
     },
     {
-      "$ref": "#/$defs/LegacyQuestions",
+      "$ref": "#/$defs/ListedQuestions",
       "description": "The questions of a list, read without a key."
     }
   ],

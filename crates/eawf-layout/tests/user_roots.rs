@@ -44,6 +44,7 @@ fn every_path(roots: &UserRoots) -> Vec<&Path> {
         roots.config.as_path(),
         roots.hub_home.as_path(),
         roots.cache.as_path(),
+        roots.claude_token.as_path(),
         roots.hub_json.as_path(),
     ];
     paths.extend(socket(roots));
@@ -698,5 +699,20 @@ fn user_roots_claude_sdk_root_lies_in_the_test_home_on_every_system() {
             PathBuf::from(format!("/t/home{sep}sdk{sep}claude")),
             "{system:?}"
         );
+    }
+}
+
+#[test]
+fn the_claude_token_lies_in_the_hub_home_of_every_system() {
+    let test_home = [("EAWF_HOME", "/tmp/home")];
+    for (system, home, vars, sep) in [
+        (System::Linux, LINUX_HOME, &[][..], '/'),
+        (System::Linux, LINUX_HOME, &test_home[..], '/'),
+        (System::MacOs, MACOS_HOME, &[][..], '/'),
+        (System::Windows, WINDOWS_HOME, &[][..], '\\'),
+    ] {
+        let roots = user(system, home, vars).roots(&Instance::parse("dev").unwrap());
+        let expected = format!("{}{sep}claude-token", roots.hub_home.display());
+        assert_eq!(roots.claude_token, PathBuf::from(expected));
     }
 }

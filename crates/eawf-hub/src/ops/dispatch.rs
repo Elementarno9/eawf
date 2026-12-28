@@ -20,7 +20,6 @@ use eawf_config::model::{
     AtLeastOne, ClaudeAuth, ClaudeDriver, CodexAuth, FallbackCause, JailProfile, Provider,
 };
 use eawf_jail::activity::Activity;
-use eawf_jail::credential::{self, Credential, CredentialError, Login};
 use eawf_jail::policy::Profile;
 use eawf_jail::proxy::host::Host;
 use eawf_layout::Repo;
@@ -120,8 +119,9 @@ pub(crate) struct Logins {
 /// Task's one worktree; a setting that cannot be read with its load code; a
 /// route no provider can take now with `run_admission_refused`, or
 /// `driver_not_certified` when a driver of the route refused; a provider with
-/// no login with `login_unset` or `login_missing`; and a store failure with
-/// its code.
+/// no login with `login_unset` or `login_missing`; a main checkout that holds
+/// the operator's home, or a jail that cannot start, with `jail_unavailable`;
+/// and a store failure with its code.
 /// A Run the free memory cannot take now is refused with
 /// `run_admission_refused` naming the queued Run, which stays queued.
 async fn dispatched(
@@ -451,7 +451,7 @@ async fn start_on(
     };
     let mut availability = hub.workers.availability();
     let mut not_launchable = None;
-    let (launch, program, selector, auth, credential) = loop {
+    let (launch, program, selector, auth) = loop {
         let resolution = route::resolve(&settings, &availability, &query);
         let outcome =
             resolution.outcomes.into_iter().next().ok_or_else(|| {
@@ -462,6 +462,7 @@ async fn start_on(
                 if work.max_turns.is_some() {
                     launch.max_turns = work.max_turns;
                 }
+                supervise::checkout_checked(&hub.workers, state.repo()).map_err(Refusal::Domain)?;
                 #[cfg(any(windows, test))]
                 supervise::jail_checked(&hub.workers, state.repo()).map_err(Refusal::Domain)?;
                 let prepared = supervise::prepare(
@@ -473,36 +474,11 @@ async fn start_on(
                 .map_err(Refusal::Domain)?;
                 match prepared {
                     Ok(program) => {
-                        let (auth, login) = login_of(task, launch.provider, &logins)?;
-                        let gated = match launch.provider {
-                            Provider::Claude => Ok(()),
-                            Provider::Codex => login::codex_gate(auth, &hub.workers.env),
-                        };
-                        let credential = gated.and_then(|()| {
-                            Credential::resolve(
-                                jail_provider(launch.provider),
-                                login,
-                                &hub.workers.env,
-                                &hub.workers.operator_home,
-                            )
-                            .map_err(
-                                |error @ CredentialError::LoginMissing { .. }| {
-                                    DomainError {
-                                code: ErrorCode::LoginMissing,
-                                message: error.to_string(),
-                                entity_ref: None,
-                                guard: None,
-                                remediation:
-                                    "sign in with the provider's own program, then dispatch again"
-                                        .to_owned(),
-                            }
-                                },
-                            )
-                        });
-                        match credential {
-                            Ok(credential) => {
-                                break (launch, program, resolution.selector, auth, credential);
-                            }
+                        let auth = login_of(task, launch.provider, &logins)?;
+                        // Each launch reads the credential anew; here it
+                        // only has to be there.
+                        match hub.workers.credential(launch.provider, auth) {
+                            Ok(_) => break (launch, program, resolution.selector, auth),
                             // The route fell back to a provider that is not
                             // signed in here, so it goes on without it.
                             Err(missing) if launch.fallback.is_some() => {
@@ -590,7 +566,6 @@ async fn start_on(
             JailProfile::Standard => Profile::Standard,
             JailProfile::Trusting => Profile::Trusting,
         },
-        credential,
         egress: egress(&effective, state.repo(), task).await?,
         program,
         prompt: work.prompt,
@@ -847,7 +822,7 @@ const fn session_cause(cause: Cause) -> Option<SessionFallbackCause> {
 }
 
 /// The login kind of `provider`'s Runs, for the Run record and for the
-/// jail's credential.
+/// credential of each launch.
 ///
 /// # Errors
 ///
@@ -857,35 +832,26 @@ pub(crate) fn login_of(
     task: &TaskKey,
     provider: Provider,
     logins: &Logins,
-) -> Result<(LoginAuth, Login), Refusal> {
-    let login = match provider {
+) -> Result<LoginAuth, Refusal> {
+    let auth = match provider {
         Provider::Claude => match logins.claude {
-            Some(ClaudeAuth::Subscription) => Some(Login::Subscription),
-            Some(ClaudeAuth::ApiKey) => Some(Login::ApiKey),
+            Some(ClaudeAuth::Subscription) => Some(LoginAuth::Subscription),
+            Some(ClaudeAuth::ApiKey) => Some(LoginAuth::ApiKey),
             Some(ClaudeAuth::None) | None => None,
         },
         Provider::Codex => logins.codex.map(|auth| match auth {
-            CodexAuth::Subscription => Login::Subscription,
-            CodexAuth::ApiKey => Login::ApiKey,
+            CodexAuth::Subscription => LoginAuth::Subscription,
+            CodexAuth::ApiKey => LoginAuth::ApiKey,
         }),
     };
-    match login {
-        Some(Login::Subscription) => Ok((LoginAuth::Subscription, Login::Subscription)),
-        Some(Login::ApiKey) => Ok((LoginAuth::ApiKey, Login::ApiKey)),
-        None => Err(refusal(
+    auth.ok_or_else(|| {
+        refusal(
             ErrorCode::LoginUnset,
             task.as_str(),
             format!("{task} routes to a provider with no login"),
-            "answer the login question, then dispatch again",
-        )),
-    }
-}
-
-pub(crate) const fn jail_provider(provider: Provider) -> credential::Provider {
-    match provider {
-        Provider::Claude => credential::Provider::Claude,
-        Provider::Codex => credential::Provider::Codex,
-    }
+            "answer the login question with a command that eawf question list prints for it, then dispatch again",
+        )
+    })
 }
 
 /// The routing activity of a Task Run of the jail activity `activity`.

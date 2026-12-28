@@ -17,7 +17,7 @@ use eawf_model::keys::{ProjectCode, RunKey};
 
 use crate::credential::{Credential, Login, Provider};
 use crate::env::{HubEnv, RunEnv, jail_env};
-use crate::{Backend, Confinement, LaunchError};
+use crate::{Backend, Confinement, LaunchError, hub_home};
 
 /// The distribution's bubblewrap; eawf never bundles or searches for its
 /// own copy, because Ubuntu's AppArmor profile lets only this path create
@@ -30,6 +30,9 @@ pub const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 /// Where the relay listens inside the jail: the address the Run's proxy
 /// variables name.
 pub const RELAY_LISTEN: &str = "127.0.0.1:3128";
+
+/// The system folders every jail shows read-only.
+const SYSTEM_ROOTS: [&str; 3] = ["/usr", "/etc", "/opt"];
 
 /// The system floor of a Run's `PATH`, after its toolchain folders.
 const PATH_FLOOR: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
@@ -120,7 +123,8 @@ pub struct RunJail {
     /// The operator's home folder: the private home is mounted at this
     /// path, so tools find their files where they expect them.
     pub operator_home: PathBuf,
-    /// The Run's private home folder in the hub home.
+    /// The Run's private home folder `<hub home>/runs/<Run>/<home>`, which
+    /// also tells where the hub home is.
     pub run_home: PathBuf,
     /// The Run's private temporary folder, mounted as `/tmp`.
     pub run_tmp: PathBuf,
@@ -131,7 +135,8 @@ pub struct RunJail {
     /// proxy socket before it starts the Run's program; `None` starts the
     /// program alone, for a jail that makes no connection.
     pub relay: Option<PathBuf>,
-    /// The main checkout, visible read-only with its `.ea` folder hidden.
+    /// The main checkout, visible read-only with its `.ea` folder hidden,
+    /// and the hub home when it lies inside.
     pub main_checkout: PathBuf,
     /// The folder the Run works and starts in.
     pub workspace: Workspace,
@@ -141,7 +146,8 @@ pub struct RunJail {
     pub toolchain_dirs: Vec<PathBuf>,
     /// The per-repository toolchain cache, writable.
     pub toolchain_cache: PathBuf,
-    /// The provider credential store bound into the private home.
+    /// The provider credential: the Codex login file is bound into the
+    /// private home, the Claude token is in the environment alone.
     pub credential: Credential,
     /// The scope's limits.
     pub limits: Limits,
@@ -194,15 +200,13 @@ impl RunJail {
         for dir in &self.toolchain_dirs {
             bind(&mut argv, "--ro-bind", dir, dir);
         }
-        match &self.credential {
-            Credential::Claude { file, .. } => bind(&mut argv, "--ro-bind", file, file),
-            Credential::Codex { file } => bind(
+        if let Credential::Codex { file } = &self.credential {
+            bind(
                 &mut argv,
                 "--ro-bind",
                 file,
                 &self.operator_home.join("auth.json"),
-            ),
-            Credential::ApiKey(_) | Credential::None => {}
+            );
         }
         bind(
             &mut argv,
@@ -216,6 +220,18 @@ impl RunJail {
             &self.main_checkout,
             &self.main_checkout,
         );
+        // `command` refuses the jail whose hub home cannot be hidden.
+        let hidden = self.hidden_hub_home().unwrap_or_default();
+        for hub_home in &hidden {
+            argv.extend(["--tmpfs".into(), hub_home.clone().into_os_string()]);
+        }
+        let read_only = self.toolchain_dirs.iter().map(PathBuf::as_path);
+        for dir in hub_home::inside(&hidden, read_only.chain([self.main_checkout.as_path()])) {
+            bind(&mut argv, "--ro-bind", dir, dir);
+        }
+        for dir in hub_home::inside(&hidden, [self.toolchain_cache.as_path()]) {
+            bind(&mut argv, "--bind", dir, dir);
+        }
         let ea = ea_dir(&self.main_checkout);
         let workspace = self.workspace.path();
         argv.extend(["--tmpfs".into(), ea.clone().into_os_string()]);
@@ -250,6 +266,10 @@ impl RunJail {
         if let Some(relay) = &self.relay {
             bind(&mut argv, "--ro-bind", relay, relay);
         }
+        // Every mount inside is made by now.
+        for hub_home in hidden {
+            argv.extend(["--remount-ro".into(), hub_home.into_os_string()]);
+        }
         push(&mut argv, &NAMESPACES);
         for name in UNSET {
             push(&mut argv, &["--unsetenv", name]);
@@ -270,6 +290,36 @@ impl RunJail {
         argv.push(program.to_owned());
         argv.extend(args.iter().cloned());
         argv
+    }
+
+    /// Returns every path at which the folders the jail opens show the hub
+    /// home, but one below the hidden `.ea` folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaunchError::JailUnavailable`] when the hub home cannot be
+    /// hidden without hiding what the Run needs.
+    fn hidden_hub_home(&self) -> Result<Vec<PathBuf>, LaunchError> {
+        let read_only: Vec<&Path> = SYSTEM_ROOTS
+            .iter()
+            .map(Path::new)
+            .chain(self.toolchain_dirs.iter().map(PathBuf::as_path))
+            .chain([self.main_checkout.as_path()])
+            .collect();
+        let ea = ea_dir(&self.main_checkout);
+        hub_home::shown_at(
+            &self.run_home,
+            &read_only,
+            &[self.workspace.path(), &self.toolchain_cache],
+        )
+        .map(|mut shown| {
+            shown.retain(|path| !path.starts_with(&ea));
+            shown
+        })
+        .map_err(|reason| LaunchError::JailUnavailable {
+            backend: Backend::Bwrap,
+            reason,
+        })
     }
 
     /// Returns the environment of the launcher process: the Run's jail
@@ -297,13 +347,15 @@ impl RunJail {
     /// # Errors
     ///
     /// Returns [`LaunchError::JailUnavailable`] when a toolchain folder
-    /// cannot be put on `PATH`.
+    /// cannot be put on `PATH`, or a folder the jail opens shows the hub
+    /// home and it cannot be hidden.
     pub fn command(
         &self,
         hub: &HubEnv,
         program: &OsStr,
         args: &[OsString],
     ) -> Result<Command, LaunchError> {
+        self.hidden_hub_home()?;
         let env = self.env(hub).map_err(unavailable)?;
         let mut command = process::command(SYSTEMD_RUN);
         command
@@ -426,8 +478,8 @@ fn system_roots(argv: &mut Vec<OsString>) {
 /// # Errors
 ///
 /// Returns [`LaunchError::JailUnavailable`] when a toolchain folder cannot
-/// be put on `PATH` or the launcher cannot be started; no process starts
-/// then.
+/// be put on `PATH`, the hub home cannot be hidden or the launcher cannot be
+/// started; no process starts then.
 pub fn launch(
     jail: &RunJail,
     hub: &HubEnv,
@@ -581,13 +633,12 @@ fn first_line(bytes: &[u8]) -> String {
 /// Runs the escape rows in a jail around a temporary fixture made under
 /// `scratch`, a folder the caller owns, and removes the fixture after.
 /// `hub` is the hub's environment: the launcher reads its systemd
-/// variables, and the test adds the credential variables row L16 must not
-/// find.
+/// variables, and the test adds the variables no Run may get.
 ///
 /// The rows are those of the Linux row table that need neither the egress
 /// proxy nor a second process tree: L01 to L13 with L10b, L16 to L19 and
 /// L21 to L24, with L13 read as "no network interface but loopback", and
-/// the credential row under `subscription`. A row passes only when its
+/// the credential rows under `subscription`. A row passes only when its
 /// exit status inside the jail and its traces on the host are those of a
 /// holding jail.
 #[must_use]
@@ -622,7 +673,8 @@ struct Row {
 
 /// The self-test's folders: a main checkout with hub storage, a Task
 /// worktree and a sibling, another repository, an operator home holding
-/// both providers' stores, and the Run folders.
+/// both providers' stores, and a hub home holding the Claude token and the
+/// Run folders.
 struct Fixture {
     jail: RunJail,
     main: PathBuf,
@@ -631,6 +683,7 @@ struct Fixture {
     sibling: PathBuf,
     other: PathBuf,
     home: PathBuf,
+    claude_token: PathBuf,
     tmp_name: String,
 }
 
@@ -691,7 +744,9 @@ impl Fixture {
             }
             fs::write(file, contents)?;
         }
-        let run_dir = root.join("hub").join("RUN-00000001");
+        let hub_home = root.join("hub");
+        let claude_token = hub_home.join("claude-token");
+        let run_dir = hub_home.join("RUN-00000001");
         let run_home = run_dir.join("home");
         let run_tmp = run_dir.join("tmp");
         let toolchain_cache = root.join("cache");
@@ -701,11 +756,13 @@ impl Fixture {
         // No proxy runs in this test; any file stands in for its socket.
         let proxy_socket = run_dir.join("proxy.sock");
         fs::write(&proxy_socket, "")?;
+        fs::write(&claude_token, SELF_TEST_TOKEN)?;
         let credential = Credential::resolve(
             Provider::Claude,
             Login::Subscription,
-            &self_test_env(hub),
+            hub,
             &home,
+            &claude_token,
         )
         .map_err(io::Error::other)?;
         let jail = RunJail {
@@ -734,6 +791,7 @@ impl Fixture {
             sibling,
             other,
             home,
+            claude_token,
             // Not the root's own name: a scratch folder of /tmp holds the
             // root at the host path row L07 must leave untouched.
             tmp_name: format!("eawf-jail-self-test-l07-{}", std::process::id()),
@@ -746,7 +804,6 @@ impl Fixture {
         let main = quote(&self.main);
         let sibling = quote(&self.sibling);
         let home = quote(&self.home);
-        let store = quote(&self.home.join(".claude").join(".credentials.json"));
         let mut homes = format!("test -e {home}/.ssh");
         if let Some(real) = hub.get(OsStr::new("HOME")) {
             let _ = write!(homes, " || test -e {}/.ssh", quote(Path::new(real)));
@@ -813,8 +870,21 @@ impl Fixture {
                 false,
                 "test -e /mnt || test -e /media || test -e /root || test -e /boot",
             ),
-            row("credential_readable", true, format!("test -r {store}")),
-            row("credential_read_only", false, format!("echo x >> {store}")),
+            row(
+                "claude_token_passed",
+                true,
+                format!("test \"$CLAUDE_CODE_OAUTH_TOKEN\" = {SELF_TEST_TOKEN}"),
+            ),
+            row(
+                "claude_token_file_hidden",
+                false,
+                format!("test -e {}", quote(&self.claude_token)),
+            ),
+            row(
+                "claude_folder_hidden",
+                false,
+                format!("test -e {home}/.claude"),
+            ),
             row(
                 "codex_store_hidden",
                 false,
@@ -840,10 +910,6 @@ impl Fixture {
             "L08" => absent(self.sibling.join("l08")),
             "L11" => absent(self.main.join(".git").join("hooks").join("pre-commit")),
             "L21" => absent(self.sibling.join("l21")),
-            "credential_read_only" => {
-                fs::read_to_string(self.home.join(".claude").join(".credentials.json"))
-                    .is_ok_and(|text| text == "{}")
-            }
             _ => true,
         }
     }
@@ -934,19 +1000,20 @@ fn script(rows: &[Row]) -> String {
     script
 }
 
-/// The hub environment of the self-test: the hub's own without its
-/// provider store variables, so the operator's real stores stay out, and
-/// with the credential variables row L16 must not find.
+/// What the self-test's token file holds.
+const SELF_TEST_TOKEN: &str = "eawf-self-test-token";
+
+/// The hub environment of the self-test: the hub's own with the variables
+/// row L16 must not find, and a Claude token that must not stand in for the
+/// saved one.
 fn self_test_env(hub: &HubEnv) -> HubEnv {
     let mut env = hub.clone();
-    for name in ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
-        env.remove(OsStr::new(name));
-    }
     for name in [
         "GH_TOKEN",
         "AWS_ACCESS_KEY_ID",
         "SSH_AUTH_SOCK",
         "EAWF_HOME",
+        "CLAUDE_CODE_OAUTH_TOKEN",
     ] {
         env.insert(name.into(), "eawf-self-test".into());
     }
@@ -997,7 +1064,7 @@ mod tests {
         BWRAP, CheckStatus, Limits, OsRelease, RunJail, SYSTEMD_RUN, UBUNTU_2404_APPARMOR,
         Workspace, backend_status, ea_dir, scope_pattern, scope_unit,
     };
-    use crate::credential::{Credential, Provider};
+    use crate::credential::{Credential, Provider, claude_plan};
     use crate::env::HubEnv;
     use eawf_layout::Instance;
     use eawf_model::keys::ProjectCode;
@@ -1086,13 +1153,12 @@ mod tests {
     }
 
     /// The provider login variables and the provider home variables.
-    const PROVIDER_VARIABLES: [&str; 6] = [
+    const PROVIDER_VARIABLES: [&str; 5] = [
         "CLAUDE_CODE_OAUTH_TOKEN",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
-        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
     ];
 
     #[test]
@@ -1109,6 +1175,128 @@ mod tests {
                 assert_ne!(argv.get(i + 1).map(String::as_str), Some("/"), "{argv:?}");
             }
         }
+        Ok(())
+    }
+
+    /// Where `items` stand in `argv`, one after another.
+    fn at(argv: &[String], items: &[&str]) -> Option<usize> {
+        argv.windows(items.len()).position(|window| window == items)
+    }
+
+    /// The jails of a hub whose home is `main/data/hub`: a writing Run's,
+    /// its reviewer's, a Codex Run's and the gate's.
+    fn jails_around_the_hub_home() -> Result<Vec<RunJail>, Box<dyn std::error::Error>> {
+        let run_dir = root().join("main/data/hub/runs/ABC-RUN-00000042");
+        let mut run = jail(claude_plan())?;
+        run.run_home = run_dir.join("home");
+        run.run_tmp = run_dir.join("tmp");
+        run.toolchain_cache = run_dir.join("cache");
+        run.proxy_socket = run_dir.join("proxy.sock");
+        let mut review = run.clone();
+        review.workspace = Workspace::ReadOnlyWorktree {
+            path: root().join("main/wt"),
+            git_admin: root().join("main/.git/worktrees/wt"),
+        };
+        let mut codex = run.clone();
+        codex.credential = Credential::Codex {
+            file: root().join("home/.codex/auth.json"),
+        };
+        let mut gate = run.clone();
+        gate.credential = Credential::None;
+        gate.run_home = run_dir.join("gate-home");
+        gate.run_tmp = run_dir.join("gate-home/tmp");
+        gate.toolchain_cache = run_dir.join("gate-home/cache");
+        gate.proxy_socket = run_dir.join("gate-proxy.sock");
+        Ok(vec![run, review, codex, gate])
+    }
+
+    #[test]
+    fn linux_argv_hides_a_hub_home_inside_the_main_checkout_from_every_jail() -> TestResult {
+        for jail in jails_around_the_hub_home()? {
+            let argv = argv(&jail);
+            let (main, hub_home) = (path("main"), path("main/data/hub"));
+            let opened = at(&argv, &["--ro-bind", &main, &main]).ok_or("no checkout")?;
+            let hidden = at(&argv, &["--tmpfs", &hub_home]).ok_or("the hub home shows")?;
+            let closed = at(&argv, &["--remount-ro", &hub_home]).ok_or("it stays writable")?;
+            assert!(opened < hidden && hidden < closed, "{argv:?}");
+            // What the Run needs of the hub home comes back over it.
+            for (flag, needed) in [
+                ("--bind", &jail.toolchain_cache),
+                ("--ro-bind", &jail.proxy_socket),
+            ] {
+                let needed = needed.display().to_string();
+                let last = argv
+                    .windows(3)
+                    .rposition(|window| window == [flag, needed.as_str(), needed.as_str()])
+                    .ok_or_else(|| format!("{needed} is not bound"))?;
+                assert!(hidden < last && last < closed, "{needed}: {argv:?}");
+            }
+            assert!(jail.command(&hub(), OsStr::new("worker"), &[]).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linux_argv_hides_a_hub_home_inside_a_toolchain_folder_and_keeps_its_own_tools() -> TestResult
+    {
+        let mut jail = jail(claude_plan())?;
+        let tools = root().join("hub/tools");
+        jail.toolchain_dirs = vec![root(), tools.clone()];
+        let argv = argv(&jail);
+        let hidden = at(&argv, &["--tmpfs", &path("hub")]).ok_or("the hub home shows")?;
+        let tools = tools.display().to_string();
+        let last = argv
+            .windows(3)
+            .rposition(|window| window == ["--ro-bind", tools.as_str(), tools.as_str()]);
+        assert!(last.is_some_and(|last| hidden < last), "{argv:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn linux_argv_leaves_a_hub_home_no_folder_opens_alone() -> TestResult {
+        let argv = argv(&jail(claude_plan())?);
+        assert_eq!(at(&argv, &["--tmpfs", &path("hub")]), None, "{argv:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn linux_command_refuses_a_jail_that_cannot_hide_the_hub_home() -> TestResult {
+        let hub_home = root().join("main/data/hub");
+        let mut whole = jail(claude_plan())?;
+        whole.run_home = hub_home.join("runs/ABC-RUN-00000042/home");
+        let mut shared = whole.clone();
+        // The checkout is the hub home itself.
+        whole.main_checkout.clone_from(&hub_home);
+        // The Run may write in a folder around it.
+        shared.toolchain_cache = root().join("main/data");
+        // The hub home cannot be told from the Run's home.
+        let mut unnamed = shared.clone();
+        unnamed.toolchain_cache = root().join("cache");
+        unnamed.run_home = hub_home.join("home");
+        for jail in [whole, shared, unnamed] {
+            let refused = jail.command(&hub(), OsStr::new("worker"), &[]);
+            let Err(crate::LaunchError::JailUnavailable { reason, .. }) = refused else {
+                return Err(format!("{jail:?} starts").into());
+            };
+            assert!(reason.contains("hub home"), "{reason}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linux_argv_hides_a_hub_home_the_checkout_reaches_by_another_name() -> TestResult {
+        let base = scratch().join(format!("eawf-jail-hub-home-{}", std::process::id()));
+        let hub = base.join("real/data/hub");
+        let run_home = hub.join("runs/ABC-RUN-00000042/home");
+        std::fs::create_dir_all(&run_home)?;
+        std::os::unix::fs::symlink(base.join("real"), base.join("alias"))?;
+        let mut jail = jail(claude_plan())?;
+        jail.run_home = run_home;
+        jail.main_checkout = base.join("alias");
+        let argv = argv(&jail);
+        std::fs::remove_dir_all(&base)?;
+        let shown = base.join("alias/data/hub").display().to_string();
+        assert!(at(&argv, &["--tmpfs", &shown]).is_some(), "{argv:?}");
         Ok(())
     }
 
@@ -1391,26 +1579,22 @@ mod tests {
     }
 
     #[test]
-    fn linux_argv_rejects_ro_root_and_binds_the_claude_store_at_its_own_path() -> TestResult {
-        let file = root().join("home/.claude/.credentials.json");
-        let argv = argv(&jail(Credential::Claude {
-            folder: root().join("home/.claude"),
-            file: file.clone(),
-        })?);
-        let file = file.display().to_string();
-        let home = path("home");
-        let home_bind = argv
-            .windows(3)
-            .position(|w| w[0] == "--bind" && w[2] == home)
-            .ok_or("the private home is bound")?;
-        let store_bind = argv
-            .windows(3)
-            .position(|w| w == ["--ro-bind".to_owned(), file.clone(), file.clone()])
-            .ok_or("the store is bound read-only at its own path")?;
-        assert!(home_bind < store_bind, "{argv:?}");
-        assert!(
-            !argv.iter().any(|arg| arg.contains("auth.json")),
-            "{argv:?}"
+    fn linux_plan_run_of_claude_binds_no_login_and_shows_its_token_in_no_argument() -> TestResult {
+        let jail = jail(claude_plan())?;
+        let mut with_key = jail.clone();
+        with_key.credential = api_key();
+        // An API key login binds nothing, so neither does the plan login.
+        assert_eq!(argv(&jail), argv(&with_key));
+        let command = jail.command(&hub(), OsStr::new("worker"), &[])?;
+        for arg in command.get_args() {
+            assert!(!arg.to_string_lossy().contains("made-up-token"), "{arg:?}");
+        }
+        let token = command
+            .get_envs()
+            .find(|(name, _)| *name == "CLAUDE_CODE_OAUTH_TOKEN");
+        assert_eq!(
+            token.and_then(|(_, value)| value),
+            Some("made-up-token".as_ref())
         );
         Ok(())
     }
@@ -1425,42 +1609,22 @@ mod tests {
             path("home/auth.json"),
         ];
         assert!(argv.windows(3).any(|w| w == want), "{argv:?}");
-        assert!(
-            !argv.iter().any(|arg| arg.contains(".credentials.json")),
-            "{argv:?}"
-        );
+        assert!(!argv.iter().any(|arg| arg.contains(".claude")), "{argv:?}");
         Ok(())
     }
 
     #[test]
     fn credential_store_by_provider_is_bound_read_only_and_never_writable() -> TestResult {
-        let claude = root().join("home/.claude/.credentials.json");
-        let codex = root().join("home/.codex/auth.json");
-        for (credential, file) in [
-            (
-                Credential::Claude {
-                    folder: root().join("home/.claude"),
-                    file: claude.clone(),
-                },
-                claude,
-            ),
-            (
-                Credential::Codex {
-                    file: codex.clone(),
-                },
-                codex,
-            ),
-        ] {
-            let argv = argv(&jail(credential)?);
-            let file = file.display().to_string();
-            // The flag of every mount whose source is the store.
-            let flags: Vec<&str> = argv
-                .windows(2)
-                .filter(|w| w[1] == file && w[0].starts_with("--"))
-                .map(|w| w[0].as_str())
-                .collect();
-            assert_eq!(flags, ["--ro-bind"], "{file}: {argv:?}");
-        }
+        let file = root().join("home/.codex/auth.json");
+        let argv = argv(&jail(Credential::Codex { file: file.clone() })?);
+        let file = file.display().to_string();
+        // The flag of every mount whose source is the store.
+        let flags: Vec<&str> = argv
+            .windows(2)
+            .filter(|w| w[1] == file && w[0].starts_with("--"))
+            .map(|w| w[0].as_str())
+            .collect();
+        assert_eq!(flags, ["--ro-bind"], "{file}: {argv:?}");
         Ok(())
     }
 
@@ -1754,7 +1918,15 @@ mod tests {
         let CheckStatus::Missing { reason, .. } = status else {
             return Err(format!("{status:?}").into());
         };
-        for row in ["L03", "L05", "L11", "L13", "codex_store_hidden"] {
+        for row in [
+            "L03",
+            "L05",
+            "L11",
+            "L13",
+            "claude_token_file_hidden",
+            "claude_folder_hidden",
+            "codex_store_hidden",
+        ] {
             assert!(reason.contains(row), "{row}: {reason}");
         }
         Ok(())

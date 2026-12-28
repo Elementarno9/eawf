@@ -4,7 +4,7 @@
 //! hub. A rejected rate limit pauses admission on it until the provider's
 //! reset, or for 15 minutes when the provider names none; an expired
 //! Claude login pauses it until the login question is answered or the
-//! operator signs in again. Each pause is one `login.paused` record. While
+//! operator saves a new token. Each pause is one `login.paused` record. While
 //! a login is paused, admission starts no Run on it: a waiting Run is
 //! rerouted by `routing.fallback` when another provider can take it, and
 //! waits otherwise. A rate-limit pause files one notice, filed again in
@@ -12,24 +12,32 @@
 //! so it is no standing cap. A hub that starts takes up the last pause of
 //! each login again: until its reset, or while a login question waits for
 //! its answer and the login was not renewed since.
+//!
+//! A waiting Run follows a change of `accounts.claude.auth`, as the answer
+//! to the login question makes: it is routed again on the login named now,
+//! and cancelled with the error [`LOGIN_CHANGED`] when nothing can take it,
+//! as under `none`. Its Task can then be dispatched again.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eawf_config::model::{ClaudeAuth, ClaudeDriver, FallbackCause, Provider};
-use eawf_jail::credential::{Credential, Login};
+use eawf_jail::credential::ClaudeToken;
 use eawf_layout::{Class, Repo, RuntimeKind};
 use eawf_model::keys::ProjectCode;
 use eawf_model::question::Gate;
 use eawf_model::run::RunExitClass;
+use eawf_model::runtime_ops::RunControl;
 use eawf_model::urn::{Urn, UrnTarget};
 use eawf_store::log::{NewRecord, replay_state};
 use eawf_store::record::{
-    self, Body, Driver, LoginAuth, LoginPaused, Notice, PauseCause, Payload, UtcMillis,
+    self, Body, Driver, ErrorSide, LoginAuth, LoginPaused, Notice, PauseCause, Payload,
+    RequestStamp, RunError, UtcMillis,
 };
 use serde::Deserialize as _;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::notice::{self, Cause};
@@ -40,18 +48,26 @@ use crate::route::{self, Outcome, Role, RouteQuery, RouteSettings};
 use crate::server::Hub;
 use crate::worker::codex::types::{AccountRateLimitsUpdatedNotification, method};
 use crate::worker::login::{self, Asked, Look};
-use crate::worker::supervise::{self, Start};
+use crate::worker::supervise::{self, Left, Start};
 
 /// How long a rate limit pauses its login when the provider names no
 /// reset.
 const DEFAULT_PAUSE: Duration = Duration::from_secs(15 * 60);
 
 /// How often an expired login's pause looks whether its question still
-/// waits for an answer and whether the operator signed in again.
+/// waits for an answer and whether the operator saved a new token.
 const QUESTION_POLL: Duration = Duration::from_secs(2);
 
 /// The actor of the records a pause writes.
 const HUB_ACTOR: &str = "hub";
+
+/// The operation a cancel of a waiting Run is stamped with, as one the
+/// operator sends.
+const CONTROL: &str = "runtime.run.control.request";
+
+/// The `run.error` code of a waiting Run cancelled as the login it waited
+/// for is no longer the one chosen and no other can take it.
+const LOGIN_CHANGED: &str = "login_changed";
 
 /// The logins admission is paused on, shared by every repository of the
 /// hub.
@@ -63,17 +79,20 @@ struct Shared {
     pauses: Mutex<Vec<Pause>>,
     /// Bumped at each pause and each end of one, so admission asks again.
     changed: watch::Sender<u64>,
+    /// The idempotency key of each cancel sent, as admission passes that
+    /// overlap can find the same Run waiting.
+    cancelled: Mutex<BTreeSet<String>>,
 }
 
 /// One standing pause.
 struct Pause {
     provider: Provider,
     auth: LoginAuth,
-    /// When it began. Two pauses can wait on the same question, as a
-    /// sign-in ends a pause and leaves its question open.
+    /// When it began. Two pauses can wait on the same question, as a new
+    /// token ends a pause and leaves its question open.
     since: SystemTime,
     /// When admission resumes; `None` waits for the login question or a
-    /// new sign-in.
+    /// new token.
     until: Option<SystemTime>,
     /// The login question whose answer ends it; `None` for a rate limit.
     asked: Option<Asked>,
@@ -101,12 +120,19 @@ impl Pause {
     }
 }
 
-/// One notice a reroute pass files: the rate-limit notice of a pause
-/// with its counts.
-pub(crate) struct Filing {
-    state: Arc<RepoState>,
-    provider: Provider,
-    text: String,
+/// One record a reroute pass leaves for [`file`].
+pub(crate) enum Filing {
+    /// The rate-limit notice of a pause with its counts.
+    Notice {
+        state: Arc<RepoState>,
+        provider: Provider,
+        text: String,
+    },
+    /// Why a waiting Run was cancelled.
+    Cancelled {
+        state: Arc<RepoState>,
+        error: RunError,
+    },
 }
 
 impl Default for Logins {
@@ -115,6 +141,7 @@ impl Default for Logins {
             shared: Arc::new(Shared {
                 pauses: Mutex::new(Vec::new()),
                 changed: watch::Sender::new(0),
+                cancelled: Mutex::new(BTreeSet::new()),
             }),
         }
     }
@@ -176,8 +203,12 @@ impl Logins {
     /// Runs under the admission queue's lock, so it only reads
     /// settings files and writes nothing.
     ///
-    /// Returns the rate-limit notices whose counts changed, which
-    /// [`file`] then files.
+    /// Each Run whose Claude login the settings no longer name is first
+    /// routed on the one they name now, or sent a cancel, which the next
+    /// admission pass acts on.
+    ///
+    /// Returns the rate-limit notices whose counts changed and the errors
+    /// of the Runs cancelled, which [`file`] then files.
     pub(crate) fn reroute<'w>(
         &self,
         hub: &Hub,
@@ -199,7 +230,12 @@ impl Logins {
             })
             .collect();
         let mut still_waiting = vec![0_usize; pauses.len()];
+        let mut filings = Vec::new();
         for (state, start) in waiting {
+            if renamed(hub, state, start.route.provider, start.auth) && !follow(hub, state, start) {
+                filings.extend(self.cancel(hub, state, start));
+                continue;
+            }
             let Some(at) = pauses
                 .iter()
                 .position(|pause| pause.is(start.route.provider, start.auth) && pause.holds(now))
@@ -215,7 +251,6 @@ impl Logins {
                 still_waiting[at] += 1;
             }
         }
-        let mut filings = Vec::new();
         for (pause, waiting) in pauses.iter_mut().zip(still_waiting) {
             let (Some(filed), Some(until), Some(state)) = (&pause.filed, pause.until, &pause.state)
             else {
@@ -226,7 +261,7 @@ impl Logins {
             }
             let text = rate_limit_text(pause.provider, until, pause.rerouted, waiting);
             if *filed != text {
-                filings.push(Filing {
+                filings.push(Filing::Notice {
                     state: Arc::clone(state),
                     provider: pause.provider,
                     text: text.clone(),
@@ -235,6 +270,45 @@ impl Logins {
             }
         }
         filings
+    }
+
+    /// Sends the waiting Run of `start` in `state` a cancel, as the Claude
+    /// login changed and nothing can take the Run, and asks admission again
+    /// to act on it.
+    ///
+    /// Returns the error to file; `None` when the Run is no longer live or
+    /// was sent this cancel before.
+    fn cancel(&self, hub: &Hub, state: &Arc<RepoState>, start: &Start) -> Option<Filing> {
+        let (run, project) = (&start.run, state.project());
+        let key = format!("hub-login-{project}-{run}");
+        let request = json!({"run": run, "control": "cancel"});
+        let stamp = RequestStamp::new(CONTROL, &key, &request).ok()?;
+        hub.workers
+            .send(run, project, &stamp, RunControl::Cancel)
+            .ok()?;
+        let first = self
+            .shared
+            .cancelled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key);
+        if !first {
+            return None;
+        }
+        self.shared.bump();
+        Some(Filing::Cancelled {
+            state: Arc::clone(state),
+            error: RunError {
+                run: run.clone(),
+                code: LOGIN_CHANGED.to_owned(),
+                class: ErrorSide::Hub,
+                message: format!(
+                    "{LOGIN_CHANGED}: accounts.claude.auth changed while {run} waited, and it cannot start on the login set now; dispatch {} again",
+                    start.task
+                ),
+                diagnostic_ref: None,
+            },
+        })
     }
 
     /// Starts the rate-limit pause of the login of `provider` with `auth`
@@ -376,8 +450,9 @@ pub(crate) async fn asked_since(hub: &Hub, since: &UtcMillis) -> bool {
 /// Before the retry of a Run of `start` that ended with `class`: an
 /// expired Claude login pauses admission on its login with no end and
 /// raises the login question from `state`'s repository, unless a pause
-/// holds the login already. The retry then waits in the queue until the
-/// question is answered or the operator signs in again.
+/// holds the login already or the settings name another login since. The
+/// retry then waits in the queue until the question is answered or the
+/// operator signs in again.
 pub(crate) async fn before_retry(
     hub: &Arc<Hub>,
     state: &Arc<RepoState>,
@@ -388,11 +463,12 @@ pub(crate) async fn before_retry(
     if class != RunExitClass::LoginExpired
         || provider != Provider::Claude
         || hub.scheduler.logins.paused(provider, auth)
+        || renamed(hub, state, provider, auth)
     {
         return;
     }
     // Taken before the question is raised, which can last seconds, so a
-    // sign-in meanwhile ends the pause.
+    // new token meanwhile ends the pause.
     let since = SystemTime::now();
     paused(state, provider, auth, None, PauseCause::LoginExpired).await;
     match login::raise(hub, &state.repo().main_root).await {
@@ -441,37 +517,29 @@ fn hold_for_answer(
     });
 }
 
-/// Whether the operator signed in to Claude again after `since`, when the
-/// plan login expired or a Run that found it expired was launched; never for an API key, which no file holds.
+/// Whether the operator saved a Claude token after `since`, when the plan
+/// login expired or a Run that found it expired was launched; never for an
+/// API key, which no file holds.
 ///
-/// The login file's modification time tells it: a sign-in writes the file,
-/// eawf never opens it, and `claude auth status` may still name a method
-/// for an expired token. A time equal to `since` is not newer, as a coarse
-/// file system rounds it down. A time still to come, as after the clock was
-/// set back, does not count until it has passed: it would end every later
-/// pause at once.
+/// The token file's modification time tells it, as `eawf setup
+/// --claude-token` writes the file anew; a file that holds no usable token
+/// never counts. A time equal to `since` is not newer, as a coarse file
+/// system rounds it down. A time still to come, as after the clock was set
+/// back, does not count until it has passed: it would end every later pause
+/// at once.
 pub(crate) fn signed_in_since(hub: &Hub, auth: LoginAuth, since: SystemTime) -> bool {
-    if auth != LoginAuth::Subscription {
-        return false;
-    }
-    let workers = &hub.workers;
-    let Ok(Credential::Claude { file, .. }) = Credential::resolve(
-        dispatch::jail_provider(Provider::Claude),
-        Login::Subscription,
-        &workers.env,
-        &workers.operator_home,
-    ) else {
-        return false;
-    };
-    std::fs::metadata(file)
-        .and_then(|login| login.modified())
-        .is_ok_and(|modified| since < modified && modified <= SystemTime::now())
+    let file = &hub.workers.claude_token;
+    auth == LoginAuth::Subscription
+        && ClaudeToken::read(file).is_ok()
+        && std::fs::metadata(file)
+            .and_then(|token| token.modified())
+            .is_ok_and(|modified| since < modified && modified <= SystemTime::now())
 }
 
 /// Whether the Claude login with `auth` that expired at `at`, or in a Run
-/// launched then, under the last hub, may work again for this one: the operator signed in to the plan
-/// login since, or the login is an API key, which a hub reads only at its
-/// start.
+/// launched then, under the last hub, may work again for this one: the
+/// operator saved a token since, or the login is an API key, which a hub
+/// reads only at its start.
 pub(crate) fn renewed_since(hub: &Hub, auth: LoginAuth, at: &UtcMillis) -> bool {
     match auth {
         LoginAuth::ApiKey => true,
@@ -566,20 +634,71 @@ pub(crate) async fn restore(hub: &Arc<Hub>, recorded: Vec<Recorded>) {
     logins.shared.bump();
 }
 
-/// Files each of `filings` in place of the notice before it.
+/// Files each of `filings`: a notice in place of the one before it, an
+/// error with its Run.
 pub(crate) async fn file(filings: Vec<Filing>) {
     for filing in filings {
-        let filed = notice::file(
-            &filing.state,
-            Cause::RateLimited,
-            subject(filing.provider),
-            filing.text,
-        )
-        .await;
-        if let Err(error) = filed {
-            tracing::error!(%error, "the rate_limited notice was not filed again");
+        match filing {
+            Filing::Notice {
+                state,
+                provider,
+                text,
+            } => {
+                let filed = notice::file(&state, Cause::RateLimited, subject(provider), text).await;
+                if let Err(error) = filed {
+                    tracing::error!(%error, "the rate_limited notice was not filed again");
+                }
+            }
+            Filing::Cancelled { state, error } => {
+                let run = error.run.clone();
+                let written = match state.submit(NewRecord {
+                    actor: HUB_ACTOR.to_owned(),
+                    body: Body::RunError(error),
+                }) {
+                    Ok(acknowledgement) => acknowledgement.await.map(drop),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = written {
+                    tracing::error!(run = run.as_str(), %error, "the reason of the Run's cancel was not written");
+                }
+            }
         }
     }
+}
+
+/// Whether the settings name now another login for the Claude Runs of
+/// `state` than `auth`, on which a Run of `provider` was routed; never for
+/// Codex, and not while the login is unset or the settings cannot be read.
+fn renamed(hub: &Hub, state: &RepoState, provider: Provider, auth: LoginAuth) -> bool {
+    provider == Provider::Claude
+        && dispatch::effective(&hub.workers.user_config, state.repo())
+            .ok()
+            .and_then(|effective| dispatch::logins(&effective).ok()?.claude)
+            .is_some_and(|now| {
+                !matches!(
+                    (now, auth),
+                    (ClaudeAuth::Subscription, LoginAuth::Subscription)
+                        | (ClaudeAuth::ApiKey, LoginAuth::ApiKey)
+                )
+            })
+}
+
+/// Routes `start`, a waiting Run of `state`, on the login the settings name
+/// now, where it starts a new session: none resumes across a change of
+/// login.
+///
+/// Returns whether the Run can start so. One that goes on with its own
+/// session after a hub restart cannot, nor can one whose opening is written
+/// for a provider it would leave.
+fn follow(hub: &Hub, state: &RepoState, start: &mut Start) -> bool {
+    let provider = start.route.provider;
+    if start.resume.is_some() || !reroute_start(hub, state, start, &[]) {
+        return false;
+    }
+    if let Some(retry) = &mut start.retry_of {
+        retry.left = Left::default();
+    }
+    start.opened.is_none() || start.route.provider == provider
 }
 
 /// Reads whether the provider message `payload` of a `provider` worker is
@@ -681,7 +800,7 @@ async fn end_rate_limit(shared: &Shared, provider: Provider, auth: LoginAuth) {
 }
 
 /// Ends the expired-login pause of `provider` with `auth` that began at
-/// `since` once the operator signed in again, or once the login question
+/// `since` once the operator saved a new token, or once the login question
 /// `asked`, which may be in another repository of `hub`, is known to wait no
 /// longer; a pause that began later stays. When
 /// the folder of the question's repository is gone, nobody can answer it,
@@ -716,7 +835,7 @@ async fn end_expired(
         > 0;
     if ended && gone {
         let text = format!(
-            "the folder of repository {} is gone with the open login question of {}; admission goes on; run eawf repo prune, and sign in again if Runs still fail",
+            "the folder of repository {} is gone with the open login question of {}; admission goes on; run eawf repo prune; if Runs still fail, make a new token with claude setup-token, save it with eawf setup --claude-token and answer the next login question with a command that eawf question list prints for it",
             asked.project(),
             provider_name(provider)
         );
@@ -756,8 +875,7 @@ async fn tell(hub: &Arc<Hub>, project: &ProjectCode, about: Option<Urn>, text: S
 /// its dispatch would: the route, then the driver's program, the login
 /// and the credential of the provider it lands on.
 ///
-/// Returns whether it moved to another provider; on any refusal it keeps
-/// its route.
+/// Returns whether it was routed; on any refusal it keeps its route.
 fn reroute_start(
     hub: &Hub,
     state: &RepoState,
@@ -792,25 +910,18 @@ fn reroute_start(
     let Ok(Ok(program)) = supervise::prepare(&hub.workers, &launch, claude, logins.driver) else {
         return false;
     };
-    let Ok((auth, login)) = dispatch::login_of(&start.task, launch.provider, &logins) else {
+    let Ok(auth) = dispatch::login_of(&start.task, launch.provider, &logins) else {
         return false;
     };
-    let provider = dispatch::jail_provider(launch.provider);
-    let env = &hub.workers.env;
-    if launch.provider == Provider::Codex && login::codex_gate(auth, env).is_err() {
+    if hub.workers.credential(launch.provider, auth).is_err() {
         return false;
     }
-    let Ok(credential) = Credential::resolve(provider, login, env, &hub.workers.operator_home)
-    else {
-        return false;
-    };
     start.driver = (launch.provider == Provider::Claude).then_some(match logins.driver {
         ClaudeDriver::Sdk => Driver::Sdk,
         ClaudeDriver::Cli => Driver::Cli,
     });
     start.route = launch;
     start.auth = auth;
-    start.credential = credential;
     start.program = program;
     true
 }
@@ -993,7 +1104,6 @@ mod tests {
 mod admission_tests {
     use std::error::Error;
     use std::fs;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1400,21 +1510,18 @@ mod admission_tests {
             .map_err(|refusal| format!("{refusal:?}").into())
     }
 
-    /// The operator's Claude login file.
-    fn login_file(fixture: &Fixture) -> PathBuf {
-        let home = &fixture.hub.workers.operator_home;
-        home.join(".claude").join(".credentials.json")
-    }
-
-    /// Signs in to Claude as of `at`: gives the login file that time.
-    fn sign_in(fixture: &Fixture, at: SystemTime) -> TestResult {
-        let file = fs::File::options().write(true).open(login_file(fixture))?;
-        file.set_modified(at)?;
+    /// Saves a Claude token as of `at`: gives the token file that time.
+    fn save_token(fixture: &Fixture, at: SystemTime) -> TestResult {
+        let file = &fixture.hub.workers.claude_token;
+        fs::File::options()
+            .write(true)
+            .open(file)?
+            .set_modified(at)?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn expired_login_pause_ends_only_at_a_login_file_newer_than_it() -> TestResult {
+    async fn expired_login_pause_ends_only_at_a_token_newer_than_it() -> TestResult {
         let fixture = Fixture::new("report", SUBSCRIPTION, 0, PLENTY_MB).await?;
         let asked = asked(&fixture).await?;
         let second = Duration::from_secs(1);
@@ -1426,20 +1533,22 @@ mod admission_tests {
             ("as old", since),
             ("of a time to come", since + 3600 * second),
         ] {
-            sign_in(&fixture, at)?;
+            save_token(&fixture, at)?;
             assert!(!ends_since(&fixture, plan, since, &asked).await, "{file}");
         }
-        sign_in(&fixture, since + second)?;
+        save_token(&fixture, since + second)?;
         assert!(ends_since(&fixture, plan, since, &asked).await, "newer");
         let key = LoginAuth::ApiKey;
         assert!(!ends_since(&fixture, key, since, &asked).await, "API key");
-        fs::remove_file(login_file(&fixture))?;
+        fs::write(&fixture.hub.workers.claude_token, "")?;
+        assert!(!ends_since(&fixture, plan, since, &asked).await, "empty");
+        fs::remove_file(&fixture.hub.workers.claude_token)?;
         assert!(!ends_since(&fixture, plan, since, &asked).await, "missing");
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_second_expiry_after_a_sign_in_pauses_until_the_next_sign_in() -> TestResult {
+    async fn a_second_login_expiry_after_a_new_token_pauses_until_the_next_one() -> TestResult {
         let fixture = Fixture::new("auth_failure", SUBSCRIPTION, 2, PLENTY_MB).await?;
         let state = repository(&fixture).await?;
         let logins = &fixture.hub.scheduler.logins;
@@ -1448,28 +1557,28 @@ mod admission_tests {
         run_of(&fixture.dispatch(&task(1)).await?)?;
         until("the first pause", || Ok(paused())).await?;
 
-        sign_in(&fixture, SystemTime::now())?;
-        until("the retry after the sign-in", || Ok(launches()? == 2)).await?;
+        save_token(&fixture, SystemTime::now())?;
+        until("the retry after the new token", || Ok(launches()? == 2)).await?;
         run_of(&fixture.dispatch(&task(2)).await?)?;
         until("the second pause", || {
             Ok(fixture.of("login.paused")?.len() == 2 && paused())
         })
         .await?;
 
-        // Long enough for a look at the login file after the pause began.
+        // Long enough for a look at the token file after the pause began.
         tokio::time::sleep(2 * QUESTION_POLL).await;
-        assert!(paused(), "the first sign-in ended the second pause");
+        assert!(paused(), "the first token ended the second pause");
         assert_eq!(state.read(|index| index.question_sets().len()), 1);
         let before = launches()?;
-        sign_in(&fixture, SystemTime::now())?;
-        until("the retry after the second sign-in", || {
+        save_token(&fixture, SystemTime::now())?;
+        until("the retry after the second token", || {
             Ok(launches()? > before)
         })
         .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn only_a_run_launched_after_the_last_sign_in_pauses_the_login() -> TestResult {
+    async fn only_a_run_launched_after_the_last_token_pauses_the_login() -> TestResult {
         let marks = tempfile::tempdir()?;
         let mark = |name: &str| marks.path().join(name);
         fs::write(mark("go3"), "")?;
@@ -1498,8 +1607,8 @@ mod admission_tests {
 
         fs::write(mark("go1"), "")?;
         until("the pause of the first expiry", || Ok(paused())).await?;
-        sign_in(&fixture, SystemTime::now())?;
-        until("the retry after the sign-in", || Ok(launches()? == 3)).await?;
+        save_token(&fixture, SystemTime::now())?;
+        until("the retry after the new token", || Ok(launches()? == 3)).await?;
         fs::write(mark("go2"), "")?;
         until("the retry of the second Run", || Ok(launches()? == 4)).await?;
 
@@ -1535,8 +1644,8 @@ mod admission_tests {
             let fixture = Fixture::new("report", SUBSCRIPTION, 0, PLENTY_MB).await?;
             asked(&fixture).await?;
             match file {
-                Some(at) => sign_in(&fixture, at)?,
-                None => fs::remove_file(login_file(&fixture))?,
+                Some(at) => save_token(&fixture, at)?,
+                None => fs::remove_file(&fixture.hub.workers.claude_token)?,
             }
             let recorded = Recorded {
                 state: repository(&fixture).await?,
@@ -1719,5 +1828,185 @@ mod admission_tests {
             Ok(!launched_on(&fixture, &second)?.is_empty())
         })
         .await
+    }
+
+    /// [`SUBSCRIPTION`] in a user file that names its operator.
+    const OPERATED: &str = "schema_version = \"2.0\"\n[operator]\nprincipal = \"OP-0001\"\n[accounts.claude]\nauth = \"subscription\"\n";
+
+    /// Answers the login question of the repository at `cwd` with `option`
+    /// through `question.answer`.
+    async fn reply(fixture: &Fixture, cwd: &std::path::Path, option: &str) -> TestResult {
+        let params = json!({
+            "cwd": cwd,
+            "key": "ACT-0001",
+            "option_ids": {"ACT-0001": [option]},
+            "added_options": {},
+            "note": {},
+            "all_recommended": false,
+            "except": [],
+            "channel": "cli",
+            "expected_revision": 1,
+            "idempotency_key": format!("reply-{option}"),
+        });
+        let hub = Arc::clone(&fixture.hub);
+        let call = crate::ops::Call { hub, params };
+        let answer = fixture.hub.dispatch.call("question.answer", call).await?;
+        if answer["resolutions"][0]["option_ids"] != json!([option]) {
+            return Err(format!("the reply was not sealed: {answer}").into());
+        }
+        Ok(())
+    }
+
+    /// A hub whose first Run found the plan login expired: its retry and a
+    /// second Run wait on the paused login. Returns the second Run.
+    async fn expired() -> Result<(Fixture, String), Box<dyn Error>> {
+        let fixture = Fixture::new("auth_failure", OPERATED, 2, PLENTY_MB).await?;
+        run_of(&fixture.dispatch(&task(1)).await?)?;
+        let logins = &fixture.hub.scheduler.logins;
+        until("the expired pause", || {
+            Ok(logins.paused(Provider::Claude, LoginAuth::Subscription))
+        })
+        .await?;
+        let second = run_of(&fixture.dispatch(&task(2)).await?)?;
+        assert_eq!(waiting(&fixture, &second).await?, "login_paused");
+        Ok((fixture, second))
+    }
+
+    /// The Runs of the queue that wait.
+    async fn queued(fixture: &Fixture) -> Result<usize, Box<dyn Error>> {
+        let queue = fixture.queue().await?;
+        Ok(queue["runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| !entry["waiting"].is_null())
+            .count())
+    }
+
+    /// The codes of the `run.error` records.
+    fn error_codes(fixture: &Fixture) -> Result<Vec<Value>, Box<dyn Error>> {
+        Ok(fixture
+            .of("run.error")?
+            .into_iter()
+            .map(|error| error["code"].clone())
+            .collect())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn question_answer_ends_the_pause_of_a_run_in_another_repository() -> TestResult {
+        let fixture = Fixture::new("auth_failure", OPERATED, 1, PLENTY_MB).await?;
+        let hub = &fixture.hub;
+        let folder = tempfile::tempdir()?;
+        let other = fs::canonicalize(folder.path())?.join("OTHER");
+        let writer = WriterInfo {
+            version: env!("CARGO_PKG_VERSION").parse()?,
+            instance: hub.workers.instance.clone(),
+        };
+        let entry = managed(&other, "OTHER", &writer)?;
+        hub.registry
+            .update(|registry| {
+                registry.repos.insert("OTHER".to_owned(), entry);
+                Ok(())
+            })
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        raise(hub, &other)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        run_of(&fixture.dispatch(&task(1)).await?)?;
+        let logins = &hub.scheduler.logins;
+        until("the expired pause", || {
+            Ok(logins.paused(Provider::Claude, LoginAuth::Subscription))
+        })
+        .await?;
+        assert_eq!(fixture.of("run.launch")?.len(), 1);
+
+        reply(&fixture, &other, "subscription").await?;
+
+        until("the retry after the answer", || {
+            Ok(fixture.of("run.launch")?.len() == 2)
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn question_answer_api_key_without_a_key_cancels_the_waiting_runs_without_a_launch()
+    -> TestResult {
+        let (fixture, second) = expired().await?;
+        reply(&fixture, &fixture.main, "api_key").await?;
+        until("the cancel of both waiting Runs", || {
+            let codes = error_codes(&fixture)?;
+            Ok(codes
+                .iter()
+                .filter(|code| **code == "login_changed")
+                .count()
+                == 2)
+        })
+        .await?;
+        until("the end of the waiting Run", || {
+            Ok(!endings(&fixture, &second)?.is_empty())
+        })
+        .await?;
+        assert_eq!(endings(&fixture, &second)?, ["CANCELLED"]);
+        assert_eq!(fixture.of("run.launch")?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn question_answer_none_cancels_the_waiting_runs_without_a_launch() -> TestResult {
+        let (fixture, second) = expired().await?;
+        reply(&fixture, &fixture.main, "none").await?;
+        until("the end of the waiting Run", || {
+            Ok(!endings(&fixture, &second)?.is_empty())
+        })
+        .await?;
+        assert_eq!(endings(&fixture, &second)?, ["CANCELLED"]);
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while queued(&fixture).await? > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a Run waits for ever"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(fixture.of("run.launch")?.len(), 1);
+        let codes = error_codes(&fixture)?;
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|code| **code == "login_changed")
+                .count(),
+            2,
+            "{codes:?}"
+        );
+        // Nothing asks again for a login the operator turned off.
+        assert_eq!(fixture.of("login.paused")?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn question_answer_subscription_without_a_token_fails_each_waiting_run_once() -> TestResult
+    {
+        let (fixture, second) = expired().await?;
+        fs::remove_file(&fixture.hub.workers.claude_token)?;
+        reply(&fixture, &fixture.main, "subscription").await?;
+        until("the end of the waiting Run", || {
+            Ok(!endings(&fixture, &second)?.is_empty())
+        })
+        .await?;
+        let missing = || -> Result<usize, Box<dyn Error>> {
+            Ok(error_codes(&fixture)?
+                .iter()
+                .filter(|code| **code == "login_missing")
+                .count())
+        };
+        until("the end of the retry", || Ok(missing()? == 2)).await?;
+        // Long enough for another round, had one been queued.
+        tokio::time::sleep(2 * QUESTION_POLL).await;
+        assert_eq!(endings(&fixture, &second)?, ["FAILED"]);
+        assert_eq!(missing()?, 2);
+        assert_eq!(queued(&fixture).await?, 0);
+        assert_eq!(fixture.of("login.paused")?.len(), 1);
+        assert_eq!(fixture.of("question.set")?.len(), 2);
+        Ok(())
     }
 }

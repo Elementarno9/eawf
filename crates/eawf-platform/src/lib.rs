@@ -15,6 +15,7 @@ pub mod pipe;
 pub mod process;
 pub mod read;
 pub mod replace;
+pub mod secret_input;
 pub mod sid;
 pub mod supervisor;
 pub mod tree;

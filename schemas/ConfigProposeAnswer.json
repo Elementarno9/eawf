@@ -218,7 +218,7 @@
         },
         {
           "const": "login_missing",
-          "description": "Claude Code is not signed in.",
+          "description": "The login a worker needs, a saved Claude token or a Codex login, is missing.",
           "type": "string"
         },
         {

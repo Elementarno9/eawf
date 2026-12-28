@@ -71,6 +71,7 @@ fn serve(call: Call) -> Reply {
             &claude,
             &workers.env,
             &workers.operator_home,
+            &workers.claude_token,
             &folder,
             &workers.certifications,
             probed_at,

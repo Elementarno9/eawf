@@ -1,5 +1,6 @@
-//! Item `accounts`: the provider logins and the one-time answer which
-//! login the Claude workers the hub starts use.
+//! Item `accounts`: the provider logins, the one-time answer which login
+//! the Claude workers the hub starts use, and the age of the token that a
+//! plan login needs.
 //!
 //! The answer is `accounts.claude.auth` in the user file, written only
 //! from an answer: the question recommends no option, because which login
@@ -11,11 +12,14 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eawf_config::catalogue::CATALOGUE;
 use eawf_config::edit::{self, Change};
 use eawf_config::load::{self, LayerInputs, LayerText};
 use eawf_config::model::ClaudeAuth;
+use eawf_jail::credential::{ClaudeToken, TokenFault};
+use eawf_layout::civil::rfc3339_seconds;
 use eawf_layout::process::command;
 use eawf_model::question::{DisplayBlock, PLAN_LOGIN_NOTICE, login_question};
 use eawf_model::setup::{SetupOption, SetupQuestion, SetupStatus};
@@ -39,7 +43,7 @@ const API_KEY: &str = "api_key";
 const NONE: &str = "none";
 
 /// The fix of a row whose question is unanswered.
-const ANSWER: &str = "eawf setup --answer accounts=<subscription, api_key or none>";
+const ANSWER: &str = "eawf setup --answer accounts= followed by one of subscription, api_key, none";
 
 /// The programs whose status names the provider logins.
 const CLAUDE: &str = "claude";
@@ -48,6 +52,13 @@ const CODEX: &str = "codex";
 /// The commands that sign in to each provider.
 const CLAUDE_LOGIN: &str = "claude auth login";
 const CODEX_LOGIN: &str = "codex login";
+
+/// The commands that make and save the token of a plan login.
+const TOKEN_COMMANDS: &str = "claude setup-token, then eawf setup --claude-token";
+
+/// The age from which the row asks for a new token, 30 days before the
+/// year a token lasts is over.
+const TOKEN_OLD: Duration = Duration::from_secs(335 * 86_400);
 
 /// What the question names as the method when `claude auth status` names
 /// none.
@@ -82,9 +93,13 @@ enum Login {
 }
 
 /// Ok when both providers are signed in and the login question is
-/// answered. Missing, with the login command, when no provider is signed
-/// in; degraded, with the answer as the fix, while the question is
-/// unanswered; degraded, with the other provider's login command, when
+/// answered. Under the plan login a saved token counts as Claude's login,
+/// whatever an installed Claude Code reports of its own. Missing, with the
+/// two commands that save one, when the answer is the plan login and no
+/// usable token is saved; missing, with the login command, when no provider
+/// is signed in; degraded, with the answer as the fix, while the question is
+/// unanswered; degraded, with the token's commands, once the token is
+/// [`TOKEN_OLD`]; degraded, with the other provider's login command, when
 /// only one provider is signed in. The question is asked while
 /// `accounts.claude.auth` is unset, and a plan login's row carries the
 /// legal page's terms for it and the driver that keeps to them.
@@ -103,9 +118,20 @@ fn check(context: &Context) -> Check {
     };
     let (claude, method) = claude(context);
     let codex = codex(context);
-    let claude_in = matches!(claude, Login::SignedIn);
+    let token = (auth == Some(ClaudeAuth::Subscription))
+        .then(|| token(&context.roots.claude_token, SystemTime::now()));
+    // A worker signs in with the saved token, not with Claude Code's login.
+    let claude_in = match claude {
+        Login::SignedIn => true,
+        Login::Absent => false,
+        Login::SignedOut | Login::NoAnswer => {
+            matches!(token, Some((Token::New | Token::Old, _)))
+        }
+    };
     let codex_in = matches!(codex, Login::SignedIn);
-    let (status, fix) = if !claude_in && !codex_in {
+    let (status, fix) = if let Some((Token::Absent, _)) = token {
+        (SetupStatus::Missing, Some(TOKEN_COMMANDS))
+    } else if !claude_in && !codex_in {
         let login = if matches!(claude, Login::Absent) && !matches!(codex, Login::Absent) {
             CODEX_LOGIN
         } else {
@@ -114,6 +140,8 @@ fn check(context: &Context) -> Check {
         (SetupStatus::Missing, Some(login))
     } else if auth.is_none() {
         (SetupStatus::Degraded, Some(ANSWER))
+    } else if let Some((Token::Old, _)) = token {
+        (SetupStatus::Degraded, Some(TOKEN_COMMANDS))
     } else if !claude_in {
         (SetupStatus::Degraded, Some(CLAUDE_LOGIN))
     } else if !codex_in {
@@ -139,10 +167,13 @@ fn check(context: &Context) -> Check {
         ),
         Login::SignedIn => "Codex is signed in".to_owned(),
     };
-    let auth_detail = auth.map_or_else(
+    let mut auth_detail = auth.map_or_else(
         || format!("Claude workers are off until you answer: {ANSWER}"),
         |auth| format!("accounts.claude.auth = {}", value(auth)),
     );
+    if let Some((_, found)) = token {
+        auth_detail = format!("{auth_detail}, {found}");
+    }
     let mut detail = format!("{claude_detail}; {codex_detail}; {auth_detail}. {CODEX_LINE}");
     if auth == Some(ClaudeAuth::Subscription) {
         detail.push_str("\n\n");
@@ -153,6 +184,56 @@ fn check(context: &Context) -> Check {
         detail,
         fix: fix.map(str::to_owned),
         question: auth.is_none().then(|| question(&method)).flatten(),
+    }
+}
+
+/// The state of the token of a plan login.
+enum Token {
+    /// No usable token is saved.
+    Absent,
+    /// The token was saved less than [`TOKEN_OLD`] ago.
+    New,
+    /// The token was saved [`TOKEN_OLD`] ago or earlier.
+    Old,
+}
+
+/// Returns the state at `now` of the token in `file` and the words that
+/// name it, with the day the file was written, UTC. The file is read as a
+/// launch reads it, and none of its text is in the words.
+fn token(file: &Path, now: SystemTime) -> (Token, String) {
+    match ClaudeToken::read(file) {
+        Ok(_) => {}
+        Err(TokenFault::Missing) => {
+            return (
+                Token::Absent,
+                format!("no Claude token in {}", file.display()),
+            );
+        }
+        Err(fault) => {
+            let found = format!("no usable Claude token in {}: {fault}", file.display());
+            return (Token::Absent, found);
+        }
+    }
+    let saved = match fs::metadata(file).and_then(|found| found.modified()) {
+        Ok(saved) => saved,
+        Err(error) => {
+            let found = format!("no Claude token in {}: {error}", file.display());
+            return (Token::Absent, found);
+        }
+    };
+    // A clock set back leaves a time in the future, which is no age.
+    let age = now.duration_since(saved).unwrap_or_default();
+    let seconds = saved
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let stamp = rfc3339_seconds(seconds);
+    let day = stamp.split('T').next().unwrap_or_default();
+    if age < TOKEN_OLD {
+        (Token::New, format!("Claude token saved on {day}"))
+    } else {
+        let found = format!("Claude token saved on {day}, and a token lasts one year");
+        (Token::Old, found)
     }
 }
 

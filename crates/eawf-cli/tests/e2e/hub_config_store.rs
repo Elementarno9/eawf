@@ -59,7 +59,11 @@ impl Run {
     }
 }
 
-/// Runs `eawf` in `dir` against the test home `home`, with `env` added.
+/// The variables that mark an agent session.
+const AGENT_SESSIONS: [&str; 2] = ["CLAUDECODE", "CODEX_THREAD_ID"];
+
+/// Runs `eawf` in `dir` against the test home `home`, outside any agent
+/// session but one `env` marks, with `env` added.
 fn eawf(
     dir: &Path,
     home: &Path,
@@ -74,6 +78,9 @@ fn eawf(
         .env_remove("EAWF_INSTANCE")
         .env_remove("EAWF_ROOT")
         .stdin(Stdio::null());
+    for session in AGENT_SESSIONS {
+        command.env_remove(session);
+    }
     for (name, value) in env {
         command.env(name, value);
     }
@@ -679,6 +686,54 @@ fn config_verbs_set_without_a_value_or_an_item_is_a_usage_error() -> TestResult 
 }
 
 #[test]
+fn config_verbs_set_takes_a_plain_word_and_refuses_one_the_key_does_not_allow() -> TestResult {
+    let hub = Hub::spawn()?;
+    let home = hub.home();
+    let dir = tempfile::tempdir()?;
+    let set = |key: &str, value: &str| {
+        eawf(
+            dir.path(),
+            home.path(),
+            &["config", "set", "--user", key, value],
+            &[],
+        )
+    };
+    let user_file = home.roots().config.join("config.toml");
+
+    for (key, word, line) in [
+        (
+            "accounts.claude.auth",
+            "subscription",
+            "auth = \"subscription\"\n",
+        ),
+        ("providers.claude.driver", "cli", "driver = \"cli\"\n"),
+    ] {
+        let run = set(key, word)?;
+        assert_eq!(run.code(), Some(0), "{key}: {}", run.stderr());
+        let text = fs::read_to_string(&user_file)?;
+        assert!(text.contains(line), "{text}");
+    }
+
+    let written = fs::read_to_string(&user_file)?;
+    for (key, word, named) in [
+        (
+            "accounts.claude.auth",
+            "plan",
+            &["subscription", "api_key", "none"][..],
+        ),
+        ("hub.max_runs", "many", &["not a TOML literal"]),
+    ] {
+        let run = set(key, word)?;
+        assert_eq!(run.code(), Some(2), "{key}: {}", run.stdout());
+        for name in named {
+            assert!(run.stderr().contains(name), "{key}: {}", run.stderr());
+        }
+        assert_eq!(fs::read_to_string(&user_file)?, written, "{key}");
+    }
+    Ok(())
+}
+
+#[test]
 fn hub_verbs_status_without_a_supervisor_exits_4_naming_hub_install() -> TestResult {
     let home = tempfile::tempdir()?;
 
@@ -748,6 +803,97 @@ fn config_verbs_edit_applies_the_saved_copy_through_the_hub() -> TestResult {
     let user_file = fs::read_to_string(home.roots().config.join("config.toml"))?;
     assert!(user_file.contains("max_runs = 6"), "{user_file}");
     assert_eq!(get.stdout(), "6\n");
+    Ok(())
+}
+
+/// The refusal of `run`, which an agent session made and only the operator
+/// may.
+fn assert_operators_alone(run: &Run, session: &str) -> TestResult {
+    assert_eq!(run.code(), Some(2), "{}{}", run.stdout(), run.stderr());
+    let error = &run.json()?["errors"][0];
+    assert_eq!(error["code"], "operator_identity_refused", "{error}");
+    let said = error["message"].as_str().unwrap_or_default();
+    assert!(said.contains(session), "{said}");
+    let fix = error["remediation"].as_str().unwrap_or_default();
+    assert!(fix.contains("your own terminal"), "{fix}");
+    Ok(())
+}
+
+#[test]
+fn config_verbs_refuse_a_login_change_of_an_agent_session_before_the_hub() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let dir = tempfile::tempdir()?;
+    for session in AGENT_SESSIONS {
+        let env = [(session, OsString::from("1"))];
+        for args in [
+            &["set", "--user", "accounts.claude.auth", "none"][..],
+            &["set", "accounts.codex.auth", "api_key"],
+            &["set", "--project", "ABC", "accounts.claude.auth", "none"],
+            &["set", "accounts.claude.auth", "--add", "'none'"],
+            &["set", "accounts.claude.auth", "--remove", "'none'"],
+            &["unset", "--user", "accounts.claude.auth"],
+        ] {
+            let args = [&["--json", "config"], args].concat();
+            let run = eawf(dir.path(), home.path(), &args, &env)?;
+            assert_operators_alone(&run, session)?;
+        }
+        // Any other key goes on to the hub, which does not run here.
+        let other = eawf(
+            dir.path(),
+            home.path(),
+            &["--json", "config", "set", "--user", "hub.max_runs", "3"],
+            &env,
+        )?;
+        assert_eq!(other.code(), Some(4), "{}", other.stdout());
+    }
+    Ok(())
+}
+
+#[test]
+fn config_verbs_edit_in_an_agent_session_changes_every_key_but_the_login() -> TestResult {
+    let hub = Hub::spawn()?;
+    let home = hub.home();
+    let dir = tempfile::tempdir()?;
+    let user_file = home.roots().config.join("config.toml");
+    let edit = |script: &str, session: Option<&str>| -> Result<Run, Box<dyn Error>> {
+        let mut env = vec![("VISUAL", editor(dir.path(), script)?.into_os_string())];
+        env.extend(
+            AGENT_SESSIONS
+                .into_iter()
+                .filter(|variable| Some(*variable) == session)
+                .map(|variable| (variable, OsString::from("1"))),
+        );
+        eawf(
+            dir.path(),
+            home.path(),
+            &["--json", "config", "edit", "--user"],
+            &env,
+        )
+    };
+    let login = r#"printf '\n[accounts.claude]\nauth = "subscription"\n' >> "$1""#;
+    let both = r#"printf '\n[hub]\nmax_runs = 6\n\n[accounts.claude]\nauth = "none"\n' >> "$1""#;
+    let session = Some("CLAUDECODE");
+
+    for script in [login, both] {
+        assert_operators_alone(&edit(script, session)?, "CLAUDECODE")?;
+    }
+    assert!(!fs::read_to_string(&user_file).is_ok_and(|text| text.contains("[hub]")));
+
+    let operators = edit(login, None)?;
+    assert_eq!(operators.code(), Some(0), "{}", operators.stdout());
+    let written = fs::read_to_string(&user_file)?;
+    assert!(written.contains("auth = \"subscription\""), "{written}");
+    // The login the file already holds is no change of it.
+    let other = r#"printf '\n[hub]\nmax_runs = 6\n' >> "$1""#;
+    let agents = edit(other, session)?;
+    assert_eq!(agents.code(), Some(0), "{}", agents.stdout());
+    let removed = r#"sed '/^auth = /d' "$1" > "$1.new" && mv "$1.new" "$1""#;
+    assert_operators_alone(&edit(removed, session)?, "CLAUDECODE")?;
+    let written = fs::read_to_string(&user_file)?;
+    assert!(
+        written.contains("auth = \"subscription\"") && written.contains("max_runs = 6"),
+        "{written}"
+    );
     Ok(())
 }
 

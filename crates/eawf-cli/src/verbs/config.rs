@@ -15,6 +15,7 @@ use std::path::Path;
 use clap::{Args, Subcommand, ValueEnum};
 use eawf_cli::decode::Answer;
 use eawf_config::catalogue::CATALOGUE;
+use eawf_config::edit;
 use eawf_config::load::{self, LayerInputs, LayerText};
 use eawf_config::verbs::{self, FileScope, LayerName, Outcome};
 use eawf_layout::{DiscoverError, Repo};
@@ -23,7 +24,7 @@ use eawf_model::hub_control::{ConfigProposal, ProposalLayer, ProposalOp, Propose
 use eawf_model::keys::ProjectCode;
 use serde::Serialize;
 
-use super::{DEV6, Invocation, word_not_built};
+use super::{DEV6, Invocation, setup, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call::{self, Hub, Retry};
 use crate::usage::{Failure, UsageError};
@@ -85,7 +86,8 @@ pub struct Set {
     #[arg(value_name = "LEAF")]
     pub leaf: String,
 
-    /// The value to set, as a TOML literal such as 3, '"ask"' or '["a"]'.
+    /// The value to set: a TOML literal such as 3, '"ask"' or '["a"]', or
+    /// a plain word such as ask for a leaf that holds a string.
     #[arg(value_name = "VALUE")]
     pub value: Option<String>,
 
@@ -187,7 +189,8 @@ const FINDING_PREFIX: &str = "# eawf: ";
 /// # Errors
 ///
 /// Returns a usage error for a command line or a tree the verb cannot use,
-/// and [`Failure::Exit`] with the status of an outcome already printed.
+/// the refusal of [`operators_login`] for a change of a provider login, and
+/// [`Failure::Exit`] with the status of an outcome already printed.
 pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> {
     match command {
         Command::Schema(Schema { scope }) => {
@@ -218,11 +221,15 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
             composed: false,
         }) => read(invocation, |inputs, _| verbs::check(&CATALOGUE, inputs)),
         Command::Set(set) => {
+            operators_login(invocation, &set.leaf)?;
             // clap lets at most one of the three through.
             let (op, value) = match (set.value, set.add, set.remove) {
                 (_, Some(item), _) => (ProposalOp::Add, item),
                 (_, None, Some(item)) => (ProposalOp::Remove, item),
-                (Some(value), None, None) => (ProposalOp::Set, value),
+                (Some(value), None, None) => (
+                    ProposalOp::Set,
+                    edit::set_literal(&CATALOGUE, &set.leaf, &value),
+                ),
                 (None, None, None) => return Err(missing_value()),
             };
             let project = set.project.as_deref().map(project_code).transpose()?;
@@ -237,6 +244,7 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
             propose(invocation, &[change])
         }
         Command::Unset(unset) => {
+            operators_login(invocation, &unset.leaf)?;
             let change = Change {
                 key: unset.leaf,
                 op: ProposalOp::Unset,
@@ -249,6 +257,25 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
         }
         Command::Edit(edit) => self::edit(invocation, edit.layer.layer()),
     }
+}
+
+/// Keeps an agent session from changing `key` when it says which login the
+/// workers of a provider use: who pays is the operator's choice, as in the
+/// answer to the login question. Any other key passes.
+///
+/// # Errors
+///
+/// Returns the refusal of [`setup::operator_only`], exit 2.
+fn operators_login(invocation: &Invocation, key: &str) -> Result<(), Failure> {
+    if !key.starts_with("accounts.") {
+        return Ok(());
+    }
+    setup::operator_only(
+        invocation,
+        &format!("change {key}"),
+        key,
+        &format!("change {key} in your own terminal"),
+    )
 }
 
 fn missing_value() -> Failure {
@@ -482,7 +509,8 @@ enum EditTarget {
 /// one layer file and validates the saved copy. A copy that fails is
 /// reopened with each finding as a comment line on top; saving it
 /// unchanged abandons the edit, which exits 2. A valid copy is applied
-/// key by key through `config.propose`, so the hub stays the one writer.
+/// key by key through `config.propose`, so the hub stays the one writer;
+/// nothing of it is when an agent session changed a provider login in it.
 /// Under `--no-input` it opens nothing and exits 6 (`NEEDS_OPERATOR`).
 fn edit(invocation: &Invocation, layer: Option<ProposalLayer>) -> Result<(), Failure> {
     if invocation.no_input {
@@ -551,6 +579,9 @@ fn edit(invocation: &Invocation, layer: Option<ProposalLayer>) -> Result<(), Fai
     if changes.is_empty() {
         print_text("no change\n");
         return Ok(());
+    }
+    for change in &changes {
+        operators_login(invocation, &change.key)?;
     }
     propose(invocation, &changes)
 }

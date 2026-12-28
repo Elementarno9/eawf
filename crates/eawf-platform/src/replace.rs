@@ -2,8 +2,11 @@
 //! process may write, where that process may have put anything there.
 
 use std::fs;
-use std::io;
-use std::path::Path;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+/// What is added to a file's name while its next content is written.
+const STAGED_SUFFIX: &str = ".eawf-new";
 
 /// Renames the file `staged` to `path` in the same folder, in place of what
 /// stands there: a link, a Windows junction among them, or a named pipe is
@@ -25,13 +28,61 @@ pub fn put_in_place(staged: &Path, path: &Path) -> io::Result<()> {
     renamed
 }
 
+/// Replaces the file `path` with one that holds `bytes` and that only the
+/// user of this process can open, whatever stood there before: mode 0600 on
+/// Unix, on Windows the access list of [`crate::acl::plan`], which also
+/// admits `SYSTEM`.
+///
+/// The bytes are written and synced to a new file beside `path`, which has
+/// that access from its creation on, and which [`put_in_place`] then moves.
+/// A file an interrupted call left beside `path` is removed first, and a
+/// failed call leaves none.
+///
+/// # Errors
+///
+/// Returns the system's error when the folder of `path` is missing or not
+/// writable, or `path` is a folder; what stood at `path` is then unchanged.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(STAGED_SUFFIX);
+    let staged = PathBuf::from(staged);
+    match fs::remove_file(&staged) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        Ok(()) | Err(_) => {}
+    }
+    let written = create_private(&staged)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .and_then(|()| put_in_place(&staged, path));
+    if written.is_err() {
+        // The write's own error is the one reported.
+        let _ = fs::remove_file(&staged);
+    }
+    written
+}
+
+/// Creates the file `path`, which must not exist, a link included, for its
+/// owner alone.
+#[cfg(unix)]
+fn create_private(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(windows)]
+use crate::windows::acl::create_private;
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::put_in_place;
+    use super::{put_in_place, write_private};
 
     type TestResult = Result<(), Box<dyn Error>>;
 
@@ -114,6 +165,92 @@ mod tests {
         fs::remove_dir(scratch.0.join("file"))?;
         fs::remove_file(scratch.0.join("staged"))?;
         let missing = scratch.put().map_err(|error| error.kind());
+        assert_eq!(missing, Err(std::io::ErrorKind::NotFound));
+        Ok(())
+    }
+
+    /// Asserts that only this user, and on Windows `SYSTEM`, can open `file`.
+    #[cfg(unix)]
+    fn assert_private(file: &Path) -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode = fs::metadata(file)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn assert_private(file: &Path) -> TestResult {
+        use crate::acl::{FULL_CONTROL, Kind, SYSTEM};
+        use crate::sid::current_user_sid;
+
+        // A file passes no entry on, so its inheritance flags mean nothing.
+        let list = crate::windows::acl::read(file)?;
+        assert!(list.protected);
+        let entries: Vec<_> = list
+            .entries
+            .iter()
+            .map(|entry| (entry.kind, entry.sid.as_str(), entry.mask))
+            .collect();
+        let owner = current_user_sid()?;
+        let full = |sid| (Kind::Allow, sid, FULL_CONTROL);
+        assert_eq!(entries, [full(owner.as_str()), full(SYSTEM)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_private_file_is_owner_only_and_replaces_a_wider_one_whole() -> TestResult {
+        let scratch = Scratch::new("private")?;
+        let file = scratch.0.join("file");
+        fs::write(&file, "an earlier, longer text")?;
+        for text in ["new", "newer", ""] {
+            write_private(&file, text.as_bytes())?;
+            assert_eq!(fs::read_to_string(&file)?, text);
+            assert_private(&file)?;
+        }
+        // Beside the file stand only `staged` and `target`.
+        assert_eq!(fs::read_dir(&scratch.0)?.count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_leftover_staged_file_lends_a_private_one_no_access() -> TestResult {
+        let scratch = Scratch::new("leftover")?;
+        let file = scratch.0.join("file");
+        let leftover = scratch.0.join("file.eawf-new");
+        fs::write(&leftover, "a leftover, longer than the new text")?;
+        write_private(&file, b"new")?;
+        assert_eq!(fs::read_to_string(&file)?, "new");
+        assert_private(&file)?;
+        assert!(!leftover.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_written_through_no_link() -> TestResult {
+        let scratch = Scratch::new("private-link")?;
+        let file = scratch.0.join("file");
+        let kept = scratch.0.join("target").join("kept");
+        std::os::unix::fs::symlink(&kept, &file)?;
+        std::os::unix::fs::symlink(&kept, scratch.0.join("file.eawf-new"))?;
+        write_private(&file, b"new")?;
+        assert!(fs::symlink_metadata(&file)?.is_file());
+        assert_eq!(fs::read_to_string(&file)?, "new");
+        assert_eq!(fs::read_to_string(&kept)?, "kept");
+        assert_private(&file)
+    }
+
+    #[test]
+    fn a_private_file_that_cannot_be_put_in_place_leaves_nothing_behind() -> TestResult {
+        let scratch = Scratch::new("private-folder")?;
+        fs::create_dir(scratch.0.join("file"))?;
+        assert!(write_private(&scratch.0.join("file"), b"new").is_err());
+        assert!(scratch.0.join("file").is_dir());
+        assert!(!scratch.0.join("file.eawf-new").exists());
+
+        let missing = write_private(&scratch.0.join("absent").join("file"), b"new")
+            .map_err(|error| error.kind());
         assert_eq!(missing, Err(std::io::ErrorKind::NotFound));
         Ok(())
     }

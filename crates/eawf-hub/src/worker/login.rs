@@ -85,7 +85,8 @@ pub(crate) enum Look {
 ///
 /// Returns `auth_source_mismatch` for `subscription` while `env` holds
 /// `ANTHROPIC_API_KEY`, which the worker would use in place of the plan
-/// login.
+/// login, and `login_missing` for `api_key` while `env` holds none, or an
+/// empty one.
 pub fn gate(auth: LoginAuth, env: &HubEnv) -> Result<(), DomainError> {
     match auth {
         LoginAuth::Subscription if env.contains_key(OsStr::new(API_KEY)) => Err(DomainError {
@@ -99,8 +100,31 @@ pub fn gate(auth: LoginAuth, env: &HubEnv) -> Result<(), DomainError> {
                 "unset {API_KEY} where the hub starts, or run eawf config set --user accounts.claude.auth api_key"
             ),
         }),
-        LoginAuth::Subscription | LoginAuth::ApiKey => Ok(()),
+        LoginAuth::Subscription => Ok(()),
+        LoginAuth::ApiKey => key_set("claude", API_KEY, env),
     }
+}
+
+/// Checks that `env` holds the API key `name` of `provider`.
+///
+/// # Errors
+///
+/// Returns `login_missing` when it holds none, or an empty one.
+fn key_set(provider: &str, name: &str, env: &HubEnv) -> Result<(), DomainError> {
+    if env.get(OsStr::new(name)).is_some_and(|key| !key.is_empty()) {
+        return Ok(());
+    }
+    Err(DomainError {
+        code: ErrorCode::LoginMissing,
+        message: format!(
+            "login_missing: accounts.{provider}.auth is api_key and the hub environment sets no {name}; the hub reads it at its start"
+        ),
+        entity_ref: None,
+        guard: None,
+        remediation: format!(
+            "set {name} where the hub starts and restart the hub, or run eawf config set --user accounts.{provider}.auth subscription, then dispatch again"
+        ),
+    })
 }
 
 /// Checks that a Codex worker may launch on the login `auth` with the hub's
@@ -113,22 +137,10 @@ pub fn gate(auth: LoginAuth, env: &HubEnv) -> Result<(), DomainError> {
 /// `OPENAI_API_KEY`, or an empty one: the worker would send requests that
 /// name no login.
 pub(crate) fn codex_gate(auth: LoginAuth, env: &HubEnv) -> Result<(), DomainError> {
-    let key = env.get(OsStr::new(codex::session::API_KEY));
-    if auth != LoginAuth::ApiKey || key.is_some_and(|key| !key.is_empty()) {
-        return Ok(());
+    match auth {
+        LoginAuth::Subscription => Ok(()),
+        LoginAuth::ApiKey => key_set("codex", codex::session::API_KEY, env),
     }
-    let name = codex::session::API_KEY;
-    Err(DomainError {
-        code: ErrorCode::LoginMissing,
-        message: format!(
-            "login_missing: accounts.codex.auth is api_key and the hub environment sets no {name}; the hub reads it at its start"
-        ),
-        entity_ref: None,
-        guard: None,
-        remediation: format!(
-            "set {name} where the hub starts and restart the hub, or run eawf config set --user accounts.codex.auth subscription, then dispatch again"
-        ),
-    })
 }
 
 /// Opens the login question in the repository `cwd` lies in, unless one
@@ -703,6 +715,17 @@ pub(crate) mod tests {
         ]);
         assert_eq!(gate(LoginAuth::Subscription, &others), Ok(()));
         assert_eq!(gate(LoginAuth::ApiKey, &env(&[API_KEY])), Ok(()));
-        assert_eq!(gate(LoginAuth::ApiKey, &env(&[])), Ok(()));
+    }
+
+    #[test]
+    fn gate_refuses_an_api_key_login_without_a_key_as_login_missing() {
+        let mut empty = env(&[]);
+        empty.insert(OsString::from(API_KEY), OsString::new());
+        for none in [env(&[]), env(&["OPENAI_API_KEY"]), empty] {
+            let refused = gate(LoginAuth::ApiKey, &none).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::LoginMissing);
+            assert!(refused.message.contains(API_KEY), "{refused:?}");
+            assert!(refused.remediation.contains(API_KEY), "{refused:?}");
+        }
     }
 }

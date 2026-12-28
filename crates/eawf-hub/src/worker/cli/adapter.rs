@@ -25,6 +25,7 @@ use eawf_model::worker::{
     AgentReport, AuthSource, CacheTtl, Hello, HubControl, HubToWorker, ReportMessage,
     SteerPriority, WorkerEvent, WorkerToHub,
 };
+use eawf_store::record::LoginAuth;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{
@@ -225,13 +226,17 @@ pub fn status(claude: &OsStr) -> WorkerProgram {
 /// Returns the login that `claude auth status` names in `authMethod`, the
 /// only field read of its standard output `printed`. A signed-out program
 /// exits 1 and still prints the field, so its exit status is not needed.
+/// `auth` is the login the program was started on.
 ///
 /// # Errors
 ///
 /// Returns [`CommandError::LoginMissing`] when the program names
 /// `authMethod` `none`, prints no `authMethod`, or does not end its output
 /// within 10 s.
-pub async fn login(printed: impl AsyncRead + Unpin) -> Result<AuthSource, CommandError> {
+pub async fn login(
+    printed: impl AsyncRead + Unpin,
+    auth: LoginAuth,
+) -> Result<AuthSource, CommandError> {
     let missing = |reason: String| CommandError::LoginMissing { reason };
     let mut status = Vec::new();
     let mut printed = printed.take(STATUS_BYTES);
@@ -252,7 +257,7 @@ pub async fn login(printed: impl AsyncRead + Unpin) -> Result<AuthSource, Comman
         .ok()
         .and_then(|status| status.get("authMethod")?.as_str().map(str::to_owned))
         .ok_or_else(|| missing("claude auth status printed no authMethod".to_owned()))?;
-    auth_source(&method)
+    auth_source(&method, auth)
 }
 
 /// Maps the `authMethod` of `claude auth status` onto a login: a plan
@@ -263,14 +268,21 @@ pub async fn login(printed: impl AsyncRead + Unpin) -> Result<AuthSource, Comman
 /// # Errors
 ///
 /// Returns [`CommandError::LoginMissing`] for `none`: Claude Code is not
-/// signed in.
-fn auth_source(method: &str) -> Result<AuthSource, CommandError> {
+/// signed in. The reason names what repairs the login `auth`.
+fn auth_source(method: &str, auth: LoginAuth) -> Result<AuthSource, CommandError> {
     match method {
         "claude.ai" | "oauth_token" => Ok(AuthSource::Subscription),
         "api_key" | "api_key_helper" => Ok(AuthSource::ApiKey),
         "none" => Err(CommandError::LoginMissing {
-            reason: "claude auth status names authMethod none: Claude Code is not signed in"
-                .to_owned(),
+            reason: format!(
+                "claude auth status names authMethod none: Claude Code took no login from the Run; {}",
+                match auth {
+                    LoginAuth::Subscription =>
+                        "make a new token with claude setup-token and save it with eawf setup --claude-token",
+                    LoginAuth::ApiKey =>
+                        "set a working ANTHROPIC_API_KEY where the hub starts and restart the hub",
+                }
+            ),
         }),
         _ => Ok(AuthSource::ThirdParty),
     }
@@ -961,6 +973,7 @@ mod tests {
         AgentReport, AuthSource, CacheTtl, Hello, HubControl, HubToWorker, SteerPriority,
         WorkerToHub,
     };
+    use eawf_store::record::LoginAuth;
     use serde_json::{Value, json};
     use tokio::io::{
         AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, Lines, ReadHalf,
@@ -1207,7 +1220,7 @@ mod tests {
     async fn hello_takes_subscription_from_auth_method_when_api_key_source_is_none() {
         let lines = transcript("plan-login-init.jsonl");
         assert_eq!(lines[0]["apiKeySource"], "none");
-        let login = auth_source("claude.ai").unwrap();
+        let login = auth_source("claude.ai", LoginAuth::Subscription).unwrap();
         let replayed = replay(run(login), &lines).await;
         assert_eq!(hello(&replayed.hub).auth_source, AuthSource::Subscription);
 
@@ -1220,7 +1233,11 @@ mod tests {
             "a key under a plan login is billed in its place"
         );
 
-        let replayed = replay(run(auth_source("api_key").unwrap()), &lines).await;
+        let replayed = replay(
+            run(auth_source("api_key", LoginAuth::ApiKey).unwrap()),
+            &lines,
+        )
+        .await;
         assert_eq!(hello(&replayed.hub).auth_source, AuthSource::ApiKey);
     }
 
@@ -1234,12 +1251,25 @@ mod tests {
             ("third_party", AuthSource::ThirdParty),
             ("", AuthSource::ThirdParty),
         ] {
-            assert_eq!(auth_source(method).unwrap(), login, "{method:?}");
+            for auth in [LoginAuth::Subscription, LoginAuth::ApiKey] {
+                assert_eq!(auth_source(method, auth).unwrap(), login, "{method:?}");
+            }
         }
-        assert!(matches!(
-            auth_source("none"),
-            Err(CommandError::LoginMissing { .. })
-        ));
+        let token = ["claude setup-token", "eawf setup --claude-token"];
+        let key = ["ANTHROPIC_API_KEY"];
+        for (auth, named, other) in [
+            (LoginAuth::Subscription, &token[..], &key[..]),
+            (LoginAuth::ApiKey, &key[..], &token[..]),
+        ] {
+            let refused = auth_source("none", auth).unwrap_err();
+            assert!(
+                matches!(refused, CommandError::LoginMissing { .. }),
+                "{refused:?}"
+            );
+            let reason = refused.to_string();
+            assert!(named.iter().all(|fix| reason.contains(fix)), "{reason}");
+            assert!(!other.iter().any(|fix| reason.contains(fix)), "{reason}");
+        }
     }
 
     #[tokio::test]
@@ -1755,11 +1785,13 @@ mod tests {
     async fn login_reads_auth_method_alone_and_refuses_output_that_names_none() {
         let named = br#"{"authMethod":"claude.ai","apiKeySource":"none"}"#; // pragma: allowlist secret
         assert_eq!(
-            super::login(&named[..]).await.unwrap(),
+            super::login(&named[..], LoginAuth::Subscription)
+                .await
+                .unwrap(),
             AuthSource::Subscription
         );
         for printed in ["{\"authMethod\":\"none\"}", "not json", "", "{}"] {
-            let refused = super::login(printed.as_bytes()).await;
+            let refused = super::login(printed.as_bytes(), LoginAuth::Subscription).await;
             assert!(
                 matches!(refused, Err(CommandError::LoginMissing { .. })),
                 "{printed:?}: {refused:?}"
@@ -1768,7 +1800,7 @@ mod tests {
         // The program holds its output open and prints nothing.
         let (_program, silent) = tokio::io::duplex(1);
         let asked = tokio::time::Instant::now();
-        let refused = super::login(silent).await;
+        let refused = super::login(silent, LoginAuth::Subscription).await;
         let waited = asked.elapsed();
         assert!(
             waited >= Duration::from_secs(10) && waited < Duration::from_millis(10_010),
@@ -2220,7 +2252,7 @@ mod tests {
              if [ \"$1 $2\" = \"auth status\" ]; then\n\
                env > \"$here/auth-env.txt\"\n\
                pwd > \"$here/auth-cwd.txt\"\n\
-               echo '{\"authMethod\":\"claude.ai\"}'\n\
+               echo '{\"authMethod\":\"oauth_token\"}'\n\
                exit 0\n\
              fi\n\
              IFS= read -r prompt\n\
@@ -2230,11 +2262,13 @@ mod tests {
         let lines = with_output("plan-login-init.jsonl", &report());
         let transcript: String = lines.iter().map(|line| format!("{line}\n")).collect();
         std::fs::write(bin.join("transcript.jsonl"), transcript)?;
-        let own = root.path().join("own");
-        std::fs::create_dir_all(&own)?;
-        std::fs::write(own.join(".credentials.json"), "{}")?;
-        env.insert("EAWF_TEST_UNLISTED".into(), "of the hub".into());
-        env.insert("CLAUDE_CONFIG_DIR".into(), own.into());
+        for name in [
+            "EAWF_TEST_UNLISTED",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            env.insert(name.into(), "of the hub".into());
+        }
         let fixture =
             Fixture::with(Launcher::Drivers, &cli_layer(), |workers| workers.env = env).await?;
         let run = fixture.run().await?;
@@ -2252,6 +2286,7 @@ mod tests {
         assert_eq!(value("HOME"), home.to_str());
         assert_eq!(value("EAWF_RUN"), Some(run.as_str()));
         assert_eq!(value("EAWF_TEST_UNLISTED"), None);
+        assert_eq!(value("CLAUDE_CODE_OAUTH_TOKEN"), Some("made-up-token"));
         let cwd = std::fs::read_to_string(bin.join("auth-cwd.txt"))?;
         assert!(cwd.trim().ends_with("abc-0001"), "in the worktree: {cwd}");
         Ok(())

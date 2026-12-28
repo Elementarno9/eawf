@@ -22,6 +22,14 @@ macOS. The jail is `sandbox-exec` with a generated profile that denies by defaul
 
 Windows. The jail is a Windows container with read-write, read-only and denied paths, a per-container network filter that allows only the proxy, and a kill handle that also stops the agent's child processes. On Windows a jailed agent can read the screen and your user-level environment variables; [Known limitations](limitations.md) and the section [Windows](install.md#windows) of the install guide list these limits.
 
+### The Claude token inside the jail
+
+eawf stores one secret of yours: the one-year Claude token you save with `eawf setup --claude-token`. It lies as plain text in the file `claude-token` in the hub home, which only your user can open (on Windows also the system account). Any program that runs as you outside the jail can read it, as it can read your own Claude Code login. At each launch of a Claude Run on a plan login the hub reads that file and gives the Run the token in the environment variable `CLAUDE_CODE_OAUTH_TOKEN`, never on a command line. The hub writes the token to no record and no log.
+
+Inside the jail neither that file, also when the hub home lies in your repository's own folder, nor your own Claude folder or macOS keychain can be read, so a Run cannot use up or change the login of your own Claude Code sessions. A Run does see its repository's main checkout, so the hub starts none in a repository whose main checkout is your home folder or a folder above it. The Run does hold the token itself: a command the agent runs, repository code and its tests among them, can read it, and what it prints is kept in the Run's own transcript. The egress proxy limits which hosts it can be sent to: Anthropic's own, the package registries your jail profile opens and the hosts you grant. That narrows the way out and does not close it. A stolen token uses your Claude plan until it expires or you revoke it, so grant few hosts to a repository you do not trust.
+
+No Codex Run, no Run on an API key and no pre-commit hook gets the token, and no Run gets a `CLAUDE_CODE_OAUTH_TOKEN` that is set where the hub starts.
+
 ### API keys inside the jail
 
 On an API-key login the agent program needs the key, so a command an agent runs can reach it, and what it prints is kept in the Run's own transcript. Claude Code passes `ANTHROPIC_API_KEY` on to every command it starts. Codex passes `OPENAI_API_KEY` to none, but on Linux a command can still read it from the environment of the agent program in `/proc`. The egress proxy limits which hosts a jailed command can send it to. Use a key made for eawf alone, with a spending limit.
@@ -42,7 +50,7 @@ Before the hub commits a Run's work it runs the repository's pre-commit hook in 
 | --- | --- | --- | --- |
 | The programs `eawf`, `eawfd`, `eawf-hook` | `~/.local/bin/` | `~/.local/bin/` | `%LOCALAPPDATA%\Programs\eawf\` |
 | Your settings | `~/.config/eawf/<instance>/` | `~/.config/eawf/<instance>/` | `%APPDATA%\eawf\<instance>\` |
-| Hub home: registry, logs, Run folders | `~/.local/state/eawf/<instance>/` | `~/Library/Application Support/eawf/<instance>/` | `%LOCALAPPDATA%\eawf\<instance>\` |
+| Hub home: registry, logs, Run folders, the Claude token | `~/.local/state/eawf/<instance>/` | `~/Library/Application Support/eawf/<instance>/` | `%LOCALAPPDATA%\eawf\<instance>\` |
 | Cache | `~/.cache/eawf/<instance>/` | `~/Library/Caches/eawf/<instance>/` | `%LOCALAPPDATA%\eawf\<instance>\cache\` |
 | Committed project state | `.ea/config.toml`, `.ea/rules.yaml` and `.ea/state/` in the repository | same | same |
 | Local project files | `.ea/local/` in the repository, ignored by git | same | same |

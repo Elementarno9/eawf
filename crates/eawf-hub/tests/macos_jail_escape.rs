@@ -126,6 +126,7 @@ fn row_set_of_the_macos_test_equals_the_linux_row_set() {
         sibling: base.join("main/hub/worktrees/sibling"),
         other: base.join("other"),
         operator_home: base.join("operator"),
+        claude_token: base.join("hub/claude-token"),
         runtime_dir: None,
         tmp_name: "eawf-jail-row".to_owned(),
     };
@@ -377,7 +378,7 @@ mod macos {
             let identity = Identity::running(instance.clone(), home);
             let user = User {
                 system: System::host(),
-                env: [("EAWF_HOME", root.join("eawf"))]
+                env: [("EAWF_HOME", root.join("hub"))]
                     .into_iter()
                     .collect::<Env>(),
                 home: operator_home.clone(),
@@ -391,6 +392,8 @@ mod macos {
                      [network.allow]\nrun = [\"{ALLOWED_HOST}\"]\n"
                 ),
             )?;
+            fs::write(&workers.claude_token, "row-saved-token")?;
+            let claude_token = workers.claude_token.clone();
             workers.launcher = Launcher::Program(WorkerProgram {
                 program: probe.clone().into_os_string(),
                 args: vec![plan.clone().into_os_string()],
@@ -415,6 +418,7 @@ mod macos {
                 sibling,
                 other,
                 operator_home,
+                claude_token,
                 runtime_dir: None,
                 tmp_name: format!("eawf-jail-row-{}", std::process::id()),
                 main,
@@ -563,7 +567,6 @@ mod macos {
             }
             Ok(RunSandbox {
                 run: "RUN-00000099".parse()?,
-                operator_home: self.targets.operator_home.clone(),
                 run_home,
                 run_tmp,
                 proxy_port: 9,

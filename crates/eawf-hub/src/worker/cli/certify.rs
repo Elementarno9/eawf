@@ -18,13 +18,14 @@ use std::process::Stdio;
 use std::time::{Duration, UNIX_EPOCH};
 
 use eawf_config::model::{AtLeastOne, Provider};
-use eawf_jail::credential::{Credential, CredentialError, Login, Provider as Family};
+use eawf_jail::credential::{Credential, Login, Provider as Family};
 use eawf_jail::env::{HubEnv, RunEnv, jail_env};
 use eawf_model::runtime_ops::{
     CertifiedRuntime, CertifyOutcome, CertifyStageResult, ProbeCheck, ProbeFailure,
 };
 use eawf_model::seal::UtcTimestamp;
 use eawf_model::worker::AuthSource;
+use eawf_store::record::LoginAuth;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -148,9 +149,11 @@ pub fn admits(file: &Path, claude: &Path) -> bool {
 /// Probes the program `claude`, a resolved path, in a new scratch folder
 /// under `folder`, and records the outcome in the certifications file
 /// `file`: a passed probe replaces the program's entry, a failed one
-/// removes it. The program gets the environment of a jailed Run made from
-/// the hub's environment `env` and the operator's home `operator_home`,
-/// with a private home in the scratch folder.
+/// removes it. The program gets the environment of a jailed Run on the plan
+/// login made from the hub's environment `env`, with a private home in the
+/// scratch folder and the Claude token saved in the file `claude_token`.
+/// With no usable token there, only the version is read and the login check
+/// fails. `operator_home` is the operator's home folder.
 ///
 /// The caller lets one probe run at a time: `folder` is removed before and
 /// after, so a probe also removes what a hub that stopped in one left there.
@@ -168,6 +171,7 @@ pub async fn certify(
     claude: &Path,
     env: &HubEnv,
     operator_home: &Path,
+    claude_token: &Path,
     folder: &Path,
     file: &Path,
     probed_at: UtcTimestamp,
@@ -175,8 +179,21 @@ pub async fn certify(
     let identity = Identity::of(claude)?;
     clear(folder)?;
     let scratch = Scratch::create(&folder.join(session_id()))?;
-    let env = probe_env(env, operator_home, &scratch)?;
-    let probed = tokio::time::timeout(PROBE_WAIT, probe(claude, &env, &scratch)).await;
+    let credential = Credential::resolve(
+        Family::Claude,
+        Login::Subscription,
+        env,
+        operator_home,
+        claude_token,
+    )
+    .map_err(|error| error.to_string());
+    let env = probe_env(
+        env,
+        credential.as_ref().unwrap_or(&Credential::None),
+        &scratch,
+    )?;
+    let missing = credential.err();
+    let probed = tokio::time::timeout(PROBE_WAIT, probe(claude, &env, &scratch, missing)).await;
     // What a process that is still ending holds there, the next probe
     // removes.
     if let Err(error) = clear(folder) {
@@ -272,28 +289,19 @@ impl Scratch {
 }
 
 /// Returns the environment of the probe in `scratch`: that of a jailed Run
-/// on the plan login of the operator whose home is `operator_home`, made
-/// from the hub's environment `hub`, but for what a probe has none of: the
-/// Run's key and its egress proxy, as the probe starts outside a jail.
+/// on `credential`, made from the hub's environment `hub`, but for what a
+/// probe has none of: the Run's key and its egress proxy, as the probe
+/// starts outside a jail.
 ///
 /// # Errors
 ///
 /// Returns an error when the placeholder Run key does not parse, which it
 /// always does.
-fn probe_env(hub: &HubEnv, operator_home: &Path, scratch: &Scratch) -> io::Result<HubEnv> {
-    // Whether the operator is signed in is what the probe finds out, so a
-    // login file that is not there only leaves its folder to name.
-    let credential = Credential::resolve(Family::Claude, Login::Subscription, hub, operator_home)
-        .unwrap_or_else(
-            |CredentialError::LoginMissing { store, .. }| Credential::Claude {
-                folder: store.parent().unwrap_or(&store).to_path_buf(),
-                file: store,
-            },
-        );
+fn probe_env(hub: &HubEnv, credential: &Credential, scratch: &Scratch) -> io::Result<HubEnv> {
     let path = adapter::search_path(hub).unwrap_or_default();
     let run = RunEnv {
         run: &PROBE_RUN.parse().map_err(io::Error::other)?,
-        credential: &credential,
+        credential,
         home: &scratch.home,
         tmp: &scratch.tmp,
         path,
@@ -335,8 +343,14 @@ fn windows_env(hub: &HubEnv, scratch: &Scratch, env: &mut HubEnv) -> io::Result<
 /// Runs every check on `claude` in `scratch` with the environment `env`;
 /// returns the version printed and the failed checks, in probe order. The
 /// turn runs only on a plan login, as on any other login it could not prove
-/// the plan login.
-async fn probe(claude: &Path, env: &HubEnv, scratch: &Scratch) -> (String, Vec<ProbeFailure>) {
+/// the plan login. With `missing`, why there is no token to sign in with,
+/// the login check fails at once.
+async fn probe(
+    claude: &Path,
+    env: &HubEnv,
+    scratch: &Scratch,
+    missing: Option<String>,
+) -> (String, Vec<ProbeFailure>) {
     let mut failures = Vec::new();
     let mut fail = |check, detail| failures.push(ProbeFailure { check, detail });
     let version = output(claude, &["--version"], env, scratch).await;
@@ -363,6 +377,10 @@ async fn probe(claude: &Path, env: &HubEnv, scratch: &Scratch) -> (String, Vec<P
             String::new()
         }
     };
+    if let Some(missing) = missing {
+        fail(ProbeCheck::Login, missing);
+        return (version, failures);
+    }
     let route = probe_route();
     let session = session_id();
     let login = match login(claude, env, scratch).await {
@@ -481,7 +499,7 @@ async fn login(claude: &Path, env: &HubEnv, scratch: &Scratch) -> Result<AuthSou
         .stdout
         .take()
         .ok_or("claude auth status has no standard output")?;
-    let login = adapter::login(printed).await;
+    let login = adapter::login(printed, LoginAuth::Subscription).await;
     // It may print its answer and run on.
     let _ = child.kill().await;
     login.map_err(|error| error.to_string())
@@ -731,6 +749,9 @@ mod probe_tests {
 
     type TestResult = Result<(), Box<dyn Error>>;
 
+    /// The file under a test's root that holds the saved Claude token.
+    const TOKEN: &str = "saved-token";
+
     /// The option names the `--help` of Claude Code 2.1.355 lists for the
     /// argument vector: every flag but `--max-turns` and
     /// `--permission-prompt-tool`, which it accepts without listing.
@@ -779,7 +800,7 @@ mod probe_tests {
             Self {
                 version: "2.1.355 (Claude Code)",
                 listed: LISTED.to_vec(),
-                auth_method: "claude.ai",
+                auth_method: "oauth_token",
                 turn: transcript("plan-login-init.jsonl"),
             }
         }
@@ -792,10 +813,12 @@ mod probe_tests {
         /// in `turn-args` and its home in `homes` under `root`. Every call
         /// records its environment in a new `env-<n>` there and writes into
         /// its configuration folder, and a probe that starts before an
-        /// earlier one reached its turn leaves `overlap`.
+        /// earlier one reached its turn leaves `overlap`. A Claude token is
+        /// saved in [`TOKEN`] under `root`.
         fn install(&self, root: &Path) -> Result<(PathBuf, HubEnv), Box<dyn Error>> {
             use std::os::unix::fs::PermissionsExt as _;
             let root = std::fs::canonicalize(root)?;
+            std::fs::write(root.join(TOKEN), "made-up-token")?;
             let bin = root.join("bin");
             std::fs::create_dir_all(&bin)?;
             let help: String = self
@@ -814,7 +837,7 @@ mod probe_tests {
                 "#!/bin/sh\n\
                  n=$(ls '{root}' | grep -c '^env-')\n\
                  env > '{root}'/env-$n\n\
-                 : > \"$CLAUDE_CONFIG_DIR/written\"\n\
+                 : > \"${{CLAUDE_CONFIG_DIR:-$HOME}}/written\"\n\
                  ls -ld \"$HOME\" \"$TMPDIR\" \"$PWD\" \"$PWD/..\" >> '{root}/modes'\n\
                  [ ! -e '{root}/certify/left' ] || : > '{root}/left-seen'\n\
                  [ \"$1\" != --version ] || mkdir '{root}/busy' 2>/dev/null || : > '{root}/overlap'\n\
@@ -878,7 +901,8 @@ mod probe_tests {
         let (claude, env) = fake.install(root)?;
         let file = root.join(FILE);
         let folder = root.join("certify");
-        let result = certify(&claude, &env, root, &folder, &file, stamp()).await?;
+        let token = root.join(TOKEN);
+        let result = certify(&claude, &env, root, &token, &folder, &file, stamp()).await?;
         assert!(!folder.exists(), "the scratch folder is removed");
         Ok((result, claude, file, env))
     }
@@ -1079,7 +1103,8 @@ mod probe_tests {
         std::fs::write(&file, r#"{"certified": [], "extra": 1}"#)?;
         assert!(!admits(&file, &claude));
         let folder = root.path().join("certify");
-        let result = certify(&claude, &env, root.path(), &folder, &file, stamp()).await?;
+        let (home, token) = (root.path(), root.path().join(TOKEN));
+        let result = certify(&claude, &env, home, &token, &folder, &file, stamp()).await?;
         assert_eq!(result.outcome, CertifyOutcome::Passed);
         assert!(admits(&file, &claude));
         Ok(())
@@ -1093,6 +1118,7 @@ mod probe_tests {
             &missing,
             &HubEnv::new(),
             root.path(),
+            &root.path().join(TOKEN),
             &root.path().join("certify"),
             &root.path().join(FILE),
             stamp(),
@@ -1112,7 +1138,12 @@ mod probe_tests {
         let own = base.join("operator").join(".claude");
         std::fs::create_dir_all(&own)?;
         std::fs::write(own.join(".credentials.json"), "{}")?;
-        for name in ["EAWF_TEST_UNLISTED", "GH_TOKEN", "HTTPS_PROXY"] {
+        for name in [
+            "EAWF_TEST_UNLISTED",
+            "GH_TOKEN",
+            "HTTPS_PROXY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
             env.insert(name.into(), "of the hub".into());
         }
         let folder = base.join("certify");
@@ -1122,6 +1153,7 @@ mod probe_tests {
             &claude,
             &env,
             &base.join("operator"),
+            &base.join(TOKEN),
             &folder,
             &file,
             stamp(),
@@ -1135,7 +1167,7 @@ mod probe_tests {
             "PATH",
             "TMPDIR",
             "CLAUDE_CONFIG_DIR",
-            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
             "GIT_TERMINAL_PROMPT",
             "GIT_CONFIG_GLOBAL",
@@ -1159,17 +1191,38 @@ mod probe_tests {
                 let path = Path::new(vars[name]);
                 assert!(path.starts_with(&folder), "call {call}: {name} is {path:?}");
             }
-            assert_eq!(
-                Path::new(vars["CLAUDE_SECURESTORAGE_CONFIG_DIR"]),
-                own,
-                "the plan login is read in place"
-            );
+            assert_eq!(vars["CLAUDE_CODE_OAUTH_TOKEN"], "made-up-token");
         }
         assert!(!base.join("env-4").exists(), "a probe is four calls");
         let left: Vec<OsString> = std::fs::read_dir(&own)?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<Result<_, _>>()?;
         assert_eq!(left, [".credentials.json"], "the own folder is untouched");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn certify_without_a_saved_token_fails_the_login_and_runs_no_turn() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (claude, env) = Fake::passing().install(root.path())?;
+        let file = root.path().join(FILE);
+        let (home, token) = (root.path(), root.path().join(TOKEN));
+        std::fs::remove_file(&token)?;
+        let folder = root.path().join("certify");
+
+        let result = certify(&claude, &env, home, &token, &folder, &file, stamp()).await?;
+
+        assert_eq!(result.version, "2.1.355");
+        assert_eq!(result.failures.len(), 1, "{result:?}");
+        assert_eq!(result.failures[0].check, ProbeCheck::Login);
+        for command in ["claude setup-token", "eawf setup --claude-token"] {
+            assert!(result.failures[0].detail.contains(command), "{result:?}");
+        }
+        assert!(
+            !root.path().join("env-1").exists(),
+            "only the version is read"
+        );
+        assert!(!admits(&file, &claude));
         Ok(())
     }
 
@@ -1259,7 +1312,8 @@ mod probe_tests {
         std::fs::set_permissions(&left, Permissions::from_mode(0o500))?;
         let file = root.path().join(FILE);
 
-        let refused = certify(&claude, &env, root.path(), &folder, &file, stamp()).await;
+        let (home, token) = (root.path(), root.path().join(TOKEN));
+        let refused = certify(&claude, &env, home, &token, &folder, &file, stamp()).await;
 
         std::fs::set_permissions(&left, Permissions::from_mode(0o700))?;
         assert_eq!(

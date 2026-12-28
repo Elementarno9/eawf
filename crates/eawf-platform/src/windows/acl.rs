@@ -2,13 +2,15 @@
 //! list a folder holds now.
 
 use std::ffi::c_void;
+use std::fs::File;
 use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
 use std::path::Path;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
     SetNamedSecurityInfoW,
@@ -16,11 +18,14 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAceEx, AddAccessDeniedAceEx,
     CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid,
-    GetSecurityDescriptorControl, INHERITED_ACE, InitializeAcl, OBJECT_INHERIT_ACE,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
-    UNPROTECTED_DACL_SECURITY_INFORMATION,
+    GetSecurityDescriptorControl, INHERITED_ACE, InitializeAcl, InitializeSecurityDescriptor,
+    OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+};
 
 use crate::acl::{Dacl, Entry, FULL_CONTROL, INHERIT_BELOW, INHERITED, Kind, plan};
 use crate::sid::{Local, current_user_sid, win32_error};
@@ -35,6 +40,10 @@ const _: () = assert!(INHERITED as u32 == INHERITED_ACE);
 const ALLOWED_TYPE: u8 = 0;
 /// The entry type of an access-denied entry, fixed by the Win32 ABI.
 const DENIED_TYPE: u8 = 1;
+
+/// The one revision of a security descriptor, fixed by the Win32 ABI.
+/// `windows-sys` declares it under a feature nothing else here needs.
+const DESCRIPTOR_REVISION: u32 = 1;
 
 /// The SID of `Everyone`.
 const EVERYONE: &str = "S-1-1-0";
@@ -155,40 +164,8 @@ pub fn read(path: &Path) -> io::Result<Dacl> {
 /// `PermissionDenied` when the user may not change the object's list.
 #[allow(unsafe_code)]
 pub fn apply(path: &Path, dacl: &Dacl) -> io::Result<()> {
-    let sids = dacl
-        .entries
-        .iter()
-        .map(|entry| binary_sid(&entry.sid))
-        .collect::<io::Result<Vec<Local>>>()?;
-    let mut size = size_of::<ACL>();
-    for sid in &sids {
-        // SAFETY: each SID is a valid one ConvertStringSidToSidW wrote.
-        let len = unsafe { GetLengthSid(sid.0) };
-        // The SID replaces the entry's `SidStart` placeholder.
-        size += size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + len as usize;
-    }
-    let len = u32::try_from(size).map_err(io::Error::other)?;
-    // u32 cells keep the list aligned to 4 bytes, as InitializeAcl needs.
-    let mut buffer = vec![0_u32; size.div_ceil(4)];
+    let mut buffer = list(dacl)?;
     let acl = buffer.as_mut_ptr().cast::<ACL>();
-    // SAFETY: `buffer` holds at least `len` writable bytes aligned to 4.
-    if unsafe { InitializeAcl(acl, len, ACL_REVISION) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    for (entry, sid) in dacl.entries.iter().zip(&sids) {
-        let flags = u32::from(entry.flags);
-        // SAFETY: `acl` is an initialized list sized for every entry, and
-        // `sid` is a valid SID that outlives the call.
-        let added = unsafe {
-            match entry.kind {
-                Kind::Allow => AddAccessAllowedAceEx(acl, ACL_REVISION, flags, entry.mask, sid.0),
-                Kind::Deny => AddAccessDeniedAceEx(acl, ACL_REVISION, flags, entry.mask, sid.0),
-            }
-        };
-        if added == 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
     let protection = if dacl.protected {
         PROTECTED_DACL_SECURITY_INFORMATION
     } else {
@@ -213,6 +190,101 @@ pub fn apply(path: &Path, dacl: &Dacl) -> io::Result<()> {
         return Err(win32_error(status));
     }
     Ok(())
+}
+
+/// Lays `dacl` out as a Win32 access list, in cells of four bytes because
+/// `InitializeAcl` wants that alignment.
+///
+/// # Errors
+///
+/// As [`apply`] for an entry SID that does not parse and a list that
+/// cannot be built.
+#[allow(unsafe_code)]
+fn list(dacl: &Dacl) -> io::Result<Vec<u32>> {
+    let sids = dacl
+        .entries
+        .iter()
+        .map(|entry| binary_sid(&entry.sid))
+        .collect::<io::Result<Vec<Local>>>()?;
+    let mut size = size_of::<ACL>();
+    for sid in &sids {
+        // SAFETY: each SID is a valid one ConvertStringSidToSidW wrote.
+        let len = unsafe { GetLengthSid(sid.0) };
+        // The SID replaces the entry's `SidStart` placeholder.
+        size += size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + len as usize;
+    }
+    let len = u32::try_from(size).map_err(io::Error::other)?;
+    let mut buffer = vec![0_u32; size.div_ceil(4)];
+    let acl = buffer.as_mut_ptr().cast::<ACL>();
+    // SAFETY: `buffer` holds at least `len` writable bytes aligned to 4.
+    if unsafe { InitializeAcl(acl, len, ACL_REVISION) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for (entry, sid) in dacl.entries.iter().zip(&sids) {
+        let flags = u32::from(entry.flags);
+        // SAFETY: `acl` is an initialized list sized for every entry, and
+        // `sid` is a valid SID that outlives the call.
+        let added = unsafe {
+            match entry.kind {
+                Kind::Allow => AddAccessAllowedAceEx(acl, ACL_REVISION, flags, entry.mask, sid.0),
+                Kind::Deny => AddAccessDeniedAceEx(acl, ACL_REVISION, flags, entry.mask, sid.0),
+            }
+        };
+        if added == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(buffer)
+}
+
+/// Creates the file `path`, which must not exist, a link included, with
+/// the owner-only list of the user this process runs as, the plan of
+/// [`crate::acl::plan`].
+///
+/// # Errors
+///
+/// Returns the operating system error when the user's SID cannot be read
+/// or the file exists or cannot be created.
+#[allow(unsafe_code)]
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    let mut list = list(&plan(&current_user_sid()?))?;
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let own: PSECURITY_DESCRIPTOR = (&raw mut descriptor).cast();
+    // SAFETY: `own` points at a descriptor this frame owns, which the first
+    // call fills in, and the list it then refers to outlives it.
+    let described = unsafe {
+        InitializeSecurityDescriptor(own, DESCRIPTOR_REVISION) != 0
+            && SetSecurityDescriptorDacl(own, 1, list.as_mut_ptr().cast::<ACL>(), 0) != 0
+            && SetSecurityDescriptorControl(own, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0
+    };
+    if !described {
+        return Err(io::Error::last_os_error());
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
+        lpSecurityDescriptor: own,
+        bInheritHandle: 0,
+    };
+    let name = wide(path);
+    // SAFETY: `name` is NUL-terminated; it, the attributes and what they
+    // refer to outlive the call, and no template file is given.
+    let created = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &raw const attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if created == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call returned this handle just now, so nothing else owns
+    // it.
+    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(created) }))
 }
 
 /// Gives the folder at `path` the owner-only list of the user this process

@@ -485,7 +485,8 @@ pub struct RunContainer {
     pub powershell_modules: Option<PolicyPath>,
     /// The program folders the Run reads.
     pub tools: ToolList,
-    /// The provider credential store granted read-only.
+    /// The provider credential: the Codex login file is granted read-only,
+    /// the Claude token is in the environment alone.
     pub credential: Credential,
     /// The loopback port of the Run's egress proxy endpoint.
     pub proxy_port: u16,
@@ -506,7 +507,10 @@ pub struct ContainerRequest {
 }
 
 /// The `process` part of a [`ContainerRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+///
+/// `Debug` shows the names of the variables and no value, as the
+/// environment holds the Run's token or API key.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Process {
     /// The program and its arguments, quoted as `CommandLineToArgvW`
@@ -518,6 +522,16 @@ pub struct Process {
     pub env: BTreeMap<String, String>,
 }
 
+impl fmt::Debug for Process {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Process")
+            .field("command_line", &self.command_line)
+            .field("cwd", &self.cwd)
+            .field("env", &self.env.keys())
+            .finish()
+    }
+}
+
 /// The `filesystem` part of a [`ContainerRequest`]; every other path is
 /// invisible.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -526,7 +540,7 @@ pub struct Filesystem {
     /// The workspace, the Run folders and the toolchain cache.
     pub readwrite_paths: Vec<String>,
     /// The tool list, the Windows PowerShell folder, the main checkout, the
-    /// worktree's git pointer files and the Run's credential store.
+    /// worktree's git pointer files and a Codex Run's login file.
     pub readonly_paths: Vec<String>,
     /// The credential stores, the user configuration and the hub's
     /// storage, each apart from the paths granted above.
@@ -723,11 +737,8 @@ impl RunContainer {
         if let Workspace::ReadOnlyWorktree { path, git_admin } = &self.workspace {
             readonly.extend([path.clone(), git_admin.clone()]);
         }
-        match &self.credential {
-            Credential::Claude { file, .. } | Credential::Codex { file } => {
-                readonly.push(PolicyPath::from_host(file)?);
-            }
-            Credential::ApiKey(_) | Credential::None => {}
+        if let Credential::Codex { file } = &self.credential {
+            readonly.push(PolicyPath::from_host(file)?);
         }
         // A worker program's folder may be a tool's folder too.
         let mut named = BTreeSet::new();
@@ -941,7 +952,7 @@ mod tests {
         ContainerRequest, GitBin, HostEntry, PolicyPath, RequestError, RunContainer, ToolList,
         UI_POLICY, Workspace, command_line, holds,
     };
-    use crate::credential::{Credential, Provider};
+    use crate::credential::{Credential, Provider, claude_plan};
     use crate::env::HubEnv;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -970,13 +981,6 @@ mod tests {
                 r"C:\Profiles\ABC\AppData\Local\eawf\sdk\claude\1.0.0",
             )?],
         })
-    }
-
-    fn claude_login() -> Credential {
-        Credential::Claude {
-            folder: PathBuf::from(r"C:\Profiles\ABC\.claude"),
-            file: PathBuf::from(r"C:\Profiles\ABC\.claude\.credentials.json"),
-        }
     }
 
     fn container(credential: Credential) -> Result<RunContainer, Box<dyn std::error::Error>> {
@@ -1070,7 +1074,7 @@ mod tests {
     }
 
     /// The environment variables whose values are folders or files.
-    const PATH_VARIABLES: [&str; 15] = [
+    const PATH_VARIABLES: [&str; 14] = [
         "HOME",
         "USERPROFILE",
         "APPDATA",
@@ -1080,7 +1084,6 @@ mod tests {
         "TMPDIR",
         "GIT_CONFIG_GLOBAL",
         "CLAUDE_CONFIG_DIR",
-        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         "CARGO_HOME",
         "UV_CACHE_DIR",
         "npm_config_cache",
@@ -1294,7 +1297,7 @@ mod tests {
     fn windows_request_refuses_a_denied_path_inside_a_writable_one() -> TestResult {
         let denied = format!(r"{MAIN}\.ea");
         for writable in [MAIN.to_ascii_lowercase(), denied.clone()] {
-            let mut container = container(claude_login())?;
+            let mut container = container(claude_plan())?;
             container.workspace = Workspace::Output(path(&writable)?);
             let request = container.request(&hub(), listed)?;
             // A denied path the host lacks is refused too: the Run could
@@ -1312,13 +1315,13 @@ mod tests {
                 );
             }
         }
-        assert!(render(claude_login())?.on_host(|_| true).is_ok());
+        assert!(render(claude_plan())?.on_host(|_| true).is_ok());
         Ok(())
     }
 
     #[test]
     fn windows_request_render_names_each_read_only_folder_once() -> TestResult {
-        let mut container = container(claude_login())?;
+        let mut container = container(claude_plan())?;
         container.tools.worker = vec![
             path(r"c:\program files\nodejs")?,
             path(r"C:\app\worker")?,
@@ -1376,7 +1379,7 @@ mod tests {
 
     #[test]
     fn windows_request_opens_neither_the_gate_home_nor_its_socket() -> TestResult {
-        let filesystem = render(claude_login())?.filesystem;
+        let filesystem = render(claude_plan())?.filesystem;
         let lies_in = |path: &str, folder: &str| {
             path.strip_prefix(folder)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
@@ -1397,7 +1400,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_holds_only_fully_qualified_paths() -> TestResult {
-        let request = render(claude_login())?;
+        let request = render(claude_plan())?;
         let filesystem = &request.filesystem;
         let mut paths: Vec<&str> = filesystem
             .readwrite_paths
@@ -1422,7 +1425,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_keeps_the_gui_on_and_every_other_ui_field_denying() -> TestResult {
-        let request = serde_json::to_value(render(claude_login())?)?;
+        let request = serde_json::to_value(render(claude_plan())?)?;
         assert_eq!(
             request["ui"],
             json!({
@@ -1441,7 +1444,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_grants_eawf_tool_list_without_git_bash() -> TestResult {
-        let request = render(claude_login())?;
+        let request = render(claude_plan())?;
         assert_eq!(
             request.filesystem.readonly_paths,
             [
@@ -1459,7 +1462,6 @@ mod tests {
                 format!(r"{ADMIN}\commondir").as_str(),
                 format!(r"{ADMIN}\gitdir").as_str(),
                 format!(r"{ADMIN}\config.worktree").as_str(),
-                r"C:\Profiles\ABC\.claude\.credentials.json",
             ]
         );
         let path_value = env(&request, "PATH").ok_or("no PATH")?;
@@ -1481,7 +1483,7 @@ mod tests {
     #[test]
     fn windows_request_render_points_psmodulepath_at_the_windows_powershell_modules() -> TestResult
     {
-        let request = render(claude_login())?;
+        let request = render(claude_plan())?;
         assert_eq!(
             env(&request, "PSModulePath").as_deref(),
             Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules")
@@ -1498,7 +1500,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_lets_a_shell_start_a_program_without_its_extension() -> TestResult {
-        for credential in [claude_login(), Credential::ApiKey(Provider::Codex)] {
+        for credential in [claude_plan(), Credential::ApiKey(Provider::Codex)] {
             assert_eq!(
                 env(&render(credential)?, "PATHEXT").as_deref(),
                 Some(".COM;.EXE;.BAT;.CMD")
@@ -1509,7 +1511,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_grants_the_windows_powershell_folder_read_only() -> TestResult {
-        let mut container = container(claude_login())?;
+        let mut container = container(claude_plan())?;
         container.system_root = path(r"D:\OS")?;
         let filesystem = container.request(&HubEnv::new(), listed)?.filesystem;
         let folder = r"D:\OS\System32\WindowsPowerShell\v1.0".to_owned();
@@ -1524,7 +1526,7 @@ mod tests {
     #[test]
     fn windows_request_render_grants_the_machine_powershell_modules_read_only() -> TestResult {
         let folder = r"C:\Program Files\WindowsPowerShell\Modules";
-        let mut container = container(claude_login())?;
+        let mut container = container(claude_plan())?;
         let without = container.request(&HubEnv::new(), listed)?.filesystem;
         assert!(!without.readonly_paths.iter().any(|path| path == folder));
 
@@ -1538,7 +1540,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_grants_the_arm64_git_programs_folder() -> TestResult {
-        let mut container = container(claude_login())?;
+        let mut container = container(claude_plan())?;
         container.tools.git_bin = GitBin::ClangArm64;
         let request = container.request(&HubEnv::new(), listed)?;
         let arm64 = r"C:\Program Files\Git\clangarm64\bin";
@@ -1598,7 +1600,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_never_enumerates_and_refuses_a_drive_root() -> TestResult {
-        let request = serde_json::to_value(render(claude_login())?)?;
+        let request = serde_json::to_value(render(claude_plan())?)?;
         let Value::Object(filesystem) = &request["filesystem"] else {
             return Err("filesystem is not an object".into());
         };
@@ -1652,7 +1654,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_sets_the_per_run_home() -> TestResult {
-        let request = render(claude_login())?;
+        let request = render(claude_plan())?;
         let home = format!(r"{RUN_DIR}\home");
         let tmp = format!(r"{RUN_DIR}\tmp");
         let expected = [
@@ -1666,10 +1668,7 @@ mod tests {
             ("TMP", tmp.clone()),
             ("TMPDIR", tmp),
             ("SYSTEMROOT", r"C:\Windows".to_owned()),
-            (
-                "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-                r"C:\Profiles\ABC\.claude".to_owned(),
-            ),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "made-up-token".to_owned()),
             (
                 "NODE_OPTIONS",
                 "--preserve-symlinks --preserve-symlinks-main".to_owned(),
@@ -1684,7 +1683,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_routes_claude_through_powershell_without_git_bash() -> TestResult {
-        let claude = render(claude_login())?;
+        let claude = render(claude_plan())?;
         let codex = render(Credential::ApiKey(Provider::Codex))?;
         for name in [
             "CLAUDE_CODE_USE_POWERSHELL_TOOL",
@@ -1705,7 +1704,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_sends_egress_only_to_the_run_proxy() -> TestResult {
-        let request = render(claude_login())?;
+        let request = render(claude_plan())?;
         assert_eq!(
             serde_json::to_value(&request.network)?,
             json!({
@@ -1727,7 +1726,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_writes_only_the_workspace_and_run_folders() -> TestResult {
-        let request = render(claude_login())?;
+        let request = render(claude_plan())?;
         assert_eq!(request.process.cwd, WORKTREE);
         assert_eq!(
             request.filesystem.readwrite_paths,
@@ -1751,14 +1750,14 @@ mod tests {
 
     #[test]
     fn review_workspace_is_read_only_in_every_render() -> TestResult {
-        let mut review = container(claude_login())?;
+        let mut review = container(claude_plan())?;
         review.workspace = Workspace::ReadOnlyWorktree {
             path: path(WORKTREE)?,
             git_admin: path(ADMIN)?,
         };
         let review = review.request(&HubEnv::new(), listed)?;
         assert_eq!(review.process.cwd, WORKTREE);
-        let writable = render(claude_login())?.filesystem;
+        let writable = render(claude_plan())?.filesystem;
         for folder in [WORKTREE, ADMIN].map(str::to_owned) {
             assert!(review.filesystem.readonly_paths.contains(&folder));
             assert!(!review.filesystem.readwrite_paths.contains(&folder));
@@ -1776,7 +1775,7 @@ mod tests {
             format!(r"{ADMIN}\gitdir"),
             format!(r"{ADMIN}\config.worktree"),
         ];
-        let filesystem = render(claude_login())?.filesystem;
+        let filesystem = render(claude_plan())?.filesystem;
         for file in &pointers {
             assert!(filesystem.readonly_paths.contains(file), "{file}");
             assert!(!filesystem.readwrite_paths.contains(file), "{file}");
@@ -1797,7 +1796,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_denies_credentials_configuration_and_hub_storage() -> TestResult {
-        let request = render(claude_login())?;
+        let request = render(claude_plan())?;
         let ea = format!(r"{MAIN}\.ea");
         assert_eq!(
             request.filesystem.denied_paths,
@@ -1821,7 +1820,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_names_no_folder_above_the_runs_own() -> TestResult {
-        let mut container = container(claude_login())?;
+        let mut container = container(claude_plan())?;
         let ea = format!(r"{MAIN}\.ea");
         let worktree = path(&format!(r"{ea}\worktrees\demo-0001"))?;
         container.workspace = Workspace::Worktree {
@@ -1865,7 +1864,7 @@ mod tests {
             (r"C:\Profiles\ABC\SRC", ea.as_str()),
             (r"C:\Profiles\ABC\AppData\Local\eawf", HUB),
         ] {
-            let mut container = container(claude_login())?;
+            let mut container = container(claude_plan())?;
             container.tools.codex = Some(path(tool)?);
             let denied = container.request(&hub(), listed)?.filesystem.denied_paths;
             assert!(denied.iter().any(|path| path == closed), "{denied:?}");
@@ -1876,7 +1875,7 @@ mod tests {
     #[test]
     fn windows_request_names_the_main_checkout_folder_it_cannot_list() -> TestResult {
         for unlisted in [MAIN.to_owned(), format!(r"{MAIN}\.ea")] {
-            let refused = container(claude_login())?.request(&hub(), |folder| {
+            let refused = container(claude_plan())?.request(&hub(), |folder| {
                 if folder.as_str() == unlisted {
                     Err(io::Error::other("no"))
                 } else {
@@ -1896,7 +1895,7 @@ mod tests {
 
     #[test]
     fn windows_request_on_host_leaves_out_only_the_denied_paths_the_host_lacks() -> TestResult {
-        let request = render(claude_login())?;
+        let request = render(claude_plan())?;
         let unchanged = request.clone().on_host(|_| true)?;
         assert_eq!(unchanged, request);
 
@@ -1930,7 +1929,7 @@ mod tests {
         let config = format!(r"{ADMIN}\config.worktree");
         let cache = r"C:\Profiles\ABC\AppData\Local\eawf\default\cache\toolchains\r1";
         for lacking in [config.as_str(), cache, WORKTREE] {
-            let refused = render(claude_login())?.on_host(|path| path != lacking);
+            let refused = render(claude_plan())?.on_host(|path| path != lacking);
             assert_eq!(
                 refused,
                 Err(RequestError::Missing {
@@ -1952,19 +1951,55 @@ mod tests {
             readonly.last().map(String::as_str),
             Some(r"C:\Profiles\ABC\.codex\auth.json")
         );
-        assert!(
-            !readonly
-                .iter()
-                .any(|path| path.contains(".claude\\.credentials"))
-        );
-        let api_key = render(Credential::ApiKey(Provider::Claude))?
-            .filesystem
-            .readonly_paths;
+        assert!(!readonly.iter().any(|path| path.contains(r"ABC\.claude")));
+        for claude in [claude_plan(), Credential::ApiKey(Provider::Claude)] {
+            let readonly = render(claude)?.filesystem.readonly_paths;
+            assert_eq!(
+                readonly.last(),
+                Some(&format!(r"{ADMIN}\config.worktree")),
+                "no store follows the worktree pointer files"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_holds_the_claude_token_in_its_environment_only() -> TestResult {
+        let mut hub = hub();
+        hub.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "parent".into());
+        let mut request = container(claude_plan())?.request(&hub, listed)?;
+        let shown = format!("{request:?}");
+        assert!(shown.contains("CLAUDE_CODE_OAUTH_TOKEN"), "{shown}");
+        assert!(!shown.contains("made-up-token"), "{shown}");
+        let token_file = Path::new(HUB).join("claude-token");
+        let filesystem = &request.filesystem;
+        for granted in filesystem
+            .readonly_paths
+            .iter()
+            .chain(&filesystem.readwrite_paths)
+        {
+            for closed in [token_file.as_path(), Path::new(r"C:\Profiles\ABC\.claude")] {
+                assert!(!super::holds(Path::new(granted), closed), "{granted}");
+            }
+        }
         assert_eq!(
-            api_key.last(),
-            Some(&format!(r"{ADMIN}\config.worktree")),
-            "no store follows the worktree pointer files"
+            request
+                .process
+                .env
+                .remove("CLAUDE_CODE_OAUTH_TOKEN")
+                .as_deref(),
+            Some("made-up-token")
         );
+        let rest = serde_json::to_string(&request)?;
+        assert!(!rest.contains("made-up-token"), "{rest}");
+
+        for other in [
+            Credential::ApiKey(Provider::Claude),
+            Credential::ApiKey(Provider::Codex),
+        ] {
+            let request = container(other)?.request(&hub, listed)?;
+            assert_eq!(env(&request, "CLAUDE_CODE_OAUTH_TOKEN"), None);
+        }
         Ok(())
     }
 
@@ -1984,7 +2019,7 @@ mod tests {
 
     #[test]
     fn windows_request_render_refuses_a_tool_folder_holding_the_path_separator() -> TestResult {
-        let mut container = container(claude_login())?;
+        let mut container = container(claude_plan())?;
         container.tools.node = path(r"C:\odd;dir")?;
         assert_eq!(
             container.request(&HubEnv::new(), listed),
@@ -2002,7 +2037,7 @@ mod tests {
 
         let mut hub = HubEnv::new();
         hub.insert(OsString::from("TERM"), OsString::from_vec(vec![0x66, 0xff]));
-        let refused = container(claude_login())?.request(&hub, listed);
+        let refused = container(claude_plan())?.request(&hub, listed);
         assert!(
             matches!(refused, Err(RequestError::NotUnicode { .. })),
             "{refused:?}"

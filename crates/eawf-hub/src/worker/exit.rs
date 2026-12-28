@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use eawf_config::model::{ClaudeAuth, CodexAuth, Provider};
-use eawf_layout::Repo;
+use eawf_layout::{Repo, RuntimeKind};
 use eawf_model::keys::{RunKey, TaskKey};
 use eawf_model::run::{ExitPolicy, RunBinding, RunExitClass, RunRecord};
 use eawf_model::status::RunStatus;
@@ -22,7 +22,7 @@ use eawf_model::urn::{EntityKey, Urn, UrnTarget};
 use eawf_model::worker::{AuthSource, Denied, Refusal, RefusalTier};
 use eawf_store::error::StoreError;
 use eawf_store::log::NewRecord;
-use eawf_store::record::{Body, EntityCreated, EntityRow, LoginAuth, RequestStamp};
+use eawf_store::record::{self, Body, EntityCreated, EntityRow, LoginAuth, Payload, RequestStamp};
 use serde_json::{Value, json};
 
 use crate::notice::{self, Cause};
@@ -446,7 +446,8 @@ pub(crate) async fn open_retry(
 
 /// Files the one notice of `task`'s dispatch failing: its Run `first_run`
 /// ended with `first` and the retry `second_run` with `second`. Two
-/// out-of-memory kills name the memory cap of `memory_max_bytes`.
+/// out-of-memory kills name the memory cap of `memory_max_bytes`; a retry
+/// whose Claude token was refused names the commands that renew it.
 ///
 /// # Errors
 ///
@@ -476,10 +477,17 @@ pub(crate) async fn give_up(
             ),
         )
     } else {
+        let renew = if second == RunExitClass::LoginExpired
+            && on_claude_token(state, second_run).await
+        {
+            "; make a new token with claude setup-token, save it with eawf setup --claude-token, then dispatch the Task again"
+        } else {
+            ""
+        };
         (
             Cause::InfrastructureTwice,
             format!(
-                "{task} failed twice on infrastructure: {first_run} ended by {} and its retry {second_run} by {}; its dispatch failed",
+                "{task} failed twice on infrastructure: {first_run} ended by {} and its retry {second_run} by {}; its dispatch failed{renew}",
                 name(*first),
                 name(second)
             ),
@@ -489,6 +497,32 @@ pub(crate) async fn give_up(
         .await
         .map(drop)
         .map_err(|error| error.to_string())
+}
+
+/// Whether `run` was last launched on the saved Claude token, as its launch
+/// record says. A stream that cannot be read is logged and answers no.
+async fn on_claude_token(state: &RepoState, run: &RunKey) -> bool {
+    let log = state.repo().runtime_path(RuntimeKind::Log);
+    let wanted = run.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let mut on_token = false;
+        eawf_store::log::replay_runs(&log, |record| {
+            if let Payload::Inline(Body::RunLaunch(launch)) = record.payload
+                && launch.run == wanted
+            {
+                on_token = launch.provider == record::Provider::Claude
+                    && launch.auth == LoginAuth::Subscription;
+            }
+        })
+        .map(|()| on_token)
+        .map_err(|error| error.to_string())
+    });
+    read.await
+        .unwrap_or_else(|error| Err(error.to_string()))
+        .unwrap_or_else(|error| {
+            tracing::warn!(run = run.as_str(), %error, "the Run's login was not read");
+            false
+        })
 }
 
 /// The wire name of `class`, such as `turn_cap`.
@@ -1435,7 +1469,9 @@ mod tests {
 
         use serde_json::{Value, json};
 
-        use super::super::OomWatch;
+        use eawf_model::run::RunExitClass;
+
+        use super::super::{OomWatch, give_up};
         use crate::worker::supervise::tests::{
             Fixture, SUBSCRIPTION, TASK, TestResult, fake_worker, scenario,
         };
@@ -1542,6 +1578,60 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
+        }
+
+        /// Files the notice of a dispatch whose Run and retry ended with
+        /// `classes`, the retry launched on the login of `layer`, and returns
+        /// its text.
+        async fn gave_up_text(
+            layer: &str,
+            classes: (RunExitClass, RunExitClass),
+        ) -> Result<String, Box<dyn Error>> {
+            let fixture = Fixture::with(scenario("report")?, layer, |workers| {
+                if layer != SUBSCRIPTION {
+                    workers
+                        .env
+                        .insert("ANTHROPIC_API_KEY".into(), "made-up".into());
+                }
+            })
+            .await?;
+            let run = fixture.run().await?;
+            fixture.ended(&run).await?;
+            let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+                .await
+                .map_err(|refusal| format!("{refusal:?}"))?;
+            let first = ("RUN-00000009".parse()?, classes.0);
+            give_up(
+                &state,
+                &TASK.parse()?,
+                &first,
+                (&run.parse()?, classes.1),
+                1 << 30,
+            )
+            .await?;
+            let notice = first_notice(&fixture).await?;
+            assert_eq!(notice["code"], "infrastructure_twice", "{notice}");
+            Ok(notice["text"].as_str().ok_or("no text")?.to_owned())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_dispatch_that_gives_up_on_an_expired_token_names_the_commands_that_renew_it()
+        -> TestResult {
+            const API_KEY: &str =
+                "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"api_key\"\n"; // pragma: allowlist secret
+            let (expired, crash) = (RunExitClass::LoginExpired, RunExitClass::Crash);
+            for (layer, classes, named) in [
+                (SUBSCRIPTION, (expired, expired), true),
+                (SUBSCRIPTION, (crash, expired), true),
+                (SUBSCRIPTION, (expired, crash), false),
+                (API_KEY, (expired, expired), false),
+            ] {
+                let text = gave_up_text(layer, classes).await?;
+                for command in ["claude setup-token", "eawf setup --claude-token"] {
+                    assert_eq!(text.contains(command), named, "{classes:?}: {text}");
+                }
+            }
+            Ok(())
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1710,7 +1800,8 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_login_change_starts_the_retry_fresh_and_offers_no_salvage() -> TestResult {
+        async fn a_change_to_a_login_that_is_not_there_offers_no_salvage_and_cancels_the_retry()
+        -> TestResult {
             let other_login = "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"api_key\"\n"; // pragma: allowlist secret
             for (first, class) in [("error_max_turns", "turn_cap"), ("crash", "crash")] {
                 let root = tempfile::tempdir()?;
@@ -1744,12 +1835,9 @@ mod tests {
                     "{first}: no salvage turn"
                 );
                 if class == "crash" {
-                    let retry = retry_of(&fixture, &run).await?;
-                    let open = fixture.of("run.open", &retry)?;
-                    assert_ne!(
-                        open[0]["session_ref"], "fake-session",
-                        "the retry starts a fresh session"
-                    );
+                    let retry = fixture.ended("RUN-00000002").await?;
+                    assert_eq!(retry["status"], "CANCELLED", "{retry}");
+                    assert_eq!(opened(&fixture)?.len(), 1, "it was never launched");
                 }
             }
             Ok(())

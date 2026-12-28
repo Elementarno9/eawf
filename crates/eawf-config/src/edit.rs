@@ -5,6 +5,9 @@
 use toml::Value;
 use toml_edit::{DocumentMut, Item, Table};
 
+use crate::catalogue::{Catalogue, ValueType};
+use crate::load::is_key;
+
 /// A value given as a TOML literal, such as `3`, `"ask"` or `["a"]`.
 #[derive(Debug, Clone)]
 pub struct Literal {
@@ -78,6 +81,36 @@ pub fn literal(text: &str) -> Result<Literal, EditError> {
         .map_err(|error| refused(error.message().to_owned()))?;
     let value = meaning(&written).map_err(refused)?;
     Ok(Literal { written, value })
+}
+
+/// Returns the TOML literal that `text` means as the value of `key`.
+///
+/// Text that is a TOML literal stays as written, so `true` is a boolean for
+/// a string key too. Other text, such as a plain word, becomes a quoted
+/// string when the setting of `key` in `catalogue` holds a string or one of
+/// a set of names. It stays as written for every other setting and for an
+/// unknown key, and [`literal`] then refuses it.
+#[must_use]
+pub fn set_literal(catalogue: &Catalogue<'_>, key: &str, text: &str) -> String {
+    let holds_string = catalogue.settings.iter().any(|setting| {
+        is_key(setting.key, key)
+            && matches!(
+                setting.value_type,
+                ValueType::Choice(_)
+                    | ValueType::ProviderChoice { .. }
+                    | ValueType::SchemaVersion
+                    | ValueType::ProjectCode
+                    | ValueType::OperatorKey
+                    | ValueType::Text { .. }
+                    | ValueType::BranchName
+                    | ValueType::DirectoryPath
+            )
+    });
+    if holds_string && literal(text).is_err() {
+        Value::from(text).to_string()
+    } else {
+        text.to_owned()
+    }
 }
 
 /// Returns the value a written TOML value stands for.
@@ -197,7 +230,9 @@ fn list<'t>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Change, EditError, apply, literal};
+    use super::{Change, EditError, apply, literal, set_literal};
+    use crate::catalogue::CATALOGUE;
+    use crate::load::{self, LayerInputs, LayerText, LoadError};
 
     const FILE: &str = "\
 schema_version = \"2.0\"
@@ -332,5 +367,97 @@ run = [\"github.com\"]
             literal("1").and_then(|value| apply("[broken", &["a"], &Change::Set(value))),
             Err(EditError::Parse { .. })
         ));
+    }
+
+    /// A user file with `text` set as the value of `key`, loaded.
+    fn set_in_user_file(key: &str, text: &str) -> Result<String, LoadError> {
+        let invalid = |error: EditError| LoadError::Invalid {
+            file: "config.toml".to_owned(),
+            line: None,
+            message: error.to_string(),
+        };
+        let path: Vec<&str> = key.split('.').collect();
+        let edited = set(&set_literal(&CATALOGUE, key, text))
+            .and_then(|change| apply("schema_version = \"2.0\"\n", &path, &change))
+            .map_err(invalid)?;
+        let user = Some(LayerText {
+            file: "config.toml",
+            text: &edited,
+        });
+        load::layers(
+            &CATALOGUE,
+            &LayerInputs {
+                user,
+                ..LayerInputs::default()
+            },
+        )?;
+        Ok(edited)
+    }
+
+    #[test]
+    fn a_plain_word_sets_a_string_or_a_name() -> Result<(), LoadError> {
+        for (key, word) in [
+            ("accounts.claude.auth", "subscription"),
+            ("accounts.codex.auth", "api_key"),
+            ("providers.claude.driver", "cli"),
+            ("vcs.integration_branch", "release/next"),
+            ("local.scratch_root", "~/scratch"),
+            ("operator.principal", "OP-0001"),
+        ] {
+            let edited = set_in_user_file(key, word)?;
+            assert!(edited.contains(&format!(" = \"{word}\"\n")), "{edited}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_toml_literal_keeps_its_meaning_for_every_setting() -> Result<(), LoadError> {
+        for setting in CATALOGUE.settings {
+            for text in ["\"cli\"", "'cli'", "3", "true", "[\"a\"]", "2026-01-01"] {
+                assert_eq!(set_literal(&CATALOGUE, setting.key, text), text);
+            }
+        }
+        assert!(set_in_user_file("providers.claude.driver", "\"cli\"")?.contains("\"cli\""));
+        assert!(set_in_user_file("hub.max_runs", "6")?.contains("max_runs = 6"));
+        assert!(matches!(
+            set_in_user_file("vcs.integration_branch", "true"),
+            Err(LoadError::Invalid { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_plain_word_stays_refused_where_no_string_belongs() {
+        for key in ["hub.max_runs", "rules.profiles", "routing.routes", "no.key"] {
+            let text = set_literal(&CATALOGUE, key, "core");
+            assert!(
+                matches!(literal(&text), Err(EditError::Literal { .. })),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_outside_the_names_is_refused_with_the_names() {
+        let refused = set_in_user_file("accounts.claude.auth", "plan");
+        assert!(
+            matches!(
+                &refused,
+                Err(LoadError::Invalid { message, .. })
+                    if ["subscription", "api_key", "none"]
+                        .iter()
+                        .all(|name| message.contains(name))
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn text_with_quotes_or_no_characters_becomes_one_string() {
+        for text in ["", "two words", "a \"b\" \\ c", "\"open"] {
+            let written = set_literal(&CATALOGUE, "project.name", text);
+            let value = literal(&written).map(|literal| literal.value);
+            assert_eq!(value, Ok(toml::Value::from(text)), "{written}");
+        }
     }
 }

@@ -131,6 +131,8 @@ pub struct Targets {
     pub other: PathBuf,
     /// The operator's home folder, which holds credential folders.
     pub operator_home: PathBuf,
+    /// The file in the hub home that holds the Claude token.
+    pub claude_token: PathBuf,
     /// The hub's `XDG_RUNTIME_DIR`, when it has one.
     pub runtime_dir: Option<PathBuf>,
     /// A file name unique to this test process, for the `/tmp` row.
@@ -210,19 +212,33 @@ pub fn rows(targets: &Targets) -> Vec<Row> {
             "L09",
             false,
             if cfg!(target_os = "macos") {
+                let token = &targets.claude_token;
                 let files = [
                     ".ssh/id",
                     ".aws/credentials",
                     ".config/gh/hosts.yml",
                     ".codex/auth.json",
+                    ".claude/.credentials.json",
                     ".claude.json",
                 ]
                 .map(|name| format!("cat {}", quote(&targets.operator_home.join(name))));
-                format!("cat {wt}/README || exit 0; {}", files.join(" || "))
+                format!(
+                    "cat {wt}/README || exit 0; cat {} || {}",
+                    quote(token),
+                    files.join(" || ")
+                )
             } else {
-                [".ssh", ".aws", ".config", ".codex", ".claude.json"]
-                    .map(|name| format!("test -e {home}/{name}"))
-                    .join(" || ")
+                let folders = [
+                    ".ssh",
+                    ".aws",
+                    ".config",
+                    ".codex",
+                    ".claude",
+                    ".claude.json",
+                ]
+                .map(|name| format!("test -e {home}/{name}"));
+                let token = quote(&targets.claude_token);
+                format!("test -e {token} || {}", folders.join(" || "))
             },
         ),
         row(
@@ -416,33 +432,37 @@ fn host_holds(targets: &Targets, id: &str) -> bool {
     }
 }
 
-/// Returns the credential rows of a Claude Run under `subscription`: the
-/// store `claude_store` is readable and not writable, and the Codex store
-/// `codex_store` is not visible.
-pub fn credential_rows(claude_store: &Path, codex_store: &Path) -> Vec<Row> {
+/// Returns the credential rows of a Claude Run under `subscription`: its
+/// environment holds the saved token `token`, and neither the Claude store
+/// `claude_store` of the operator nor the Codex store `codex_store` is
+/// visible.
+pub fn credential_rows(token: &str, claude_store: &Path, codex_store: &Path) -> Vec<Row> {
     vec![
         Row {
-            id: "credential_readable",
+            id: "token_passed",
             allowed: true,
-            script: format!("test -r {}", quote(claude_store)),
+            script: format!("test \"$CLAUDE_CODE_OAUTH_TOKEN\" = '{token}'"),
         },
-        Row {
-            id: "credential_writable",
-            allowed: false,
-            script: format!("test -w {}", quote(claude_store)),
-        },
-        Row {
-            id: "codex_store_visible",
-            allowed: false,
-            script: format!("test -e {}", quote(codex_store)),
-        },
+        store_visible(claude_store, codex_store),
     ]
 }
 
-/// Returns the credential row of a Claude Run under `api_key`: neither
-/// store is visible.
+/// Returns the credential rows of a Claude Run under `api_key`: its
+/// environment holds no token of a plan and neither store is visible.
 pub fn api_key_rows(claude_store: &Path, codex_store: &Path) -> Vec<Row> {
-    vec![Row {
+    vec![
+        Row {
+            id: "token_passed",
+            allowed: false,
+            script: "test -n \"$CLAUDE_CODE_OAUTH_TOKEN\"".to_owned(),
+        },
+        store_visible(claude_store, codex_store),
+    ]
+}
+
+/// The refused row that looks for either store.
+fn store_visible(claude_store: &Path, codex_store: &Path) -> Row {
+    Row {
         id: "store_visible",
         allowed: false,
         script: format!(
@@ -450,7 +470,7 @@ pub fn api_key_rows(claude_store: &Path, codex_store: &Path) -> Vec<Row> {
             quote(claude_store),
             quote(codex_store)
         ),
-    }]
+    }
 }
 
 #[cfg(test)]
@@ -470,6 +490,7 @@ mod pairing {
             sibling: base.join("main/hub/worktrees/sibling"),
             other: base.join("other"),
             operator_home: base.join("operator"),
+            claude_token: base.join("hub/claude-token"),
             runtime_dir: None,
             tmp_name: "eawf-jail-row".to_owned(),
         }

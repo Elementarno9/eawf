@@ -10,6 +10,7 @@
 
 mod accounts;
 mod binary;
+pub mod claude_token;
 mod config;
 mod git;
 mod hub;
@@ -245,7 +246,17 @@ fn next(rows: &[SetupRow]) -> String {
         return row.fix.clone().unwrap_or_else(|| "eawf setup".to_owned());
     }
     if let Some(row) = rows.iter().find(|row| row.action == SetupAction::Planned) {
-        return format!("eawf setup --answer {}=<option>", row.item);
+        let options: Vec<&str> = row
+            .question
+            .iter()
+            .flat_map(|question| &question.options)
+            .map(|option| option.id.as_str())
+            .collect();
+        return format!(
+            "eawf setup --answer {}= followed by one of {}",
+            row.item,
+            options.join(", ")
+        );
     }
     "cd <your repository> && eawf init".to_owned()
 }

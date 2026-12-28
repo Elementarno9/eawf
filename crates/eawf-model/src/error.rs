@@ -200,7 +200,7 @@ error_codes! {
     RunAdmissionRefused = "run_admission_refused", Some(E3), "Run admission limits refuse the Run.";
     AuthSourceMismatch = "auth_source_mismatch", Some(E3), "The worker login source differs from the configured one.";
     LoginUnset = "login_unset", Some(E6), "No Claude login source is configured.";
-    LoginMissing = "login_missing", Some(E6), "Claude Code is not signed in.";
+    LoginMissing = "login_missing", Some(E6), "The login a worker needs, a saved Claude token or a Codex login, is missing.";
     DriverNotCertified = "driver_not_certified", Some(E3), "The cli driver is not certified for the installed Claude Code.";
     WorkerSdkMissing = "worker_sdk_missing", Some(E4), "The Claude worker SDK is not installed.";
     JobSkillUnknown = "job_skill_unknown", Some(E1), "The job names no known skill.";

@@ -24,7 +24,8 @@ use eawf_model::error::{DomainError, ErrorCode, ExitCode, RefusalEnvelope, rende
 use eawf_model::keys::ProjectCode;
 use eawf_model::projection::RouteReadParams;
 use eawf_model::protocol::HubExecutable;
-use eawf_model::question_read::QuestionView;
+use eawf_model::question::{Gate, Question, QuestionStatus};
+use eawf_model::question_read::{OpenedSet, QuestionView};
 use eawf_model::status::{EntityRef, Status, TransitionRequest};
 use eawf_model::urn::{EntityKey, Urn, UrnTarget};
 use serde::Serialize;
@@ -865,9 +866,9 @@ pub fn receipt_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
     Ok(())
 }
 
-/// Renders a `question.read` answer: an opened set with one line per
-/// question, one question's stored row, or one line per question of a
-/// list.
+/// Renders a `question.read` answer: an opened set with its questions, one
+/// question's stored row, or the questions of a list, those the hub opened
+/// first.
 pub fn question_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
     let Answer::Question(view) = answer else {
         return writeln!(out, "{}", compact(answer));
@@ -876,9 +877,7 @@ pub fn question_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
         QuestionView::Set(opened) => {
             let text = render_json(&opened.set).map_err(io::Error::other)?;
             writeln!(out, "{text}")?;
-            for question in &opened.questions {
-                writeln!(out, "{}  {}", question.key, question.question)?;
-            }
+            opened_text(opened, out)?;
             writeln!(out, "done: {}", opened.done)
         }
         QuestionView::One(question) => {
@@ -886,10 +885,15 @@ pub fn question_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
             writeln!(out, "{text}")?;
             writeln!(out, "done: {}", question.done)
         }
-        QuestionView::List(questions) if questions.legacy.is_empty() => {
+        QuestionView::List(questions)
+            if questions.sets.is_empty() && questions.legacy.is_empty() =>
+        {
             writeln!(out, "no questions")
         }
         QuestionView::List(questions) => {
+            for opened in &questions.sets {
+                opened_text(opened, out)?;
+            }
             for row in &questions.legacy {
                 let named = |names: [&str; 2]| {
                     names
@@ -904,6 +908,32 @@ pub fn question_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
             Ok(())
         }
     }
+}
+
+/// Renders the questions of the set `opened`, one line each, and the
+/// commands that answer a login question which still waits.
+fn opened_text(opened: &OpenedSet, out: &mut dyn Write) -> io::Result<()> {
+    for question in &opened.questions {
+        writeln!(out, "{}  {}", question.key, question.question)?;
+        if question.gate == Gate::Login && question.status == QuestionStatus::Waiting {
+            writeln!(out, "  answer in your own terminal with one of:")?;
+            reply_commands(question, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Renders the commands that answer `question`, one line for each option:
+/// each can be pasted into a shell as it stands.
+pub fn reply_commands(question: &Question, out: &mut dyn Write) -> io::Result<()> {
+    for option in &question.options {
+        writeln!(
+            out,
+            "    eawf question reply {} --pick {}",
+            question.key, option.id
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

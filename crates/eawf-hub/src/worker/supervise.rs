@@ -26,16 +26,14 @@ use eawf_git::worktree::{self, TaskWorktree};
 use eawf_hook::rules::{RuleId, Tier};
 use eawf_jail::Confinement;
 use eawf_jail::activity::Activity;
-use eawf_jail::credential::Credential;
+use eawf_jail::credential::{Credential, CredentialError, Login, Provider as Family};
 use eawf_jail::env::HubEnv;
 use eawf_jail::policy::{JailPolicy, Profile};
 use eawf_jail::proxy::server::{DecisionSink, HostReview, ProxyHandle};
 #[cfg(any(windows, test))]
 use eawf_jail::windows::probe::{FolderKind, WorkFolder, one_per_drive};
 use eawf_jail::windows::spawn::{KnownLimit, Started};
-#[cfg(any(windows, test))]
-use eawf_layout::Repo;
-use eawf_layout::{Env, Instance, User};
+use eawf_layout::{Env, Instance, Repo, User};
 use eawf_model::error::DomainError;
 use eawf_model::error::ErrorCode;
 use eawf_model::keys::{BatchKey, Digest, ProjectCode, RunKey, TaskKey};
@@ -243,9 +241,13 @@ pub struct Workers {
     /// The instance's user configuration file, the user layer of the
     /// routing and login settings.
     pub user_config: PathBuf,
-    /// The operator's home folder: where the provider credential stores
-    /// are found, and where the Run's private home is mounted.
+    /// The operator's home folder: where the Codex login file is found, and
+    /// where the Run's private home is mounted.
     pub operator_home: PathBuf,
+    /// The file `eawf setup --claude-token` saves the one-year Claude token
+    /// in. Each launch reads it, so a token saved while the hub runs is
+    /// used by the next one.
+    pub claude_token: PathBuf,
     /// The hub's own environment, read by name only.
     pub env: HubEnv,
     /// The providers whose drivers this hub builds. Whether a driver can
@@ -492,12 +494,14 @@ impl Workers {
     pub fn new(identity: &Identity, user: &User, env: HubEnv) -> Self {
         #[cfg(windows)]
         let env = with_path(env);
+        let roots = user.roots(&identity.instance);
         Self {
             claude_sdk: claude_sdk::Install::new(user, &env),
             instance: identity.instance.clone(),
             runs: identity.hub_home.join(RUNS_DIR),
-            user_config: user.roots(&identity.instance).config.join(USER_FILE),
+            user_config: roots.config.join(USER_FILE),
             operator_home: user.home.clone(),
+            claude_token: roots.claude_token,
             env,
             certified: vec![Provider::Claude, Provider::Codex],
             certifications: identity.hub_home.join(cli::certify::FILE),
@@ -542,6 +546,48 @@ impl Workers {
             home: std::env::home_dir().unwrap_or_default(),
         };
         Self::new(identity, &user, std::env::vars_os().collect())
+    }
+
+    /// Resolves what a Run of `provider` on the login `auth` signs in with,
+    /// from the saved Claude token or the operator's Codex login as they are
+    /// now.
+    ///
+    /// # Errors
+    ///
+    /// Returns `login_missing`, naming what to do, when that login is not
+    /// there or cannot be used.
+    pub(crate) fn credential(
+        &self,
+        provider: Provider,
+        auth: LoginAuth,
+    ) -> Result<Credential, DomainError> {
+        let family = match provider {
+            Provider::Claude => Family::Claude,
+            Provider::Codex => {
+                login::codex_gate(auth, &self.env)?;
+                Family::Codex
+            }
+        };
+        let login = match auth {
+            LoginAuth::Subscription => Login::Subscription,
+            LoginAuth::ApiKey => Login::ApiKey,
+        };
+        let (home, token) = (&self.operator_home, &self.claude_token);
+        Credential::resolve(family, login, &self.env, home, token).map_err(|error| DomainError {
+            code: ErrorCode::LoginMissing,
+            message: error.to_string(),
+            entity_ref: None,
+            guard: None,
+            remediation: match error {
+                CredentialError::ClaudeToken(_) => {
+                    "make a token with claude setup-token, save it with eawf setup --claude-token, then dispatch again"
+                }
+                CredentialError::CodexLogin { .. } => {
+                    "sign in with the provider's own program, then dispatch again"
+                }
+            }
+            .to_owned(),
+        })
     }
 
     /// Returns what this machine can launch now.
@@ -1121,6 +1167,31 @@ pub(crate) fn jail_checked(workers: &Workers, repo: &Repo) -> Result<(), DomainE
     })
 }
 
+/// Checks that the main checkout of `repo` does not hold the home of the
+/// operator of `workers`. The jail shows the checkout after it hides the
+/// home, so it would show all of it, whatever the provider.
+///
+/// # Errors
+///
+/// Returns `jail_unavailable` when the checkout is the home or a folder
+/// above it, links resolved.
+pub(crate) fn checkout_checked(workers: &Workers, repo: &Repo) -> Result<(), DomainError> {
+    let main = &repo.main_root;
+    if !holds(main, &workers.operator_home) {
+        return Ok(());
+    }
+    Err(DomainError {
+        code: ErrorCode::JailUnavailable,
+        message: format!(
+            "jail_unavailable: the repository's main checkout {} is or holds your home folder, so a worker could read your logins and keys; register a repository in a folder of its own",
+            main.display()
+        ),
+        entity_ref: None,
+        guard: None,
+        remediation: "register a repository in a folder of its own, then dispatch again".to_owned(),
+    })
+}
+
 /// Starts the hub program `eawfd` in a container of its own, where it
 /// resolves `folder`.
 ///
@@ -1257,15 +1328,19 @@ pub(crate) fn prepare(
 /// `home` or a folder above it, links resolved. The program's own folder
 /// counts too: the `cli` driver names it only once the Run home exists.
 fn exposing(program: &WorkerProgram, home: &Path) -> Option<PathBuf> {
-    let home = resolved(home);
     let own = Path::new(&program.program);
     program
         .folders
         .iter()
         .map(PathBuf::as_path)
         .chain(own.parent().filter(|_| own.is_absolute()))
-        .find(|folder| lies_in(&home, &resolved(folder)))
+        .find(|folder| holds(folder, home))
         .map(Path::to_path_buf)
+}
+
+/// Returns whether `folder` is `home` or a folder above it, links resolved.
+fn holds(folder: &Path, home: &Path) -> bool {
+    lies_in(&resolved(home), &resolved(folder))
 }
 
 /// Returns whether `path` is `folder` or lies in it, links resolved in both.
@@ -1425,8 +1500,6 @@ pub(crate) struct Start {
     pub activity: Activity,
     /// The effective `jail.profile`.
     pub profile: Profile,
-    /// The provider credential the jail exposes.
-    pub credential: Credential,
     /// The `origin` host and granted hosts of the Run's egress proxy.
     pub egress: Egress,
     /// What the Run starts.
@@ -1811,7 +1884,7 @@ pub(crate) async fn supervise(
             if !hub.workers.hand_over_home(project, &ended, &run).await {
                 left.session = None;
             }
-            // A login that expired in a Run launched before the last sign-in
+            // A login that expired in a Run launched before the last token
             // is not the one the retry gets.
             if !crate::scheduler::login::signed_in_since(hub, start.auth, launched) {
                 crate::scheduler::login::before_retry(hub, state, &start, class).await;
@@ -2132,6 +2205,15 @@ async fn work(
     session_id: &str,
     controls: &mut Controls,
 ) -> (Ending, Left) {
+    // Checked again, as a Run may wait long after its dispatch. Every
+    // program of the Run starts below: its worker, a salvage turn and the
+    // hook's gate.
+    if let Err(refused) = checkout_checked(run.workers, run.state.repo()) {
+        return (
+            Ending::refused(refused.code.as_str(), refused.message),
+            Left::default(),
+        );
+    }
     let main = run.state.repo().main_root.clone();
     let path = run
         .state
@@ -2359,14 +2441,19 @@ async fn attempt(
             );
         }
     };
-    if start.route.provider == Provider::Codex {
-        if let Err(refused) = login::codex_gate(start.auth, &run.workers.env) {
+    // Read at each launch, never kept from the dispatch: a new token is used
+    // at once, and one that is gone starts nothing.
+    let credential = match run.workers.credential(start.route.provider, start.auth) {
+        Ok(credential) => credential,
+        Err(refused) => {
             let code = refused.code.as_str();
             return (Ending::refused(code, refused.message), Left::default());
         }
+    };
+    if start.route.provider == Provider::Codex {
         let written = codex::session::write_home(&run.folders.home, start.auth);
         #[cfg(not(target_os = "linux"))]
-        let written = written.and_then(|()| link_codex_login(&run.folders.home, &start.credential));
+        let written = written.and_then(|()| link_codex_login(&run.folders.home, &credential));
         if let Err(error) = written {
             return (
                 Ending::refused(
@@ -2380,17 +2467,19 @@ async fn attempt(
     // claude -p names the Run settings file and the provider session on
     // its command line, so its command is built once the Run home exists.
     let cli = match start.driver {
-        Some(Driver::Cli) => match cli_launch(run, main, &writable, &turn, controls).await {
-            Ok(launch) => Some(launch),
-            Err(ending) => return (*ending, Left::default()),
-        },
+        Some(Driver::Cli) => {
+            match cli_launch(run, main, &writable, &credential, &turn, controls).await {
+                Ok(launch) => Some(launch),
+                Err(ending) => return (*ending, Left::default()),
+            }
+        }
         Some(Driver::Sdk) | None => None,
     };
     let program = cli.as_ref().map_or(&start.program, |(program, _)| program);
     let Started {
         process: mut worker,
         known_limit,
-    } = match start_process(run, main, &writable, program) {
+    } = match start_process(run, main, &writable, &credential, program) {
         Ok(started) => started,
         Err(error) => {
             return (
@@ -2506,9 +2595,10 @@ async fn attempt(
 }
 
 /// Builds the `claude -p` program of the `cli` Run `run`, playing `turn` in
-/// the main checkout `main` with the folders `writable`, once `claude auth
-/// status`, started in the Run's own jail as the worker will be, named the
-/// login it runs on. A cancel from `controls` ends that wait.
+/// the main checkout `main` with the folders `writable`, signed in with
+/// `credential`, once `claude auth status`, started in the Run's own jail as
+/// the worker will be, named the login it runs on. A cancel from `controls`
+/// ends that wait.
 ///
 /// Returns the program and that login.
 ///
@@ -2520,6 +2610,7 @@ async fn cli_launch(
     run: &RunContext<'_>,
     main: &Path,
     writable: &Writable,
+    credential: &Credential,
     turn: &Turn,
     controls: &mut Controls,
 ) -> Result<(WorkerProgram, AuthSource), Box<Ending>> {
@@ -2528,13 +2619,14 @@ async fn cli_launch(
         Box::new(Ending::refused(error.code(), error.to_string()))
     };
     let unjailed = |reason: String| Box::new(Ending::refused("jail_unavailable", reason));
-    let mut status = start_process(run, main, writable, &cli::adapter::status(claude))
+    let program = cli::adapter::status(claude);
+    let mut status = start_process(run, main, writable, credential, &program)
         .map_err(|error| unjailed(error.to_string()))?
         .process;
     let login = match status.streams() {
         // The program reads no input, so its input closes at once.
         Ok((_, printed)) => tokio::select! {
-            login = cli::adapter::login(printed) => login.map_err(refused),
+            login = cli::adapter::login(printed, run.start.auth) => login.map_err(refused),
             stamp = controls.cancelled() => Err(Box::new(Ending::cancelled(stamp))),
         },
         Err(message) => Err(unjailed(message)),
@@ -2631,19 +2723,23 @@ fn cli_run_paths<'a>(workers: &'a Workers, folders: &'a RunFolders) -> (&'a Path
 
 /// Starts `program`, a worker program of `run`, in its jail on Linux,
 /// working in the Task worktree of the main checkout `main` with the folders
-/// `writable`.
+/// `writable` and signed in with `credential`.
 #[cfg(target_os = "linux")]
 fn start_process(
     run: &RunContext<'_>,
     main: &Path,
     writable: &Writable,
+    credential: &Credential,
     program: &WorkerProgram,
 ) -> Result<Started<WorkerProcess>, eawf_jail::LaunchError> {
     let (workers, folders, start) = (run.workers, run.folders, run.start);
     let confinement = workers.confinement;
     let relay = jail_relay(workers)?;
     let bound = (run.state.project(), start);
-    let jail = run_jail(workers, main, folders, writable, bound, program, relay);
+    let jail = eawf_jail::RunJail {
+        credential: credential.clone(),
+        ..run_jail(workers, main, folders, writable, bound, program, relay)
+    };
     eawf_jail::launch(
         &jail,
         &workers.env,
@@ -2676,7 +2772,8 @@ fn jail_relay(workers: &Workers) -> Result<Option<PathBuf>, eawf_jail::LaunchErr
 /// Returns the jail of one process of the Run `start`, working in the
 /// Task worktree `tree` of the main checkout `main` with the toolchain
 /// folders of `program`, in a transient scope of its own, started through
-/// `relay` when it is one.
+/// `relay` when it is one. It holds no provider credential: only the caller
+/// that starts the Run's worker puts one in.
 #[cfg(target_os = "linux")]
 fn run_jail(
     workers: &Workers,
@@ -2708,7 +2805,7 @@ fn run_jail(
         },
         toolchain_dirs: program.folders.clone(),
         toolchain_cache: writable.cache.clone(),
-        credential: start.credential.clone(),
+        credential: Credential::None,
         limits: LIMITS,
         scope: eawf_jail::scope_unit(&workers.instance, project, &start.run, launch_stamp()),
     }
@@ -2717,9 +2814,9 @@ fn run_jail(
 /// Returns the gate jail the pre-commit hook of the Run `start` runs in and
 /// its egress proxy, which records what it decides in `decisions` and
 /// serves until the handle is dropped. The jail shows the folders of the
-/// Run's own jail over the Task worktree, in a scope of its own, but holds
-/// no provider credential, and an empty home, temporary folder and tool
-/// cache and the gate's proxy take the place of the Run's.
+/// Run's own jail over the Task worktree, in a scope of its own, with no
+/// provider credential, and an empty home, temporary folder and tool cache
+/// and the gate's proxy take the place of the Run's.
 ///
 /// # Errors
 ///
@@ -2757,7 +2854,6 @@ fn gate_jail(
             run_tmp,
             toolchain_cache,
             proxy_socket: socket,
-            credential: Credential::None,
             ..run_jail(
                 workers,
                 main,
@@ -2834,16 +2930,24 @@ fn launch_stamp() -> u64 {
 
 /// Starts `program`, a worker program of `run`, in its seatbelt jail,
 /// working in the Task worktree of the main checkout `main` with the folders
-/// `writable`.
+/// `writable` and signed in with `credential`.
 #[cfg(target_os = "macos")]
 fn start_process(
     run: &RunContext<'_>,
     main: &Path,
     writable: &Writable,
+    credential: &Credential,
     program: &WorkerProgram,
 ) -> Result<Started<WorkerProcess>, eawf_jail::LaunchError> {
     let workers = run.workers;
-    let sandbox = run_sandbox(workers, main, writable, run.start, program, run.proxy_port);
+    let sandbox = run_sandbox(
+        main,
+        writable,
+        run.start,
+        credential,
+        program,
+        run.proxy_port,
+    );
     eawf_jail::macos::launch_run(
         &sandbox,
         &workers.env,
@@ -2854,24 +2958,23 @@ fn start_process(
     .map(WorkerProcess::program)
 }
 
-/// Returns the seatbelt jail of one process of the Run `start`, working in
-/// the Task worktree `tree` of the main checkout `main` with the toolchain
-/// folders of `program`, its one route out the egress proxy on the
-/// loopback port `proxy_port`. Seatbelt matches resolved paths, so every
-/// path it matches is named with its links resolved.
+/// Returns the seatbelt jail of one process of the Run `start` signed in
+/// with `credential`, working in the Task worktree of the main checkout
+/// `main` with the toolchain folders of `program`, its one route out the
+/// egress proxy on the loopback port `proxy_port`. Seatbelt matches resolved
+/// paths, so every path it matches is named with its links resolved.
 // Built for the Linux tests too, which check what it renders.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 fn run_sandbox(
-    workers: &Workers,
     main: &Path,
     writable: &Writable,
     start: &Start,
+    credential: &Credential,
     program: &WorkerProgram,
     proxy_port: u16,
 ) -> eawf_jail::macos::RunSandbox {
     eawf_jail::macos::RunSandbox {
         run: start.run.clone(),
-        operator_home: resolved(&workers.operator_home),
         run_home: writable.home.clone(),
         run_tmp: writable.tmp.clone(),
         proxy_port,
@@ -2893,14 +2996,12 @@ fn run_sandbox(
             .map(|folder| resolved(folder))
             .collect(),
         toolchain_cache: writable.cache.clone(),
-        credential: match &start.credential {
+        credential: match credential {
             Credential::Codex { file } => Credential::Codex {
                 file: resolved(file),
             },
-            // The Claude login is read from the keychain, and its folder
-            // is only named to the program.
             Credential::Claude { .. } | Credential::ApiKey(_) | Credential::None => {
-                start.credential.clone()
+                credential.clone()
             }
         },
         limits: eawf_jail::macos::Limits {
@@ -2910,14 +3011,16 @@ fn run_sandbox(
 }
 
 /// Starts `program`, a worker program of `run`, in a container of its own
-/// with the Run's job limits, working in the Task worktree `tree` of the
-/// main checkout `main`. A limit that did not apply comes back with the
+/// with the Run's job limits, working in the Task worktree of the main
+/// checkout `main` with the folders `writable` and signed in with
+/// `credential`. A limit that did not apply comes back with the
 /// started worker.
 #[cfg(windows)]
 fn start_process(
     run: &RunContext<'_>,
     main: &Path,
     writable: &Writable,
+    credential: &Credential,
     program: &WorkerProgram,
 ) -> Result<Started<WorkerProcess>, eawf_jail::LaunchError> {
     use eawf_jail::windows::request::entries;
@@ -2925,11 +3028,18 @@ fn start_process(
 
     let workers = run.workers;
     if workers.confinement != Confinement::Jail {
-        return start_unjailed(run, writable, program).map(WorkerProcess::program);
+        return start_unjailed(run, writable, credential, program).map(WorkerProcess::program);
     }
-    let request = run_container(workers, main, writable, run.start, program, run.proxy_port)
-        .and_then(|container| container.request(&workers.env, entries))
-        .map_err(unfit)?;
+    let request = run_container(
+        workers,
+        main,
+        writable,
+        (run.start, credential),
+        program,
+        run.proxy_port,
+    )
+    .and_then(|container| container.request(&workers.env, entries))
+    .map_err(unfit)?;
     let Started {
         process,
         known_limit,
@@ -2947,13 +3057,14 @@ fn start_process(
     })
 }
 
-/// Starts `program` with the folders and variables of `run` but no
-/// container, on top of the hub's own environment, for a test build's
-/// `Confinement::Off`; a release build has no such value.
+/// Starts `program` with the folders and variables of `run` signed in with
+/// `credential` but no container, on top of the hub's own environment, for a
+/// test build's `Confinement::Off`; a release build has no such value.
 #[cfg(windows)]
 fn start_unjailed(
     run: &RunContext<'_>,
     writable: &Writable,
+    credential: &Credential,
     program: &WorkerProgram,
 ) -> Result<Child, eawf_jail::LaunchError> {
     use std::process::Stdio;
@@ -2973,7 +3084,7 @@ fn start_unjailed(
             env,
             &RunEnv {
                 run: &run.start.run,
-                credential: &run.start.credential,
+                credential,
                 home: &writable.home,
                 tmp: &writable.tmp,
                 path: &path,
@@ -2995,12 +3106,12 @@ fn start_unjailed(
         })
 }
 
-/// Returns the container of one process of the Run `start`, working in the
-/// Task worktree `tree` of the main checkout `main`: it reads the tools on
-/// the hub's `PATH` and the folders of `program`, and its one route out is
-/// the egress proxy on the loopback port `proxy_port`. The container's
-/// policy matches resolved paths, so every path is named with its links
-/// resolved.
+/// Returns the container of one process of the Run `start` signed in with
+/// `credential`, working in the Task worktree of the main checkout `main`:
+/// it reads the tools on the hub's `PATH` and the folders of `program`, and
+/// its one route out is the egress proxy on the loopback port `proxy_port`.
+/// The container's policy matches resolved paths, so every path is named
+/// with its links resolved.
 ///
 /// # Errors
 ///
@@ -3011,7 +3122,7 @@ fn run_container(
     workers: &Workers,
     main: &Path,
     writable: &Writable,
-    start: &Start,
+    (start, credential): (&Start, &Credential),
     program: &WorkerProgram,
     proxy_port: u16,
 ) -> Result<eawf_jail::windows::request::RunContainer, eawf_jail::windows::request::RequestError> {
@@ -3085,7 +3196,7 @@ fn run_container(
         ))?,
         powershell_modules: modules.as_deref().map(policy).transpose()?,
         tools,
-        credential: start.credential.clone(),
+        credential: credential.clone(),
         proxy_port,
     })
 }
@@ -4383,18 +4494,14 @@ pub(crate) mod tests {
             registry.write(&home.join(REGISTRY_FILE))?;
 
             let operator = base.join("operator");
-            let credentials = operator.join(".claude").join(".credentials.json");
-            fs::create_dir_all(credentials.parent().ok_or("no parent")?)?;
-            fs::write(&credentials, "{}")?;
+            fs::create_dir_all(&operator)?;
             // Every process of the user shares its systemd scopes, which
             // recovery stops by instance and Run.
             let instance = Instance::parse(&format!("wrk-{}", std::process::id()))?;
-            let identity = Identity::running(instance.clone(), home);
+            let identity = Identity::running(instance.clone(), home.clone());
             let user = User {
                 system: System::host(),
-                env: [("EAWF_HOME", base.join("eawf"))]
-                    .into_iter()
-                    .collect::<Env>(),
+                env: [("EAWF_HOME", home)].into_iter().collect::<Env>(),
                 home: operator,
             };
             // A coverage run's profile pattern, absolute, so the workers
@@ -4411,6 +4518,7 @@ pub(crate) mod tests {
             let mut workers = Workers::new(&identity, &user, env);
             fs::create_dir_all(workers.user_config.parent().ok_or("no parent")?)?;
             fs::write(&workers.user_config, user_layer)?;
+            fs::write(&workers.claude_token, "made-up-token")?;
             workers.launcher = launcher;
             workers.confinement = Confinement::Off;
             adjust(&mut workers);
@@ -5126,22 +5234,21 @@ exec "$0" report"#,
         let mut program = start.program.clone();
         program.folders = vec![link.join("tools")];
         let login = workers.operator_home.join(".codex/auth.json");
-        start.credential = Credential::Codex {
+        let credential = Credential::Codex {
             file: link.join("operator/.codex/auth.json"),
         };
 
         let sandbox = run_sandbox(
-            workers,
             &link.join("ABC"),
             &Writable::of(&folders, &tree)?,
             &start,
+            &credential,
             &program,
             49_152,
         );
 
         let run_dir = fixture.run_home(run.as_str());
         assert_eq!(sandbox.run, run);
-        assert_eq!(sandbox.operator_home, workers.operator_home);
         assert_eq!(sandbox.run_home, run_dir.join("home"));
         assert_eq!(sandbox.run_tmp, run_dir.join("tmp"));
         assert_eq!(sandbox.toolchain_cache, run_dir.join("cache"));
@@ -5155,7 +5262,14 @@ exec "$0" report"#,
         );
         start.activity = eawf_jail::activity::Activity::Review;
         let writable = Writable::of(&folders, &tree)?;
-        let review = run_sandbox(workers, &fixture.main, &writable, &start, &program, 49_152);
+        let review = run_sandbox(
+            &fixture.main,
+            &writable,
+            &start,
+            &credential,
+            &program,
+            49_152,
+        );
         assert_eq!(
             review.workspace,
             Workspace::ReadOnlyWorktree {
@@ -8235,7 +8349,6 @@ tail -n +2 '{dir}/lines'
                 .await
                 .map_err(|no_start| format!("{no_start:?}"))?;
         start.auth = LoginAuth::ApiKey;
-        start.credential = super::Credential::ApiKey(eawf_jail::credential::Provider::Codex);
         let super::Channels {
             controls,
             status,
@@ -8287,6 +8400,229 @@ tail -n +2 '{dir}/lines'
         let named = Fixture::with(Launcher::Drivers, ON_CODEX, signed_out).await?;
         let refused = named.dispatch("dispatch").await?;
         assert_eq!(codes(&refused), ["login_missing"], "{refused}");
+        Ok(())
+    }
+
+    /// A made-up token for the tests that look for it, joined at run time.
+    fn made_up(name: &str) -> String {
+        ["sk-", "ant-", "oat", "01-", name].concat()
+    }
+
+    /// Adds a line with the Claude token of its environment to the file
+    /// `$1` names, then plays the scenario `$2` of the fake worker `$0`.
+    const TOKEN_TAKER: &str = r#"echo "token=$CLAUDE_CODE_OAUTH_TOKEN" >> "$1"; exec "$0" "$2""#;
+
+    /// The worker of [`TOKEN_TAKER`] that writes to `seen` and plays
+    /// `scenario`.
+    fn token_taker(seen: &Path, scenario: &str) -> Result<Launcher, Box<dyn Error>> {
+        let Launcher::Program(mut worker) = shell_worker(TOKEN_TAKER)? else {
+            return Err("the worker is no program".into());
+        };
+        worker.args.extend([seen.into(), scenario.into()]);
+        Ok(Launcher::Program(worker))
+    }
+
+    /// Checks that `text` names both commands that give eawf a token.
+    fn names_both_commands(text: &str) {
+        for command in ["claude setup-token", "eawf setup --claude-token"] {
+            assert!(text.contains(command), "{command}: {text}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_login_token_saved_while_the_hub_runs_is_used_by_the_next_launch() -> TestResult
+    {
+        let seen = tempfile::NamedTempFile::new()?;
+        let fixture = Fixture::with(
+            token_taker(seen.path(), "report")?,
+            SUBSCRIPTION,
+            |workers| {
+                fs::remove_file(&workers.claude_token).unwrap();
+                // The operator's own login and the hub's own variable do not
+                // stand in for the saved token.
+                let own = workers.operator_home.join(".claude");
+                fs::create_dir_all(&own).unwrap();
+                fs::write(own.join(".credentials.json"), "{}").unwrap();
+                let name = "CLAUDE_CODE_OAUTH_TOKEN";
+                workers.env.insert(name.into(), "of the hub".into());
+            },
+        )
+        .await?;
+        let file = &fixture.hub.workers.claude_token;
+        for (key, text) in [
+            ("missing", None),
+            ("empty", Some("")),
+            ("spaced", Some("made up")),
+        ] {
+            if let Some(text) = text {
+                fs::write(file, text)?;
+            }
+            let refused = fixture.dispatch(key).await?;
+            assert_eq!(codes(&refused), ["login_missing"], "{key}: {refused}");
+            let error = &refused["errors"][0];
+            names_both_commands(error["message"].as_str().unwrap_or_default());
+            names_both_commands(error["remediation"].as_str().unwrap_or_default());
+            assert!(!refused.to_string().contains("made up"), "{refused}");
+        }
+        assert!(
+            fixture
+                .records()?
+                .iter()
+                .all(|record| record["kind"] != "run.open")
+        );
+
+        let mut saw = String::new();
+        for key in ["first", "second"] {
+            let token = made_up(key);
+            fs::write(file, &token)?;
+            let answer = fixture.dispatch(key).await?;
+            let run = answer["run"]
+                .as_str()
+                .ok_or_else(|| format!("no Run: {answer}"))?;
+            assert_eq!(fixture.ended(run).await?["status"], "COMPLETED");
+            saw = format!("{saw}token={token}\n");
+            // No message shows what was seen, as a leak would be in it.
+            assert!(fs::read_to_string(seen.path())? == saw, "the {key} launch");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_login_token_gone_between_dispatch_and_launch_starts_no_worker() -> TestResult {
+        let fixture = Fixture::new(scenario("report")?, SUBSCRIPTION).await?;
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let run: RunKey = "RUN-00000001".parse()?;
+        let start =
+            crate::ops::dispatch::start_for(&fixture.hub, &state, &TASK.parse()?, run.clone())
+                .await
+                .map_err(|no_start| format!("{no_start:?}"))?;
+        fs::remove_file(&fixture.hub.workers.claude_token)?;
+        let super::Channels {
+            controls,
+            status,
+            entry: _live,
+        } = fixture.hub.workers.register(&run, state.project());
+
+        let retry = super::supervise(&fixture.hub, &state, start, controls, &status).await;
+
+        assert!(retry.is_none(), "a missing token is not retried");
+        assert_eq!(fixture.ended(run.as_str()).await?["status"], "FAILED");
+        let errors = fixture.of("run.error", run.as_str())?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], "login_missing");
+        names_both_commands(errors[0]["message"].as_str().unwrap_or_default());
+        let phases = fixture.of("run.phase", run.as_str())?;
+        assert!(
+            phases.iter().all(|phase| phase["phase"] != "spawned"),
+            "{phases:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fall_back_to_claude_without_a_login_token_is_skipped() -> TestResult {
+        // No codex is on the hub's `PATH`, so the route falls back.
+        let layer = format!(
+            "{SUBSCRIPTION}[routing.routes]\n\
+             implement = {{ provider = \"codex\", model = \"gpt-6.1-sol\", effort = \"high\" }}\n\
+             [routing.fallback]\non = [\"unavailable\"]\nto = [\"claude\"]\n"
+        );
+        let fake = crate::worker::claude_sdk::tests::FakeInstall::new(true)?;
+        let install = fake.install.clone();
+        let fixture = Fixture::with(Launcher::Drivers, &layer, |workers| {
+            workers.claude_sdk = install;
+        })
+        .await?;
+        let file = &fixture.hub.workers.claude_token;
+        let token = fs::read(file)?;
+        fs::remove_file(file)?;
+        let without = fixture.dispatch("without").await?;
+        assert_eq!(without["run"], Value::Null, "{without}");
+        assert_ne!(codes(&without), ["login_missing"], "{without}");
+
+        fs::write(file, token)?;
+        let answer = fixture.dispatch("with").await?;
+        let run = answer["run"]
+            .as_str()
+            .ok_or_else(|| format!("no Run: {answer}"))?;
+        fixture.ended(run).await?;
+        assert_eq!(fixture.of("run.launch", run)?[0]["provider"], "claude");
+        Ok(())
+    }
+
+    /// Every file below `folder` whose bytes hold `text`; links are not
+    /// followed.
+    fn files_with(folder: &Path, text: &str) -> std::io::Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        let mut folders = vec![folder.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    folders.push(entry.path());
+                } else if kind.is_file()
+                    && fs::read(entry.path())?
+                        .windows(text.len())
+                        .any(|bytes| bytes == text.as_bytes())
+                {
+                    found.push(entry.path());
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The fixture's folder holds the repository with its state and the hub
+    /// home. The Runs play on this test's one thread, whose log is kept down
+    /// to the trace level.
+    #[tokio::test]
+    async fn claude_token_is_in_no_file_and_no_log_line_after_a_good_and_a_failed_run() -> TestResult
+    {
+        for (scenario, status) in [("report", "COMPLETED"), ("crash", "FAILED")] {
+            let log = Log::default();
+            let writer = log.clone();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            );
+            let token = made_up("swept");
+            let seen = tempfile::NamedTempFile::new()?;
+            let launcher = token_taker(seen.path(), scenario)?;
+            let fixture = Fixture::with(launcher, SUBSCRIPTION, |workers| {
+                fs::write(&workers.claude_token, &token).unwrap();
+            })
+            .await?;
+            tracing::trace!("the log is kept");
+
+            let run = fixture.run().await?;
+
+            assert_eq!(fixture.ended(&run).await?["status"], status);
+            let taken = fs::read_to_string(seen.path())?;
+            assert!(
+                taken.contains(&token),
+                "{scenario}: no worker had the token"
+            );
+            let base = fixture.main.parent().ok_or("no parent")?;
+            let file = &fixture.hub.workers.claude_token;
+            assert_eq!(
+                &files_with(base, &token)?,
+                std::slice::from_ref(file),
+                "{scenario}"
+            );
+            let shown = format!("{:?}", fixture.hub.workers);
+            for (what, text) in [("log", log.text()), ("workers", shown)] {
+                assert!(
+                    !text.is_empty() && !text.contains(&token),
+                    "{scenario}: {what}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -8401,6 +8737,176 @@ tail -n +2 '{dir}/lines'
             Ok(home)
         })
         .await
+    }
+
+    /// Dispatches on a hub whose operator's home is `home` of the main
+    /// checkout, and returns the answer with the fixture.
+    async fn dispatched_with_home(
+        user_layer: &str,
+        home: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+    ) -> Result<(Fixture, Value), Box<dyn Error>> {
+        let mut made = Ok(());
+        let codex = fake_codex()?;
+        let fixture = Fixture::with(scenario("report")?, user_layer, |workers| {
+            made = home(&workers.operator_home.with_file_name("ABC")).and_then(|home| {
+                workers.operator_home = home;
+                with_codex(workers, &codex)
+            });
+        })
+        .await?;
+        made?;
+        let answer = fixture.dispatch("dispatch").await?;
+        Ok((fixture, answer))
+    }
+
+    /// Checks that `message` names the main checkout of `fixture`, why it
+    /// is refused and what repairs it.
+    fn names_the_checkout(fixture: &Fixture, message: &str) {
+        for named in [
+            &format!("{} ", fixture.main.display()),
+            "read your logins and keys",
+            "register a repository in a folder of its own",
+        ] {
+            assert!(message.contains(named), "{named}: {message}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkout_that_is_or_holds_the_operator_home_starts_no_run() -> TestResult {
+        fn itself(main: &Path) -> std::io::Result<PathBuf> {
+            Ok(main.to_path_buf())
+        }
+        fn above(main: &Path) -> std::io::Result<PathBuf> {
+            let home = main.join("people/operator");
+            fs::create_dir_all(&home)?;
+            Ok(home)
+        }
+        fn linked(main: &Path) -> std::io::Result<PathBuf> {
+            let link = main.with_file_name("linked");
+            std::os::unix::fs::symlink(main, &link)?;
+            Ok(link)
+        }
+        for layer in [SUBSCRIPTION, ON_CODEX] {
+            for home in [itself, above, linked] {
+                let (fixture, refused) = dispatched_with_home(layer, home).await?;
+                // No fall-back takes the Task: every provider's jail would
+                // show the folder.
+                assert_eq!(codes(&refused), ["jail_unavailable"], "{refused}");
+                let message = refused["errors"][0]["message"].as_str().unwrap_or("");
+                names_the_checkout(&fixture, message);
+                assert!(
+                    fixture
+                        .records()?
+                        .iter()
+                        .all(|record| record["kind"] != "run.open"),
+                    "no Run opened"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkout_below_the_operator_home_starts_a_run() -> TestResult {
+        let (fixture, answer) = dispatched_with_home(SUBSCRIPTION, |main| {
+            Ok(main.parent().unwrap_or(main).to_path_buf())
+        })
+        .await?;
+        assert_eq!(codes(&answer), [""; 0], "{answer}");
+        assert_eq!(fixture.ended("RUN-00000001").await?["status"], "COMPLETED");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkout_that_is_the_operator_home_starts_no_reviewer_run() -> TestResult {
+        use crate::jail::review::ReviewerRun;
+        use eawf_jail::activity::Activity;
+        use eawf_jail::policy::{JailPolicy, Profile};
+        use eawf_model::keys::TaskKey;
+        use std::sync::OnceLock;
+
+        let fixture = Fixture::with(scenario("report")?, SUBSCRIPTION, |workers| {
+            workers.operator_home = workers.operator_home.with_file_name("ABC");
+        })
+        .await?;
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let requesting: RunKey = "RUN-00000001".parse()?;
+        let task: TaskKey = TASK.parse()?;
+        let greeted = Arc::new(OnceLock::new());
+        let (summary, _verdict) = tokio::sync::oneshot::channel();
+        let asked = ReviewerRun {
+            requesting: requesting.clone(),
+            policy: JailPolicy::compile(
+                Profile::Standard,
+                Activity::Review,
+                &RunBinding::Task(task.clone()),
+            ),
+            task,
+            max_turns: 1,
+            estimate_mb: 1,
+            prompt: "review".to_owned(),
+            greeted: Arc::clone(&greeted),
+        };
+        let review = super::Review {
+            of: requesting,
+            greeted,
+            summary,
+        };
+
+        let refused = crate::ops::dispatch::start_review(
+            &fixture.hub,
+            &state,
+            "RUN-00000002".parse()?,
+            asked,
+            review,
+        )
+        .await;
+
+        let refused = format!("{:?}", refused.err().ok_or("the reviewer would start")?);
+        names_the_checkout(&fixture, &refused);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_run_whose_checkout_became_the_operator_home_starts_nothing() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::with(scenario("report")?, SUBSCRIPTION, |workers| {
+            let link = workers.operator_home.with_file_name("linked");
+            symlink(&workers.operator_home, &link).unwrap();
+            workers.operator_home = link;
+        })
+        .await?;
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let run: RunKey = "RUN-00000001".parse()?;
+        let start =
+            crate::ops::dispatch::start_for(&fixture.hub, &state, &TASK.parse()?, run.clone())
+                .await
+                .map_err(|no_start| format!("{no_start:?}"))?;
+        let link = &fixture.hub.workers.operator_home;
+        fs::remove_file(link)?;
+        symlink(&fixture.main, link)?;
+        let super::Channels {
+            controls,
+            status,
+            entry: _live,
+        } = fixture.hub.workers.register(&run, state.project());
+
+        let retry = super::supervise(&fixture.hub, &state, start, controls, &status).await;
+
+        assert!(retry.is_none(), "the refusal is not retried");
+        assert_eq!(fixture.ended(run.as_str()).await?["status"], "FAILED");
+        let errors = fixture.of("run.error", run.as_str())?;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["code"], "jail_unavailable");
+        names_the_checkout(&fixture, errors[0]["message"].as_str().unwrap_or(""));
+        // Neither the worker nor the hook's gate had a worktree to run in.
+        assert!(!repo_at(&fixture.main).worktree("abc-0001").exists());
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8991,7 +9497,8 @@ echo planted > /tmp/planted-tmp
 mkdir -p "$CARGO_HOME" && echo planted > "$CARGO_HOME/planted-cache"
 [ -e "$CARGO_HOME/planted-cache" ] && echo yes > worker-planted-cache
 git config --file "$HOME/.gitconfig" planted.key value
-[ -r "$HOME/.claude/.credentials.json" ] && echo yes > worker-saw-credential
+[ "$CLAUDE_CODE_OAUTH_TOKEN" = made-up-token ] && echo yes > worker-saw-credential
+[ -e "$HOME/.claude" ] && echo yes > worker-saw-login
 "#;
         let edit = worker.args[1].to_string_lossy().into_owned();
         worker.args[1] = format!("{plant}{edit}").into();
@@ -9002,6 +9509,7 @@ git config --file "$HOME/.gitconfig" planted.key value
             workers.confinement = Confinement::Jail;
             workers.relay = relay;
             use_systemd(workers, instance);
+            fs::create_dir_all(workers.operator_home.join(".claude")).unwrap();
             workers
                 .env
                 .insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "dummy".into());
@@ -9014,7 +9522,6 @@ git config --file "$HOME/.gitconfig" planted.key value
                 r#"#!/bin/sh
 {{
     ls -A "$HOME" /tmp "$CARGO_HOME" "$CARGO_HOME/.."
-    [ -e "$HOME/.claude/.credentials.json" ] && echo credential-file
     env | sed 's/^/env /'
     git config --global --list
     curl -s -m 5 --unix-socket '{0}/proxy.sock' http://run.example/
@@ -9036,13 +9543,14 @@ exit 0
         let tree = repo_at(&fixture.main).worktree("abc-0001");
         assert!(
             tree.join("worker-saw-credential").exists(),
-            "the worker's jail binds it"
+            "the worker's jail holds the saved token"
         );
+        assert!(!tree.join("worker-saw-login").exists());
         assert!(tree.join("worker-planted-cache").exists());
         let saw = fs::read_to_string(tree.join("hook-saw"))?;
         for hidden in [
             "planted",
-            "credential-file",
+            "made-up-token",
             "env CLAUDE",
             "env ANTHROPIC_",
             "env OPENAI_",
@@ -9674,7 +10182,7 @@ mod windows_tests {
         fs::create_dir_all(&tree.path)?;
         fs::create_dir_all(&tree.git_dir)?;
         let operator = base.join("operator");
-        let login = operator.join(r".claude\.credentials.json");
+        let login = operator.join(r".codex\auth.json");
         file(&login)?;
 
         let identity = Identity::running(Instance::parse("test-container")?, base.join("hub"));
@@ -9702,6 +10210,9 @@ mod windows_tests {
             folders: vec![node.clone(), bundle.clone(), sdk.clone()],
             contract: None,
         };
+        let credential = Credential::Codex {
+            file: login.clone(),
+        };
         let mut start = Start {
             run,
             task: "ABC-0001".parse()?,
@@ -9720,10 +10231,6 @@ mod windows_tests {
             auth: LoginAuth::Subscription,
             activity: Activity::Implement,
             profile: Profile::Standard,
-            credential: Credential::Claude {
-                folder: operator.join(".claude"),
-                file: login.clone(),
-            },
             egress: Egress {
                 gate_granted: Vec::new(),
                 git_remote: Vec::new(),
@@ -9740,7 +10247,8 @@ mod windows_tests {
         };
 
         let writable = Writable::of(&folders, &tree)?;
-        let request = run_container(&workers, &main, &writable, &start, &program, 49_152)?
+        let run = (&start, &credential);
+        let request = run_container(&workers, &main, &writable, run, &program, 49_152)?
             .request(&workers.env, eawf_jail::windows::request::entries)?;
 
         assert_eq!(request.process.cwd, text(&tree.path));
@@ -9804,7 +10312,8 @@ mod windows_tests {
         }
 
         start.activity = Activity::Review;
-        let request = run_container(&workers, &main, &writable, &start, &program, 49_152)?
+        let run = (&start, &credential);
+        let request = run_container(&workers, &main, &writable, run, &program, 49_152)?
             .request(&workers.env, eawf_jail::windows::request::entries)?;
         for folder in [&tree.path, &tree.git_dir] {
             assert!(!request.filesystem.readwrite_paths.contains(&text(folder)));
@@ -9812,7 +10321,8 @@ mod windows_tests {
         }
 
         fs::remove_file(git.join(r"cmd\git.exe"))?;
-        let refused = run_container(&workers, &main, &writable, &start, &program, 49_152);
+        let run = (&start, &credential);
+        let refused = run_container(&workers, &main, &writable, run, &program, 49_152);
         assert_eq!(
             refused,
             Err(eawf_jail::windows::request::RequestError::ToolMissing { program: "git.exe" })
@@ -9899,6 +10409,7 @@ mod windows_tests {
             contract: None,
         };
         assert!(super::exposing(&program, &home).is_some(), "{folder}");
+        assert!(super::holds(Path::new(&folder), &home), "{folder}");
         let mut beside = program;
         beside.program = base.join(r"tools\codex.exe").into_os_string();
         assert_eq!(super::exposing(&beside, &home), None);

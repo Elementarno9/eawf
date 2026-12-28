@@ -5,6 +5,7 @@ pub mod activity;
 pub mod contract;
 pub mod credential;
 pub mod env;
+mod hub_home;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod macos;

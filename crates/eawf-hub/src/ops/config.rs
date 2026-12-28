@@ -29,10 +29,12 @@ use eawf_model::error::{DomainError, ErrorCode};
 use eawf_model::hub_control::{
     ConfigProposal, ConfigProposeAnswer, ProposalLayer, ProposalOp, ProposeOutcome,
 };
+use eawf_model::keys::OperatorKey;
 use eawf_store::committed;
 use eawf_store::record::RequestStamp;
 use serde::{Deserialize, Serialize};
 
+use super::domain::Stop;
 use super::{Call, Method, Reply, params, result};
 use crate::idempotency;
 use crate::jsonrpc::RpcError;
@@ -505,6 +507,106 @@ fn decide(
         errors: Vec::new(),
         replayed: false,
     })
+}
+
+/// Returns the operator the user file at `path` names.
+///
+/// # Errors
+///
+/// Refuses with `acceptance_resolver_not_operator`, naming the command that
+/// writes them, when there is no file or it names no operator, and with the
+/// loader's code when it does not load; stops with an internal error when it
+/// cannot be read.
+pub(super) fn operator(path: &Path) -> Result<OperatorKey, Stop> {
+    user_text(path).map(|(_, operator)| operator)
+}
+
+/// Sets `key` of the user file at `path` to the plain word `value`, in
+/// place under the folder's lock; every other line stays as it was, and a
+/// file that holds the value already is not written.
+///
+/// # Errors
+///
+/// As [`operator`], and refuses a value the catalogue does not take; stops
+/// with an internal error when the file cannot be locked or written, which
+/// leaves its old text.
+pub(super) fn set_user(path: &Path, key: &str, value: &str) -> Result<(), Stop> {
+    let internal = |error: RpcError| {
+        let text = error.to_string();
+        // The bare message, as the answer names the kind again.
+        Stop::Internal(if let RpcError::Internal(message) = error {
+            message
+        } else {
+            text
+        })
+    };
+    let refused = |error: &EditError| {
+        Stop::Refused(vec![validation(
+            key,
+            error.to_string(),
+            "correct the file named, then retry",
+        )])
+    };
+    let _lock = locked(&path.with_file_name(LOCK_FILE)).map_err(internal)?;
+    let (old, _) = user_text(path)?;
+    let literal = edit::literal(&edit::set_literal(&CATALOGUE, key, value))
+        .map_err(|error| refused(&error))?;
+    let path_of_key: Vec<&str> = key.split('.').collect();
+    let new =
+        edit::apply(&old, &path_of_key, &Change::Set(literal)).map_err(|error| refused(&error))?;
+    loaded(path, &new)?;
+    if new == old {
+        return Ok(());
+    }
+    replace(path, &new).map_err(internal)
+}
+
+/// Returns the text of the user file at `path` and the operator it names,
+/// as [`operator`] refuses them.
+fn user_text(path: &Path) -> Result<(String, OperatorKey), Stop> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(Stop::Internal(format!(
+                "cannot read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let operator = match &text {
+        Some(text) => loaded(path, text)?,
+        None => None,
+    };
+    match (text, operator) {
+        (Some(text), Some(operator)) => Ok((text, operator)),
+        (text, _) => Err(Stop::Refused(vec![DomainError {
+            code: ErrorCode::AcceptanceResolverNotOperator,
+            message: match text {
+                Some(_) => format!("{} names no operator.principal", user_label(path)),
+                None => format!("there is no user file {}", user_label(path)),
+            },
+            entity_ref: Some("operator.principal".to_owned()),
+            guard: None,
+            remediation: "write it first: eawf setup --answer config=create".to_owned(),
+        }])),
+    }
+}
+
+/// Loads `text` as the user file at `path` and returns the operator it
+/// names, if any.
+///
+/// # Errors
+///
+/// Refuses with the loader's code text it does not take.
+fn loaded(path: &Path, text: &str) -> Result<Option<OperatorKey>, Stop> {
+    let user = Some((user_label(path), text.to_owned()));
+    let layers = load::layers(&CATALOGUE, &inputs(&[user, None, None]))
+        .map_err(|error| Stop::Refused(vec![load_refusal(&error)]))?;
+    Ok(layers
+        .user
+        .and_then(|user| user.model.operator)
+        .and_then(|operator| operator.principal))
 }
 
 /// The change `request` asks for, its value parsed as a TOML literal.

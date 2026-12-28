@@ -978,14 +978,37 @@ fn login_question_shows_the_notice_and_the_signed_in_method() {
     let (_, question) = login_question("claude.ai").unwrap();
     assert_eq!(question.explanation.body.as_deref(), Some(LOGIN_NOTICE));
     assert!(LOGIN_NOTICE.contains("Nor does it prevent an end user from signing in to the unmodified Claude Code binary with their own Claude subscription"));
+    for command in ["claude setup-token", "eawf setup --claude-token"] {
+        assert!(LOGIN_NOTICE.contains(command), "{command}");
+    }
     assert!(
-        LOGIN_NOTICE
-            .ends_with("eawf config set --user accounts.claude.auth subscription|api_key|none")
+        LOGIN_NOTICE.ends_with(
+            "eawf config set --user accounts.claude.auth followed by one of the words subscription, api_key and none."
+        )
     );
     assert_eq!(
         texts(&question.display),
         ["Claude Code on this machine is signed in with: claude.ai"]
     );
+}
+
+#[test]
+fn login_question_names_the_command_that_prints_its_answers() {
+    let (set, question) = login_question("claude.ai").unwrap();
+    let intro = set.intro.unwrap();
+    assert!(intro.contains("eawf question list"), "{intro}");
+    for option in &question.options {
+        assert!(intro.contains(&option.id), "{intro}");
+    }
+}
+
+/// A shell reads `|` as a pipe and `<` as a file, so a command with either
+/// would run with an option nobody picked.
+#[test]
+fn login_question_shows_no_command_a_shell_would_cut_at_a_choice() {
+    let (set, question) = login_question("claude.ai").unwrap();
+    let shown = format!("{set:?}{question:?}");
+    assert!(!shown.contains(['|', '<']), "{shown}");
 }
 
 #[test]

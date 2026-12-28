@@ -67,8 +67,6 @@
 (deny file-link (literal "/r/main/.git/worktrees/wt/commondir"))
 (deny file-link (literal "/r/main/.git/worktrees/wt/gitdir"))
 (deny file-link (literal "/r/main/.git/worktrees/wt/config.worktree"))
-; provider credential: the login keychain, read-only
-(allow file-read* (subpath "/r/home/Library/Keychains"))
 ; folders above the granted paths, metadata only
 (allow file-read-metadata (literal "/"))
 (allow file-read-metadata (literal "/Library"))
@@ -79,7 +77,6 @@
 (allow file-read-metadata (literal "/r/cache/toolchains"))
 (allow file-read-metadata (literal "/r/home"))
 (allow file-read-metadata (literal "/r/home/.cargo"))
-(allow file-read-metadata (literal "/r/home/Library"))
 (allow file-read-metadata (literal "/r/hub home"))
 (allow file-read-metadata (literal "/r/hub home/runs"))
 (allow file-read-metadata (literal "/r/hub home/runs/RUN-00000042"))

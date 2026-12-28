@@ -18,8 +18,7 @@ use eawf_model::keys::RunKey;
 use crate::Confinement;
 use crate::credential::{Credential, Provider};
 use crate::env::{HubEnv, RunEnv, jail_env};
-#[cfg(any(all(test, unix), target_os = "macos"))]
-use crate::{Backend, LaunchError};
+use crate::{Backend, LaunchError, hub_home};
 
 /// The system's `sandbox-exec`, which applies the profile and starts the
 /// Run's program under it.
@@ -79,9 +78,10 @@ const DEVICES_WRITE: [&str; 6] = [
     "/dev/stderr",
 ];
 
-/// The services certificate checks and keychain reads go through; a TLS
-/// client such as curl asks the trust evaluation agent to verify the
-/// server's certificate.
+/// The services certificate checks go through; a TLS client such as curl
+/// asks the trust evaluation agent to verify the server's certificate. The
+/// keychain is served by two of them as well, and stays closed: no rule
+/// opens a keychain file.
 const TRUST_SERVICES: [&str; 5] = [
     "com.apple.SecurityServer",
     "com.apple.securityd",
@@ -150,17 +150,16 @@ impl Workspace {
 pub struct RunSandbox {
     /// The Run, named by `EAWF_RUN`.
     pub run: RunKey,
-    /// The operator's home folder; only its `Library/Keychains` folder is
-    /// readable, and only for a Claude subscription login.
-    pub operator_home: PathBuf,
-    /// The Run's private home folder in the hub home, the Run's `HOME`.
+    /// The Run's private home folder `<hub home>/runs/<Run>/<home>`, the
+    /// Run's `HOME`, which also tells where the hub home is.
     pub run_home: PathBuf,
     /// The Run's private temporary folder, the Run's `TMPDIR`.
     pub run_tmp: PathBuf,
     /// The loopback port of the Run's egress proxy endpoint, the one
     /// route out of the jail.
     pub proxy_port: u16,
-    /// The main checkout, readable with its `.ea` folder hidden.
+    /// The main checkout, readable with its `.ea` folder hidden, and the
+    /// hub home when it lies inside.
     pub main_checkout: PathBuf,
     /// The folder the Run works and starts in.
     pub workspace: Workspace,
@@ -169,7 +168,8 @@ pub struct RunSandbox {
     pub toolchain_dirs: Vec<PathBuf>,
     /// The per-repository toolchain cache, writable.
     pub toolchain_cache: PathBuf,
-    /// The provider credential store the Run reads.
+    /// The provider credential: the Codex login file is readable, the
+    /// Claude token is in the environment alone.
     pub credential: Credential,
     /// The Run's limits.
     pub limits: Limits,
@@ -177,11 +177,12 @@ pub struct RunSandbox {
 
 impl RunSandbox {
     /// Returns the Run's seatbelt profile: `(deny default)`, then allow
-    /// rules for the same path classes as the Linux jail, the Run's
-    /// credential store and loopback to the proxy port only. Seatbelt
+    /// rules for the same path classes as the Linux jail, a Codex Run's
+    /// login file and loopback to the proxy port only. Seatbelt
     /// applies the last rule that matches, so the hidden `.ea` folder is
     /// denied after the main checkout is opened and before the workspace
-    /// inside it is opened again.
+    /// inside it is opened again. So is the hub home where an opened folder
+    /// shows it.
     #[must_use]
     pub fn profile(&self) -> String {
         let mut profile = String::from("(version 1)\n(deny default)\n");
@@ -263,6 +264,18 @@ impl RunSandbox {
             "main checkout, read-only, its hub storage hidden",
         );
         rule(&mut profile, READ, "subpath", &self.main_checkout);
+        // `command` refuses the jail whose hub home cannot be hidden.
+        let hidden = self.hidden_hub_home().unwrap_or_default();
+        if !hidden.is_empty() {
+            section(&mut profile, "the hub home inside a folder opened above");
+            for hub_home in &hidden {
+                rule(&mut profile, HIDE, "subpath", hub_home);
+            }
+            let read_only = self.toolchain_dirs.iter().map(PathBuf::as_path);
+            for dir in hub_home::inside(&hidden, read_only.chain([self.main_checkout.as_path()])) {
+                rule(&mut profile, READ, "subpath", dir);
+            }
+        }
         let ea = ea_dir(&self.main_checkout);
         rule(&mut profile, HIDE, "subpath", &ea);
         if let Workspace::ReadOnlyWorktree { path, git_admin } = &self.workspace {
@@ -319,27 +332,13 @@ impl RunSandbox {
                 rule(&mut profile, "deny file-link", "literal", file);
             }
         }
-        let keychains = self.operator_home.join("Library/Keychains");
-        match &self.credential {
-            Credential::Claude { .. } => {
-                // Claude Code keeps its login in the login keychain on
-                // macOS, not in a file.
-                section(
-                    &mut profile,
-                    "provider credential: the login keychain, read-only",
-                );
-                rule(&mut profile, READ, "subpath", &keychains);
-                granted.push(&keychains);
-            }
-            Credential::Codex { file } => {
-                section(
-                    &mut profile,
-                    "provider credential: the login file, read-only",
-                );
-                rule(&mut profile, READ, "literal", file);
-                granted.push(file);
-            }
-            Credential::ApiKey(_) | Credential::None => {}
+        if let Credential::Codex { file } = &self.credential {
+            section(
+                &mut profile,
+                "provider credential: the login file, read-only",
+            );
+            rule(&mut profile, READ, "literal", file);
+            granted.push(file);
         }
         section(
             &mut profile,
@@ -364,6 +363,31 @@ impl RunSandbox {
             self.proxy_port
         );
         profile
+    }
+
+    /// Returns every path at which the folders the profile opens show the
+    /// hub home.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaunchError::JailUnavailable`] when the hub home cannot be
+    /// hidden without hiding what the Run needs.
+    fn hidden_hub_home(&self) -> Result<Vec<PathBuf>, LaunchError> {
+        let read_only: Vec<&Path> = SYSTEM_ROOTS
+            .iter()
+            .map(Path::new)
+            .chain(self.toolchain_dirs.iter().map(PathBuf::as_path))
+            .chain([self.main_checkout.as_path()])
+            .collect();
+        hub_home::shown_at(
+            &self.run_home,
+            &read_only,
+            &[self.workspace.path(), &self.toolchain_cache],
+        )
+        .map_err(|reason| LaunchError::JailUnavailable {
+            backend: Backend::Seatbelt,
+            reason,
+        })
     }
 
     /// Returns the whole command line that starts `program` with `args`
@@ -427,7 +451,8 @@ impl RunSandbox {
     ///
     /// Returns [`LaunchError::JailUnavailable`] when the Command Line
     /// Tools are not installed, its reason naming `xcode-select --install`,
-    /// or when a toolchain folder cannot be put on `PATH`.
+    /// when a toolchain folder cannot be put on `PATH`, or when a folder the
+    /// profile opens shows the hub home and it cannot be hidden.
     #[cfg(target_os = "macos")]
     pub fn command(
         &self,
@@ -436,6 +461,7 @@ impl RunSandbox {
         args: &[OsString],
     ) -> Result<Command, LaunchError> {
         require_command_line_tools(Path::exists)?;
+        self.hidden_hub_home()?;
         let mut command = self.in_run_folders(hub, LIMIT_SHELL.as_ref())?;
         command.args(self.argv(program, args).into_iter().skip(1));
         Ok(command)
@@ -631,7 +657,7 @@ mod tests {
     use super::{
         LIMIT_SHELL, Limits, RunSandbox, SANDBOX_EXEC, Workspace, require_command_line_tools,
     };
-    use crate::credential::{Credential, Provider};
+    use crate::credential::{Credential, Provider, claude_plan};
     use crate::env::HubEnv;
     use crate::{Backend, LaunchError};
 
@@ -655,7 +681,6 @@ mod tests {
         let main = root.join("main");
         Ok(RunSandbox {
             run: "RUN-00000042".parse()?,
-            operator_home: root.join("home"),
             run_home: root.join("hub home/runs/RUN-00000042/home"),
             run_tmp: root.join("hub home/runs/RUN-00000042/tmp"),
             proxy_port: 49_152,
@@ -669,14 +694,6 @@ mod tests {
             credential,
             limits: Limits { tasks_max: 1024 },
         })
-    }
-
-    fn claude() -> Credential {
-        let folder = root().join("home/.claude");
-        Credential::Claude {
-            file: folder.join(".credentials.json"),
-            folder,
-        }
     }
 
     fn codex() -> Credential {
@@ -698,7 +715,75 @@ mod tests {
 
     #[test]
     fn seatbelt_profile_golden_matches_the_fixture() -> TestResult {
-        assert_eq!(sandbox(claude())?.profile(), GOLDEN);
+        assert_eq!(sandbox(claude_plan())?.profile(), GOLDEN);
+        Ok(())
+    }
+
+    /// Whether `profile` lets a Run read `path`: the last rule that matches
+    /// it decides, as in seatbelt.
+    fn reads(profile: &str, path: &Path) -> bool {
+        lines(profile)
+            .into_iter()
+            .filter(|line| line.contains("file-read*"))
+            .rfind(|line| {
+                let named = line.split('"').nth(1).map(Path::new);
+                if line.contains("(subpath ") {
+                    named.is_some_and(|named| path.starts_with(named))
+                } else {
+                    named == Some(path)
+                }
+            })
+            .is_some_and(|line| line.starts_with("(allow "))
+    }
+
+    #[test]
+    fn seatbelt_profile_hides_a_hub_home_inside_a_folder_it_opens() -> TestResult {
+        let hub = root().join("main/data/hub home");
+        let run_dir = hub.join("runs/ABC-RUN-00000042");
+        for credential in [claude_plan(), codex(), api_key(), Credential::None] {
+            let mut run = sandbox(credential)?;
+            run.run_home = run_dir.join("home");
+            run.run_tmp = run_dir.join("tmp");
+            run.toolchain_cache = run_dir.join("cache");
+            run.toolchain_dirs.push(hub.join("tools"));
+            let mut review = run.clone();
+            review.workspace = Workspace::ReadOnlyWorktree {
+                path: run.workspace.path().to_path_buf(),
+                git_admin: run.main_checkout.join(".git/worktrees/wt"),
+            };
+            for sandbox in [run, review] {
+                let profile = sandbox.profile();
+                for closed in [
+                    "claude-token",
+                    "registry.json",
+                    "runs/ABC-RUN-00000043/home/x",
+                ] {
+                    assert!(!reads(&profile, &hub.join(closed)), "{closed}: {profile}");
+                }
+                for open in [
+                    sandbox.main_checkout.join("README"),
+                    sandbox.workspace.path().join("src"),
+                    sandbox.run_home.join("x"),
+                    sandbox.run_tmp.join("x"),
+                    sandbox.toolchain_cache.join("x"),
+                    hub.join("tools/x"),
+                ] {
+                    assert!(reads(&profile, &open), "{}: {profile}", open.display());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seatbelt_jail_that_cannot_hide_the_hub_home_is_refused() -> TestResult {
+        let mut whole = sandbox(claude_plan())?;
+        assert!(whole.hidden_hub_home().is_ok());
+        whole.main_checkout = root().join("hub home");
+        assert!(matches!(
+            whole.hidden_hub_home(),
+            Err(LaunchError::JailUnavailable { reason, .. }) if reason.contains("hub home")
+        ));
         Ok(())
     }
 
@@ -709,8 +794,7 @@ mod tests {
         for store in ["Keychains", ".credentials.json", "auth.json", "cfprefs"] {
             assert!(!profile.contains(store), "{store}: {profile}");
         }
-        // Each login does open its own store, so the check above can fail.
-        assert!(sandbox(claude())?.profile().contains("Keychains"));
+        // A Codex login does open its own store, so the check above can fail.
         assert!(sandbox(codex())?.profile().contains("auth.json"));
         let hub: HubEnv = [
             "CLAUDE_CODE_OAUTH_TOKEN",
@@ -730,7 +814,7 @@ mod tests {
 
     #[test]
     fn seatbelt_profile_opens_neither_the_gate_home_nor_its_socket() -> TestResult {
-        for credential in [claude(), codex(), api_key()] {
+        for credential in [claude_plan(), codex(), api_key()] {
             let sandbox = sandbox(credential)?;
             let run_dir = sandbox.run_home.parent().ok_or("no Run home")?;
             let profile = sandbox.profile();
@@ -758,7 +842,7 @@ mod tests {
 
     #[test]
     fn seatbelt_profile_golden_opens_with_deny_default_and_no_open_network() -> TestResult {
-        for credential in [claude(), codex(), api_key()] {
+        for credential in [claude_plan(), codex(), api_key()] {
             let profile = sandbox(credential)?.profile();
             assert_eq!(lines(&profile)[..2], ["(version 1)", "(deny default)"]);
             assert!(!profile.contains("(allow network*"), "{profile}");
@@ -777,7 +861,7 @@ mod tests {
 
     #[test]
     fn seatbelt_profile_reads_the_root_folder_listing_and_nothing_below_it() -> TestResult {
-        for credential in [claude(), codex(), api_key()] {
+        for credential in [claude_plan(), codex(), api_key()] {
             let profile = sandbox(credential)?.profile();
             let root: Vec<_> = lines(&profile)
                 .into_iter()
@@ -797,7 +881,7 @@ mod tests {
 
     #[test]
     fn seatbelt_profile_reads_the_etc_link_metadata() -> TestResult {
-        for credential in [claude(), codex(), api_key()] {
+        for credential in [claude_plan(), codex(), api_key()] {
             let profile = sandbox(credential)?.profile();
             let rules = lines(&profile);
             let etc: Vec<_> = rules
@@ -821,7 +905,7 @@ mod tests {
 
     #[test]
     fn seatbelt_profile_closes_the_data_volume_below_the_system_root() -> TestResult {
-        for credential in [claude(), codex(), api_key()] {
+        for credential in [claude_plan(), codex(), api_key()] {
             let profile = sandbox(credential)?.profile();
             let rules = lines(&profile);
             let at = |wanted: &str| rules.iter().position(|line| *line == wanted);
@@ -842,7 +926,7 @@ mod tests {
 
     #[test]
     fn seatbelt_profile_lets_tls_clients_reach_the_trust_service() -> TestResult {
-        for credential in [claude(), codex(), api_key()] {
+        for credential in [claude_plan(), codex(), api_key()] {
             let profile = sandbox(credential)?.profile();
             let rules = lines(&profile);
             for service in ["com.apple.TrustEvaluationAgent", "com.apple.trustd.agent"] {
@@ -884,7 +968,7 @@ mod tests {
 
     #[test]
     fn seatbelt_profile_refuses_exec_of_setuid_and_setgid_programs() -> TestResult {
-        for credential in [claude(), codex(), api_key()] {
+        for credential in [claude_plan(), codex(), api_key()] {
             let profile = sandbox(credential)?.profile();
             let rules = lines(&profile);
             let exec: Vec<_> = rules
@@ -918,19 +1002,25 @@ mod tests {
     }
 
     #[test]
-    fn seatbelt_profile_golden_reads_the_keychain_only_for_a_claude_login() -> TestResult {
-        let keychains = "(allow file-read* (subpath \"/r/home/Library/Keychains\"))";
-        let claude = sandbox(claude())?.profile();
-        let mentions: Vec<_> = lines(&claude)
-            .into_iter()
-            .filter(|line| line.contains("Keychains"))
-            .collect();
-        assert_eq!(mentions, [keychains]);
-        assert!(!claude.contains(".credentials.json"), "{claude}");
-        for credential in [codex(), api_key()] {
+    fn seatbelt_plan_run_of_claude_opens_no_keychain_and_shows_its_token_in_no_argument()
+    -> TestResult {
+        let jail = sandbox(claude_plan())?;
+        // An API key login opens nothing, so neither does the plan login.
+        assert_eq!(jail.profile(), sandbox(api_key())?.profile());
+        for credential in [claude_plan(), codex(), api_key()] {
             let profile = sandbox(credential)?.profile();
-            assert!(!profile.contains("Keychains"), "{profile}");
+            for closed in ["Keychains", ".claude", "/r/home/Library", "made-up-token"] {
+                assert!(!profile.contains(closed), "{closed}: {profile}");
+            }
         }
+        let hub: HubEnv = [("CLAUDE_CODE_OAUTH_TOKEN".into(), "parent".into())].into();
+        for arg in jail.argv(OsStr::new("worker"), &[]) {
+            assert!(!arg.to_string_lossy().contains("made-up-token"), "{arg:?}");
+        }
+        assert_eq!(
+            jail.env(&hub)?.get(OsStr::new("CLAUDE_CODE_OAUTH_TOKEN")),
+            Some(&OsString::from("made-up-token"))
+        );
         Ok(())
     }
 
@@ -947,7 +1037,7 @@ mod tests {
         );
         assert!(!profile.contains("(subpath \"/r/home/.codex"), "{profile}");
         assert!(profile.contains("com.apple.cfprefsd.agent"), "{profile}");
-        assert!(!sandbox(claude())?.profile().contains("cfprefsd"));
+        assert!(!sandbox(claude_plan())?.profile().contains("cfprefsd"));
         Ok(())
     }
 
@@ -984,7 +1074,7 @@ mod tests {
             "/r/main/.git/worktrees/wt/config.worktree".to_owned(),
         ]
         .map(|file| format!("(deny file-write* (literal \"{file}\"))"));
-        for credential in [claude(), codex(), api_key()] {
+        for credential in [claude_plan(), codex(), api_key()] {
             let profile = sandbox(credential)?.profile();
             let rules = lines(&profile);
             let last_read_write = rules
@@ -1008,7 +1098,7 @@ mod tests {
 
     #[test]
     fn review_workspace_is_read_only_in_every_render() -> TestResult {
-        let writable = sandbox(claude())?;
+        let writable = sandbox(claude_plan())?;
         let Workspace::Worktree { path, git_admin } = writable.workspace.clone() else {
             return Err("the sandbox has no worktree".into());
         };
@@ -1044,7 +1134,7 @@ mod tests {
             "/r/main/.git/worktrees/wt/config.worktree".to_owned(),
         ]
         .map(|file| format!("(deny file-link (literal \"{file}\"))"));
-        for credential in [claude(), codex(), api_key()] {
+        for credential in [claude_plan(), codex(), api_key()] {
             let profile = sandbox(credential)?.profile();
             let rules = lines(&profile);
             let links: Vec<_> = rules
@@ -1081,7 +1171,7 @@ mod tests {
             "/r/cache/toolchains/repo".to_owned(),
         ];
         let admin = "/r/main/.git/worktrees/wt".to_owned();
-        for credential in [claude(), codex(), api_key()] {
+        for credential in [claude_plan(), codex(), api_key()] {
             let in_worktree = sandbox(credential)?;
             let mut in_output = in_worktree.clone();
             in_output.workspace = Workspace::Output(output.clone().into());
@@ -1323,7 +1413,6 @@ exec sleep 15";
         };
         let sandbox = RunSandbox {
             run: "RUN-00000042".parse()?,
-            operator_home: made("operator")?,
             run_home: made("run/home")?,
             run_tmp: made("run/tmp")?,
             proxy_port: 49_152,

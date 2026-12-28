@@ -10,7 +10,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eawf_cli::setup::SETUP_FILE;
 use eawf_config::catalogue::CATALOGUE;
@@ -27,6 +27,9 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// The start of the line that says which login Codex workers use.
 const CODEX_LINE: &str = "Codex workers use the login you made with `codex login`.";
+
+/// The fix of a plan login whose token is missing or nearly a year old.
+const TOKEN_FIX: &str = "claude setup-token, then eawf setup --claude-token";
 
 /// The variables that mark an agent session.
 const AGENT_SESSIONS: [&str; 2] = ["CLAUDECODE", "CODEX_THREAD_ID"];
@@ -123,6 +126,24 @@ impl World {
         Ok(fs::read_to_string(self.user_file()).map_err(|error| format!("{error}: {output:?}"))?)
     }
 
+    /// Puts a token file into the hub home, saved `days` days ago.
+    fn token(&self, days: u64) -> TestResult {
+        let saved = SystemTime::now() - Duration::from_secs(days * 86_400);
+        self.token_file(&made_up_token(), saved)
+    }
+
+    /// Puts a token file that holds `text` into the hub home, saved at
+    /// `saved`.
+    fn token_file(&self, text: &str, saved: SystemTime) -> TestResult {
+        let file = self.hub.path().join("claude-token");
+        fs::write(&file, text)?;
+        fs::File::options()
+            .write(true)
+            .open(file)?
+            .set_modified(saved)?;
+        Ok(())
+    }
+
     /// The items `setup.json` records a written file for.
     fn recorded(&self) -> TestResult<Vec<(String, PathBuf)>> {
         let record: SetupRecord =
@@ -133,6 +154,11 @@ impl World {
             .map(|row| (row.item, row.path))
             .collect())
     }
+}
+
+/// A made-up token, joined at run time.
+fn made_up_token() -> String {
+    ["sk-", "ant-", "oat", "01-", "made-up"].concat()
 }
 
 fn accounts_row(output: &Output) -> TestResult<SetupRow> {
@@ -183,7 +209,7 @@ fn setup_accounts_unanswered_is_degraded_asks_with_none_recommended_and_writes_n
         );
         assert_eq!(
             row.fix.as_deref(),
-            Some("eawf setup --answer accounts=<subscription, api_key or none>")
+            Some("eawf setup --answer accounts= followed by one of subscription, api_key, none")
         );
         assert!(
             row.detail
@@ -422,5 +448,150 @@ fn setup_accounts_status_commands_that_hang_count_as_no_login_within_the_time_li
         "{}",
         question.text
     );
+    Ok(())
+}
+
+#[test]
+fn setup_accounts_of_a_plan_login_is_missing_without_the_token_file() -> TestResult {
+    let world = World::new()?;
+    world.claude("claude.ai", true)?;
+    world.codex(true)?;
+    world.user_text()?;
+
+    let row = world.row(&["--answer", "accounts=subscription"])?;
+    assert_eq!(
+        (row.status, row.action),
+        (SetupStatus::Missing, SetupAction::Fixed),
+        "{row:?}"
+    );
+    assert_eq!(row.fix.as_deref(), Some(TOKEN_FIX));
+
+    // The token's own command signs in, so it comes before a login command.
+    world.claude("none", false)?;
+    world.codex(false)?;
+    let row = world.row(&[])?;
+    assert_eq!(row.status, SetupStatus::Missing, "{row:?}");
+    assert_eq!(row.fix.as_deref(), Some(TOKEN_FIX));
+    Ok(())
+}
+
+#[test]
+fn setup_accounts_names_the_day_of_the_token_and_warns_from_335_days_on() -> TestResult {
+    let world = World::new()?;
+    world.claude("claude.ai", true)?;
+    world.codex(true)?;
+    world.user_text()?;
+    world.row(&["--answer", "accounts=subscription"])?;
+
+    // 1970-01-01 is no day a token was saved, but one whose name is known.
+    world.token_file(&made_up_token(), SystemTime::UNIX_EPOCH)?;
+    let row = world.row(&[])?;
+    assert_eq!(row.status, SetupStatus::Degraded, "{row:?}");
+    assert!(row.detail.contains("saved on 1970-01-01"), "{row:?}");
+
+    for (days, status, fix) in [
+        (0, SetupStatus::Ok, None),
+        (334, SetupStatus::Ok, None),
+        (335, SetupStatus::Degraded, Some(TOKEN_FIX)),
+        (400, SetupStatus::Degraded, Some(TOKEN_FIX)),
+    ] {
+        world.token(days)?;
+        let row = world.row(&[])?;
+        assert_eq!(
+            (row.status, row.fix.as_deref()),
+            (status, fix),
+            "{days} days: {row:?}"
+        );
+        assert!(row.detail.contains("Claude token saved on "), "{row:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn setup_accounts_says_when_the_saved_file_holds_no_usable_token() -> TestResult {
+    let world = World::new()?;
+    world.claude("claude.ai", true)?;
+    world.codex(true)?;
+    world.user_text()?;
+    world.row(&["--answer", "accounts=subscription"])?;
+
+    let spaced = format!("{}\n{}", made_up_token(), "second-line");
+    for text in ["", "\n", spaced.as_str()] {
+        world.token_file(text, SystemTime::now())?;
+        let row = world.row(&[])?;
+        assert_eq!(
+            (row.status, row.fix.as_deref()),
+            (SetupStatus::Missing, Some(TOKEN_FIX)),
+            "{row:?}"
+        );
+        assert!(row.detail.contains("no usable Claude token"), "{row:?}");
+        assert!(!row.detail.contains("saved on"), "{row:?}");
+        for part in [made_up_token().as_str(), "second-line"] {
+            assert!(!format!("{row:?}").contains(part), "the file is not shown");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn setup_accounts_with_a_token_needs_no_login_of_claude_code() -> TestResult {
+    let world = World::new()?;
+    world.claude("none", false)?;
+    world.codex(true)?;
+    world.user_text()?;
+    world.row(&["--answer", "accounts=subscription"])?;
+
+    for (codex, days, status, fix) in [
+        (true, 0, SetupStatus::Ok, None),
+        (false, 0, SetupStatus::Degraded, Some("codex login")),
+        (true, 400, SetupStatus::Degraded, Some(TOKEN_FIX)),
+        (false, 400, SetupStatus::Degraded, Some(TOKEN_FIX)),
+    ] {
+        world.codex(codex)?;
+        world.token(days)?;
+        let row = world.row(&[])?;
+        assert_eq!(
+            (row.status, row.fix.as_deref()),
+            (status, fix),
+            "codex {codex}, {days} days: {row:?}"
+        );
+        assert!(
+            row.detail.contains("Claude Code is not signed in"),
+            "{row:?}"
+        );
+    }
+
+    // A Claude Code that does not answer.
+    world.stub("claude", "#!/bin/sh\nPATH=/usr/bin:/bin\nexec sleep 40\n")?;
+    world.codex(true)?;
+    world.token(0)?;
+    let row = world.row(&[])?;
+    assert_eq!((row.status, row.fix), (SetupStatus::Ok, None));
+
+    // The token does not stand in for the program.
+    fs::remove_file(world.bin().join("claude"))?;
+    let row = world.row(&[])?;
+    assert_eq!(row.status, SetupStatus::Degraded, "{row:?}");
+    assert_eq!(row.fix.as_deref(), Some("claude auth login"));
+    world.codex(false)?;
+    assert_eq!(world.row(&[])?.status, SetupStatus::Missing);
+    Ok(())
+}
+
+#[test]
+fn setup_accounts_on_an_api_key_or_without_claude_asks_for_no_token() -> TestResult {
+    let world = World::new()?;
+    world.claude("claude.ai", true)?;
+    world.codex(true)?;
+    world.user_text()?;
+    for answer in ["api_key", "none"] {
+        let user = fs::read_to_string(world.user_file())?;
+        let value = edit::literal(&format!("\"{answer}\""))?;
+        let user = edit::apply(&user, &["accounts", "claude", "auth"], &Change::Set(value))?;
+        fs::write(world.user_file(), user)?;
+        let row = world.row(&[])?;
+        assert_eq!((row.status, row.fix), (SetupStatus::Ok, None), "{answer}");
+        assert!(!row.detail.contains("token"), "{answer}: {}", row.detail);
+    }
     Ok(())
 }

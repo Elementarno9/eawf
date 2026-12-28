@@ -33,6 +33,9 @@ const RUN_SHORT_ROOT: &str = "/var/tmp";
 /// The name of a short-root socket folder before its 16 hex digits.
 const SHORT_FOLDER_PREFIX: &str = "eawf-";
 
+/// The name of the Claude token file in the hub home.
+const CLAUDE_TOKEN_FILE: &str = "claude-token";
+
 /// The instance whose Windows pipe name carries no instance part.
 const DEFAULT_INSTANCE: &str = "default";
 
@@ -168,6 +171,7 @@ impl User {
         UserRoots {
             config: self.join(eawf_home, &["config"]),
             hub_home: PathBuf::from(eawf_home),
+            claude_token: self.join(eawf_home, &[CLAUDE_TOKEN_FILE]),
             cache: self.join(eawf_home, &["cache"]),
             endpoint: Endpoint::Socket(self.join(run.as_os_str(), &["hub.sock"])),
             hub_json: self.join(run.as_os_str(), &["hub.json"]),
@@ -197,6 +201,7 @@ impl User {
                 base("XDG_CACHE_HOME", &[".cache"]).as_os_str(),
                 &["eawf", name],
             ),
+            claude_token: self.join(hub_home.as_os_str(), &[CLAUDE_TOKEN_FILE]),
             hub_home,
             endpoint: Endpoint::Socket(self.join(run.as_os_str(), &["hub.sock"])),
             hub_json: self.join(run.as_os_str(), &["hub.json"]),
@@ -207,9 +212,11 @@ impl User {
         let name = instance.as_str();
         let home = self.home.as_os_str();
         let run = self.bindable(self.join(home, &[".eawf-run", name]));
+        let hub_home = self.join(home, &["Library", "Application Support", "eawf", name]);
         UserRoots {
             config: self.join(home, &[".config", "eawf", name]),
-            hub_home: self.join(home, &["Library", "Application Support", "eawf", name]),
+            claude_token: self.join(hub_home.as_os_str(), &[CLAUDE_TOKEN_FILE]),
+            hub_home,
             cache: self.join(home, &["Library", "Caches", "eawf", name]),
             endpoint: Endpoint::Socket(self.join(run.as_os_str(), &["hub.sock"])),
             hub_json: self.join(run.as_os_str(), &["hub.json"]),
@@ -230,6 +237,7 @@ impl User {
             config: self.join(roaming.as_os_str(), &["eawf", name]),
             cache: self.join(hub_home.as_os_str(), &["cache"]),
             hub_json: self.join(hub_home.as_os_str(), &["hub.json"]),
+            claude_token: self.join(hub_home.as_os_str(), &[CLAUDE_TOKEN_FILE]),
             hub_home,
             endpoint: Endpoint::Pipe(Pipe {
                 instance: instance.clone(),
@@ -615,7 +623,8 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     })
 }
 
-/// The four per-instance roots of one user.
+/// The four per-instance roots of one user, and the files in them that
+/// more than one crate names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserRoots {
     /// The configuration folder: the user `config.toml` and `rules.yaml`.
@@ -623,6 +632,9 @@ pub struct UserRoots {
     /// The hub home: the registry, the instance record, logs, Runs and
     /// scratch.
     pub hub_home: PathBuf,
+    /// The file in the hub home that holds the operator's one-year Claude
+    /// token and nothing else, readable by its owner only.
+    pub claude_token: PathBuf,
     /// The cache folder, whose contents may be deleted at any time.
     pub cache: PathBuf,
     /// Where the hub listens.

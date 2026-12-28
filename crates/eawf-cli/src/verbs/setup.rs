@@ -6,10 +6,12 @@ use std::fmt::Write as _;
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::path::Path;
 
+use eawf_cli::setup::claude_token::{self, TokenError};
 use eawf_cli::setup::{self, Context, Item};
 use eawf_layout::User;
 use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_model::setup::{SetupAction, SetupEnvelope, SetupQuestion, SetupRow, SetupStatus};
+use eawf_platform::secret_input::{self, SecretInputError};
 
 use super::{DEV7, Invocation, VERSION, word_not_built};
 use crate::cli::{print_envelope, print_text};
@@ -27,6 +29,13 @@ const AGENT_SESSIONS: [(&str, &str); 2] =
 /// agent session.
 const OWN_TERMINAL: &str = "run eawf setup in your own terminal";
 
+/// The flag that saves the Claude token, and the command with it.
+const CLAUDE_TOKEN: &str = "--claude-token";
+const SAVE_TOKEN: &str = "eawf setup --claude-token";
+
+/// What the terminal shows before it takes the Claude token.
+const TOKEN_PROMPT: &str = "Paste the token that claude setup-token printed, as one line, and press Enter. It is not shown: ";
+
 /// Arguments of `eawf setup`.
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -37,6 +46,10 @@ pub struct Args {
     /// Answer an item's question with one of its option ids.
     #[arg(long, value_name = "item=option")]
     pub answer: Vec<String>,
+    /// Save the one-year token that `claude setup-token` prints, typed at a
+    /// hidden prompt; check nothing else.
+    #[arg(long)]
+    pub claude_token: bool,
     /// Take the recommended option of every question.
     #[arg(long)]
     pub yes: bool,
@@ -55,6 +68,9 @@ pub struct Args {
 /// prompted for `accounts`: the row stays as checked, and its fix sends the
 /// operator to their own terminal.
 ///
+/// With `--claude-token` it reads the Claude token from the terminal and
+/// saves it instead.
+///
 /// # Errors
 ///
 /// Returns the usage error of `--yes`, `--dry-run` and `--uninstall`,
@@ -63,10 +79,12 @@ pub struct Args {
 /// this build does not hold or an option the item does not offer, naming
 /// the valid ids; and of an instance name that does not parse. Refuses
 /// with `operator_identity_refused`, exit 2, an answer to `accounts` from
-/// an agent session, which `CLAUDECODE` or `CODEX_THREAD_ID` marks. Returns
-/// [`Failure::Exit`] with status 1 after printing the rows when one is
-/// missing, and a defect when the home folder or this binary's path is
-/// unknown, or `setup.json` cannot be read, parsed or written.
+/// an agent session, which `CLAUDECODE` or `CODEX_THREAD_ID` marks, and
+/// `--claude-token` from one; [`save_claude_token`] names its other
+/// refusals. Returns [`Failure::Exit`] with status 1 after printing the
+/// rows when one is missing, and a defect when the home folder or this
+/// binary's path is unknown, or `setup.json` cannot be read, parsed or
+/// written.
 pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     let refused = [
         (args.yes, "--yes"),
@@ -79,20 +97,21 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     let items = setup::items();
     let answers = answers(&args.answer, &items)?;
     let session = agent_session(|variable| std::env::var_os(variable).is_some());
-    if answers.contains_key(OPERATOR_ITEM)
-        && let Some((variable, runtime)) = session
-    {
-        return Err(hub_call::refuse(
-            invocation,
-            vec![hub_call::refusal(
-                ErrorCode::OperatorIdentityRefused,
-                format!(
-                    "operator_identity_refused: a {runtime} session ({variable} is set) cannot answer setup item {OPERATOR_ITEM}"
-                ),
-                Some(OPERATOR_ITEM.to_owned()),
-                &format!("run eawf setup --answer {OPERATOR_ITEM}=<option> in your own terminal"),
-            )],
-        ));
+    let operators = if args.claude_token {
+        Some((
+            "save the Claude token",
+            format!("run {SAVE_TOKEN} in your own terminal"),
+        ))
+    } else if answers.contains_key(OPERATOR_ITEM) {
+        Some(("answer setup item accounts", OWN_TERMINAL.to_owned()))
+    } else {
+        None
+    };
+    if let Some((act, fix)) = operators {
+        operator_only(invocation, act, OPERATOR_ITEM, &fix)?;
+    }
+    if args.claude_token {
+        return save_claude_token(&args, invocation);
     }
     let context = context(invocation)?;
     let json = invocation.json || args.plan;
@@ -125,12 +144,111 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Reads the Claude token from the terminal, saves it and prints the file.
+///
+/// # Errors
+///
+/// Returns the usage error of a flag that contradicts the prompt or its
+/// one line of output, of an input that is no terminal, interrupted or not
+/// one whole line, and of text that is no Claude token; none holds a part
+/// of what was typed. Returns a defect when the terminal fails or the file
+/// or its record cannot be written.
+fn save_claude_token(args: &Args, invocation: &Invocation) -> Result<(), Failure> {
+    let contradicting = [
+        (args.plan, "--plan"),
+        (!args.answer.is_empty(), "--answer"),
+        (invocation.json, "--json"),
+        (invocation.no_input, "--no-input"),
+    ];
+    if let Some((_, flag)) = contradicting.iter().find(|(given, _)| *given) {
+        return Err(UsageError {
+            message: format!("{CLAUDE_TOKEN} takes no {flag}: it asks for the token at a prompt"),
+            entity_ref: Some((*flag).to_owned()),
+            remediation: format!("run {SAVE_TOKEN} alone"),
+        }
+        .into());
+    }
+    let context = context(invocation)?;
+    let refused = |cause: String, remediation: String| {
+        Failure::Usage(UsageError {
+            message: format!("no Claude token saved: {cause}"),
+            entity_ref: Some(CLAUDE_TOKEN.to_owned()),
+            remediation,
+        })
+    };
+    let typed = secret_input::read_line(TOKEN_PROMPT).map_err(|error| match error {
+        SecretInputError::NotTerminal => {
+            refused(error.to_string(), format!("run {SAVE_TOKEN} in a terminal"))
+        }
+        SecretInputError::Interrupted
+        | SecretInputError::MoreLines
+        | SecretInputError::TooLong
+        | SecretInputError::NotUnicode => refused(
+            error.to_string(),
+            format!("run {SAVE_TOKEN} again and paste the token as one line"),
+        ),
+        SecretInputError::Io(error) => {
+            Failure::Defect(format!("cannot read the terminal: {error}"))
+        }
+    })?;
+    let file = claude_token::save(&context, &typed).map_err(|error| match error {
+        TokenError::Empty | TokenError::Spaced => refused(
+            error.to_string(),
+            format!("run {SAVE_TOKEN} again and paste the token as one line"),
+        ),
+        TokenError::ApiKey => refused(
+            error.to_string(),
+            format!("run claude setup-token, then {SAVE_TOKEN}; for workers on an API key run eawf config set --user accounts.claude.auth api_key"),
+        ),
+        TokenError::Write(error) => Failure::Defect(format!(
+            "cannot save the Claude token in {}: {error}",
+            context.roots.hub_home.display()
+        )),
+    })?;
+    print_text(&format!(
+        "Claude token saved in {}\nNext: eawf setup\n",
+        file.display()
+    ));
+    Ok(())
+}
+
 /// Returns the variable that marks an agent session, with its runtime;
 /// `None` when `is_set` holds for neither.
 fn agent_session(is_set: impl Fn(&str) -> bool) -> Option<(&'static str, &'static str)> {
     AGENT_SESSIONS
         .into_iter()
         .find(|(variable, _)| is_set(variable))
+}
+
+/// Lets only the operator go on to `act`, which is about `entity_ref`: `fix`
+/// tells an agent session what the operator does in their own terminal.
+///
+/// # Errors
+///
+/// Prints the refusal and returns [`Failure::Exit`] with exit 2,
+/// `operator_identity_refused`, when `CLAUDECODE` or `CODEX_THREAD_ID` marks
+/// an agent session.
+pub(super) fn operator_only(
+    invocation: &Invocation,
+    act: &str,
+    entity_ref: &str,
+    fix: &str,
+) -> Result<(), Failure> {
+    let session = agent_session(|variable| std::env::var_os(variable).is_some());
+    let Some((variable, runtime)) = session else {
+        return Ok(());
+    };
+    Err(hub_call::refuse(
+        invocation,
+        vec![hub_call::refusal(
+            ErrorCode::OperatorIdentityRefused,
+            format!(
+                "operator_identity_refused: a {runtime} session ({variable} is set) cannot {act}"
+            ),
+            Some(entity_ref.to_owned()),
+            fix,
+        )],
+    ))
 }
 
 /// Whether the terminal may ask `question`: every one but the operator's

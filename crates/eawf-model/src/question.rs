@@ -1248,7 +1248,7 @@ impl QuestionSet {
 }
 
 /// The notice the login question shows word for word as its explanation.
-pub const LOGIN_NOTICE: &str = "Claude workers that Eä starts run Anthropic's own Claude Code program on this machine, signed in the way you signed in to it. Eä never sees, copies or stores your login.
+pub const LOGIN_NOTICE: &str = "Claude workers that Eä starts run Anthropic's own Claude Code program on this machine. On your plan they use a one-year token that you make with claude setup-token and give to Eä with eawf setup --claude-token. Eä keeps it in a file only you can read and passes it to Claude workers and nothing else. Eä never reads the login of your own Claude Code.
 
 Anthropic allows the unmodified program on your own plan: \"Nor does it prevent an end user from signing in to the unmodified Claude Code binary with their own Claude subscription\".
 
@@ -1256,13 +1256,18 @@ Anthropic tells products built on its Agent SDK, which Eä workers use by defaul
 
 On a plan login, worker use counts against the same plan limits as your own Claude Code sessions. In 2026 Anthropic announced that this use would be billed apart from plan limits, then paused that change. It is paused, not cancelled. Anthropic says it may enforce its rules without prior notice.
 
-Change this answer later with: eawf config set --user accounts.claude.auth subscription|api_key|none";
+Change this answer later with eawf config set --user accounts.claude.auth followed by one of the words subscription, api_key and none.";
 
 /// What the plan login option shows: the legal page's terms for a plan
 /// login and the driver that keeps to them.
 pub const PLAN_LOGIN_NOTICE: &str = "Anthropic's Claude Code legal page (https://code.claude.com/docs/en/legal-and-compliance) says products built on the Agent SDK should use API-key authentication and does not permit routing requests through Free, Pro, Max or Ultra plan credentials on users' behalf, while it does not prevent an end user from signing in to the unmodified Claude Code binary with their own subscription.
 
 Plan B is providers.claude.driver = cli: Claude workers then run claude -p on the unmodified Claude Code program in place of the Agent SDK. Set it with: eawf config set --user providers.claude.driver cli";
+
+/// How the login question is answered, shown as the intro of its set. The
+/// question's key is not known before the hub opens it, so this names the
+/// command that prints the ones to copy.
+const LOGIN_REPLY: &str = "Answer in your own terminal: eawf question list prints one command for each of the options subscription, api_key and none.";
 
 /// The setting the login question answers.
 const LOGIN_SETTING: &str = "accounts.claude.auth";
@@ -1302,7 +1307,7 @@ pub fn login_question(auth_method: &str) -> Result<(QuestionSet, Question), Doma
     let mut subscription = option(
         "subscription",
         "Use my plan login",
-        "Claude workers run on the login Claude Code holds",
+        "Claude workers run on the one-year token you make with claude setup-token",
         "counts against the plan's limits; the account risk of the notice",
         "worker use kept apart from the operator's own sessions",
     );
@@ -1369,7 +1374,7 @@ pub fn login_question(auth_method: &str) -> Result<(QuestionSet, Question), Doma
         key: "QSET-0001".parse().map_err(refuse)?,
         revision: NonZeroU32::MIN,
         title: "Choose the Claude login".to_owned(),
-        intro: None,
+        intro: Some(LOGIN_REPLY.to_owned()),
         scope_ref: setting,
         asked_by: AskedBy {
             principal: "hub".to_owned(),

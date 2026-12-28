@@ -1646,16 +1646,11 @@ pub(crate) mod testing {
             fs::create_dir_all(&home)?;
             registry.write(&home.join(REGISTRY_FILE))?;
 
-            let credentials = base
-                .join("operator")
-                .join(".claude")
-                .join(".credentials.json");
-            fs::create_dir_all(credentials.parent().ok_or("no parent")?)?;
-            fs::write(&credentials, "{}")?;
             let memory_mb = Arc::new(AtomicU64::new(memory_mb));
             let mut written = Ok(());
             let hub = hub_over(&base, scenario, &memory_mb, |workers| {
-                written = user_file(&workers.user_config, user_layer);
+                written = user_file(&workers.user_config, user_layer)
+                    .and_then(|()| fs::write(&workers.claude_token, "made-up-token"));
                 adjust(workers);
             })?;
             written?;
@@ -1808,7 +1803,7 @@ pub(crate) mod testing {
         let identity = Identity::running(instance.clone(), base.join("hub"));
         let user = User {
             system: System::host(),
-            env: [("EAWF_HOME", base.join("eawf"))]
+            env: [("EAWF_HOME", base.join("hub"))]
                 .into_iter()
                 .collect::<Env>(),
             home: base.join("operator"),

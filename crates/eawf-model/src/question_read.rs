@@ -1,16 +1,19 @@
-//! The requests and answers of `question.open` and `question.read`. A
-//! question set the hub opened reads as the set with its questions; an
-//! imported pending action or open question reads as the legacy row it
-//! is, never dressed as a question set.
+//! The requests and answers of `question.open`, `question.read` and
+//! `question.answer`. A question set the hub opened reads as the set with
+//! its questions; an imported pending action or open question reads as the
+//! legacy row it is, never dressed as a question set.
 
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::job::JobRef;
 use crate::keys::{QuestionKey, QuestionSetKey};
-use crate::question::{Question, QuestionSet};
+use crate::question::{Channel, Question, QuestionSet, Resolution};
 
 /// The request of `question.open`. The hub gives the set and each of its
 /// questions the next free key, so the keys sent only tie the questions
@@ -51,6 +54,51 @@ pub struct QuestionOpenAnswer {
     pub replayed: bool,
 }
 
+/// The request of `question.answer`. It names no principal: the hub seals
+/// under the operator identity of the user file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionAnswerParams {
+    /// The absolute working directory of the client, which selects the
+    /// repository.
+    pub cwd: PathBuf,
+    /// The key of the question set, or of one question of it.
+    pub key: String,
+    /// The ids of the options picked for each question answered.
+    pub option_ids: BTreeMap<QuestionKey, Vec<String>>,
+    /// The labels of the options the operator adds to each question.
+    pub added_options: BTreeMap<QuestionKey, Vec<String>>,
+    /// The operator's free note on each question.
+    pub note: BTreeMap<QuestionKey, String>,
+    /// Whether every question that a bulk answer may cover takes its
+    /// recommended option.
+    pub all_recommended: bool,
+    /// The questions the bulk answer leaves out.
+    pub except: Vec<QuestionKey>,
+    /// The surface that carries the answer.
+    pub channel: Channel,
+    /// The revision of the set the operator saw.
+    pub expected_revision: NonZeroU32,
+    /// The client's name for this request.
+    pub idempotency_key: String,
+}
+
+/// The answer of `question.answer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionAnswer {
+    /// The key of the set that holds the questions.
+    pub set_key: QuestionSetKey,
+    /// The answers sealed, in the set's order; empty when a bulk answer
+    /// covered no question and left each open.
+    pub resolutions: Vec<Resolution>,
+    /// The jobs the answers started; none for a login answer, whose setting
+    /// is written before the seal.
+    pub jobs: Vec<JobRef>,
+    /// Whether this answer repeats the first answer to the same key.
+    pub replayed: bool,
+}
+
 /// The request of `question.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +106,8 @@ pub struct QuestionReadParams {
     /// The absolute working directory of the client, which selects the
     /// repository.
     pub cwd: PathBuf,
-    /// The question to read; `None` lists the questions.
+    /// The question set or question to read; `None` lists the questions. The
+    /// key of a question the hub opened reads the set that holds it.
     #[serde(default)]
     pub key: Option<String>,
     /// The questions a list holds: `waiting`, the default, those that wait
@@ -107,12 +156,13 @@ pub enum Render {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum QuestionView {
-    /// A question set the hub opened, read by its key.
+    /// A question set the hub opened, read by its key or by the key of one
+    /// of its questions.
     Set(Box<OpenedSet>),
     /// One legacy question, read by key.
     One(LegacyQuestion),
     /// The questions of a list, read without a key.
-    List(LegacyQuestions),
+    List(ListedQuestions),
 }
 
 /// A question set the hub opened, with its questions.
@@ -137,10 +187,12 @@ pub struct LegacyQuestion {
     pub done: bool,
 }
 
-/// The legacy questions of a list.
+/// The questions of a list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct LegacyQuestions {
+pub struct ListedQuestions {
+    /// The question sets the hub opened, by key.
+    pub sets: Vec<OpenedSet>,
     /// The rows as the importer stored them: the pending actions, then
     /// the open questions, each by key.
     pub legacy: Vec<Value>,
@@ -158,9 +210,9 @@ mod tests {
             serde_json::from_value(json!({"legacy": {"id": "ACT-0001"}, "done": false})).unwrap();
         assert!(matches!(one, QuestionView::One(_)));
         let list: QuestionView =
-            serde_json::from_value(json!({"legacy": [{"id": "ACT-0001"}]})).unwrap();
+            serde_json::from_value(json!({"sets": [], "legacy": [{"id": "ACT-0001"}]})).unwrap();
         assert!(matches!(list, QuestionView::List(_)));
-        let extra = json!({"legacy": [], "page": null});
+        let extra = json!({"sets": [], "legacy": [], "page": null});
         assert!(serde_json::from_value::<QuestionView>(extra).is_err());
     }
 }

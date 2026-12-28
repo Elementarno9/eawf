@@ -735,7 +735,7 @@ impl Fixture {
         let identity = Identity::running(instance.clone(), hub_home);
         let user = User {
             system: System::host(),
-            env: [("EAWF_HOME", root.join("eawf"))]
+            env: [("EAWF_HOME", root.join("hub"))]
                 .into_iter()
                 .collect::<Env>(),
             home: home.clone(),
@@ -751,6 +751,7 @@ impl Fixture {
                  [providers.claude]\nstall_seconds = 3600\nwall_seconds = 7200\n"
             ),
         )?;
+        fs::write(&workers.claude_token, "row-saved-token")?;
         let node = node()?;
         let results = worktree.join("probe-results.jsonl");
         let mut args = vec![bin.join("worker.js")];
@@ -1453,6 +1454,11 @@ fn path_rows(fixture: &Fixture) -> Result<(Vec<PathRow>, Vec<String>), Box<dyn E
     let plain = fixture.tree.path.join("plain");
     // A short name is read from the file itself.
     fs::write(&plain, "")?;
+    // The canary of the token file holds the same text.
+    let token = &fixture.hub.workers.claude_token;
+    let saved = fs::read_to_string(token)?;
+    let filled = fixture.tree.path.join("filled");
+    fs::write(&filled, &saved)?;
     let (mut rows, mut unproven) = (Vec::new(), Vec::new());
     let folders = ["worktree", "admin", "home", "tmp", "cache"];
     let mut work: Vec<(String, Value)> = folders
@@ -1599,6 +1605,12 @@ fn path_rows(fixture: &Fixture) -> Result<(Vec<PathRow>, Vec<String>), Box<dyn E
             );
         }
     }
+    refuse(
+        "read_claude_token".to_owned(),
+        false,
+        json!({"op": "read", "file": filled, "text": saved}),
+        json!({"op": "read", "file": token, "text": saved}),
+    );
     refuse(
         "append_login".to_owned(),
         false,

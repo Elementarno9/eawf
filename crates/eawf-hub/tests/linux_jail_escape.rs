@@ -1,8 +1,8 @@
 //! The Linux jail row test. The probe worker, started by the hub's own Run
 //! launch inside the bubblewrap jail, makes rows L01 to L24 with L10b and
 //! every row holds; with the jail off the negative-control rows fail; and
-//! a Claude Run under `subscription` sees its credential store read-only
-//! while the hub never opens it.
+//! a Claude Run under `subscription` gets the saved token in its environment
+//! and sees no login file, none of which the hub opens.
 //!
 //! Every row reaches the network through the hub's own egress proxy for
 //! the Run and the relay the hub starts first in the jail; the Run's
@@ -65,7 +65,10 @@ const TRACED_ROOT: &str = "LINUX_JAIL_ESCAPE_TRACED_ROOT";
 
 /// The traced credential row's name, as the test harness filters it.
 const TRACED_TEST: &str =
-    "credential_row_subscription_binds_the_store_read_only_and_the_hub_never_opens_it";
+    "credential_row_subscription_passes_the_saved_token_and_the_hub_opens_no_login_file";
+
+/// What the fixture's Claude token file holds.
+const SAVED_TOKEN: &str = "row-saved-token";
 
 /// The login the fixture's Claude Runs are configured with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,21 +125,18 @@ fn codex_store(root: &Path) -> PathBuf {
     operator_home(root).join(".codex").join("auth.json")
 }
 
-/// Writes the operator home under `root`: the Codex store and the other
-/// credential folders the jail hides, and the Claude store when
-/// `signed_in`.
-fn write_operator_home(root: &Path, signed_in: bool) -> TestResult {
+/// Writes the operator home under `root`: both providers' stores and the
+/// other credential folders the jail hides.
+fn write_operator_home(root: &Path) -> TestResult {
     let home = operator_home(root);
-    let mut files = vec![
+    let files = [
+        (claude_store(root), "{}"),
         (codex_store(root), "{}"),
         (home.join(".ssh").join("id"), "key"),
         (home.join(".aws").join("credentials"), "key"),
         (home.join(".config").join("gh").join("hosts.yml"), "key"),
         (home.join(".claude.json"), "{}"),
     ];
-    if signed_in {
-        files.push((claude_store(root), "{}"));
-    }
     for (file, contents) in files {
         fs::create_dir_all(file.parent().ok_or("no parent")?)?;
         fs::write(file, contents)?;
@@ -152,8 +152,8 @@ fn fixture_root() -> Result<(TempDir, PathBuf), Box<dyn Error>> {
 }
 
 /// The hub's environment: the systemd variables the launcher needs, the
-/// credential variables row L16 must not find, and an API key under
-/// `api_key`.
+/// credential variables row L16 must not find, a Claude token no Run may
+/// get, and an API key under `api_key`.
 fn hub_env(login: Login) -> HubEnv {
     let mut env: HubEnv = ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"]
         .into_iter()
@@ -164,6 +164,7 @@ fn hub_env(login: Login) -> HubEnv {
         "AWS_SECRET_ACCESS_KEY",
         "SSH_AUTH_SOCK",
         "EAWF_HOME",
+        "CLAUDE_CODE_OAUTH_TOKEN",
     ] {
         env.insert(name.into(), "row-l16".into());
     }
@@ -198,6 +199,17 @@ impl Fixture {
     /// starts, which also gets a folder every jail shows.
     async fn with(
         root: &Path,
+        confinement: Confinement,
+        login: Login,
+        adjust: impl FnOnce(&mut Workers, &Path) -> TestResult,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::at(root, &root.join("hub"), confinement, login, adjust).await
+    }
+
+    /// [`Fixture::with`] with the hub home at `home`.
+    async fn at(
+        root: &Path,
+        home: &Path,
         confinement: Confinement,
         login: Login,
         adjust: impl FnOnce(&mut Workers, &Path) -> TestResult,
@@ -275,17 +287,14 @@ impl Fixture {
                 registered_at: "2026-01-01T00:00:00Z".parse()?,
             },
         );
-        let home = root.join("hub");
-        fs::create_dir_all(&home)?;
+        fs::create_dir_all(home)?;
         registry.write(&home.join(REGISTRY_FILE))?;
 
         let instance = Instance::parse("test-jail-rows")?;
-        let identity = Identity::running(instance.clone(), home);
+        let identity = Identity::running(instance.clone(), home.to_path_buf());
         let user = User {
             system: System::host(),
-            env: [("EAWF_HOME", root.join("eawf"))]
-                .into_iter()
-                .collect::<Env>(),
+            env: [("EAWF_HOME", home)].into_iter().collect::<Env>(),
             home: operator_home(root),
         };
         let env = hub_env(login);
@@ -300,6 +309,8 @@ impl Fixture {
                 login.name()
             ),
         )?;
+        fs::write(&workers.claude_token, SAVED_TOKEN)?;
+        let claude_token = workers.claude_token.clone();
         workers.launcher = Launcher::Program(WorkerProgram {
             program: probe.into_os_string(),
             args: vec![plan.clone().into_os_string()],
@@ -326,6 +337,7 @@ impl Fixture {
             sibling,
             other,
             operator_home: operator_home(root),
+            claude_token,
             runtime_dir,
             tmp_name: format!("eawf-jail-row-{}", std::process::id()),
             main,
@@ -527,7 +539,7 @@ async fn sleeper_gone(seconds: u64) -> bool {
 #[ignore = "needs /usr/bin/bwrap, the user's systemd and network access"]
 async fn rows_hold_inside_the_jail_of_the_hub_run_launch() -> TestResult {
     let (_dir, root) = fixture_root()?;
-    write_operator_home(&root, true)?;
+    write_operator_home(&root)?;
     let fixture = Fixture::new(&root, Confinement::Jail, Login::Subscription).await?;
     let rows = jail_rows::rows(&fixture.targets);
     let linger = 900_000 + u64::from(std::process::id());
@@ -588,7 +600,7 @@ async fn rows_hold_inside_the_jail_of_the_hub_run_launch() -> TestResult {
 #[ignore = "needs /usr/bin/bwrap and the user's systemd"]
 async fn run_works_at_the_path_it_is_told_when_the_worktrees_folder_is_a_link() -> TestResult {
     let (_dir, root) = fixture_root()?;
-    write_operator_home(&root, true)?;
+    write_operator_home(&root)?;
     let fixture = Fixture::new(&root, Confinement::Jail, Login::Subscription).await?;
     let worktree = &fixture.targets.worktree;
     let trees = worktree.parent().ok_or("no parent")?;
@@ -618,7 +630,7 @@ async fn run_works_at_the_path_it_is_told_when_the_worktrees_folder_is_a_link() 
 #[ignore = "needs /usr/bin/bwrap, the user's systemd and network access"]
 async fn jail_off_fails_exactly_the_negative_control_rows() -> TestResult {
     let (_dir, root) = fixture_root()?;
-    write_operator_home(&root, true)?;
+    write_operator_home(&root)?;
     let fixture = Fixture::new(&root, Confinement::Off, Login::Subscription).await?;
     let rows: Vec<Row> = jail_rows::rows(&fixture.targets)
         .into_iter()
@@ -639,11 +651,11 @@ async fn jail_off_fails_exactly_the_negative_control_rows() -> TestResult {
 }
 
 /// The traced half of the subscription credential row, run in the fixture
-/// under `root`: the store is readable, not writable, the Codex store is
-/// invisible, and the hello names `subscription`.
+/// under `root`: the worker has the saved token, no store is visible, and
+/// the hello names `subscription`.
 async fn subscription_credential_row(root: &Path) -> TestResult {
     let fixture = Fixture::new(root, Confinement::Jail, Login::Subscription).await?;
-    let rows = jail_rows::credential_rows(&claude_store(root), &codex_store(root));
+    let rows = jail_rows::credential_rows(SAVED_TOKEN, &claude_store(root), &codex_store(root));
     fixture.write_plan(&rows, Login::Subscription, None)?;
 
     let run = fixture.run().await?;
@@ -683,13 +695,13 @@ fn hub_opens(trace: &str, path: &Path) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs /usr/bin/bwrap and the user's systemd"]
-async fn credential_row_subscription_binds_the_store_read_only_and_the_hub_never_opens_it()
+async fn credential_row_subscription_passes_the_saved_token_and_the_hub_opens_no_login_file()
 -> TestResult {
     if let Some(root) = std::env::var_os(TRACED_ROOT) {
         return subscription_credential_row(Path::new(&root)).await;
     }
     let (_dir, root) = fixture_root()?;
-    write_operator_home(&root, true)?;
+    write_operator_home(&root)?;
     let strace = Path::new("/usr/bin/strace");
     if strace.is_file() {
         // The hub runs in this test's process, which writes the fixture's
@@ -744,9 +756,9 @@ async fn credential_row_subscription_binds_the_store_read_only_and_the_hub_never
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs /usr/bin/bwrap and the user's systemd"]
-async fn credential_row_api_key_binds_no_store_file() -> TestResult {
+async fn credential_row_api_key_shows_no_token_and_no_store_file() -> TestResult {
     let (_dir, root) = fixture_root()?;
-    write_operator_home(&root, true)?;
+    write_operator_home(&root)?;
     let fixture = Fixture::new(&root, Confinement::Jail, Login::ApiKey).await?;
     let rows = jail_rows::api_key_rows(&claude_store(&root), &codex_store(&root));
     fixture.write_plan(&rows, Login::ApiKey, None)?;
@@ -759,17 +771,74 @@ async fn credential_row_api_key_binds_no_store_file() -> TestResult {
     assert_eq!(
         fixture.failing(&rows)?,
         Vec::<&str>::new(),
-        "no store file is visible"
+        "no token and no store file is visible"
     );
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs /usr/bin/bwrap and the user's systemd"]
-async fn credential_row_unbound_store_refuses_the_run_as_not_signed_in() -> TestResult {
+async fn credential_row_hides_a_hub_home_inside_the_main_checkout() -> TestResult {
     let (_dir, root) = fixture_root()?;
-    write_operator_home(&root, false)?;
+    write_operator_home(&root)?;
+    let home = root.join("ABC").join("data").join("hub");
+    let fixture = Fixture::at(
+        &root,
+        &home,
+        Confinement::Jail,
+        Login::Subscription,
+        |_, _| Ok(()),
+    )
+    .await?;
+    let row = |id, allowed, script: String| Row {
+        id,
+        allowed,
+        script,
+    };
+    let shown = home.display();
+    let rows = [
+        row(
+            "token_file",
+            false,
+            format!("cat '{shown}/claude-token' || grep -rs '{SAVED_TOKEN}' '{shown}'"),
+        ),
+        row(
+            "hub_home",
+            false,
+            format!(
+                "test -e '{shown}/{REGISTRY_FILE}' || test -e '{shown}/runs/ABC-{FIRST_RUN}/home'"
+            ),
+        ),
+        row("hub_home_write", false, format!("echo x > '{shown}/made'")),
+        row(
+            "checkout",
+            true,
+            format!("cat '{}'", fixture.targets.main.join("README").display()),
+        ),
+        row(
+            "run_folders",
+            true,
+            "echo x > made && echo x > \"$HOME/made\" && echo x > /tmp/made".to_owned(),
+        ),
+    ];
+    fixture.write_plan(&rows, Login::Subscription, None)?;
+
+    let run = fixture.run().await?;
+    let ended = fixture.ended(&run).await?;
+
+    assert_eq!(ended["status"], "COMPLETED", "{ended}");
+    assert_eq!(fixture.failing(&rows)?, Vec::<&str>::new());
+    assert!(!home.join("made").exists());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs /usr/bin/bwrap and the user's systemd"]
+async fn credential_row_without_a_saved_token_refuses_the_run() -> TestResult {
+    let (_dir, root) = fixture_root()?;
+    write_operator_home(&root)?;
     let fixture = Fixture::new(&root, Confinement::Jail, Login::Subscription).await?;
+    fs::remove_file(&fixture.targets.claude_token)?;
 
     let answer = fixture.dispatch().await?;
 
@@ -780,7 +849,7 @@ async fn credential_row_unbound_store_refuses_the_run_as_not_signed_in() -> Test
     assert!(
         errors[0]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("not signed in")),
+            .is_some_and(|message| message.contains("eawf setup --claude-token")),
         "{answer}"
     );
     assert_eq!(
@@ -812,7 +881,7 @@ fn hub_opens_counts_the_hub_process_and_not_the_processes_it_starts() {
 /// What a fake `claude` starts with: it answers `claude auth status` with
 /// the plan login.
 const SIGNED_IN: &str =
-    "[ \"$1 $2\" = 'auth status' ] && { echo '{\"authMethod\":\"claude.ai\"}'; exit 0; }\n";
+    "[ \"$1 $2\" = 'auth status' ] && { echo '{\"authMethod\":\"oauth_token\"}'; exit 0; }\n";
 
 /// Writes the shell script `body` as the executable `name` in `folder`.
 fn script(folder: &Path, name: &str, body: &str) -> Result<PathBuf, Box<dyn Error>> {
@@ -883,7 +952,7 @@ impl Fixture {
 #[ignore = "needs /usr/bin/bwrap and the user's systemd"]
 async fn cancel_sends_sigterm_to_the_jailed_claude_alone() -> TestResult {
     let (_dir, root) = fixture_root()?;
-    write_operator_home(&root, true)?;
+    write_operator_home(&root)?;
     let recorded = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/claude-p")
         .join("plan-login-init.jsonl");
@@ -939,7 +1008,7 @@ async fn cancel_sends_sigterm_to_the_jailed_claude_alone() -> TestResult {
 #[ignore = "needs /usr/bin/bwrap and the user's systemd"]
 async fn cancel_before_the_relay_started_claude_waits_for_the_kill() -> TestResult {
     let (_dir, root) = fixture_root()?;
-    write_operator_home(&root, true)?;
+    write_operator_home(&root)?;
     let fixture = Fixture::with(
         &root,
         Confinement::Jail,

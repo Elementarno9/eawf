@@ -563,7 +563,7 @@ fn segment_matches(pattern: &str, segment: &str) -> bool {
 }
 
 /// Whether `key` is the catalogue key `pattern`.
-fn is_key(pattern: &str, key: &str) -> bool {
+pub(crate) fn is_key(pattern: &str, key: &str) -> bool {
     pattern.split('.').count() == key.split('.').count()
         && pattern
             .split('.')

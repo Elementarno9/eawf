@@ -5731,7 +5731,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_retry_after_a_sign_in_while_the_hub_was_down_starts_at_boot() -> TestResult {
+    async fn a_retry_after_a_new_login_token_while_the_hub_was_down_starts_at_boot() -> TestResult {
         let fixture = fixture("report").await?;
         let state = state(&fixture).await?;
         // The question of an earlier expiry still waits, so this one opened
@@ -5745,14 +5745,9 @@ mod tests {
         let retry = queued(&state, "RUN-00000002", TASK, Some(&run)).await?;
         paused(&state, None, eawf_store::record::PauseCause::LoginExpired).await?;
         kill(&fixture, state).await?;
-        let login = fixture
-            .hub
-            .workers
-            .operator_home
-            .join(".claude/.credentials.json");
         fs::File::options()
             .write(true)
-            .open(login)?
+            .open(&fixture.hub.workers.claude_token)?
             .set_modified(std::time::SystemTime::now())?;
 
         boots(&fixture).await?;
@@ -5763,7 +5758,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_retry_at_boot_pauses_only_for_a_run_launched_after_the_sign_in() -> TestResult {
+    async fn a_retry_at_boot_pauses_the_login_only_for_a_run_launched_after_the_token() -> TestResult
+    {
         use std::time::{Duration, SystemTime};
 
         for launched_after in [false, true] {
@@ -5780,21 +5776,16 @@ mod tests {
             });
             write(&state, Body::RunLaunch(serde_json::from_value(launch)?)).await?;
             let second = Duration::from_secs(1);
-            let signed_in = if launched_after {
+            let saved = if launched_after {
                 SystemTime::now() - second
             } else {
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 SystemTime::now()
             };
-            let login = fixture
-                .hub
-                .workers
-                .operator_home
-                .join(".claude/.credentials.json");
             fs::File::options()
                 .write(true)
-                .open(login)?
-                .set_modified(signed_in)?;
+                .open(&fixture.hub.workers.claude_token)?
+                .set_modified(saved)?;
             tokio::time::sleep(Duration::from_millis(5)).await;
             failed(&state, &run, eawf_model::run::RunExitClass::LoginExpired).await?;
             let retry = queued(&state, "RUN-00000002", TASK, Some(&run)).await?;
@@ -5813,7 +5804,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_retry_on_an_api_key_starts_at_boot_without_a_new_pause() -> TestResult {
-        let fixture = fixture("report").await?;
+        let fixture = fixture_with("report", |workers| {
+            workers
+                .env
+                .insert("ANTHROPIC_API_KEY".into(), "made-up".into());
+        })
+        .await?;
         fs::write(
             &fixture.hub.workers.user_config,
             "schema_version = \"2.0\"\n[accounts.claude]\nauth = \"api_key\"\n",
