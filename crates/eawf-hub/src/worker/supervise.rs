@@ -6268,7 +6268,7 @@ exec "$0" report"#,
     /// byte more.
     const DEAF: &str = r#"
 exec 3<&0
-"$0" no_report < /dev/null | head -n 1
+"$0" no_report < /dev/null 2> /dev/null | head -n 1
 i=0
 while [ $i -lt 1000 ]; do
   i=$((i + 1))
@@ -6282,7 +6282,7 @@ while printf x | dd of=/dev/fd/3 oflag=nonblock conv=nocreat,notrunc bs=1 count=
     /// and then makes the file `closed` in the folder `$1`: by then the hub
     /// has set when it kills the worker.
     const TOLD: &str = r#"
-"$0" no_report < /dev/null | head -n 1
+"$0" no_report < /dev/null 2> /dev/null | head -n 1
 cat > /dev/null
 : > "$1/closed"
 "#;
@@ -6477,7 +6477,7 @@ cat > /dev/null
         let pid = marks.path().join("pid");
         let script = format!(
             r#"echo $$ > '{}'
-"$0" no_report < /dev/null | head -n 1
+"$0" no_report < /dev/null 2> /dev/null | head -n 1
 exec < /dev/null
 printf '{{"kind":"tool.call","id":1,"operation":"question.read","params":{{}}}}\n'
 exec sleep 600"#,
@@ -6566,7 +6566,7 @@ exec sleep 600"#,
     async fn run_that_stalls_past_its_wall_time_goes_on_when_it_answers_the_reminder() -> TestResult
     {
         let script = r#"
-"$0" no_report < /dev/null | head -n 1
+"$0" no_report < /dev/null 2> /dev/null | head -n 1
 while [ ! -e "$1/go" ]; do sleep 0.02; done
 printf '{"kind":"event","payload":{"type":"noise"}}\n'
 exec sleep 600"#;
@@ -6613,7 +6613,7 @@ exec sleep 600"#;
     {
         let script = r#"
 exec 3<&0
-"$0" no_report < /dev/null | head -n 1
+"$0" no_report < /dev/null 2> /dev/null | head -n 1
 for size in 4096 1; do
   while printf "%${size}s" x | dd of=/dev/fd/3 oflag=nonblock conv=nocreat,notrunc bs="$size" count=1 2> /dev/null; do :; done
 done
@@ -6948,7 +6948,7 @@ exec "$0" crash"#,
         for stray in [
             r#"echo 'npm notice'"#,
             r#"printf '{"kind":"tool.call","id":9,"operation":"question.read","params":{}}\n'"#,
-            r#""$0" report < /dev/null | head -n 1"#,
+            r#""$0" report < /dev/null 2> /dev/null | head -n 1"#,
         ] {
             let launcher = shell_worker(&format!(r#""$0" report; {stray}"#))?;
             let fixture = Fixture::new(launcher, SUBSCRIPTION).await?;
@@ -7008,7 +7008,7 @@ exec "$0" crash"#,
         let pid = fs::canonicalize(root.path())?.join("pid");
         let script = format!(
             r#"echo $$ > '{}'
-"$0" no_report < /dev/null | head -n 1
+"$0" no_report < /dev/null 2> /dev/null | head -n 1
 printf '{{"kind":"guard.judge","id":1,"run":"%s","tool":"Bash","class":"fs.read_path","target_class":"outside","input_digest":"sha256:%064d"}}\n' "$EAWF_RUN" 0
 exec sleep 45"#,
             pid.display()
@@ -7538,7 +7538,7 @@ echo work > draft
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_cancelled_author_ends_its_reviewer_run_first() -> TestResult {
             // The reviewer heeds no cancel, so it lives until the hub kills it.
-            let stubborn = r#""$0" no_report < /dev/null | head -n 1; exec sleep 600"#;
+            let stubborn = r#""$0" no_report < /dev/null 2> /dev/null | head -n 1; exec sleep 600"#;
             let fixture = asking(&["outside"], stubborn).await?;
             fixture.run().await?;
             fixture.wait_for("run.phase", REVIEWER, |_| true).await?;
@@ -7660,7 +7660,7 @@ echo work > draft
         // The worker would go on for ten minutes after its third request.
         let script = format!(
             r#"echo $$ > '{}'
-"$0" no_report < /dev/null | head -n 1
+"$0" no_report < /dev/null 2> /dev/null | head -n 1
 for id in 1 2 3; do
   printf '{{"kind":"guard.judge","id":%s,"run":"%s","tool":"Read","class":"fs.read_path","target_class":"folder_%s","input_digest":"sha256:%064d"}}\n' "$id" "$EAWF_RUN" "$id" 0
 done
@@ -8332,7 +8332,7 @@ while read -r l; do :; done
             let marks = tempfile::tempdir()?;
             let go = marks.path().join("go");
             let script = format!(
-                r#""$0" no_report < /dev/null | head -n 1
+                r#""$0" no_report < /dev/null 2> /dev/null | head -n 1
 while [ ! -e '{}' ]; do sleep 0.02; done"#,
                 go.display()
             );
@@ -8718,7 +8718,7 @@ tail -n +2 '{0}/lines'"#,
     async fn a_reviewer_run_that_hangs_counts_as_a_denial_only_after_its_hello() -> TestResult {
         for (greets, phase) in [(true, "hello"), (false, "spawned")] {
             let hello = if greets {
-                r#""$0" no_report < /dev/null | head -n 1;"#
+                r#""$0" no_report < /dev/null 2> /dev/null | head -n 1;"#
             } else {
                 ""
             };

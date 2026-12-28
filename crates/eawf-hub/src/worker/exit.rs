@@ -1876,7 +1876,7 @@ mod tests {
                 program: "sh".into(),
                 args: vec![
                     "-c".into(),
-                    r#""$0" no_report < /dev/null | head -n 1; kill -9 $$"#.into(),
+                    r#""$0" no_report < /dev/null 2> /dev/null | head -n 1; kill -9 $$"#.into(),
                     fake_worker()?.into_os_string(),
                 ],
                 folders: Vec::new(),
