@@ -136,7 +136,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     impl super::DecisionSink for Unrecorded {
-        fn record(&self, _decision: eawf_jail::proxy::rules::EgressDecision) {}
+        fn record(
+            &self,
+            _decision: eawf_jail::proxy::rules::EgressDecision,
+        ) -> Result<(), eawf_jail::proxy::server::NotRecorded> {
+            Ok(())
+        }
     }
 
     /// Serves a gate's proxy under `profile` for a repository whose `origin`

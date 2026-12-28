@@ -2170,10 +2170,11 @@ fn serve_proxy(
     #[cfg(target_os = "linux")]
     eawf_layout::private_socket_folder(&socket, eawf_layout::SocketAccess::Bind)
         .map_err(|error| format!("jail_unavailable: the egress proxy cannot listen: {error}"))?;
-    let sink: Arc<dyn DecisionSink> = decisions.clone();
-    let review = reviews
-        .of_proxy(decisions)
-        .map(|asked| -> Arc<dyn HostReview> { asked });
+    let (sink, review): (Arc<dyn DecisionSink>, Option<Arc<dyn HostReview>>) =
+        match reviews.of_proxy(decisions) {
+            Some(asked) => (asked.clone(), Some(asked)),
+            None => (decisions.clone(), None),
+        };
     egress::serve(&socket, &policy, provider, &start.egress, sink, review).map_err(|error| {
         let listens = if cfg!(target_os = "linux") {
             socket.display().to_string()
@@ -2329,6 +2330,9 @@ async fn work(
 /// whose Batch is not known, is recorded on the Run as a `run.error` with
 /// its code, and the Run stays COMPLETED. A cancel that comes before the
 /// hook passed stops the hook and makes `ending` CANCELLED, with no commit.
+/// A refusal of the gate's proxy that was not recorded keeps the report from
+/// sealing as one of the worker's does: nothing is committed and `ending` is
+/// FAILED with the error `denial_unrecorded`.
 async fn commit(
     run: &RunContext<'_>,
     main: &Path,
@@ -2384,24 +2388,48 @@ async fn commit(
             return;
         }
     };
-    let committed =
-        crate::jail::commit::commit_reported(run.state, reported, gate, controls.cancelled()).await;
-    // The hook is gone, so its proxy goes too.
-    drop(proxy);
-    match committed {
-        Ok(_) => {}
+    // Asked between the hook and the commit: a Run that ends refused leaves
+    // no commit. The proxy goes first, so it refuses nothing after that.
+    let sealed = move || {
+        drop(proxy);
+        run.decisions.seal()
+    };
+    let committed = crate::jail::commit::commit_reported(
+        run.state,
+        reported,
+        gate,
+        controls.cancelled(),
+        sealed,
+    )
+    .await;
+    let error = match committed {
+        Ok(_) => return,
         Err(CommitError::Cancelled { request }) => {
             let settled = exit::settle(Some(RunExitClass::Cancelled));
             ending.status = settled.status;
             ending.exit_class = settled.exit_class;
             ending.salvaged = settled.salvaged;
             ending.request = Some(request);
+            return;
         }
-        Err(error) => {
-            run.recorder
-                .error(error.code().to_owned(), error.to_string())
-                .await;
-        }
+        Err(error) => error,
+    };
+    if !matches!(error, CommitError::Unrecorded(_)) {
+        run.recorder
+            .error(error.code().to_owned(), error.to_string())
+            .await;
+    }
+    // Also after a hook that failed, which the refusal may have caused, but
+    // not over a commit that stands without its step.
+    if !matches!(error, CommitError::Store(_))
+        && let Err(unrecorded) = run.decisions.seal()
+    {
+        let class = ending.exit_class.unwrap_or(RunExitClass::NoReport);
+        let settled = exit::settle(Some(class));
+        ending.status = settled.status;
+        ending.exit_class = settled.exit_class;
+        ending.salvaged = settled.salvaged;
+        ending.error = Some(("denial_unrecorded".to_owned(), unrecorded.to_string()));
     }
 }
 
@@ -3524,8 +3552,7 @@ impl<'a> Session<'a, '_> {
             judge::answer(request, self.profile)
         };
         let until = Instant::now() + REVIEW_LIMIT;
-        let first = answer.judgement();
-        self.decisions.judged(request, &first).await;
+        let first = self.decisions.judged(request, answer.judgement()).await;
         self.judgement(request.id, first).await;
         if let judge::Answer::Review { rule, tier } = answer {
             self.to_review.push_back(ToReview {
@@ -9049,6 +9076,124 @@ printf 'unlisted\n' > unlisted.txt
         }
     }
 
+    /// How long a session may take to judge one call: less than the time
+    /// after which the test runner kills the test.
+    const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+    /// The one line a worker reads after it asked to call a tool of `class`,
+    /// which the rules allow, in a session that records in `decisions`.
+    async fn answer_to(
+        fixture: &Fixture,
+        gated: &Gated,
+        decisions: &super::Decisions,
+        class: &str,
+    ) -> Result<Value, Box<dyn Error>> {
+        use tokio::io::AsyncReadExt as _;
+
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let start = &gated.start;
+        let recorder = Recorder {
+            state: &state,
+            run: &start.run,
+            limited: AtomicBool::new(false),
+        };
+        let reviews = super::Reviews::new(
+            Arc::clone(&fixture.hub),
+            Arc::clone(&state),
+            (start.run.clone(), start.task.clone()),
+            start.profile,
+            None,
+        );
+        let mut channels = fixture.hub.workers.register(&start.run, state.project());
+        let (input, mut worker) = tokio::io::duplex(4096);
+        let scheduler = &fixture.hub.scheduler;
+        let mut session = super::Session {
+            recorder: &recorder,
+            decisions,
+            reviews: &reviews,
+            greeted: None,
+            profile: start.profile,
+            auth: start.auth,
+            provider: start.route.provider,
+            stdin: Some(Box::new(input)),
+            hello: None,
+            provider_session: None,
+            first_event_seen: false,
+            report: None,
+            controls: &mut channels.controls,
+            cancel: None,
+            kill_at: None,
+            stop: None,
+            error: None,
+            observed: super::Observed::default(),
+            token_cap: None,
+            salvage: false,
+            steer: None,
+            oom: None,
+            state: &state,
+            scheduler,
+            stall: super::StallWatch::new(
+                &scheduler.stalls,
+                &fixture.hub.workers.user_config,
+                start,
+                state.project(),
+            ),
+            to_review: std::collections::VecDeque::new(),
+        };
+        let request = super::GuardJudge {
+            id: 1,
+            run: start.run.clone(),
+            tool: "Bash".to_owned(),
+            class: class.to_owned(),
+            target_class: "manifest".to_owned(),
+            input_digest: super::EMPTY_DIGEST.to_owned().try_into()?,
+        };
+        tokio::time::timeout(ANSWER_WAIT, session.judge(&request))
+            .await
+            .map_err(|_| "the session judges no call")?;
+        // Closes the worker's input, so the read ends.
+        drop(session);
+        let mut line = String::new();
+        tokio::time::timeout(ANSWER_WAIT, worker.read_to_string(&mut line))
+            .await
+            .map_err(|_| "the session holds the worker's input open")??;
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unwritten_allow_of_a_tool_call_reaches_the_worker_as_a_refusal() -> TestResult {
+        let fixture = Fixture::new(scenario("report")?, SUBSCRIPTION).await?;
+        let gated = Gated::new(&fixture).await?;
+        let lost = super::Decisions::new(
+            gated.start.run.clone(),
+            super::store_activity(gated.start.activity),
+            super::EMPTY_DIGEST.to_owned().try_into()?,
+            Arc::new(crate::repo_state::RepoState::read_only(
+                PROJECT.parse()?,
+                repo_at(&fixture.main),
+                crate::index::Index::default(),
+            )),
+            gated.folders.tmp.join(super::REFUSAL_FILE),
+        );
+
+        let refused = answer_to(&fixture, &gated, &lost, "deps.add").await?;
+        let text = refused.to_string();
+        assert!(text.contains("\"denied\":true"), "{text}");
+        assert!(text.contains("\"rule_id\":\"deps.add\""), "{text}");
+        assert!(text.contains("could not be recorded"), "{text}");
+        let run = gated.start.run.as_str();
+        assert_eq!(fixture.of("sandbox_decision", run)?, Vec::<Value>::new());
+
+        let allowed = answer_to(&fixture, &gated, &gated.decisions, "deps.add").await?;
+        assert!(!allowed.to_string().contains("denied"), "{allowed}");
+        let rows = fixture.of("sandbox_decision", run)?;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["decision"], "allow");
+        Ok(())
+    }
+
     /// Dispatches the fixture's Task as a dispatch does, with the Run
     /// naming `batch` as the Task's Batch.
     ///
@@ -9273,6 +9418,77 @@ printf 'unlisted\n' > unlisted.txt
         }
         let home = format!("HOME={}\n", home.join("gate-home").display());
         assert!(environment.contains(&home), "{environment}");
+        Ok(())
+    }
+
+    /// A hook that waits while the gate's proxy refuses it a host whose row
+    /// cannot be written, and then exits with `status`.
+    ///
+    /// Returns the fixture, the head of the main checkout before the Run and
+    /// the Run, which ended.
+    async fn unrecorded_in_the_hook(
+        status: u8,
+    ) -> Result<(Fixture, String, String), Box<dyn Error>> {
+        let fixture = Fixture::new(editing_worker()?, SUBSCRIPTION).await?;
+        let base = fixture.main.parent().ok_or("no parent")?;
+        let (started, finish) = (base.join("hook-started"), base.join("finish"));
+        install_hook(
+            &fixture.main,
+            &format!(
+                "#!/bin/sh\n: > '{}'\nuntil [ -e '{}' ]; do sleep 0.02; done\nexit {status}\n",
+                started.display(),
+                finish.display()
+            ),
+        )?;
+        let head = git_out(&fixture.main, &["rev-parse", "HEAD"])?;
+        let run = run_in_batch(&fixture, "BAT-0001").await?;
+        let deadline = tokio::time::Instant::now() + RECORD_WAIT;
+        while !started.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "no hook ran");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // A folder in the place of the run log's file, while the one refusal
+        // is recorded, refuses its row alone.
+        let log = fs::read_dir(repo_at(&fixture.main).runtime_path(RuntimeKind::Log))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("run-"))
+            })
+            .ok_or("no run log")?;
+        let kept = base.join("kept.jsonl");
+        fs::rename(&log, &kept)?;
+        fs::create_dir(&log)?;
+        let socket = fixture.run_home(&run).join("gate-proxy.sock");
+        let refused = connect_reply(socket, "refused.example").await;
+        fs::remove_dir(&log)?;
+        fs::rename(&kept, &log)?;
+        fs::write(&finish, "")?;
+        assert!(refused?.starts_with("HTTP/1.1 403 "));
+        fixture.ended(&run).await?;
+        Ok((fixture, head, run))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn denial_unrecorded_in_the_hook_ends_the_run_with_no_commit() -> TestResult {
+        for (status, codes) in [
+            (0, &["denial_unrecorded"][..]),
+            (3, &["pre_commit_failed", "denial_unrecorded"][..]),
+        ] {
+            let (fixture, head, run) = unrecorded_in_the_hook(status).await?;
+
+            let ended = fixture.ended(&run).await?;
+            assert_eq!(ended["status"], "FAILED", "hook exit {status}: {ended}");
+            assert_eq!(ended["exit_class"], "no_report", "{ended}");
+            let errors = fixture.of("run.error", &run)?;
+            let found: Vec<&Value> = errors.iter().map(|error| &error["code"]).collect();
+            assert_eq!(found, codes, "{errors:?}");
+            assert!(fixture.of("sandbox_decision", &run)?.is_empty());
+            let tree = repo_at(&fixture.main).worktree("abc-0001");
+            assert_eq!(git_out(&tree, &["rev-parse", "HEAD"])?, head);
+            assert!(fixture.of("batch.step", &run)?.is_empty());
+        }
         Ok(())
     }
 

@@ -5,9 +5,10 @@
 //! proxy, becomes one `sandbox_decision` row of the Run log, and each
 //! refusal is also appended to the Run's refusal file, which the Codex
 //! result hook reads to annotate a tool result. The row carries a class
-//! and a target class, never the host, the URL or the path of the call. A
-//! refusal whose row cannot be written keeps the Run's report from
-//! sealing.
+//! and a target class, never the host, the URL or the path of the call. An
+//! allow whose row cannot be written becomes a refusal, which counts as no
+//! denial; a refusal whose row cannot be written keeps the Run's report
+//! from sealing.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -17,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use eawf_hook::rules::RuleId;
 use eawf_jail::activity::EgressClass;
 use eawf_jail::proxy::rules::{EgressDecision, HostClass, Verdict};
-use eawf_jail::proxy::server::DecisionSink;
+use eawf_jail::proxy::server::{DecisionSink, NotRecorded};
 use eawf_model::keys::{Digest, RunKey};
 use eawf_model::worker::{GuardJudge, Judgement, Refusal, RefusalTier};
 use eawf_store::log::NewRecord;
@@ -25,7 +26,7 @@ use eawf_store::record::{
     Activity, Body, DecidedBy, DecisionTier, GrantScope, SandboxDecision, SandboxVerdict,
 };
 
-use crate::jail::judge::wire_refusal;
+use crate::jail::judge::{unrecorded, wire_refusal};
 use crate::repo_state::RepoState;
 
 /// The name of a Run's refusal file in its private temporary folder, one
@@ -115,54 +116,72 @@ impl Decisions {
     /// Records the hub's `judgement` of the worker's `request`. An allow
     /// or a deny is one row; a review is no decision yet, so it records
     /// nothing until its second answer comes.
-    pub async fn judged(&self, request: &GuardJudge, judgement: &Judgement) {
+    ///
+    /// Returns the judgement the worker may be given: `judgement`, or the
+    /// hub's refusal in the place of an allow whose row was not written.
+    #[must_use = "an allow that was not recorded must not reach the worker"]
+    pub async fn judged(&self, request: &GuardJudge, judgement: Judgement) -> Judgement {
         self.decided(request, judgement, DecidedBy::Rule, Some(GrantScope::Once))
-            .await;
+            .await
     }
 
     /// Records the reviewer Run `reviewer`'s `judgement` of the worker's
     /// `request`, given now or kept from an equal call, as one row decided
     /// by that Run, an allow holding for `scope`; `None` for a refusal.
+    ///
+    /// Returns the judgement the worker may be given, as
+    /// [`Decisions::judged`] does.
+    #[must_use = "an allow that was not recorded must not reach the worker"]
     pub async fn reviewed(
         &self,
         request: &GuardJudge,
-        judgement: &Judgement,
+        judgement: Judgement,
         reviewer: &RunKey,
         scope: Option<GrantScope>,
-    ) {
+    ) -> Judgement {
         self.decided(
             request,
             judgement,
             DecidedBy::Reviewer(reviewer.clone()),
             scope,
         )
-        .await;
+        .await
     }
 
     /// Records `judgement` of `request`, decided by `decided_by`, an allow
-    /// holding for `scope`.
+    /// holding for `scope`, and returns the judgement the worker may be
+    /// given.
     async fn decided(
         &self,
         request: &GuardJudge,
-        judgement: &Judgement,
+        judgement: Judgement,
         decided_by: DecidedBy,
         scope: Option<GrantScope>,
-    ) {
-        let (verdict, rule_id, refusal) = match judgement {
+    ) -> Judgement {
+        let (verdict, rule_id, refusal) = match &judgement {
             Judgement::Allow { rule_id } => (SandboxVerdict::Allow, rule_id, None),
             Judgement::Deny { refusal } => (SandboxVerdict::Deny, &refusal.rule_id, Some(refusal)),
-            Judgement::Review { .. } => return,
+            Judgement::Review { .. } => return judgement,
         };
-        self.write(Decided {
-            verdict,
-            rule_id,
-            class: &request.class,
-            target_class: &request.target_class,
-            refusal,
-            decided_by,
-            scope,
-        })
-        .await;
+        let recorded = self
+            .write(Decided {
+                verdict,
+                rule_id,
+                class: &request.class,
+                target_class: &request.target_class,
+                refusal,
+                decided_by,
+                scope,
+            })
+            .await;
+        if let Judgement::Allow { rule_id } = &judgement
+            && recorded.is_err()
+        {
+            return Judgement::Deny {
+                refusal: unrecorded(rule_id),
+            };
+        }
+        judgement
     }
 
     /// Returns whether the Run's report may seal.
@@ -178,7 +197,11 @@ impl Decisions {
     }
 
     /// Records the proxy's `decision` as one row.
-    pub(crate) async fn egress(&self, decision: &EgressDecision) {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotRecorded`] when the row was not written.
+    pub(crate) async fn egress(&self, decision: &EgressDecision) -> Result<(), NotRecorded> {
         let target_class = decision.target_class.map_or(NO_HOST_CLASS, host_class_name);
         let refusal = match &decision.verdict {
             Verdict::Allow(_) => None,
@@ -210,14 +233,19 @@ impl Decisions {
             decided_by,
             scope: Some(scope),
         })
-        .await;
+        .await
     }
 
     /// Writes the row of `decided` and waits for it, and appends its
-    /// refusal to the refusal file. A refusal whose row is not written is
-    /// counted against the seal; a line the refusal file does not take is
-    /// only logged, as the file is the agent's advice, not the record.
-    async fn write(&self, decided: Decided<'_>) {
+    /// refusal, or the one an unwritten allow becomes, to the refusal file.
+    /// A refusal whose row is not written is counted against the seal; a
+    /// line the refusal file does not take is only logged, as the file is
+    /// the agent's advice, not the record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotRecorded`] when the row was not written.
+    async fn write(&self, decided: Decided<'_>) -> Result<(), NotRecorded> {
         let row = SandboxDecision {
             run: self.run.clone(),
             activity: self.activity,
@@ -240,17 +268,20 @@ impl Decisions {
             Ok(acknowledgement) => acknowledgement.await.map(drop),
             Err(error) => Err(error),
         };
-        if let Err(error) = written {
+        if let Err(error) = &written {
             tracing::error!(run = self.run.as_str(), rule = decided.rule_id, %error, "a sandbox decision was not recorded");
             if decided.verdict == SandboxVerdict::Deny {
                 self.unrecorded.fetch_add(1, Ordering::SeqCst);
             }
         }
-        if let Some(refusal) = decided.refusal
+        let instead = (written.is_err() && decided.verdict == SandboxVerdict::Allow)
+            .then(|| unrecorded(decided.rule_id));
+        if let Some(refusal) = decided.refusal.or(instead.as_ref())
             && let Err(error) = self.annotate(refusal)
         {
             tracing::warn!(run = self.run.as_str(), %error, "a refusal did not reach the refusal file");
         }
+        written.map_err(|_| NotRecorded)
     }
 
     /// Appends `refusal` as one line to the refusal file. The Run writes
@@ -266,8 +297,8 @@ impl Decisions {
 impl DecisionSink for Decisions {
     /// Records `decision` and waits for its row, on a proxy thread, which
     /// runs outside the hub runtime.
-    fn record(&self, decision: EgressDecision) {
-        self.runtime.block_on(self.egress(&decision));
+    fn record(&self, decision: EgressDecision) -> Result<(), NotRecorded> {
+        self.runtime.block_on(self.egress(&decision))
     }
 }
 
@@ -334,7 +365,7 @@ mod tests {
     use std::error::Error;
     use std::fs;
     use std::io::{Read as _, Write as _};
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::path::Path;
     use std::sync::Arc;
 
@@ -349,7 +380,7 @@ mod tests {
     use eawf_model::keys::{Digest, RunKey, TaskKey};
     use eawf_model::run::RunBinding;
     use eawf_model::worker::{Denied, GuardJudge, Judgement, Refusal, RefusalTier};
-    use eawf_store::record::{Activity, WriterInfo};
+    use eawf_store::record::{Activity, GrantScope, WriterInfo};
     use serde_json::Value;
 
     use super::{Decisions, REFUSAL_FILE, Unrecorded, class_name, target_class_name};
@@ -528,25 +559,25 @@ mod tests {
         );
         let mut leaking = request("git.write")?;
         leaking.target_class = "https://example.org/a".to_owned();
-        decisions.judged(&leaking, &git_write_refused()).await;
-        decisions
+        let _ = decisions.judged(&leaking, git_write_refused()).await;
+        let _ = decisions
             .judged(
                 &request("repeat.denied")?,
-                &Judgement::Review {
+                Judgement::Review {
                     rule_id: "repeat.denied".to_owned(),
                 },
             )
             .await;
-        decisions
+        let _ = decisions
             .judged(
                 &request("hub.read_tool")?,
-                &Judgement::Allow {
+                Judgement::Allow {
                     rule_id: "hub.read_tool".to_owned(),
                 },
             )
             .await;
-        decisions
-            .judged(&request("host.example")?, &git_write_refused())
+        let _ = decisions
+            .judged(&request("host.example")?, git_write_refused())
             .await;
 
         let rows = rows(&dir)?;
@@ -579,7 +610,7 @@ mod tests {
             state,
             dir.join(REFUSAL_FILE),
         );
-        decisions
+        let written = decisions
             .egress(&EgressDecision {
                 host: "example.org".to_owned(),
                 port: Some(443),
@@ -591,6 +622,7 @@ mod tests {
                 reviewed_by: None,
             })
             .await;
+        assert_eq!(written, Ok(()));
 
         let rows = rows(&dir)?;
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -620,10 +652,10 @@ mod tests {
             state,
             dir.join(REFUSAL_FILE),
         );
-        decisions
+        let _ = decisions
             .judged(
                 &request("hub.read_tool")?,
-                &Judgement::Allow {
+                Judgement::Allow {
                     rule_id: "hub.read_tool".to_owned(),
                 },
             )
@@ -634,18 +666,170 @@ mod tests {
             "an unwritten allow does not block"
         );
 
-        decisions
-            .judged(&request("git.write")?, &git_write_refused())
+        let _ = decisions
+            .judged(&request("git.write")?, git_write_refused())
             .await;
-        decisions
-            .judged(&request("git.write")?, &git_write_refused())
+        let _ = decisions
+            .judged(&request("git.write")?, git_write_refused())
             .await;
         assert_eq!(decisions.seal(), Err(Unrecorded { count: 2 }));
         assert_eq!(
             fs::read_to_string(dir.join(REFUSAL_FILE))?.lines().count(),
-            2,
-            "the agent still reads each refusal"
+            3,
+            "the agent still reads each refusal, the allow's among them"
         );
+        Ok(())
+    }
+
+    /// The record of a Run whose store refuses every write, in `dir`.
+    fn unwritable(dir: &Path) -> Result<Decisions, Box<dyn Error>> {
+        let state = Arc::new(RepoState::read_only(
+            "ABC".parse()?,
+            repo_at(dir),
+            Index::default(),
+        ));
+        let (_, digest) = policy()?;
+        Ok(Decisions::new(
+            run()?,
+            Activity::Implement,
+            digest,
+            state,
+            dir.join(REFUSAL_FILE),
+        ))
+    }
+
+    /// The refusals in the refusal file of `dir`.
+    fn refusals(dir: &Path) -> Result<Vec<Refusal>, Box<dyn Error>> {
+        Ok(fs::read_to_string(dir.join(REFUSAL_FILE))?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unwritten_allow_by_rule_or_reviewer_becomes_a_refusal() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = fs::canonicalize(root.path())?;
+        let decisions = unwritable(&dir)?;
+        let allow = Judgement::Allow {
+            rule_id: "fs.read_path".to_owned(),
+        };
+        let request = request("fs.read_path")?;
+
+        let ruled = decisions.judged(&request, allow.clone()).await;
+        let reviewed = decisions
+            .reviewed(
+                &request,
+                allow,
+                &"RUN-00000002".parse()?,
+                Some(GrantScope::Run),
+            )
+            .await;
+
+        for answer in [&ruled, &reviewed] {
+            let Judgement::Deny { refusal } = answer else {
+                return Err(format!("{answer:?}").into());
+            };
+            assert_eq!(refusal.rule_id, "fs.read_path");
+            assert_eq!(refusal.tier, RefusalTier::Rule, "no reviewer refused it");
+            assert!(refusal.reason.contains("could not be recorded"));
+            assert!(!refusal.remedy.is_empty());
+        }
+        let told: Vec<Judgement> = refusals(&dir)?
+            .into_iter()
+            .map(|refusal| Judgement::Deny { refusal })
+            .collect();
+        assert_eq!(told, [ruled, reviewed], "the agent reads each refusal");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unwritten_allow_leaves_a_recorded_allow_and_every_refusal_as_they_were() -> TestResult
+    {
+        let root = tempfile::tempdir()?;
+        let dir = fs::canonicalize(root.path())?;
+        let (_, digest) = policy()?;
+        let decisions = Decisions::new(
+            run()?,
+            Activity::Implement,
+            digest,
+            writable(&dir).await?,
+            dir.join(REFUSAL_FILE),
+        );
+        let allow = Judgement::Allow {
+            rule_id: "hub.read_tool".to_owned(),
+        };
+        let answer = decisions
+            .judged(&request("hub.read_tool")?, allow.clone())
+            .await;
+        assert_eq!(answer, allow);
+        assert_eq!(rows(&dir)?.len(), 1, "the row stands before the answer");
+
+        let answer = unwritable(&dir)?
+            .judged(&request("git.write")?, git_write_refused())
+            .await;
+        assert_eq!(answer, git_write_refused());
+        Ok(())
+    }
+
+    /// Every jail's proxy decides through this record: a worker's, a
+    /// reviewer's and a gate's, by their own rules.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unwritten_allow_of_a_proxy_opens_no_connection_for_any_jail() -> TestResult {
+        let binding = RunBinding::Task("ABC-0001".parse::<TaskKey>()?);
+        let of = |activity| {
+            let policy = JailPolicy::compile(Profile::Standard, activity, &binding);
+            EgressRules::new(&policy, Provider::Claude, None)
+        };
+        for (name, rules, host) in [
+            ("worker", of(JailActivity::Implement), "api.anthropic.com"),
+            ("reviewer", of(JailActivity::Review), "api.anthropic.com"),
+            (
+                "gate",
+                EgressRules::gate(Profile::Standard, None),
+                "index.crates.io",
+            ),
+        ] {
+            let root = tempfile::tempdir()?;
+            let dir = fs::canonicalize(root.path())?;
+            let decisions = Arc::new(unwritable(&dir)?);
+            let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            upstream.set_nonblocking(true)?;
+            let handle = Proxy::bind(&dir.join("proxy.sock"))?.serve(RunEgress {
+                rules,
+                grants: Arc::new(NoGrants),
+                quota: Arc::default(),
+                sink: decisions.clone(),
+                review: None,
+                dial: Dial::Fixed(upstream.local_addr()?),
+            })?;
+            let endpoint = handle.endpoint().clone();
+            let reply = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+                let mut client = endpoint.connect()?;
+                write!(client, "CONNECT {host}:443 HTTP/1.1\r\n\r\n")?;
+                client.shutdown(std::net::Shutdown::Write)?;
+                // A tunnel opened by mistake stays open: what came before the
+                // time is up is the reply.
+                client.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+                let mut reply = Vec::new();
+                let _ = client.read_to_end(&mut reply);
+                Ok(String::from_utf8_lossy(&reply).into_owned())
+            })
+            .await??;
+            handle.stop();
+
+            let header = format!("\r\nX-Eawf-Denial: egress.allow_list host={host}\r\n");
+            assert!(reply.starts_with("HTTP/1.1 403 "), "{name}: {reply}");
+            assert!(reply.contains(&header), "{name}: {reply}");
+            assert!(
+                matches!(upstream.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+                "{name}: the proxy connected"
+            );
+            let told = refusals(&dir)?;
+            assert_eq!(told.len(), 1, "{name}: {told:?}");
+            assert_eq!(told[0].rule_id, "egress.allow_list", "{name}");
+            assert!(told[0].reason.contains("could not be recorded"), "{name}");
+        }
         Ok(())
     }
 
@@ -685,8 +869,8 @@ mod tests {
                 tmp.join(REFUSAL_FILE),
             );
 
-            decisions
-                .judged(&request("git.write")?, &git_write_refused())
+            let _ = decisions
+                .judged(&request("git.write")?, git_write_refused())
                 .await;
 
             assert_eq!(fs::read_to_string(&target)?, "kept\n", "{name}");

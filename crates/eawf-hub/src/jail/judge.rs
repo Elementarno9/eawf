@@ -3,6 +3,7 @@
 
 use eawf_hook::rules::{RuleId, Subject, Tier};
 use eawf_jail::policy::Profile;
+use eawf_jail::refusal::{UNRECORDED_REASON, UNRECORDED_REMEDY};
 use eawf_model::worker::{Denied, GuardJudge, Judgement, Refusal, RefusalTier};
 
 /// The remedy of a call the hub refuses with no remedy of the table: a
@@ -100,6 +101,20 @@ pub fn wire_refusal(refusal: &eawf_jail::refusal::Refusal) -> Refusal {
         tier: wire_tier(refusal.tier),
         reason: refusal.reason.clone(),
         remedy: refusal.remedy.clone(),
+    }
+}
+
+/// Returns the refusal a request gets in the place of its allow under the
+/// rule `rule_id` when that allow could not be recorded. The hub itself
+/// refuses it, so it is at the rule tier whoever allowed the request.
+#[must_use]
+pub fn unrecorded(rule_id: &str) -> Refusal {
+    Refusal {
+        denied: Denied,
+        rule_id: rule_id.to_owned(),
+        tier: RefusalTier::Rule,
+        reason: UNRECORDED_REASON.to_owned(),
+        remedy: UNRECORDED_REMEDY.to_owned(),
     }
 }
 

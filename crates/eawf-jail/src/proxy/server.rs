@@ -25,7 +25,7 @@ use crate::proxy::host::{Host, is_local_address};
 use crate::proxy::rules::{
     EgressDecision, EgressRules, Grants, HostClass, ResearchQuota, Verdict, malformed,
 };
-use crate::refusal::{Refusal, RefusalError};
+use crate::refusal::{Refusal, RefusalError, UNRECORDED_REASON};
 
 /// The longest request head the proxy reads before it refuses the
 /// request; a `CONNECT` head is a few hundred bytes.
@@ -39,13 +39,23 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// table does not spin it.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
+/// A decision whose row was not written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the decision could not be recorded")]
+pub struct NotRecorded;
+
 /// The record every boundary decision of the proxy reaches. The hub's
-/// implementation writes the Run's `sandbox_decision` row; a refusal it
-/// cannot write blocks the Run's report from sealing, which is the hub's
-/// concern, so recording returns nothing.
+/// implementation writes the Run's `sandbox_decision` row.
 pub trait DecisionSink: Send + Sync {
-    /// Records one decision, before the client sees its answer.
-    fn record(&self, decision: EgressDecision);
+    /// Records one decision and waits for its row, before the client sees
+    /// its answer and before the proxy connects to an allowed host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotRecorded`] when the row was not written: an allow then
+    /// opens nothing. A refusal stands all the same, and what its missing
+    /// row means for the Run's report is the implementation's concern.
+    fn record(&self, decision: EgressDecision) -> Result<(), NotRecorded>;
 }
 
 /// Decides the hosts a rule sends to review. The hub's implementation
@@ -402,27 +412,26 @@ fn handle(client: &Stream, egress: &RunEgress, connections: &Arc<Connections>) -
         return writer
             .write_all(b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n");
     };
-    let (decision, upstream) = match (&decision.verdict, decision.port) {
-        (Verdict::Allow(_), Some(port)) => match dial(egress.dial, &decision.host, port) {
-            Ok(upstream) => (decision, Some(upstream)),
-            Err(DialError::Local) => (refuse_resolved_local(decision)?, None),
-            Err(DialError::Unreachable) => {
-                egress.sink.record(decision);
-                return writer.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
-            }
+    let (decision, addresses) = match (&decision.verdict, decision.port) {
+        (Verdict::Allow(_), Some(port)) => match addresses(egress.dial, &decision.host, port) {
+            Some(addresses) => (decision, addresses),
+            None => (refuse_resolved_local(decision)?, Vec::new()),
         },
-        _ => (decision, None),
+        _ => (decision, Vec::new()),
     };
-    let reply = match &decision.verdict {
-        Verdict::Allow(_) => b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec(),
-        Verdict::Deny(refusal) => denial(refusal, &decision.host).into_bytes(),
+    let (denied, reply) = match &decision.verdict {
+        // The reply of an allow only when its row is not written.
+        Verdict::Allow(rule) => (false, denial(*rule, &decision.host, UNRECORDED_REASON)),
+        Verdict::Deny(refusal) => (true, denial(refusal.rule_id, &decision.host, "")),
     };
-    if !recorded {
-        egress.sink.record(decision);
-    }
-    let Some(upstream) = upstream else {
-        writer.write_all(&reply)?;
+    // The row comes before the connection: an allow without one opens none.
+    let recorded = recorded || egress.sink.record(decision).is_ok();
+    if denied || !recorded {
+        writer.write_all(reply.as_bytes())?;
         return writer.shutdown(Shutdown::Write);
+    }
+    let Ok(upstream) = TcpStream::connect(&addresses[..]) else {
+        return writer.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
     };
     let upstream = Arc::new(upstream);
     // Held before the client may send: a proxy that stopped during the dial
@@ -430,7 +439,7 @@ fn handle(client: &Stream, egress: &RunEgress, connections: &Arc<Connections>) -
     let Some(_held) = connections.hold(upstream.clone()) else {
         return Ok(());
     };
-    writer.write_all(&reply)?;
+    writer.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
     writer.set_read_timeout(None)?;
     tunnel(reader, &upstream)
 }
@@ -526,29 +535,21 @@ fn read_head(reader: &mut BufReader<&Stream>) -> io::Result<Head> {
     }))
 }
 
-/// Why an allowed tunnel has no upstream.
-enum DialError {
-    /// Every address the name resolved to is in class `local`.
-    Local,
-    /// The name did not resolve or no address accepted the connection.
-    Unreachable,
-}
-
-fn dial(dial: Dial, host: &str, port: u16) -> Result<TcpStream, DialError> {
+/// Returns the addresses to try for a tunnel to `host` on `port`, none when
+/// the name does not resolve; `None` when every address it resolves to is in
+/// class `local`. Connects to nothing.
+fn addresses(dial: Dial, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     match dial {
-        Dial::Fixed(address) => TcpStream::connect(address).map_err(|_| DialError::Unreachable),
+        Dial::Fixed(address) => Some(vec![address]),
         Dial::System(resolve) => {
             let name = host.trim_start_matches('[').trim_end_matches(']');
-            let resolved = resolve(name, port).map_err(|_| DialError::Unreachable)?;
+            let resolved = resolve(name, port).unwrap_or_default();
             let public: Vec<SocketAddr> = resolved
                 .iter()
                 .copied()
                 .filter(|address| !is_local_address(address.ip()))
                 .collect();
-            if public.is_empty() && !resolved.is_empty() {
-                return Err(DialError::Local);
-            }
-            TcpStream::connect(&public[..]).map_err(|_| DialError::Unreachable)
+            (resolved.is_empty() || !public.is_empty()).then_some(public)
         }
     }
 }
@@ -567,13 +568,15 @@ fn refuse_resolved_local(decision: EgressDecision) -> io::Result<EgressDecision>
     })
 }
 
-/// Returns the 403 reply of a refusal. Its header carries the row and the
-/// host; the host is canonical or escaped, so it holds no line break.
-fn denial(refusal: &Refusal, host: &str) -> String {
+/// Returns the 403 reply of a refusal, with the text `body`. Its header
+/// carries the row `rule` and the host; the host is canonical or escaped, so
+/// it holds no line break.
+fn denial(rule: RuleId, host: &str, body: &str) -> String {
     format!(
-        "HTTP/1.1 403 Forbidden\r\nX-Eawf-Denial: {} host={host}\r\nContent-Length: 0\r\n\
-         Connection: close\r\n\r\n",
-        refusal.rule_id.row().id
+        "HTTP/1.1 403 Forbidden\r\nX-Eawf-Denial: {} host={host}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        rule.row().id,
+        body.len()
     )
 }
 
@@ -723,7 +726,9 @@ impl Grants for NoGrants {
 struct Discard;
 
 impl DecisionSink for Discard {
-    fn record(&self, _decision: EgressDecision) {}
+    fn record(&self, _decision: EgressDecision) -> Result<(), NotRecorded> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -741,7 +746,7 @@ mod tests {
 
     use super::{
         Connections, Cut, DecisionSink, Dial, EgressDecision, EgressRules, Host, HostReview,
-        NoGrants, Profile, Proxy, ProxyHandle, RunEgress, Stream, Verdict,
+        NoGrants, NotRecorded, Profile, Proxy, ProxyHandle, RunEgress, Stream, Verdict,
     };
     use crate::activity::Activity;
     use crate::policy::JailPolicy;
@@ -762,8 +767,9 @@ mod tests {
     struct Recorder(Mutex<Vec<EgressDecision>>);
 
     impl DecisionSink for Recorder {
-        fn record(&self, decision: EgressDecision) {
+        fn record(&self, decision: EgressDecision) -> Result<(), NotRecorded> {
             self.0.lock().unwrap().push(decision);
+            Ok(())
         }
     }
 

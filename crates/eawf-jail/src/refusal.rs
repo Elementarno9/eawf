@@ -24,6 +24,14 @@ pub struct Refusal {
     pub remedy: String,
 }
 
+/// The reason of the refusal that takes the place of an allow whose row
+/// was not written.
+pub const UNRECORDED_REASON: &str =
+    "the decision that allows this could not be recorded, so it is refused";
+
+/// The remedy of the refusal with [`UNRECORDED_REASON`].
+pub const UNRECORDED_REMEDY: &str = "do the work without this call, then list it in your report";
+
 /// Why no refusal can be built under a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RefusalError {

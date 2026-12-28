@@ -35,6 +35,7 @@ use eawf_store::error::StoreError;
 use eawf_store::record::{BatchStepDone, CommittedRef, ObjectId, RequestStamp};
 use tokio::io::AsyncReadExt as _;
 
+use crate::jail::record::Unrecorded;
 use crate::journal;
 use crate::repo_state::RepoState;
 
@@ -160,6 +161,9 @@ pub enum CommitError {
         /// The hook's name, as in `hook.<name>.command`.
         name: String,
     },
+    /// A refusal of the Run or of the hook was not recorded.
+    #[error(transparent)]
+    Unrecorded(#[from] Unrecorded),
     /// The Run was cancelled before the commit was made.
     #[error("the Run was cancelled before its commit was made")]
     Cancelled {
@@ -201,6 +205,7 @@ impl CommitError {
             | Self::HookElsewhere { .. }
             | Self::HookNotConfigured { .. }
             | Self::HookUnreported { .. } => "pre_commit_failed",
+            Self::Unrecorded(_) => "denial_unrecorded",
             Self::Cancelled { .. } => "commit_cancelled",
             Self::Store(_) => "commit_unjournalled",
             Self::Stage(StageError::Filtered { .. }) => "commit_filtered",
@@ -257,7 +262,9 @@ pub struct Reported {
 /// `committed` step of its Batch in `state`. Every change the report does
 /// not list stays unstaged in the worktree. When `cancelled` gives a
 /// request before the hook passed, the hook is stopped with everything it
-/// started and nothing is committed.
+/// started and nothing is committed. Once the hook passed, `sealed` stops
+/// the gate's proxy and tells whether every refusal was recorded; it is
+/// dropped before this returns, called or not.
 ///
 /// Returns the commit and its tree, as journalled.
 ///
@@ -280,6 +287,7 @@ pub struct Reported {
 /// worktree does not have, [`CommitError::HookElsewhere`] when it takes its
 /// hook from another folder, [`CommitError::HookNotConfigured`] when its git
 /// configuration defines one the worktree's does not,
+/// [`CommitError::Unrecorded`] when `sealed` says so,
 /// [`CommitError::Cancelled`] for a cancel,
 /// [`CommitError::ObjectId`] for an id git prints out of form and
 /// [`CommitError::Joined`] when the blocking call panicked; nothing is
@@ -291,6 +299,7 @@ pub async fn commit_reported(
     reported: Reported,
     gate: GateJail,
     cancelled: impl Future<Output = RequestStamp>,
+    sealed: impl FnOnce() -> Result<(), Unrecorded>,
 ) -> Result<CommittedRef, CommitError> {
     let Reported {
         batch,
@@ -324,6 +333,7 @@ pub async fn commit_reported(
     .await
     .map_err(joined)??;
     pre_commit(&gate, &tree.path, &task, &args, cancelled).await?;
+    sealed()?;
     let committed = tokio::task::spawn_blocking(move || {
         eawf_git::worktree::verify_pointers(&tree, &main)?;
         // The hook's git is gone with its jail.
@@ -1008,13 +1018,13 @@ mod tests {
 
     const RUN: &str = "RUN-00000001";
 
-    /// [`super::commit_reported`] with no cancel.
+    /// [`super::commit_reported`] with no cancel and every refusal recorded.
     async fn commit_reported(
         state: &RepoState,
         reported: Reported,
         gate: GateJail,
     ) -> Result<CommittedRef, CommitError> {
-        super::commit_reported(state, reported, gate, std::future::pending()).await
+        super::commit_reported(state, reported, gate, std::future::pending(), || Ok(())).await
     }
 
     /// Prepares and runs the hook with no cancel.
@@ -1970,6 +1980,7 @@ mod tests {
             committing.reported(&["listed.txt"])?,
             committing.gate()?,
             std::future::ready(request.clone()),
+            || Ok(()),
         )
         .await;
 

@@ -26,7 +26,7 @@ use eawf_jail::activity::Activity;
 use eawf_jail::policy::{JailPolicy, Profile};
 use eawf_jail::proxy::host::Host;
 use eawf_jail::proxy::rules::{EgressDecision, ReviewedBy, Verdict as HostVerdict};
-use eawf_jail::proxy::server::HostReview;
+use eawf_jail::proxy::server::{DecisionSink, HostReview, NotRecorded};
 use eawf_jail::refusal::Refusal as HostRefusal;
 use eawf_model::keys::{RunKey, TaskKey};
 use eawf_model::question::{
@@ -526,13 +526,9 @@ struct Tally {
 }
 
 impl Tally {
-    /// Counts one answer, a denial when `denied`, and returns whether it
-    /// reaches the denial limit now.
-    fn count(&mut self, denied: bool) -> bool {
-        if !denied {
-            self.in_a_row = 0;
-            return false;
-        }
+    /// Counts one denial, and returns whether it reaches the denial limit
+    /// now.
+    fn count_denial(&mut self) -> bool {
         self.in_a_row += 1;
         self.total += 1;
         let reached = self.in_a_row >= DENIALS_IN_A_ROW || self.total >= DENIALS_PER_RUN;
@@ -631,7 +627,9 @@ impl Reviews {
     /// The hub itself refuses, at the rule tier, a call for the operator, as
     /// no operator question for a single call opens yet, and, at the
     /// reviewer tier, each call of a reviewer Run, which counts as no
-    /// denial. Any other is decided by [`Reviews::decide`].
+    /// denial. Any other is decided by [`Reviews::decide`]. An allow whose
+    /// row is not written is answered with the hub's refusal, which counts as
+    /// no denial either.
     pub async fn request(
         &self,
         decisions: &Decisions,
@@ -642,9 +640,8 @@ impl Reviews {
         let reviewer = self.reviewer.as_ref().filter(|_| tier == Tier::Reviewer);
         let Some(reviewer) = reviewer else {
             let judgement = unavailable(request, rule, tier);
-            decisions.judged(request, &judgement).await;
             return Answered {
-                judgement,
+                judgement: decisions.judged(request, judgement).await,
                 blocked: false,
             };
         };
@@ -659,16 +656,25 @@ impl Reviews {
         } = self
             .decide(reviewer.as_ref(), &call, key, rule, until)
             .await;
-        match by {
-            Some((run, scope)) => decisions.reviewed(request, &judgement, &run, scope).await,
-            None => decisions.judged(request, &judgement).await,
+        let judgement = match by {
+            Some((run, scope)) => decisions.reviewed(request, judgement, &run, scope).await,
+            None => decisions.judged(request, judgement).await,
+        };
+        if matches!(judgement, Judgement::Allow { .. }) {
+            self.allow_stands();
         }
         Answered { judgement, blocked }
     }
 
+    /// Ends the denials in a row, once the row of a reviewer's allow is
+    /// written: an allow that was lost is no allow between two denials.
+    fn allow_stands(&self) {
+        self.lock().in_a_row = 0;
+    }
+
     /// Decides `call`, which the rule `rule` sent to a reviewer, before
-    /// `until`, and leaves its row to the caller. Calls with the same class
-    /// and target `key` are equal.
+    /// `until`, and leaves its row to the caller, and with it the word that
+    /// an allow stands. Calls with the same class and target `key` are equal.
     ///
     /// A cached verdict of the Run answers an equal call again with no
     /// reviewer Run, and names the reviewer Run that gave it; `reviewer`
@@ -736,7 +742,7 @@ impl Reviews {
             break self.settled(rule_id, reviewed, key);
         };
         let denied = matches!(judgement, Judgement::Deny { .. });
-        let blocked = counts && self.lock().count(denied);
+        let blocked = counts && denied && self.lock().count_denial();
         drop(turn);
         if blocked {
             // On a task of its own, begun with the count: whoever waits for
@@ -810,8 +816,9 @@ impl Reviews {
         (judgement, Some((run, scope)), true)
     }
 
-    /// Returns what the Run's egress proxy asks, which records its refusals in
-    /// `decisions`; `None` for a reviewer Run, whose proxy asks nobody.
+    /// Returns what the Run's egress proxy asks and records its decisions
+    /// through, which go to `decisions`; `None` for a reviewer Run, whose
+    /// proxy asks nobody.
     ///
     /// # Panics
     ///
@@ -1006,13 +1013,29 @@ impl HostReview for ProxyReviews {
                 ..decision
             };
             if matches!(decision.verdict, HostVerdict::Deny(_)) {
-                self.decisions.egress(&decision).await;
+                // A refusal stands without its row, which is counted against
+                // the seal.
+                let _ = self.decisions.egress(&decision).await;
             }
             if blocked {
                 self.reviews.limit.send_replace(true);
             }
             decision
         })
+    }
+}
+
+impl DecisionSink for ProxyReviews {
+    /// Records `decision` in the Run's record; a reviewer's allow whose row
+    /// is written ends the denials in a row.
+    fn record(&self, decision: EgressDecision) -> Result<(), NotRecorded> {
+        let allowed =
+            decision.reviewed_by.is_some() && matches!(decision.verdict, HostVerdict::Allow(_));
+        self.decisions.record(decision)?;
+        if allowed {
+            self.reviews.allow_stands();
+        }
+        Ok(())
     }
 }
 
@@ -1213,13 +1236,14 @@ mod tests {
             Answered, DENIALS_IN_A_ROW, DENIALS_PER_RUN, Decision, REVIEW_LIMIT, REVIEWER_TURNS,
             ReviewFailed, Reviewed, Reviewer, ReviewerRun, Reviewing, Reviews, Scope, Verdict,
         };
+        use crate::index::Index;
         use crate::jail::record::{Decisions, REFUSAL_FILE};
         use crate::ops::Call;
         use crate::repo_state::RepoState;
         use crate::resolve::repo_for;
         use crate::server::Hub;
         use crate::worker::supervise::Launcher;
-        use crate::worker::supervise::tests::{Fixture, SUBSCRIPTION, TASK, TestResult};
+        use crate::worker::supervise::tests::{Fixture, SUBSCRIPTION, TASK, TestResult, repo_at};
 
         /// The stub reviewer: it answers its script in order, then denies, and
         /// keeps every reviewer Run it was asked to start.
@@ -1351,6 +1375,23 @@ mod tests {
         }
 
         impl Requesting {
+            /// The same Run with its reviews, whose decision rows a store
+            /// refuses to write.
+            fn losing_rows(&self, fixture: &Fixture) -> Result<Self, Box<dyn std::error::Error>> {
+                let state =
+                    RepoState::read_only("ABC".parse()?, repo_at(&fixture.main), Index::default());
+                Ok(Self {
+                    decisions: Arc::new(Decisions::new(
+                        self.reviews.run.clone(),
+                        StoreActivity::Research,
+                        format!("sha256:{}", "1".repeat(64)).try_into()?,
+                        Arc::new(state),
+                        fixture.main.join(REFUSAL_FILE),
+                    )),
+                    reviews: Arc::clone(&self.reviews),
+                })
+            }
+
             /// Asks for the review of a call of class `class` to `target`.
             async fn ask(&self, class: &str, target: &str) -> Answered {
                 let rule = RuleId::parse(class).unwrap();
@@ -1805,6 +1846,73 @@ mod tests {
             Ok(())
         }
 
+        /// Two denials, an allow and a denial are three denials in a row only
+        /// when the allow was lost.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn unwritten_allow_of_a_reviewer_leaves_the_denials_in_a_row() -> TestResult {
+            for loses in [true, false] {
+                let fixture = Fixture::new(Launcher::Drivers, SUBSCRIPTION).await?;
+                let stub = Stub::answering([Decision::Deny, Decision::Deny, Decision::Allow]);
+                let mut run = requesting(&fixture, "RUN-00000001", &stub).await?;
+                if loses {
+                    run = run.losing_rows(&fixture)?;
+                }
+                for target in ["first", "second", "allowed"] {
+                    let answered = run.ask("egress.review_domain", target).await;
+                    assert!(!answered.blocked, "{target}: {answered:?}");
+                }
+                let answered = run.ask("egress.review_domain", "third").await;
+                assert!(denied(&answered), "{answered:?}");
+                assert_eq!(answered.blocked, loses, "the allow was lost: {loses}");
+            }
+            Ok(())
+        }
+
+        /// The Run's reviews go on over a working store, so only its decision
+        /// rows are lost.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn unwritten_allow_of_a_reviewer_is_refused_and_counts_as_no_denial() -> TestResult {
+            let fixture = Fixture::new(Launcher::Drivers, SUBSCRIPTION).await?;
+            let stub = Stub::answering([Decision::Allow, Decision::Allow]);
+            let recorded = requesting(&fixture, "RUN-00000001", &stub).await?;
+            let lost = recorded.losing_rows(&fixture)?;
+
+            // The first answer is the reviewer's own, each later one cached.
+            for _ in 0..=DENIALS_PER_RUN {
+                let answered = lost.ask("egress.review_domain", "allowed").await;
+                assert!(
+                    refused_by_the_hub(&answered, "egress.review_domain"),
+                    "{answered:?}"
+                );
+                assert!(
+                    matches!(
+                        &answered.judgement,
+                        Judgement::Deny { refusal } if refusal.reason.contains("could not be recorded")
+                    ),
+                    "{answered:?}"
+                );
+                assert!(!answered.blocked);
+            }
+            assert_eq!(stub.runs().len(), 1, "one reviewer Run gave every allow");
+            assert_eq!(rows(&fixture)?, Vec::<Value>::new());
+
+            // With a store that writes, the cached and a new allow go out,
+            // each with its row.
+            for (at, target) in ["allowed", "new"].into_iter().enumerate() {
+                let answered = recorded.ask("egress.review_domain", target).await;
+                assert!(matches!(answered.judgement, Judgement::Allow { .. }));
+                assert_eq!(rows(&fixture)?.len(), at + 1);
+            }
+            // The limit is as far away as at the start.
+            for at in 1..=DENIALS_IN_A_ROW {
+                let target = format!("denied_{at}");
+                let answered = lost.ask("egress.review_domain", &target).await;
+                assert!(denied(&answered), "{answered:?}");
+                assert_eq!(answered.blocked, at == DENIALS_IN_A_ROW, "denial {at}");
+            }
+            Ok(())
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn request_refuses_a_call_for_the_operator_with_no_reviewer_run() -> TestResult {
             let fixture = Fixture::new(Launcher::Drivers, SUBSCRIPTION).await?;
@@ -1874,6 +1982,14 @@ mod tests {
                 reviewer: Arc<dyn Reviewer>,
             ) -> Result<Proxied, Box<dyn std::error::Error>> {
                 let run = requesting_under(fixture, "RUN-00000001", profile, reviewer).await?;
+                proxied_run(run, (activity, profile))
+            }
+
+            /// Serves the proxy of `run`, of `activity` under `profile`.
+            fn proxied_run(
+                run: Requesting,
+                (activity, profile): (Activity, Profile),
+            ) -> Result<Proxied, Box<dyn std::error::Error>> {
                 let policy =
                     JailPolicy::compile(profile, activity, &RunBinding::Task(TASK.parse()?));
                 let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -1886,7 +2002,7 @@ mod tests {
                     rules: EgressRules::new(&policy, Provider::Claude, None),
                     grants: Arc::new(NoGrants),
                     quota: Arc::default(),
-                    sink: run.decisions.clone(),
+                    sink: asked.clone(),
                     review: Some(asked),
                     dial: Dial::Fixed(upstream.local_addr()?),
                 })?;
@@ -1902,6 +2018,7 @@ mod tests {
             /// `host` with.
             fn head(endpoint: &Endpoint, host: &str) -> std::io::Result<String> {
                 let mut client = endpoint.connect()?;
+                client.set_read_timeout(Some(Duration::from_secs(15)))?;
                 write!(client, "CONNECT {host}:443 HTTP/1.1\r\n\r\n")?;
                 let mut head = Vec::new();
                 let mut byte = [0_u8; 1];
@@ -2101,6 +2218,37 @@ mod tests {
                 let rows = reviewed(&fixture)?;
                 assert_eq!(rows[0]["scope"], "once", "{rows:?}");
                 assert_eq!(rows[0]["target_class"], "registry", "{rows:?}");
+                Ok(())
+            }
+
+            /// The proxy writes the row of the allow itself, after the review.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn unwritten_allow_of_the_proxy_leaves_the_denials_in_a_row() -> TestResult {
+                for loses in [true, false] {
+                    let fixture = Fixture::new(super::Launcher::Drivers, SUBSCRIPTION).await?;
+                    let stub = Stub::answering([Decision::Deny, Decision::Allow]);
+                    let strict = (Activity::Implement, Profile::Strict);
+                    let mut run =
+                        requesting_under(&fixture, "RUN-00000001", strict.1, stub).await?;
+                    if loses {
+                        run = run.losing_rows(&fixture)?;
+                    }
+                    let run = proxied_run(run, strict)?;
+
+                    // A denial is kept for the Run and counts at each answer.
+                    let (denied, allowed) = ("index.crates.io", "registry.npmjs.org");
+                    for host in [denied, denied] {
+                        assert!(!run.opens(host).await?);
+                    }
+                    assert_eq!(run.opens(allowed).await?, !loses);
+                    assert!(!run.opens(denied).await?);
+
+                    let limit = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        run.run.reviews.limit_reached(),
+                    );
+                    assert_eq!(limit.await.is_ok(), loses, "the allow was lost: {loses}");
+                }
                 Ok(())
             }
 

@@ -12,7 +12,7 @@ use super::rules::{
     EgressDecision, EgressRules, Grants, HostClass, ResearchQuota, ReviewedBy, Verdict,
 };
 use super::server::{
-    DecisionSink, Dial, Endpoint, HostReview, Proxy, ProxyHandle, RunEgress, Stream,
+    DecisionSink, Dial, Endpoint, HostReview, NotRecorded, Proxy, ProxyHandle, RunEgress, Stream,
 };
 use crate::activity::{Activity, EgressClass};
 use crate::policy::{JailPolicy, Profile};
@@ -60,10 +60,11 @@ impl Grants for GrantHosts {
 struct Recorder(Mutex<Vec<EgressDecision>>);
 
 impl DecisionSink for Recorder {
-    fn record(&self, decision: EgressDecision) {
+    fn record(&self, decision: EgressDecision) -> Result<(), NotRecorded> {
         if let Ok(mut decisions) = self.0.lock() {
             decisions.push(decision);
         }
+        Ok(())
     }
 }
 
@@ -310,6 +311,220 @@ mod reviewed {
         assert_eq!(rule_of(&decisions[0]), RuleId::EgressLocal);
         assert_eq!(decisions[0].target_class, Some(HostClass::Local));
         assert_eq!(decisions[0].reviewed_by, None, "no reviewer refused it");
+        Ok(())
+    }
+}
+
+mod unrecorded_allow {
+    use std::io::{ErrorKind, Read as _};
+    use std::net::{SocketAddr, TcpListener};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use eawf_hook::rules::RuleId;
+
+    use super::{
+        DecisionSink, Dial, EgressDecision, EgressRules, GrantHosts, Host, HostReview, NotRecorded,
+        Profile, Proxy, RunEgress, TestResult, Verdict, connect, denied, host, rules, scratch,
+        untouched_upstream,
+    };
+    use crate::activity::Activity;
+
+    /// Keeps every decision, and records it only when `records`. Each finds
+    /// nothing connected to `upstream` yet.
+    struct Sink {
+        records: bool,
+        upstream: TcpListener,
+        decisions: Mutex<Vec<EgressDecision>>,
+    }
+
+    impl DecisionSink for Sink {
+        fn record(&self, decision: EgressDecision) -> Result<(), NotRecorded> {
+            assert!(untouched(&self.upstream), "dialled before the row stands");
+            self.decisions.lock().unwrap().push(decision);
+            if self.records {
+                Ok(())
+            } else {
+                Err(NotRecorded)
+            }
+        }
+    }
+
+    /// Whether nothing connected to `upstream`.
+    fn untouched(upstream: &TcpListener) -> bool {
+        matches!(upstream.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock)
+    }
+
+    /// Allows every host it is asked for.
+    struct Allowing;
+
+    impl HostReview for Allowing {
+        fn review(&self, _host: &Host, decision: EgressDecision) -> EgressDecision {
+            EgressDecision {
+                verdict: Verdict::Allow(RuleId::EgressReviewDomain),
+                ..decision
+            }
+        }
+    }
+
+    /// Asks a proxy of `rules`, whose sink records only when `records`, for
+    /// `to`, dialling as `dial` says for the upstream's address.
+    ///
+    /// Returns the reply, the decisions the sink got and the upstream, which
+    /// is not accepted from.
+    fn ask(
+        rules: EgressRules,
+        records: bool,
+        dial: fn(SocketAddr) -> Dial,
+        to: &str,
+    ) -> Result<(String, Vec<EgressDecision>, TcpListener), Box<dyn std::error::Error>> {
+        let (upstream, address) = untouched_upstream()?;
+        let sink = Arc::new(Sink {
+            records,
+            upstream: upstream.try_clone()?,
+            decisions: Mutex::default(),
+        });
+        let dir = scratch()?;
+        let proxy = Proxy::bind(&dir.join("proxy.sock"))?.serve(RunEgress {
+            rules,
+            grants: Arc::new(GrantHosts(vec![host("granted.example")])),
+            quota: Arc::default(),
+            sink: sink.clone(),
+            review: Some(Arc::new(Allowing)),
+            dial: dial(address),
+        })?;
+        let mut client = connect(
+            proxy.endpoint(),
+            &format!("CONNECT {to}:443 HTTP/1.1\r\n\r\n"),
+        )?;
+        client.shutdown(std::net::Shutdown::Write)?;
+        client.set_read_timeout(Some(Duration::from_secs(5)))?;
+        // The reply ends with its body, and that of an open tunnel, which
+        // stays open, with its head.
+        let mut reply = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !reply.ends_with(b" 200 Connection Established\r\n\r\n")
+            && matches!(client.read(&mut byte), Ok(1))
+        {
+            reply.push(byte[0]);
+        }
+        let reply = String::from_utf8_lossy(&reply).into_owned();
+        proxy.stop();
+        std::fs::remove_dir_all(&dir)?;
+        let decisions = sink.decisions.lock().unwrap().clone();
+        Ok((reply, decisions, upstream))
+    }
+
+    #[test]
+    fn is_refused_and_opens_no_connection_whoever_allowed_it() -> TestResult {
+        let worker = |profile| rules(Activity::Implement, profile, None);
+        for (rules, to, rule) in [
+            (
+                worker(Profile::Standard),
+                "api.anthropic.com",
+                "egress.allow_list",
+            ),
+            (
+                worker(Profile::Standard),
+                "granted.example",
+                "egress.allow_list",
+            ),
+            (
+                worker(Profile::Strict),
+                "index.crates.io",
+                "egress.review_domain",
+            ),
+            (
+                rules(Activity::Research, Profile::Standard, None),
+                "example.org",
+                "egress.research_quota",
+            ),
+            (
+                rules(Activity::Review, Profile::Standard, None),
+                "api.anthropic.com",
+                "egress.allow_list",
+            ),
+            (
+                EgressRules::gate(Profile::Standard, None),
+                "index.crates.io",
+                "egress.allow_list",
+            ),
+        ] {
+            let (reply, decisions, upstream) = ask(rules, false, Dial::Fixed, to)?;
+            let (head, body) = reply.split_once("\r\n\r\n").ok_or("no end of head")?;
+            assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{reply}");
+            assert!(
+                head.contains(&format!("\r\nX-Eawf-Denial: {rule} host={to}\r\n")),
+                "{reply}"
+            );
+            assert!(
+                head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())),
+                "{reply}"
+            );
+            assert!(body.contains("could not be recorded"), "{reply}");
+            assert!(untouched(&upstream), "{to}: the proxy connected");
+            assert_eq!(decisions.len(), 1, "{decisions:?}");
+            assert!(!denied(&decisions[0]), "{decisions:?}");
+        }
+        Ok(())
+    }
+
+    /// The refusal wins over the 502 of a host that cannot be reached.
+    #[test]
+    fn of_a_host_that_does_not_resolve_is_refused_too() -> TestResult {
+        let (reply, decisions, _) = ask(
+            rules(Activity::Implement, Profile::Standard, None),
+            false,
+            |_| Dial::System(|_, _| Err(ErrorKind::NotFound.into())),
+            "api.anthropic.com",
+        )?;
+        assert!(reply.starts_with("HTTP/1.1 403 "), "{reply}");
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn has_a_recorded_twin_that_connects_only_after_its_row() -> TestResult {
+        let (reply, decisions, upstream) = ask(
+            rules(Activity::Implement, Profile::Standard, None),
+            true,
+            Dial::Fixed,
+            "api.anthropic.com",
+        )?;
+        assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert!(!untouched(&upstream), "the recorded allow connects");
+        Ok(())
+    }
+
+    #[test]
+    fn changes_nothing_for_a_denied_host() -> TestResult {
+        let local = |_| Dial::System(|_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
+        for (dial, to, rule) in [
+            (
+                Dial::Fixed as fn(SocketAddr) -> Dial,
+                "example.org",
+                "egress.default_deny",
+            ),
+            (local, "api.anthropic.com", RuleId::EgressLocal.row().id),
+        ] {
+            let (reply, decisions, upstream) = ask(
+                rules(Activity::Implement, Profile::Standard, None),
+                false,
+                dial,
+                to,
+            )?;
+            assert_eq!(
+                reply,
+                format!(
+                    "HTTP/1.1 403 Forbidden\r\nX-Eawf-Denial: {rule} host={to}\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            );
+            assert!(untouched(&upstream), "{to}");
+            assert_eq!(decisions.len(), 1, "{decisions:?}");
+            assert!(denied(&decisions[0]), "{decisions:?}");
+        }
         Ok(())
     }
 }

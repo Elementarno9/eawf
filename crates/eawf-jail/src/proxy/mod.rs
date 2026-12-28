@@ -8,7 +8,9 @@
 //! copies bytes without reading them: the proxy holds no certificate and
 //! no key, and TLS runs end to end. A refused request gets status 403 with
 //! the header `X-Eawf-Denial: <rule_id> host=<host>`. Every decision
-//! reaches the Run's decision record before the client sees its answer.
+//! reaches the Run's decision record before the client sees its answer, and
+//! an allow before the proxy connects to the host: one that could not be
+//! recorded gets the 403 too, with the reason as its body.
 
 pub mod host;
 pub mod rules;
