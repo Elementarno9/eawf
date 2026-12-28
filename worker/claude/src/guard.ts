@@ -33,6 +33,15 @@ export interface Crossing {
 }
 
 /**
+ * The tool that returns the report, which Claude Code adds to the tools of
+ * a session with an output schema.
+ */
+const REPORT_TOOL = "StructuredOutput";
+
+/** The class of a call the worker cannot judge, which the hub refuses. */
+const UNJUDGED: Crossing = { class: "guard.unjudged", target_class: "none" };
+
+/**
  * Tools that run unjudged whatever their input: they act inside the Run,
  * or, for reads and web fetches, the jail and the egress proxy enforce
  * the boundary themselves.
@@ -41,7 +50,7 @@ const INSIDE_TOOLS: ReadonlySet<string> = new Set([
   "Agent",
   "Task",
   "TodoWrite",
-  "StructuredOutput",
+  REPORT_TOOL,
   "ToolSearch",
   "Read",
   "Glob",
@@ -213,14 +222,24 @@ function classifyShell(line: string): Crossing | undefined {
  * Classifies one tool call with the worker's compiled table: tool name,
  * path class and command family. Each class is a row id of the shared
  * rule table, which the hub judges by; a tool the table does not know is
- * sent as `guard.unjudged`, which the hub refuses.
+ * sent as `guard.unjudged`, which the hub refuses, and so is one the
+ * session was not given.
  *
  * @param tool The tool's name.
  * @param input The call's input.
  * @param cwd The session's working directory, the Run's workspace.
+ * @param offered Every tool the session has, or `null` when none is left out.
  * @returns The crossing, or none for a tier 0 call, which runs unjudged.
  */
-export function classify(tool: string, input: Record<string, unknown>, cwd: string): Crossing | undefined {
+export function classify(
+  tool: string,
+  input: Record<string, unknown>,
+  cwd: string,
+  offered: readonly string[] | null,
+): Crossing | undefined {
+  if (offered !== null && tool !== REPORT_TOOL && !offered.includes(tool)) {
+    return UNJUDGED;
+  }
   if (INSIDE_TOOLS.has(tool) || tool.startsWith("mcp__eawf__")) {
     return undefined;
   }
@@ -235,7 +254,7 @@ export function classify(tool: string, input: Record<string, unknown>, cwd: stri
   if (SHELL_TOOLS.has(tool)) {
     return typeof input.command === "string" ? classifyShell(input.command) : undefined;
   }
-  return { class: "guard.unjudged", target_class: "none" };
+  return UNJUDGED;
 }
 
 /**
@@ -328,11 +347,17 @@ export interface Guard {
  * @param link The hub's request channel.
  * @param run The Run key.
  * @param cwd The session's working directory, the Run's workspace.
+ * @param offered Every tool the session has, or `null` when none is left out.
  * @returns The guard.
  */
-export function guard(link: HubLink, run: string, cwd: string): Guard {
+export function guard(
+  link: HubLink,
+  run: string,
+  cwd: string,
+  offered: readonly string[] | null,
+): Guard {
   const canUseTool: CanUseTool = async (tool, input, { signal }): Promise<PermissionResult> => {
-    const crossing = classify(tool, input, cwd);
+    const crossing = classify(tool, input, cwd, offered);
     if (crossing === undefined) {
       return { behavior: "allow" };
     }
@@ -351,7 +376,7 @@ export function guard(link: HubLink, run: string, cwd: string): Guard {
       return {};
     }
     const input = hookInput.tool_input as Record<string, unknown>;
-    const crossing = classify(hookInput.tool_name, input, cwd);
+    const crossing = classify(hookInput.tool_name, input, cwd, offered);
     if (crossing === undefined) {
       return {};
     }

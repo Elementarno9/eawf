@@ -405,7 +405,7 @@ fn setup_yes_dry_run_and_uninstall_name_their_planned_release() -> TestResult {
         assert_eq!(error["entity_ref"], flag);
         assert_eq!(
             error["remediation"],
-            format!("not built in {VERSION}; planned for 0.1.0-dev.7")
+            format!("not built in {VERSION}; planned for 0.1.0-dev.8")
         );
     }
     Ok(())
@@ -417,8 +417,8 @@ fn setup_json_records_one_row_per_written_path_under_the_version() -> TestResult
     let home = hub.path().join("home");
     let config = hub.path().join("config.toml");
     let schema = hub.path().join("config.schema.json");
-    let first: Version = "0.1.0-dev.5".parse()?;
-    let second: Version = "0.1.0-dev.6".parse()?;
+    let first: Version = "0.1.0-dev.6".parse()?;
+    let second: Version = "0.1.0-dev.7".parse()?;
     let early: UtcTimestamp = "2027-01-14T09:12:40Z".parse()?;
     let late: UtcTimestamp = "2027-01-15T10:00:00Z".parse()?;
 
@@ -503,7 +503,7 @@ fn setup_json_record_that_does_not_parse_is_refused_and_kept() -> TestResult {
 fn setup_json_untouched_by_a_run_that_writes_nothing() -> TestResult {
     let world = World::new()?;
     let file = world.hub.path().join(SETUP_FILE);
-    let text = "{\n  \"version\": \"0.1.0-dev.5\",\n  \"written\": []\n}\n";
+    let text = "{\n  \"version\": \"0.1.0-dev.6\",\n  \"written\": []\n}\n";
     fs::write(&file, text)?;
     let code = present_exit_code(&world)?;
     let output = world.eawf(&path_without_eawf()?, &["setup"])?;

@@ -10,7 +10,7 @@ use eawf_layout::slash;
 use eawf_model::error::ExitCode as Exit;
 use serde_json::json;
 
-use super::{DEV6, Invocation, VERSION};
+use super::{DEV7, Invocation, VERSION};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call;
 use crate::usage::{Failure, UsageError};
@@ -115,7 +115,7 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
         return Err(UsageError {
             message: format!("eawf lint {flag} has no handler in this build"),
             entity_ref: Some(flag.to_owned()),
-            remediation: format!("not built in {VERSION}; planned for {DEV6}"),
+            remediation: format!("not built in {VERSION}; planned for {DEV7}"),
         }
         .into());
     }

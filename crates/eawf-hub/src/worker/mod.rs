@@ -11,3 +11,4 @@ pub mod login;
 pub(crate) mod report_schema;
 pub mod sdk_folder;
 pub mod supervise;
+pub(crate) mod usage;

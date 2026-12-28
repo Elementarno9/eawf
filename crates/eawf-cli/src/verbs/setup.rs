@@ -13,7 +13,7 @@ use eawf_model::error::{ErrorCode, ExitCode};
 use eawf_model::setup::{SetupAction, SetupEnvelope, SetupQuestion, SetupRow, SetupStatus};
 use eawf_platform::secret_input::{self, SecretInputError};
 
-use super::{DEV7, Invocation, VERSION, word_not_built};
+use super::{DEV8, Invocation, VERSION, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call;
 use crate::usage::{self, Failure, UsageError};
@@ -92,7 +92,7 @@ pub fn handle(args: Args, invocation: &Invocation) -> Result<(), Failure> {
         (args.uninstall, "--uninstall"),
     ];
     if let Some((_, flag)) = refused.iter().find(|(given, _)| *given) {
-        return Err(word_not_built(invocation, flag, DEV7).into());
+        return Err(word_not_built(invocation, flag, DEV8).into());
     }
     let items = setup::items();
     let answers = answers(&args.answer, &items)?;

@@ -397,6 +397,7 @@ async fn probe(
         &scratch.home,
         &session,
         TurnKind::Fresh,
+        false,
     ) {
         Ok(program) => program,
         Err(error) => {
@@ -655,7 +656,7 @@ fn session_id() -> String {
 /// Records the program `claude`, a resolved path, as it is on disk now,
 /// as certified in the certifications file `file`, for a test that runs
 /// `cli` Runs on a fake `claude` without probing it.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn record_for_test(file: &Path, claude: &Path) -> io::Result<()> {
     let identity = Identity::of(claude)?;
     let certifications = Certifications {

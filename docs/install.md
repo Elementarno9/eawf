@@ -2,7 +2,7 @@
 
 Eä is an agent-driven development framework. You install three programs: `eawf`, the command line; `eawfd`, the hub daemon that keeps the project state and runs in the background; and `eawf-hook`, the small program that draws the Claude Code status line and that the Claude Code and Codex plugins call once they ship. On Linux you also get `eawf-jail-relay`, a helper that `eawfd` starts inside the jail of a confined Run and that you never run yourself. Beside the programs stands the folder `worker-claude`, the Claude worker: `worker-claude.mjs`, a program `eawfd` starts with Node, and `package-lock.json`, from which `eawf setup` installs the Claude Agent SDK it needs. Keep the folder beside `eawfd`: without it no Run starts on the Agent SDK.
 
-## What 0.1.0-dev.5 does
+## What 0.1.0-dev.6 does
 
 `eawfd` keeps the registry of your repositories and one store per repository, and runs workers: `eawf run dispatch <TASK>` starts a Run (one agent working on one Task) on a Claude or Codex worker inside the agent jail. `eawf` creates a project with `eawf init`, imports a repository that eawf 0.7.4 manages with `eawf import`, and reads and changes Tracks, Milestones, Batches, Tasks and Runs through the hub. `eawf setup` checks and prepares a machine for worker Runs. `eawf-hook` draws the status line; called as a hook, it also guards a managed repository against data-loss commands, but no plugin installs it as a hook yet.
 
@@ -26,11 +26,11 @@ No other platform is supported, including macOS on Intel. Each platform ships on
 | `latest` | the newest stable release, such as `0.1.0` | `latest` |
 | `next` | the newest release, pre-release or stable, so it is never older than `latest` | `next` |
 
-Until 0.1.0 is released there is no stable release, so `latest` finds nothing. Install a pre-release by its version, as the script commands below do, or with npm from `next`. Replace `<version>` with the version you want, for example `0.1.0-dev.5`.
+Until 0.1.0 is released there is no stable release, so `latest` finds nothing. Install a pre-release by its version, as the script commands below do, or with npm from `next`. Replace `<version>` with the version you want, for example `0.1.0-dev.6`.
 
 ## Install paths
 
-Take the install script from the release you install, and give it that version, as the commands below do. Each script knows the files of its own release: one from 0.1.0-dev.3 installs 0.1.0-dev.5 without `worker-claude` and `eawf-jail-relay`, and one from 0.1.0-dev.5 refuses 0.1.0-dev.3, which has no such folder, and installs nothing. A pre-release script run with `--channel next` (`-Channel next` on Windows) takes the newest release, which may be a later one than its own.
+Take the install script from the release you install, and give it that version, as the commands below do. Each script knows the files of its own release: one from 0.1.0-dev.3 installs 0.1.0-dev.6 without `worker-claude` and `eawf-jail-relay`, and one from 0.1.0-dev.6 refuses 0.1.0-dev.3, which has no such folder, and installs nothing. A pre-release script run with `--channel next` (`-Channel next` on Windows) takes the newest release, which may be a later one than its own.
 
 ### Install script on Linux and macOS
 
@@ -89,6 +89,48 @@ cp worker/claude/dist/worker-claude.mjs worker/claude/package-lock.json ~/.cargo
 
 Then run `eawf setup`, whose `node` item installs the Agent SDK. A source build has no channel and no attestation.
 
+## First setup
+
+The install scripts end with `eawf setup`. After an install with npm or from source, or with `--no-setup`, run it yourself in your own terminal:
+
+```sh
+eawf setup
+```
+
+It checks the machine for worker Runs, prints one row for each thing they need and asks before it fixes one. It also offers to install the hub service, which [Start the hub](#start-the-hub) describes. One question is yours alone: which login pays for Claude workers.
+
+1. Answer `subscription` for your Claude plan, `api_key` for an API key or `none` for no Claude workers.
+2. For `subscription`, make and save a token as [Claude workers on your plan](#claude-workers-on-your-plan) says. For `api_key`, follow [Claude workers on an API key](#claude-workers-on-an-api-key).
+3. Run `eawf setup` again and follow the fix each row names, until no row is missing.
+
+### Claude workers on your plan
+
+When you answer the login question of `eawf setup` with `subscription`, your Claude plan, give Eä a token of its own. Run both commands in your own terminal:
+
+```sh
+claude setup-token
+eawf setup --claude-token
+```
+
+The first signs you in and prints a token that lasts one year. The second asks for that token and does not show what you paste. Paste it as one line: when your terminal wrapped the token, take the line breaks out first. Eä refuses a paste of more than one line, so it never saves half a token. It also refuses an API key, an input that is no terminal, and a call from a Claude Code or Codex session.
+
+Eä keeps the token in the file `claude-token` in the hub home, which only your user can open (on Windows also the system account), and never prints it. The `accounts` row of `eawf setup` names the day you saved it and asks for a new one from 335 days on: run the two commands again. To take the token away from Eä, delete the file. A Claude Run on a plan login starts on this token alone, never on your own Claude Code login, so a worker cannot sign you out. A new token is used from the next Run on, with no restart. The hub refuses a Claude Run on a plan login while `ANTHROPIC_API_KEY` is set where the hub starts.
+
+### Claude workers on an API key
+
+Set `ANTHROPIC_API_KEY` where the hub starts, then run `eawf hub restart`: the hub reads the key only when it starts. Without the key a dispatch is refused with `login_missing`, and a waiting Run that moves to this login is cancelled.
+
+### Claude workers on the `claude -p` driver
+
+Claude workers use the Claude Agent SDK by default. To run them on the Claude Code program you installed instead, save a Claude token as above, start the hub and run:
+
+```sh
+eawf config set --user providers.claude.driver cli
+eawf runtime certify claude-code
+```
+
+The second command checks the installed Claude Code. Run it again after each update of Claude Code: until the new version passed, this driver refuses it with `driver_not_certified`.
+
 ## Start the hub
 
 Every `eawf` command that reads or changes project state talks to the hub, `eawfd`. After you install, hand the hub to your system's service manager once:
@@ -116,19 +158,6 @@ On Linux, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` replace `~/.c
 
 `eawf init` creates a project in the repository you run it in: it writes the `.ea/` files and the managed blocks of `.gitignore` and `.gitattributes`, registers the repository with the hub and commits the result. `eawf import` converts a repository that eawf 0.7.4 manages and stages the result for you to commit, and `eawf import --shadow` builds a read-only copy of its state under the hub home's `shadow/` folder instead, which you can read by running `eawf` commands inside it.
 
-## Claude workers on your plan
-
-When you answer the login question of `eawf setup` with your Claude plan, give Eä a token of its own. Run both commands in your own terminal:
-
-```sh
-claude setup-token
-eawf setup --claude-token
-```
-
-The first signs you in and prints a token that lasts one year. The second asks for that token and does not show what you paste. Paste it as one line: when your terminal wrapped the token, take the line breaks out first. Eä refuses a paste of more than one line, so it never saves half a token. It also refuses an API key, an input that is no terminal, and a call from a Claude Code or Codex session.
-
-Eä keeps the token in the file `claude-token` in the hub home, which only your user can open (on Windows also the system account), and never prints it. The `accounts` row of `eawf setup` names the day you saved it and asks for a new one from 335 days on: run the two commands again. To take the token away from Eä, delete the file. A Claude Run on a plan login starts on this token alone, never on your own Claude Code login, and a new one is used from the next Run on, with no restart.
-
 ## Checking a download by hand
 
 The install scripts check the sum for you. To check a tarball you downloaded yourself, fetch it with `SHA256SUMS` from the same release and compare. Shown for Linux x86_64; use your platform's tarball name:
@@ -144,6 +173,8 @@ On macOS use `shasum -a 256 -c` in place of `sha256sum -c`. On Windows compare t
 ## Upgrade
 
 Run the install command again with the new version, or run `npm install -g @elementarno/eawf@next` (from 0.1.0 on, `npm update -g @elementarno/eawf`). Install into the same folder as before, then run `eawf hub install` again: it records the new version, stops a running hub after it finishes its work in hand, and has the service manager take the units again, so the next connection starts the new `eawfd`. The hub keeps running the `eawfd` of the folder the first `eawf hub install` recorded; to move it to another folder, delete `instance.json` in the hub home and run `eawf hub install` from the new folder. Your repositories and the hub home keep their state across the upgrade.
+
+When you come from 0.1.0-dev.5 or earlier and your Claude workers use your plan, also run `claude setup-token`, then `eawf setup --claude-token`, in your own terminal. Claude workers on a plan login do not start without this token, see [Claude workers on your plan](#claude-workers-on-your-plan).
 
 ## Windows
 
@@ -162,15 +193,15 @@ Hub-launched Runs on Windows are on by default. Eä runs each worker in a Window
 - Node and Git for Windows in folders on the `PATH` the hub starts with. Without one of them the Run ends FAILED with `jail_unavailable`, which names the missing program. PowerShell 7 is used when its folder is on that `PATH`.
 - A hub that runs in your desktop session. The hub that `eawf hub install` starts at logon does; one started from an SSH session or a service is refused.
 - For Codex workers, `codex.exe` in a folder on that `PATH`. npm puts only the script `codex.cmd` there, which the container cannot start: the hub refuses it with `driver_not_certified` until you add the folder of the `codex.exe` inside the npm package to `PATH`, or install Codex as a program.
-- For Codex workers, Windows Developer Mode, which is off unless you turned it on. The Run reaches the Codex login file through a symbolic link, and Windows lets an ordinary account make one only in Developer Mode. Without it every Codex Run ends FAILED with `run_home_unavailable`. Turn it on in the Windows settings; an API key is no way around it, see [Known limitations](limitations.md).
+- For Codex workers, Windows Developer Mode, which is off unless you turned it on. The Run reaches the Codex login file through a symbolic link, and Windows lets an ordinary account make one only in Developer Mode. Without it every Codex Run ends FAILED with `run_home_unavailable`. Turn it on in the Windows settings. A Codex Run on an API key needs no such link, but has not been tried against the real API yet; see [Known limitations](limitations.md).
 
-### What 0.1.0-dev.5 does on Windows
+### What 0.1.0-dev.6 does on Windows
 
-0.1.0-dev.5 starts worker Runs on Windows as described above. Two of the commands named there are not in it yet: its `eawf doctor` does not check variable names, and it has no `eawf setup --uninstall`. The hub listens on a named pipe that only your user can open; [Known limitations](limitations.md) lists what this build does not do on Windows yet. To remove the `Path` entry with this build, follow [Uninstall](#uninstall).
+0.1.0-dev.6 starts worker Runs on Windows as described above. Two of the commands named there are not in it yet: its `eawf doctor` does not check variable names, and it has no `eawf setup --uninstall`. The hub listens on a named pipe that only your user can open; [Known limitations](limitations.md) lists what this build does not do on Windows yet. To remove the `Path` entry with this build, follow [Uninstall](#uninstall).
 
 ## Uninstall
 
-0.1.0-dev.5 has no uninstall command. Remove what it wrote in four steps, for each instance you used; `<instance>` is `default` for the published binaries and `dev` for a source build, unless you selected another (see [Instances](#instances)).
+0.1.0-dev.6 has no uninstall command. Remove what it wrote in four steps, for each instance you used; `<instance>` is `default` for the published binaries and `dev` for a source build, unless you selected another (see [Instances](#instances)).
 
 First stop the hub and take it away from the service manager:
 

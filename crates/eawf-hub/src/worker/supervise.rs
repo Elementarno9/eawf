@@ -48,8 +48,7 @@ use eawf_store::error::StoreError;
 use eawf_store::log::NewRecord;
 use eawf_store::record::{
     self, Body, Driver, ErrorSide, LoginAuth, RequestStamp, RunError, RunKind, RunLaunch, RunOpen,
-    RunPhase, RunPhaseName, RunSession, RunStatusCause, RunStatusSet, Usage, UsageQuality,
-    UsageSource, WorkerHello,
+    RunPhase, RunPhaseName, RunSession, RunStatusCause, RunStatusSet, WorkerHello,
 };
 use serde_json::Value;
 use tokio::io::{
@@ -72,10 +71,12 @@ use crate::repo_state::RepoState;
 use crate::route::{Availability, Cause, Launch};
 use crate::scheduler::queue::Scheduler;
 use crate::server::Hub;
+use crate::worker::cli::argv::{TurnKind, turn_limit};
+use crate::worker::codex::turns::Turns;
 use crate::worker::error_output::{self, ErrorOutput, Secrets};
 use crate::worker::exit::{self, After, Ended, Exit, Observed, OomWatch, Stop};
 use crate::worker::sdk_folder::SdkMissing;
-use crate::worker::{claude_sdk, cli, codex, login};
+use crate::worker::{claude_sdk, cli, codex, login, usage};
 
 /// The folder of the hub home that holds one Run home per live Run.
 const RUNS_DIR: &str = "runs";
@@ -86,9 +87,6 @@ const USER_FILE: &str = "config.toml";
 
 /// The actor of every record the supervisor writes.
 const HUB_ACTOR: &str = "hub";
-
-/// The lane of a Run's main agent in usage readings.
-const MAIN_LANE: &str = "0";
 
 /// The digest of an empty projection: worker Runs get no rules or memory
 /// projection yet, so `run.launch` records zero bytes and this digest.
@@ -158,9 +156,6 @@ const LIMITS: eawf_jail::Limits = eawf_jail::Limits {
 /// The code of the error a Run whose Batch is not known records instead of
 /// the commit of its reported paths.
 const COMMIT_UNBATCHED: &str = "commit_unbatched";
-
-/// The turn limit of a salvage turn.
-const SALVAGE_TURNS: u32 = 1;
 
 /// A program a Run starts in its jail, which speaks the worker protocol on
 /// its standard input and output.
@@ -1644,16 +1639,26 @@ impl Left {
 /// The turn one worker process plays.
 #[derive(Debug)]
 struct Turn {
-    /// The steer line sent right after the worker's `hello`.
-    steer: Option<String>,
+    /// The message that goes on with `session_id`, a session an earlier
+    /// worker began; `None` starts that session with the Task packet.
+    resume_prompt: Option<String>,
     /// The provider session id its Run contract names.
     session_id: String,
     /// Whether it is a salvage turn: tools off and no token cap.
     salvage: bool,
-    /// Whether it resumes `session_id`, a session an earlier worker began.
-    resume: bool,
     /// The provider session already recorded for the Run.
     session: Option<String>,
+}
+
+impl Turn {
+    /// How a Claude worker opens its session for this turn.
+    const fn kind(&self) -> TurnKind {
+        match (self.salvage, self.resume_prompt.is_some()) {
+            (true, _) => TurnKind::Salvage,
+            (false, true) => TurnKind::Resumed,
+            (false, false) => TurnKind::Fresh,
+        }
+    }
 }
 
 /// The folders of one Run home, `<hub home>/runs/<PROJECT>-<RUN>/`.
@@ -2219,8 +2224,8 @@ fn loopback_port(proxy: &ProxyHandle) -> u16 {
 /// Makes the Run's worktree, starts its worker with the provider session
 /// id `session_id` and reads it to its end; a cap ending whose session may
 /// resume gets one salvage turn, recorded as a second launch of `launch`
-/// with one turn. A retry Run that resumes its session starts with the
-/// steer line naming how `retry` ended.
+/// with the turn limit of its own. A retry Run that resumes its session goes
+/// on with the message naming how `retry` ended.
 ///
 /// Returns the Run's ending and what its last worker left.
 async fn work(
@@ -2284,7 +2289,7 @@ async fn work(
         }
     };
     let first = Turn {
-        steer: match &run.start.resume {
+        resume_prompt: match &run.start.resume {
             Some(_) => Some(crate::recovery::RESUME_STEER.to_owned()),
             None => retry.and_then(|retry| {
                 retry
@@ -2295,8 +2300,6 @@ async fn work(
             }),
         },
         salvage: false,
-        resume: run.start.resume.is_some()
-            || retry.is_some_and(|retry| retry.left.session.is_some()),
         session_id: session_id.to_owned(),
         session: run.start.resume.clone(),
     };
@@ -2308,7 +2311,11 @@ async fn work(
     let Some((cap, session)) = ending
         .exit_class
         .zip(session)
-        .filter(|&(class, _)| exit::salvages(Some(class), true))
+        // A Codex worker resumes no thread: its next turn would begin the
+        // Task again.
+        .filter(|&(class, _)| {
+            run.start.route.provider == Provider::Claude && exit::salvages(Some(class), true)
+        })
     else {
         commit(run, &main, &tree, &mut ending, controls).await;
         return (ending, left);
@@ -2320,14 +2327,14 @@ async fn work(
     }
     run.recorder
         .write(Body::RunLaunch(RunLaunch {
-            max_turns: Some(SALVAGE_TURNS),
+            max_turns: turn_limit(run.start.route.max_turns, TurnKind::Salvage)
+                .and_then(|turns| u32::try_from(turns).ok()),
             ..launch
         }))
         .await;
     let salvage = Turn {
-        steer: Some(exit::SALVAGE_MESSAGE.to_owned()),
+        resume_prompt: Some(exit::SALVAGE_MESSAGE.to_owned()),
         salvage: true,
-        resume: true,
         session_id: session.clone(),
         session: Some(session),
     };
@@ -2476,7 +2483,14 @@ async fn attempt(
     let start = run.start;
     let contract = match &start.program.contract {
         None => None,
-        Some(contract) => match contract.line(&start.prompt, &tree.path, &turn.session_id) {
+        Some(contract) => match contract.line(
+            &start.prompt,
+            turn.resume_prompt.as_deref(),
+            &tree.path,
+            &turn.session_id,
+            turn.kind(),
+            start.review.is_some(),
+        ) {
             Ok(line) => Some(line),
             Err(error) => {
                 return (
@@ -2577,10 +2591,17 @@ async fn attempt(
                 let cli_run = cli::adapter::CliRun {
                     login,
                     effort: start.route.effort.clone(),
-                    prompt: start.prompt.clone(),
+                    // Claude Code ends when the session to resume is not
+                    // there, so only a session that holds the packet gets
+                    // the other message.
+                    prompt: turn
+                        .resume_prompt
+                        .clone()
+                        .unwrap_or_else(|| start.prompt.clone()),
                     pid: worker.process.id(),
                     jailed: worker.jailed,
                     run: start.run.clone(),
+                    reviewer: start.review.is_some(),
                     cwd: tree.path.clone(),
                     home: home.to_path_buf(),
                     tmp: tmp.to_path_buf(),
@@ -2611,6 +2632,7 @@ async fn attempt(
             .review
             .as_ref()
             .map(|review| Arc::clone(&review.greeted)),
+        reviewer: start.review.is_some(),
         profile: start.profile,
         auth: start.auth,
         provider: start.route.provider,
@@ -2624,10 +2646,18 @@ async fn attempt(
         error: None,
         observed: Observed::default(),
         token_cap: start.token_cap.filter(|_| !turn.salvage),
+        turns: start
+            .route
+            .max_turns
+            .filter(|_| start.route.provider == Provider::Codex)
+            .map(Turns::new),
         controls,
         kill_at: None,
         salvage: turn.salvage,
-        steer: turn.steer,
+        // Codex goes on with no thread: its new one opened with the packet.
+        steer: turn
+            .resume_prompt
+            .filter(|_| start.route.provider == Provider::Codex),
         oom: None,
         state: run.state,
         scheduler: run.scheduler,
@@ -2724,16 +2754,20 @@ async fn cli_launch(
         (login, _) => login?,
     };
     let (home, _) = cli_run_paths(run.workers, run.folders);
-    let kind = match (turn.salvage, turn.resume) {
-        (true, _) => cli::argv::TurnKind::Salvage,
-        (false, true) => cli::argv::TurnKind::Resumed,
-        (false, false) => cli::argv::TurnKind::Fresh,
-    };
+    let reviewer = run.start.review.is_some();
     let route = &run.start.route;
     let own = &run.folders.home;
-    cli::adapter::command(claude, route, own, home, &turn.session_id, kind)
-        .map(|program| (program, login))
-        .map_err(refused)
+    cli::adapter::command(
+        claude,
+        route,
+        own,
+        home,
+        &turn.session_id,
+        turn.kind(),
+        reviewer,
+    )
+    .map(|program| (program, login))
+    .map_err(refused)
 }
 
 /// Links `auth.json` in the private Codex home `home` to the operator's
@@ -3120,7 +3154,7 @@ fn start_process(
     if workers.confinement != Confinement::Jail {
         return start_unjailed(run, writable, credential, program).map(WorkerProcess::program);
     }
-    let request = run_container(
+    let container = run_container(
         workers,
         main,
         writable,
@@ -3128,12 +3162,11 @@ fn start_process(
         program,
         run.proxy_port,
     )
-    .and_then(|container| container.request(&workers.env, entries))
     .map_err(unfit)?;
     let Started {
         process,
         known_limit,
-    } = start(&Mxc, &request, JOB_PLAN)?;
+    } = start(&Mxc, || container.request(&workers.env, entries), JOB_PLAN)?;
     Ok(Started {
         process: WorkerProcess {
             process: Process::Container {
@@ -3320,6 +3353,9 @@ struct Session<'a, 'r> {
     reviews: &'a Reviews,
     /// Set at the `hello` of a reviewer Run, for the Run that asked.
     greeted: Option<Arc<OnceLock<()>>>,
+    /// Whether the Run is a reviewer Run, whose tool calls that ask the hub
+    /// are all refused.
+    reviewer: bool,
     /// The effective `jail.profile` the Run's requests are judged under.
     profile: Profile,
     /// The login the Run's provider is configured with.
@@ -3347,6 +3383,9 @@ struct Session<'a, 'r> {
     observed: Observed,
     /// The token cap this worker is stopped at.
     token_cap: Option<u64>,
+    /// The turns of a Codex worker against the Run's limit; `None` without
+    /// one, and for a Claude worker, whose program holds the limit itself.
+    turns: Option<Turns>,
     /// Whether this is a salvage turn, whose tool calls are all refused.
     salvage: bool,
     /// The steer line sent after the `hello`, until it is sent.
@@ -3603,13 +3642,15 @@ impl<'a> Session<'a, '_> {
     /// Judges the worker's `request` under the Run's profile, records the
     /// decision and answers it; a call sent to review gets `review` at once,
     /// which stops the worker's own time limit for the call, and waits for
-    /// its review. A salvage turn refuses every call. Each decision is
-    /// recorded before the worker reads it.
+    /// its review. A salvage turn and a reviewer Run get every call refused.
+    /// Each decision is recorded before the worker reads it.
     async fn judge(&mut self, request: &GuardJudge) {
         let answer = if self.salvage {
             judge::Answer::Ruled(Judgement::Deny {
                 refusal: exit::tools_off(&request.tool),
             })
+        } else if self.reviewer {
+            judge::Answer::Ruled(crate::jail::review::reads_only(request))
         } else {
             judge::answer(request, self.profile)
         };
@@ -3710,7 +3751,7 @@ impl<'a> Session<'a, '_> {
     }
 
     /// Checks the hello's login against the configured one, records what
-    /// the worker applied and sends the turn's steer line.
+    /// the worker applied and sends the steer line a Codex turn has.
     async fn hello(&mut self, hello: Hello) {
         let configured = self.configured_source();
         // A session with no login goes on to the provider's refusal of it,
@@ -3753,7 +3794,8 @@ impl<'a> Session<'a, '_> {
     /// event, the provider session and the usage of a result. A Claude
     /// message names the session in `session_id`; Codex names it in the
     /// `thread/start` answer its session forwards. A worker whose tokens
-    /// pass its cap before its report is stopped.
+    /// pass its cap before its report is stopped, and so is a Codex worker
+    /// that needs a turn past its limit.
     async fn event(&mut self, payload: &Value) {
         self.observed.event(payload);
         let logins = &self.scheduler.logins;
@@ -3766,6 +3808,17 @@ impl<'a> Session<'a, '_> {
             );
             self.stopped(Stop::TokenCap, "token_cap_reached", message);
         }
+        if self.stop.is_none()
+            && self.report.is_none()
+            && let Some(turns) = &mut self.turns
+            && turns.event(payload)
+        {
+            let message = format!(
+                "turn_cap_reached: the Run took its limit of {} turns and did not end",
+                turns.limit()
+            );
+            self.stopped(Stop::TurnCap, "turn_cap_reached", message);
+        }
         if !self.first_event_seen {
             self.first_event_seen = true;
             self.recorder.phase(RunPhaseName::FirstEvent, None).await;
@@ -3774,8 +3827,9 @@ impl<'a> Session<'a, '_> {
             Provider::Claude => payload.get("session_id"),
             Provider::Codex => payload.pointer("/result/thread/id"),
         };
-        if self.provider_session.is_none()
-            && let Some(session) = session.and_then(Value::as_str)
+        // A worker that cannot resume the session it was given opens another.
+        if let Some(session) = session.and_then(Value::as_str)
+            && self.provider_session.as_deref() != Some(session)
         {
             self.provider_session = Some(session.to_owned());
             self.recorder
@@ -3785,38 +3839,12 @@ impl<'a> Session<'a, '_> {
                 }))
                 .await;
         }
-        if payload.get("type").and_then(Value::as_str) == Some("result")
+        if self.provider == Provider::Claude
             && let Some(hello) = &self.hello
         {
-            let usage = payload.get("usage");
-            let tokens = |field: &str| {
-                usage
-                    .and_then(|usage| usage.get(field))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            };
-            let written = tokens("cache_creation_input_tokens");
-            let (write_5m, write_1h) = match hello.cache_ttl {
-                CacheTtl::FiveMinutes => (written, 0),
-                CacheTtl::OneHour => (0, written),
-            };
-            self.recorder
-                .write(Body::Usage(Usage {
-                    run: self.recorder.run.clone(),
-                    lane: MAIN_LANE.to_owned(),
-                    model: hello.model_applied.clone(),
-                    input_tokens: tokens("input_tokens"),
-                    output_tokens: tokens("output_tokens"),
-                    cache_read_tokens: tokens("cache_read_input_tokens"),
-                    cache_write_5m_tokens: write_5m,
-                    cache_write_1h_tokens: write_1h,
-                    cache_write_unclassed_tokens: 0,
-                    reasoning_tokens: 0,
-                    usage_source: UsageSource::ProviderReceipt,
-                    is_cumulative: true,
-                    quality: UsageQuality::Measured,
-                }))
-                .await;
+            for row in usage::rows(self.recorder.run, hello, payload) {
+                self.recorder.write(Body::Usage(row)).await;
+            }
         }
         if self.provider == Provider::Codex
             && let Some(hello) = &self.hello
@@ -4416,7 +4444,10 @@ pub(crate) mod tests {
     use eawf_model::run::{RunBinding, RunRecord};
     use eawf_model::status::RunStatus;
     use eawf_store::log::NewRecord;
-    use eawf_store::record::{Body, EntityCreated, EntityRow, LoginAuth, RequestStamp};
+    use eawf_store::record::{
+        Body, EntityCreated, EntityRow, LoginAuth, RequestStamp, RunKind, RunOpen, RunSession,
+        RunStatusSet,
+    };
 
     use super::{
         Containment, Ended, Launcher, NotLaunchable, Recorder, RunFolders, WorkerProgram, Workers,
@@ -4436,6 +4467,9 @@ pub(crate) mod tests {
 
     /// The one Task of the fixture.
     pub(crate) const TASK: &str = "ABC-0001";
+
+    /// The Task packet of [`TASK`].
+    pub(crate) const PACKET: &str = "Do the work\n\nThe work.";
 
     /// The project of the fixture's repository.
     const PROJECT: &str = "ABC";
@@ -5106,7 +5140,7 @@ exec "$0" report"#,
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn usage_of_the_result_is_recorded_as_one_cumulative_reading() -> TestResult {
+    async fn usage_of_the_result_is_recorded_as_one_reading() -> TestResult {
         let fixture = Fixture::new(scenario("usage")?, SUBSCRIPTION).await?;
         let run = fixture.run().await?;
         fixture.ended(&run).await?;
@@ -5116,7 +5150,7 @@ exec "$0" report"#,
         assert_eq!(usage[0]["input_tokens"], 3000);
         assert_eq!(usage[0]["output_tokens"], 1500);
         assert_eq!(usage[0]["model"], "fake-model");
-        assert_eq!(usage[0]["is_cumulative"], true);
+        assert_eq!(usage[0]["is_cumulative"], false);
         assert_eq!(usage[0]["usage_source"], "provider_receipt");
         Ok(())
     }
@@ -7405,6 +7439,40 @@ echo work > draft
             Ok(())
         }
 
+        /// The rule table allows the first call to a worker Run and sends
+        /// the last to review.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn reviewer_tools_calls_that_still_come_are_all_refused() -> TestResult {
+            let reviewer = format!(
+                r#"exec 3<&0
+"$0" report < /dev/null | {{
+  IFS= read -r hello
+  printf '%s\n' "$hello"
+  id=0
+  for call in Bash:hub.read_tool Edit:fs.outside_writable Bash:fs.read_path; do
+    id=$((id + 1))
+    printf '{{"kind":"guard.judge","id":%s,"run":"%s","tool":"%s","class":"%s","target_class":"hub","input_digest":"sha256:%064d"}}\n' "$id" "$EAWF_RUN" "${{call%%:*}}" "${{call#*:}}" 0
+    IFS= read -r line <&3
+  done
+  {}
+}}"#,
+                ALLOWS.replace(r#""$0" report"#, "cat")
+            );
+            let fixture = asking(&["outside"], &reviewer).await?;
+            fixture.run().await?;
+            assert_eq!(fixture.ended(AUTHOR).await?["status"], "COMPLETED");
+            assert_eq!(fixture.ended(REVIEWER).await?["status"], "COMPLETED");
+
+            let rows = fixture.of("sandbox_decision", REVIEWER)?;
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            for row in &rows {
+                assert_eq!(row["decision"], "deny", "{row}");
+                assert_eq!(row["rule_id"], "guard.unjudged", "{row}");
+            }
+            assert_eq!(opened_runs(&fixture)?, [AUTHOR, REVIEWER]);
+            Ok(())
+        }
+
         /// Each of these endings gives the Run of a Task a salvage turn, a
         /// retry or a commit.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7677,6 +7745,564 @@ exec sleep 600"#,
             .filter(|record| record["kind"] == "question.set")
             .count();
         assert_eq!(questions, 1, "one operator question is open");
+        Ok(())
+    }
+
+    /// A worker bundle that writes its Run contract to `<Run>.json` in the
+    /// contract's `cwd`. The first Run then waits for its input to close; a
+    /// reviewer Run gives no verdict.
+    const CONTRACT_ENTRY: &str = r#"import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+const run = process.env.EAWF_RUN;
+let first = true;
+for await (const line of createInterface({ input: process.stdin })) {
+  if (first) {
+    first = false;
+    writeFileSync(join(JSON.parse(line).cwd, `${run}.json`), line);
+    if (run !== "RUN-00000001") {
+      process.exit(1);
+    }
+  }
+}
+process.exit(1);
+"#;
+
+    /// Has the first Run of `fixture` reach a host only a reviewer Run can
+    /// allow, once the file `started` says its worker runs, and ends both.
+    async fn reviewed_connection(fixture: &Fixture, started: &Path) -> TestResult {
+        let run = fixture.run().await?;
+        assert_eq!(run, "RUN-00000001");
+        tokio::time::timeout(RECORD_WAIT, async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        let socket = super::proxy_socket(&fixture.run_home(&run), super::PROXY_SOCKET);
+        let answer = connect_reply(socket, "index.crates.io").await?;
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        let launch = fixture.of("run.launch", "RUN-00000002")?;
+        assert_eq!(launch[0]["max_turns"], 2, "{launch:?}");
+        fixture
+            .control(&run, json!({"control": "cancel"}), "cancel")
+            .await?;
+        fixture.ended(&run).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reviewer_tools_of_an_sdk_reviewer_run_only_read_and_its_turns_are_limited()
+    -> TestResult {
+        let fake = crate::worker::claude_sdk::tests::FakeInstall::new(true)?;
+        fs::write(fake.bundle().join("worker-claude.mjs"), CONTRACT_ENTRY)?;
+        let install = fake.install.clone();
+        let fixture = Fixture::with(Launcher::Drivers, &strict(), |workers| {
+            workers.claude_sdk = install;
+            workers.env.insert("PATH".into(), "/usr/bin".into());
+        })
+        .await?;
+        let tree = repo_at(&fixture.main).worktree(&TASK.to_lowercase());
+        let contract = |run: &str| tree.join(format!("{run}.json"));
+
+        reviewed_connection(&fixture, &contract("RUN-00000001")).await?;
+
+        for (run, tools, turns) in [
+            ("RUN-00000001", Value::Null, Value::Null),
+            ("RUN-00000002", json!(["Glob", "Grep", "Read"]), json!(2)),
+        ] {
+            let seen: Value = serde_json::from_slice(&fs::read(contract(run))?)?;
+            assert_eq!(seen["tools"], tools, "{run}");
+            assert_eq!(seen["max_turns"], turns, "{run}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reviewer_tools_of_a_claude_p_reviewer_run_only_read_and_its_turns_are_limited()
+    -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir()?;
+        let bin = fs::canonicalize(root.path())?;
+        let claude = bin.join("claude");
+        fs::write(
+            &claude,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = auth ]; then echo '{{\"authMethod\":\"claude.ai\"}}'; exit 0; fi\n\
+                 printf '%s\\n' \"$@\" > '{bin}'/\"$EAWF_RUN\"\n\
+                 [ \"$EAWF_RUN\" = RUN-00000001 ] || exit 1\n\
+                 while read -r line; do :; done\n",
+                bin = bin.display()
+            ),
+        )?;
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o755))?;
+        let layer = format!("{}[providers.claude]\ndriver = \"cli\"\n", strict());
+        let fixture = Fixture::with(Launcher::Drivers, &layer, |workers| {
+            workers.env.insert("PATH".into(), bin.clone().into());
+        })
+        .await?;
+
+        reviewed_connection(&fixture, &bin.join("RUN-00000001")).await?;
+
+        for (run, tools, turns) in [
+            (
+                "RUN-00000001",
+                "Bash,Edit,Glob,Grep,NotebookEdit,Read,Task,ToolSearch,WebSearch,Write",
+                None,
+            ),
+            ("RUN-00000002", "Glob,Grep,Read", Some("2")),
+        ] {
+            let text = fs::read_to_string(bin.join(run))?;
+            let after = |flag: &str| text.lines().skip_while(|arg| *arg != flag).nth(1);
+            assert_eq!(after("--tools"), Some(tools), "{run}");
+            assert_eq!(after("--max-turns"), turns, "{run}");
+        }
+        Ok(())
+    }
+
+    /// A worker bundle that keeps a transcript of each session in its home
+    /// and refuses to start one whose transcript is there, as Claude Code
+    /// does. Its fresh turn ends as `ENDING` says, any later one reports from
+    /// the session `LATER`.
+    const SESSION_ENTRY: &str = r#"import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+const write = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+const { cwd, prompt, resume_prompt, session_id, turn } = JSON.parse((await lines.next()).value);
+appendFileSync(join(cwd, "openings.jsonl"), `${JSON.stringify([turn, prompt, resume_prompt])}\n`);
+const transcript = join(process.env.HOME, `${session_id}.jsonl`);
+if (existsSync(transcript) === (turn === "fresh")) {
+  console.error(`Session ID ${session_id} is ${turn === "fresh" ? "already in use" : "not there"}`);
+  process.exit(1);
+}
+writeFileSync(transcript, "");
+write({
+  kind: "hello", protocol: "1.0", auth_source: "subscription", cache_ttl: "5m", model_applied: "m",
+  effort_applied: "high", cli_version: "2.1.354", sdk_version: "0.3.354",
+});
+const event = (payload) => write({ kind: "event", payload });
+const spent = (inputTokens) => ({ model_usage_since_last_result: { m: { inputTokens, outputTokens: 1 } } });
+if (turn === "fresh") {
+  event({ type: "system", subtype: "init", session_id });
+  ENDING;
+  process.exitCode = 1;
+} else {
+  event({ type: "system", subtype: "init", session_id: LATER });
+  // A line of the hub before the result would be a steer it no longer sends.
+  if (await Promise.race([lines.next(), new Promise((resolve) => setTimeout(resolve, 200))])) process.exit(3);
+  event({ type: "result", subtype: "success", is_error: false, session_id: LATER, ...spent(30) });
+  const report = {
+    verdict: "blocked", criteria: [], changed_paths: [], artifacts: [], followups: [], summary: turn,
+  };
+  write({ kind: "report", report });
+}
+process.stdin.destroy();
+"#;
+
+    /// An install whose bundle is [`SESSION_ENTRY`] with `ending` and `later`.
+    fn sessions_install(
+        ending: &str,
+        later: &str,
+    ) -> Result<crate::worker::claude_sdk::tests::FakeInstall, Box<dyn Error>> {
+        let fake = crate::worker::claude_sdk::tests::FakeInstall::new(true)?;
+        let entry = SESSION_ENTRY
+            .replace("ENDING", ending)
+            .replace("LATER", later);
+        fs::write(fake.bundle().join("worker-claude.mjs"), entry)?;
+        Ok(fake)
+    }
+
+    /// A repository whose Claude workers run [`SESSION_ENTRY`] with `ending`
+    /// and `later`, beside the install that holds it.
+    async fn on_sessions(
+        ending: &str,
+        later: &str,
+    ) -> Result<(Fixture, crate::worker::claude_sdk::tests::FakeInstall), Box<dyn Error>> {
+        let fake = sessions_install(ending, later)?;
+        let install = fake.install.clone();
+        let fixture = Fixture::with(Launcher::Drivers, SUBSCRIPTION, |workers| {
+            workers.claude_sdk = install;
+            workers.env.insert("PATH".into(), "/usr/bin".into());
+        })
+        .await?;
+        Ok((fixture, fake))
+    }
+
+    /// The turn cap ending of an SDK worker's session.
+    const AT_THE_CAP: &str = r#"event({ type: "result", subtype: "error_max_turns", is_error: true, session_id, ...spent(500) })"#;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turn_limit_of_an_sdk_run_is_followed_by_a_salvage_turn_in_the_same_session()
+    -> TestResult {
+        let (fixture, _install) = on_sessions(AT_THE_CAP, "session_id").await?;
+        let run = fixture.run().await?;
+
+        let ended = fixture.ended(&run).await?;
+
+        let errors = fixture.of("run.error", &run)?;
+        assert_eq!(ended["status"], "COMPLETED", "{ended}: {errors:?}");
+        assert_eq!(ended["exit_class"], "turn_cap", "{ended}");
+        assert_eq!(ended["salvaged"], true, "{ended}");
+        let turns: Vec<Value> = fixture
+            .of("run.launch", &run)?
+            .iter()
+            .map(|launch| launch["max_turns"].clone())
+            .collect();
+        assert_eq!(turns, [Value::Null, json!(2)]);
+        assert_eq!(fixture.of("run.session", &run)?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usage_of_a_salvaged_run_adds_up_every_result_of_both_workers() -> TestResult {
+        // The first worker gives two results, as after a steer.
+        let steered = format!("{AT_THE_CAP}; {AT_THE_CAP}");
+        let (fixture, _install) = on_sessions(&steered, "session_id").await?;
+        let run = fixture.run().await?;
+        assert_eq!(fixture.ended(&run).await?["salvaged"], true);
+
+        let total = fixture
+            .call("runtime.run.usage.read", json!({"run": run}))
+            .await?;
+
+        assert_eq!(total["input_tokens"], 1030, "{total}");
+        assert_eq!(total["output_tokens"], 3, "{total}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_sdk_retry_resumes_the_session_of_the_crashed_run() -> TestResult {
+        let (fixture, _install) = on_sessions("", "session_id").await?;
+        let run = fixture.run().await?;
+
+        let retried = fixture.ended(RETRY).await?;
+
+        assert_eq!(fixture.ended(&run).await?["exit_class"], "crash");
+        let errors = fixture.of("run.error", RETRY)?;
+        assert_eq!(retried["status"], "COMPLETED", "{retried}: {errors:?}");
+        let session = |run: &str| -> Result<Value, Box<dyn Error>> {
+            Ok(fixture.of("run.session", run)?[0]["provider_session"].clone())
+        };
+        assert_eq!(session(RETRY)?, session(&run)?);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_opened_in_place_of_the_resumed_one_is_recorded() -> TestResult {
+        let (fixture, _install) = on_sessions(AT_THE_CAP, r#""another""#).await?;
+        let run = fixture.run().await?;
+        fixture.ended(&run).await?;
+
+        let sessions = fixture.of("run.session", &run)?;
+
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        assert_eq!(sessions[1]["provider_session"], "another");
+        Ok(())
+    }
+
+    /// The fixture with the user layer `layer` and `change` made to its
+    /// workers, once its hub restarted while RUN-00000001 of [`TASK`] ran in
+    /// the provider session `session`.
+    pub(crate) async fn restarted(
+        layer: &str,
+        session: &str,
+        change: impl FnOnce(&mut Workers),
+    ) -> Result<Fixture, Box<dyn Error>> {
+        // Recovery stops the scopes of its instance, which every test
+        // process of the user shares, so this hub has one of its own.
+        let instance = Instance::parse(&format!("t{}-again", std::process::id()))?;
+        let fixture = Fixture::with(Launcher::Drivers, layer, |workers| {
+            workers.instance = instance;
+            change(workers);
+        })
+        .await?;
+        let run: RunKey = "RUN-00000001".parse()?;
+        let left = [
+            Body::EntityCreated(EntityCreated {
+                request: RequestStamp::new("runtime.task.dispatch", "first", &json!({}))?,
+                entity: EntityRow::Run(RunRecord {
+                    key: run.clone(),
+                    binding: RunBinding::Task(TASK.parse()?),
+                    status: RunStatus::Queued,
+                    exit_class: None,
+                    salvaged: false,
+                    retry_of: None,
+                    interrupted_cause: None,
+                    worktree_disposition: None,
+                }),
+            }),
+            Body::RunOpen(Box::new(RunOpen {
+                run: run.clone(),
+                kind: RunKind::Worker,
+                provider: eawf_store::record::Provider::Claude,
+                harness: None,
+                session_ref: session.to_owned(),
+                task_key: Some(TASK.parse()?),
+                job_key: None,
+                parent_run: None,
+                retry_of: None,
+                activity: eawf_store::record::Activity::Implement,
+                rules_digest: None,
+                memory_ids: None,
+                memory_digest: None,
+                memory_bytes: None,
+            })),
+            Body::RunStatus(RunStatusSet::moved(run.clone(), RunStatus::Running, None)),
+            Body::RunSession(RunSession {
+                run,
+                provider_session: session.to_owned(),
+            }),
+        ];
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        for body in left {
+            let actor = "hub".to_owned();
+            state.submit(NewRecord { actor, body })?.await?;
+        }
+        drop(state);
+        let closed = fixture.hub.repos.close(&PROJECT.parse()?).await;
+        drop(closed.map_err(|error| error.to_string())?);
+
+        crate::recovery::at_boot(&fixture.hub).await;
+        Ok(fixture)
+    }
+
+    /// The messages each worker of [`SESSION_ENTRY`] got to open its session
+    /// with, in the order they started: the turn, the prompt of a session
+    /// that starts and the one of a session that goes on.
+    fn openings(fixture: &Fixture) -> Result<Vec<Value>, Box<dyn Error>> {
+        let tree = repo_at(&fixture.main).worktree(&TASK.to_lowercase());
+        Ok(fs::read_to_string(tree.join("openings.jsonl"))?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opening_of_an_sdk_salvage_turn_is_the_report_now_message_and_no_steer_follows()
+    -> TestResult {
+        let (fixture, _install) = on_sessions(AT_THE_CAP, "session_id").await?;
+        let run = fixture.run().await?;
+
+        assert_eq!(fixture.ended(&run).await?["salvaged"], true);
+
+        assert_eq!(
+            openings(&fixture)?,
+            [
+                json!(["fresh", PACKET, null]),
+                json!(["salvage", PACKET, crate::worker::exit::SALVAGE_MESSAGE]),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opening_of_an_sdk_retry_is_the_resume_message_beside_the_packet() -> TestResult {
+        let (fixture, _install) = on_sessions("", "session_id").await?;
+        fixture.run().await?;
+
+        assert_eq!(fixture.ended(RETRY).await?["status"], "COMPLETED");
+
+        let message = "the previous attempt ended by crash; continue where it stopped";
+        assert_eq!(
+            openings(&fixture)?,
+            [
+                json!(["fresh", PACKET, null]),
+                json!(["resumed", PACKET, message]),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opening_of_an_sdk_run_after_a_hub_restart_is_the_resume_message_beside_the_packet()
+    -> TestResult {
+        let fake = sessions_install("", "session_id")?;
+        let install = fake.install.clone();
+        // The fake refuses to go on with a session its home does not hold,
+        // so the Run is retried in a new one, which crashes too.
+        let fixture = restarted(SUBSCRIPTION, "gone", |workers| {
+            workers.claude_sdk = install;
+            workers.env.insert("PATH".into(), "/usr/bin".into());
+        })
+        .await?;
+
+        fixture.ended(RETRY).await?;
+
+        assert_eq!(
+            openings(&fixture)?,
+            [
+                json!(["resumed", PACKET, crate::recovery::RESUME_STEER]),
+                json!(["fresh", PACKET, null]),
+            ]
+        );
+        Ok(())
+    }
+
+    /// Codex goes on with no thread: a retry begins a new one, which gets
+    /// the packet, then the steer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opening_of_a_codex_retry_is_the_packet_then_the_steer() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let transcript = folder.path().join("transcript.jsonl");
+        fs::write(&transcript, codex_replies(1, false))?;
+        // The app-server of the first launch ends during its turn.
+        let script = r#"
+f="$1"; log="$2/$EAWF_RUN"
+emit() { sed -n "$1p" "$f"; }
+hear() { IFS= read -r l && printf '%s
+' "$l" >> "$log"; }
+hear; emit 1,2
+hear
+hear; emit 3,3
+hear; emit 4,5
+hear; emit '6,$'
+[ "$EAWF_RUN" = RUN-00000001 ] && exit 1
+hear
+while read -r l; do :; done
+"#;
+        let launcher = Launcher::Program(WorkerProgram {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "sh".into(),
+                transcript.into_os_string(),
+                folder.path().into(),
+            ],
+            folders: Vec::new(),
+            contract: None,
+        });
+        let fixture = Fixture::with(launcher, ON_CODEX, |workers| {
+            with_codex(workers, &folder).unwrap();
+        })
+        .await?;
+        let run = fixture.run().await?;
+        assert_eq!(fixture.ended(&run).await?["exit_class"], "crash");
+
+        let steer = "the previous attempt ended by crash; continue where it stopped";
+        let log = folder.path().join(RETRY);
+        let deadline = tokio::time::Instant::now() + RECORD_WAIT;
+        let heard = loop {
+            let heard = fs::read_to_string(&log).unwrap_or_default();
+            if heard.contains(steer) {
+                break heard;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no steer: {heard}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let packet = json!(PACKET).to_string();
+        assert!(
+            heard.find(&packet).ok_or("no packet")? < heard.find(steer).ok_or("no steer")?,
+            "{heard}"
+        );
+        fixture
+            .control(RETRY, json!({"control": "cancel"}), "cancel")
+            .await?;
+        Ok(())
+    }
+
+    /// The recorded Codex turn up to its start, then `replies` model replies
+    /// that each run a command, then, when `answers`, one with the report.
+    fn codex_replies(replies: i64, answers: bool) -> String {
+        let recorded: Vec<Value> = include_str!("../../tests/fixtures/codex/turn-report.jsonl")
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let of = |method: &str| -> Vec<&Value> {
+            recorded
+                .iter()
+                .filter(|line| line["method"] == method)
+                .collect()
+        };
+        let (items, usage) = (of("item/completed"), of("thread/tokenUsage/updated")[0]);
+        let started = recorded
+            .iter()
+            .position(|line| line["method"] == "turn/started")
+            .unwrap_or_default();
+        let mut lines = recorded[..=started].to_vec();
+        let mut reply = |n: i64, item: Value| {
+            lines.push(item);
+            let mut usage = usage.clone();
+            usage["params"]["tokenUsage"]["total"]["outputTokens"] = json!(n);
+            usage["params"]["tokenUsage"]["total"]["totalTokens"] = json!(1000 * n);
+            lines.push(usage);
+        };
+        for n in 1..=replies {
+            let mut ran = items[0].clone();
+            ran["params"]["item"] = json!({"type": "commandExecution", "id": format!("run-{n}")});
+            reply(n, ran);
+        }
+        if answers {
+            reply(replies + 1, items[2].clone());
+            lines.push(of("turn/completed")[0].clone());
+        }
+        lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turn_limit_stops_a_codex_run_after_its_last_turn_and_ends_it_at_the_cap() -> TestResult
+    {
+        use crate::worker::codex::session::tests::FAKE_APP_SERVER;
+
+        for (limit, replies, answers, ending) in [
+            // One reply past the limit is never read.
+            (", max_turns = 3", 4, true, (Some("turn_cap"), 3)),
+            (", max_turns = 3", 3, false, (Some("turn_cap"), 3)),
+            // The last allowed turn gives the report.
+            (", max_turns = 3", 2, true, (None, 3)),
+            ("", 5, true, (None, 6)),
+        ] {
+            let folder = tempfile::tempdir()?;
+            let transcript = folder.path().join("transcript.jsonl");
+            fs::write(&transcript, codex_replies(replies, answers))?;
+            let launcher = Launcher::Program(WorkerProgram {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("echo launch >> launches\n{FAKE_APP_SERVER}").into(),
+                    "sh".into(),
+                    transcript.into_os_string(),
+                ],
+                folders: Vec::new(),
+                contract: None,
+            });
+            let layer = ON_CODEX.replace("\"high\"", &format!("\"high\"{limit}"));
+            let fixture = Fixture::with(launcher, &layer, |workers| {
+                with_codex(workers, &folder).unwrap();
+            })
+            .await?;
+            let run = fixture.run().await?;
+
+            let ended = fixture.ended(&run).await?;
+
+            let (class, turns) = ending;
+            let status = if class.is_some() {
+                "FAILED"
+            } else {
+                "COMPLETED"
+            };
+            assert_eq!(ended["status"], status, "{limit} {replies}: {ended}");
+            assert_eq!(ended["exit_class"], json!(class), "{limit} {replies}");
+            let usage = fixture.of("usage", &run)?;
+            assert_eq!(usage.len(), turns, "{limit} {replies}: {usage:?}");
+            assert_eq!(usage[turns - 1]["output_tokens"], json!(turns));
+            let capped = fixture
+                .of("run.error", &run)?
+                .iter()
+                .any(|error| error["code"] == "turn_cap_reached");
+            assert_eq!(capped, class.is_some(), "{limit} {replies}");
+            // Its work stays, and no second worker begins the Task again.
+            assert_eq!(fixture.of("run.launch", &run)?.len(), 1);
+            let tree = repo_at(&fixture.main).worktree(&TASK.to_lowercase());
+            assert_eq!(fs::read_to_string(tree.join("launches"))?, "launch\n");
+        }
         Ok(())
     }
 
@@ -9268,6 +9894,7 @@ printf 'unlisted\n' > unlisted.txt
             decisions,
             reviews: &reviews,
             greeted: None,
+            reviewer: false,
             profile: start.profile,
             auth: start.auth,
             provider: start.route.provider,
@@ -9283,6 +9910,7 @@ printf 'unlisted\n' > unlisted.txt
             error: None,
             observed: super::Observed::default(),
             token_cap: None,
+            turns: None,
             salvage: false,
             steer: None,
             oom: None,

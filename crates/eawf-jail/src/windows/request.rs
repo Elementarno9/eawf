@@ -262,6 +262,18 @@ pub enum RequestError {
         /// The writable path that holds it.
         writable: String,
     },
+    /// A path the request denies does not exist, so the request cannot name
+    /// it, and lies in one the Run reads: a file made there later would be
+    /// open to the Run.
+    #[error(
+        "jail path {denied} is denied, but does not exist and lies in {readable}, which the Run may read"
+    )]
+    DeniedInsideReadable {
+        /// The denied path.
+        denied: String,
+        /// The readable path that holds it.
+        readable: String,
+    },
     /// A program every Run needs is in no folder the Run may read.
     #[error(
         "no {program} was found through the hub's PATH in a folder of its own; install it, or put its folder on the PATH the hub starts with"
@@ -545,6 +557,11 @@ pub struct Filesystem {
     /// The credential stores, the user configuration and the hub's
     /// storage, each apart from the paths granted above.
     pub denied_paths: Vec<String>,
+    /// The read-only paths that are there only because the main checkout
+    /// held them when it was listed. The Run starts without one that is
+    /// gone since; the container is not told which they are.
+    #[serde(skip)]
+    pub checkout_entries: Vec<String>,
 }
 
 /// The `network` part of a [`ContainerRequest`]: egress is denied, and the
@@ -614,24 +631,34 @@ pub struct UiPolicy {
 
 impl ContainerRequest {
     /// Returns the request as this host can start it: ProcessContainer
-    /// refuses a request naming a path that does not exist, so a denied
-    /// path the host lacks is left out. Nothing is lost by that: the Run
-    /// can create no denied path, since one inside a writable path is
-    /// refused.
+    /// refuses a request naming a path that does not exist, so an entry of
+    /// the main checkout that is gone and a denied path the host lacks are
+    /// left out.
+    ///
+    /// A path is not opened by leaving out its denial, also when it comes
+    /// back while the Run works: the container opens only what a request
+    /// grants, the Run can create no denied path, since one inside a
+    /// writable path is refused, and nothing readable holds one. An entry of
+    /// the main checkout that holds a denied path the host lacks is left out
+    /// with it, and any other readable path that does refuses the request.
     ///
     /// # Errors
     ///
     /// Returns [`RequestError::DeniedInsideWritable`] naming the first
     /// denied path that is a read-write path or lies in one, on this host
-    /// or not, and [`RequestError::Missing`] naming the first read-write or
-    /// read-only path for which `exists` is `false`.
+    /// or not, [`RequestError::Missing`] naming the first read-write or
+    /// read-only path for which `exists` is `false`, apart from the entries
+    /// of the main checkout, and [`RequestError::DeniedInsideReadable`]
+    /// naming the first denied path the host lacks that lies in another
+    /// read-only path.
     pub fn on_host(mut self, exists: impl Fn(&str) -> bool) -> Result<Self, RequestError> {
         let filesystem = &mut self.filesystem;
+        let within = |folder: &str, path: &str| holds(Path::new(folder), Path::new(path));
         for denied in &filesystem.denied_paths {
             if let Some(writable) = filesystem
                 .readwrite_paths
                 .iter()
-                .find(|writable| holds(Path::new(writable), Path::new(denied)))
+                .find(|writable| within(writable, denied))
             {
                 return Err(RequestError::DeniedInsideWritable {
                     denied: denied.clone(),
@@ -639,16 +666,50 @@ impl ContainerRequest {
                 });
             }
         }
+        // Looked up once: a path that comes back meanwhile is judged absent
+        // throughout, never granted and left undenied.
+        let (denied, absent): (Vec<_>, Vec<_>) = std::mem::take(&mut filesystem.denied_paths)
+            .into_iter()
+            .partition(|path| exists(path));
+        filesystem.denied_paths = denied;
+        let entries = &filesystem.checkout_entries;
+        filesystem.readonly_paths.retain(|path| {
+            !entries.contains(path)
+                || (exists(path) && !absent.iter().any(|denied| within(path, denied)))
+        });
+        // An entry left in was there just now and is not looked up again.
         if let Some(path) = filesystem
             .readwrite_paths
             .iter()
             .chain(&filesystem.readonly_paths)
-            .find(|path| !exists(path))
+            .find(|path| !entries.contains(path) && !exists(path))
         {
             return Err(RequestError::Missing { path: path.clone() });
         }
-        filesystem.denied_paths.retain(|path| exists(path));
+        for denied in absent {
+            if let Some(readable) = filesystem
+                .readonly_paths
+                .iter()
+                .find(|readable| within(readable, &denied))
+            {
+                return Err(RequestError::DeniedInsideReadable {
+                    readable: readable.clone(),
+                    denied,
+                });
+            }
+        }
         Ok(self)
+    }
+
+    /// Denies the paths `denied` of an earlier request of the same Run too,
+    /// so that a folder this request's listing missed stays denied.
+    pub(super) fn deny_also(&mut self, denied: Vec<String>) {
+        let own = &mut self.filesystem.denied_paths;
+        for path in denied {
+            if !own.iter().any(|known| known.eq_ignore_ascii_case(&path)) {
+                own.push(path);
+            }
+        }
     }
 }
 
@@ -672,7 +733,8 @@ impl RunContainer {
     /// does not start there. So neither is named: the container opens only
     /// what a request grants, the main checkout is granted entry by entry
     /// without `.ea`, and the folders of `.ea` that lead to no granted path
-    /// are denied by name as well. When a granted folder holds `.ea` or the
+    /// are denied by name as well. An entry of either whose name ends in a
+    /// dot or a space is not named. When a granted folder holds `.ea` or the
     /// hub home, that one is denied by name after all, as only that closes
     /// it.
     ///
@@ -689,10 +751,15 @@ impl RunContainer {
         list: impl Fn(&PolicyPath) -> io::Result<Vec<HostEntry>>,
     ) -> Result<ContainerRequest, RequestError> {
         let list = |folder: &PolicyPath| {
-            list(folder).map_err(|error| RequestError::Unlisted {
+            let mut found = list(folder).map_err(|error| RequestError::Unlisted {
                 path: folder.to_string(),
                 reason: error.to_string(),
-            })
+            })?;
+            // Windows may read a name without the dots and spaces that end
+            // it, so `.ea.` could open `.ea`, and denying `worktrees.` could
+            // close `worktrees`.
+            found.retain(|entry| !entry.path.0.ends_with(['.', ' ']));
+            Ok(found)
         };
         let ea = self
             .main_checkout
@@ -714,20 +781,11 @@ impl RunContainer {
         let mut readonly = tool_folders;
         readonly.push(self.system_root.join(WINDOWS_POWERSHELL));
         readonly.extend(self.tools.worker.iter().cloned());
-        readonly.extend(
-            list(&self.main_checkout)?
-                .into_iter()
-                .map(|entry| entry.path)
-                // Windows may read a name without the dots and spaces that
-                // end it, so `.ea.` could open `.ea`.
-                .filter(|path| !path.0.ends_with(['.', ' ']))
-                .filter(|path| !path.0.eq_ignore_ascii_case(&ea.0)),
-        );
-        readonly.extend(self.powershell_modules.clone());
+        let mut own: Vec<PolicyPath> = self.powershell_modules.iter().cloned().collect();
         if let Workspace::Worktree { path, git_admin } = &self.workspace {
             // The files that point git at its directories stay read-only,
             // so the Run cannot steer the git the hub runs on the worktree.
-            readonly.extend([
+            own.extend([
                 path.join(".git"),
                 git_admin.join("commondir"),
                 git_admin.join("gitdir"),
@@ -735,11 +793,25 @@ impl RunContainer {
             ]);
         }
         if let Workspace::ReadOnlyWorktree { path, git_admin } = &self.workspace {
-            readonly.extend([path.clone(), git_admin.clone()]);
+            own.extend([path.clone(), git_admin.clone()]);
         }
         if let Credential::Codex { file } = &self.credential {
-            readonly.push(PolicyPath::from_host(file)?);
+            own.push(PolicyPath::from_host(file)?);
         }
+        // An entry the Run needs for another reason too may not be left out.
+        let entries: Vec<PolicyPath> = list(&self.main_checkout)?
+            .into_iter()
+            .map(|entry| entry.path)
+            .filter(|path| !path.0.eq_ignore_ascii_case(&ea.0))
+            .filter(|path| {
+                !readonly
+                    .iter()
+                    .chain(&own)
+                    .any(|needed| needed.0.to_lowercase() == path.0.to_lowercase())
+            })
+            .collect();
+        readonly.extend(entries.iter().cloned());
+        readonly.extend(own);
         // A worker program's folder may be a tool's folder too.
         let mut named = BTreeSet::new();
         readonly.retain(|path| named.insert(path.0.to_lowercase()));
@@ -777,6 +849,7 @@ impl RunContainer {
                 readwrite_paths: strings(readwrite),
                 readonly_paths: strings(readonly),
                 denied_paths: strings(denied),
+                checkout_entries: strings(entries),
             },
             network: Network {
                 egress: Direction { default: "deny" },
@@ -1035,7 +1108,9 @@ mod tests {
 
     /// The host's folders: a main checkout with a file, a git directory, a
     /// source folder and `.ea`, spelled in another case and once with a dot
-    /// and a space at its end, which holds a file and three folders. No worktree of this module lies in that `.ea`.
+    /// and a space at its end, which holds a file and three folders, one
+    /// again with a dot and one with a space at its end. No worktree of this
+    /// module lies in that `.ea`.
     fn listed(folder: &PolicyPath) -> io::Result<Vec<HostEntry>> {
         let names: &[(&str, bool)] = if folder.as_str() == MAIN {
             &[
@@ -1051,6 +1126,8 @@ mod tests {
                 ("config.toml", false),
                 ("state", true),
                 ("worktrees", true),
+                ("worktrees.", true),
+                ("state ", true),
                 ("local", true),
             ]
         } else {
@@ -1938,6 +2015,105 @@ mod tests {
                 "{lacking}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_on_host_leaves_out_the_checkout_entries_that_are_gone() -> TestResult {
+        let request = render(claude_plan())?;
+        let gone = format!(r"{MAIN}\README.md");
+        assert!(request.filesystem.readonly_paths.contains(&gone));
+
+        let started = request.clone().on_host(|path| path != gone)?;
+
+        let mut expected = request.filesystem.readonly_paths.clone();
+        expected.retain(|path| *path != gone);
+        assert_eq!(started.filesystem.readonly_paths, expected);
+        assert_eq!(
+            started.filesystem.denied_paths,
+            request.filesystem.denied_paths
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_on_host_refuses_a_gone_entry_the_run_needs_for_another_reason() -> TestResult
+    {
+        let mut container = container(claude_plan())?;
+        let worker = format!(r"{MAIN}\SRC");
+        container.tools.worker = vec![path(&worker)?];
+        let request = container.request(&hub(), listed)?;
+        assert_eq!(
+            request.on_host(|path| path != worker),
+            Err(RequestError::Missing { path: worker })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_on_host_grants_no_entry_that_holds_an_absent_denied_path() -> TestResult {
+        // A repository in a folder of the profile that holds a store.
+        for (main, entry, store) in [
+            (
+                r"C:\Profiles\ABC\.config",
+                r"C:\Profiles\ABC\.config\GH",
+                r"C:\Profiles\ABC\.config\gh",
+            ),
+            (
+                r"C:\Profiles\ABC\AppData",
+                r"C:\Profiles\ABC\AppData\Roaming",
+                r"C:\Profiles\ABC\AppData\Roaming\eawf",
+            ),
+        ] {
+            let mut container = container(claude_plan())?;
+            container.main_checkout = path(main)?;
+            let request = container.request(&hub(), |folder| {
+                if folder.as_str() == main {
+                    Ok(vec![HostEntry {
+                        path: PolicyPath(entry.to_owned()),
+                        folder: true,
+                    }])
+                } else {
+                    Ok(Vec::new())
+                }
+            })?;
+            let kept = request.clone().on_host(|_| true)?.filesystem;
+            assert!(kept.readonly_paths.iter().any(|path| path == entry));
+            assert!(kept.denied_paths.iter().any(|path| path == store));
+
+            let without = request.on_host(|path| path != store)?.filesystem;
+            assert!(!without.readonly_paths.iter().any(|path| path == entry));
+            assert!(!without.denied_paths.iter().any(|path| path == store));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_on_host_refuses_a_tool_folder_that_holds_an_absent_denied_path() -> TestResult
+    {
+        let mut container = container(claude_plan())?;
+        let readable = r"C:\Profiles\ABC\AppData\Roaming";
+        let denied = r"C:\Profiles\ABC\AppData\Roaming\eawf";
+        container.tools.codex = Some(path(readable)?);
+        let request = container.request(&hub(), listed)?;
+        assert_eq!(request.clone().on_host(|_| true)?, request);
+        assert_eq!(
+            request.on_host(|path| path != denied),
+            Err(RequestError::DeniedInsideReadable {
+                denied: denied.to_owned(),
+                readable: readable.to_owned(),
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_names_no_folder_of_ea_that_ends_in_a_dot_or_a_space() -> TestResult {
+        let denied = render(claude_plan())?.filesystem.denied_paths;
+        let ending = |end: &str| denied.iter().find(|path| path.ends_with(end));
+        assert_eq!((ending("."), ending(" ")), (None, None));
+        let ea = format!(r"{MAIN}\.ea");
+        assert!(denied.contains(&format!(r"{ea}\worktrees")));
         Ok(())
     }
 

@@ -479,7 +479,7 @@ fn usage_errors_take_the_longest_legacy_path_before_a_positional_argument() {
     let error = &json(&output)["errors"][0];
     assert_eq!(
         error["remediation"],
-        format!("not built in {VERSION}; planned for 0.1.0-dev.7")
+        format!("not built in {VERSION}; planned for 0.1.0-dev.8")
     );
 }
 
@@ -524,96 +524,96 @@ fn usage_errors_unbuilt_verb_names_its_planned_release() {
     assert_eq!(error["code"], "usage_error");
     assert_eq!(
         error["remediation"],
-        format!("not built in {VERSION}; planned for 0.1.0-dev.6")
+        format!("not built in {VERSION}; planned for 0.1.0-dev.7")
     );
 }
 
-const DEV5: &str = "0.1.0-dev.5";
 const DEV6: &str = "0.1.0-dev.6";
 const DEV7: &str = "0.1.0-dev.7";
+const DEV8: &str = "0.1.0-dev.8";
 
 /// A command line reaching the refusal of every verb, flag and argument
 /// this build parses but does not run, with the release it names.
 const UNBUILT: [(&[&str], &str); 79] = [
-    (&["milestone", "purge", "MLS-0001"], DEV6),
-    (&["batch", "create"], DEV6),
-    (&["batch", "squash"], DEV6),
-    (&["batch", "rebind"], DEV6),
-    (&["batch", "rebind-rewritten"], DEV6),
-    (&["batch", "integrate"], DEV6),
-    (&["batch", "close-landed"], DEV6),
-    (&["task", "prove"], DEV6),
-    (&["task", "list", "--status", "PLANNED"], DEV6),
-    (&["repository", "create"], DEV6),
-    (&["hook", "dispatch"], DEV6),
-    (&["plugin", "install"], DEV6),
-    (&["plugin", "doctor"], DEV6),
-    (&["plugin", "package"], DEV6),
-    (&["plugin", "sync"], DEV6),
-    (&["skill", "list"], DEV6),
-    (&["skill", "check-report"], DEV6),
-    (&["session", "bind"], DEV6),
-    (&["doctor", "hooks"], DEV6),
-    (&["sync"], DEV6),
-    (&["research", "check"], DEV6),
-    (&["local", "gc"], DEV6),
-    (&["local", "tidy"], DEV6),
-    (&["paths", "local"], DEV6),
-    (&["worktree", "gc"], DEV6),
-    (&["worktree", "create"], DEV6),
-    (&["worktree", "list"], DEV6),
-    (&["worktree", "land", "ABC-0001"], DEV6),
-    (&["worktree", "adopt", "p"], DEV6),
-    (&["worktree", "resolve", "n"], DEV6),
-    (&["git", "commit"], DEV6),
-    (&["git", "cherry-pick"], DEV6),
-    (&["git", "push"], DEV6),
-    (&["rules", "list"], DEV6),
-    (&["rules", "show", "r"], DEV6),
-    (&["rules", "add"], DEV6),
-    (&["rules", "edit", "r"], DEV6),
-    (&["rules", "disable", "r"], DEV6),
-    (&["rules", "remove", "r"], DEV6),
-    (&["rules", "check"], DEV6),
-    (&["rules", "diff"], DEV6),
-    (&["rules", "enable", "r"], DEV6),
-    (&["memory", "list"], DEV6),
-    (&["memory", "show", "N"], DEV6),
-    (&["memory", "add"], DEV6),
-    (&["memory", "edit", "N"], DEV6),
-    (&["memory", "retire", "N"], DEV6),
-    (&["memory", "review"], DEV6),
-    (&["memory", "import"], DEV6),
-    (&["ask"], DEV6),
-    (&["dispatch", "next"], DEV6),
-    (&["mcp"], DEV6),
-    (&["wait"], DEV6),
-    (&["store", "redact-content"], DEV6),
-    (&["hub", "logs", "--tail", "5"], DEV6),
-    (&["validate", "state.json"], DEV6),
-    (&["schema", "dump", "--schema-only"], DEV6),
-    (&["help", "exit-codes"], DEV6),
-    (&["config", "check", "--composed"], DEV6),
-    (&["lint", "--accept-new"], DEV6),
-    (&["track", "edit", "TRK-0001", "--policy", "p"], DEV6),
-    (&["question", "reply", "QSET-0001", "--add", "x"], DEV7),
-    (&["question", "reply", "QSET-0001", "--except", "x"], DEV7),
-    (&["run", "show", "RUN-00000001", "--transcript"], DEV7),
-    (&["release", "0.1.0"], DEV7),
-    (&["ui"], DEV7),
-    (&["reflect", "run"], DEV7),
-    (&["reflect", "show"], DEV7),
-    (&["reflect", "export"], DEV7),
-    (&["reflect", "prune"], DEV7),
-    (&["reflect", "prices", "check"], DEV7),
-    (&["reflect", "prices", "refresh"], DEV7),
-    (&["statusline", "doctor"], DEV7),
-    (&["statusline", "legend"], DEV7),
-    (&["ship", "accept"], DEV7),
-    (&["ship", "open", "MLS-0001"], DEV7),
-    (&["ship", "check"], DEV7),
-    (&["export", "--out", "f"], DEV7),
-    (&["import", "--bundle", "b.tar"], DEV7),
+    (&["milestone", "purge", "MLS-0001"], DEV7),
+    (&["batch", "create"], DEV7),
+    (&["batch", "squash"], DEV7),
+    (&["batch", "rebind"], DEV7),
+    (&["batch", "rebind-rewritten"], DEV7),
+    (&["batch", "integrate"], DEV7),
+    (&["batch", "close-landed"], DEV7),
+    (&["task", "prove"], DEV7),
+    (&["task", "list", "--status", "PLANNED"], DEV7),
+    (&["repository", "create"], DEV7),
+    (&["hook", "dispatch"], DEV7),
+    (&["plugin", "install"], DEV7),
+    (&["plugin", "doctor"], DEV7),
+    (&["plugin", "package"], DEV7),
+    (&["plugin", "sync"], DEV7),
+    (&["skill", "list"], DEV7),
+    (&["skill", "check-report"], DEV7),
+    (&["session", "bind"], DEV7),
+    (&["doctor", "hooks"], DEV7),
+    (&["sync"], DEV7),
+    (&["research", "check"], DEV7),
+    (&["local", "gc"], DEV7),
+    (&["local", "tidy"], DEV7),
+    (&["paths", "local"], DEV7),
+    (&["worktree", "gc"], DEV7),
+    (&["worktree", "create"], DEV7),
+    (&["worktree", "list"], DEV7),
+    (&["worktree", "land", "ABC-0001"], DEV7),
+    (&["worktree", "adopt", "p"], DEV7),
+    (&["worktree", "resolve", "n"], DEV7),
+    (&["git", "commit"], DEV7),
+    (&["git", "cherry-pick"], DEV7),
+    (&["git", "push"], DEV7),
+    (&["rules", "list"], DEV7),
+    (&["rules", "show", "r"], DEV7),
+    (&["rules", "add"], DEV7),
+    (&["rules", "edit", "r"], DEV7),
+    (&["rules", "disable", "r"], DEV7),
+    (&["rules", "remove", "r"], DEV7),
+    (&["rules", "check"], DEV7),
+    (&["rules", "diff"], DEV7),
+    (&["rules", "enable", "r"], DEV7),
+    (&["memory", "list"], DEV7),
+    (&["memory", "show", "N"], DEV7),
+    (&["memory", "add"], DEV7),
+    (&["memory", "edit", "N"], DEV7),
+    (&["memory", "retire", "N"], DEV7),
+    (&["memory", "review"], DEV7),
+    (&["memory", "import"], DEV7),
+    (&["ask"], DEV7),
+    (&["dispatch", "next"], DEV7),
+    (&["mcp"], DEV7),
+    (&["wait"], DEV7),
+    (&["store", "redact-content"], DEV7),
+    (&["hub", "logs", "--tail", "5"], DEV7),
+    (&["validate", "state.json"], DEV7),
+    (&["schema", "dump", "--schema-only"], DEV7),
+    (&["help", "exit-codes"], DEV7),
+    (&["config", "check", "--composed"], DEV7),
+    (&["lint", "--accept-new"], DEV7),
+    (&["track", "edit", "TRK-0001", "--policy", "p"], DEV7),
+    (&["question", "reply", "QSET-0001", "--add", "x"], DEV8),
+    (&["question", "reply", "QSET-0001", "--except", "x"], DEV8),
+    (&["run", "show", "RUN-00000001", "--transcript"], DEV8),
+    (&["release", "0.1.0"], DEV8),
+    (&["ui"], DEV8),
+    (&["reflect", "run"], DEV8),
+    (&["reflect", "show"], DEV8),
+    (&["reflect", "export"], DEV8),
+    (&["reflect", "prune"], DEV8),
+    (&["reflect", "prices", "check"], DEV8),
+    (&["reflect", "prices", "refresh"], DEV8),
+    (&["statusline", "doctor"], DEV8),
+    (&["statusline", "legend"], DEV8),
+    (&["ship", "accept"], DEV8),
+    (&["ship", "open", "MLS-0001"], DEV8),
+    (&["ship", "check"], DEV8),
+    (&["export", "--out", "f"], DEV8),
+    (&["import", "--bundle", "b.tar"], DEV8),
 ];
 
 /// The verbs this build runs, wholly or but for a flag or argument that
@@ -725,14 +725,14 @@ fn usage_errors_unbuilt_verbs_name_their_release_and_none_dev4() {
         if !refused.starts_with('-') && !refused.starts_with('<') {
             unbuilt_verbs.insert(refused.clone());
         }
-        if planned == DEV5 {
+        if planned == DEV6 {
             dev4.insert(refused);
         }
     }
     assert_eq!(
         dev4,
         BTreeSet::new(),
-        "every verb planned for {DEV5} is built"
+        "every verb planned for {DEV6} is built"
     );
     let built: BTreeSet<String> = BUILT.map(String::from).into();
     assert!(

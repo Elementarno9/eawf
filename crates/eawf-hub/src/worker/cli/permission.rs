@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
-use crate::worker::guard::{self, Crossing, OUTSIDE_WRITE, UNJUDGED};
+use crate::worker::guard::{self, Crossing, OUTSIDE_WRITE, READING_TOOLS, UNJUDGED};
 
 /// How long a call waits for the hub's judgement before it is refused.
 pub(crate) const JUDGE_WAIT: Duration = Duration::from_secs(30);
@@ -51,6 +51,10 @@ const INSIDE_TOOLS: [&str; 12] = [
     "WebFetch",
     "WebSearch",
 ];
+
+/// The tool that carries the report of a Run back, which Claude Code adds
+/// for a session with an output schema.
+const REPORT_TOOL: &str = "StructuredOutput";
 
 /// The prefix of the tools of the Run's own MCP server, which the hub
 /// serves and judges itself.
@@ -100,6 +104,8 @@ pub(crate) struct Permissions {
     cwd: PathBuf,
     /// The folders a write may name without asking the hub, normalised.
     writable: [PathBuf; 3],
+    /// Whether the Run is a reviewer Run, whose agent only reads.
+    reviewer: bool,
     next: u64,
     held: HashMap<u64, Held>,
 }
@@ -107,13 +113,14 @@ pub(crate) struct Permissions {
 impl Permissions {
     /// Starts the permission requests of the Run `run`, whose program
     /// works in `cwd` with the home `home` and the temporary folder `tmp`,
-    /// each as the program sees it.
-    pub(crate) fn new(run: RunKey, cwd: PathBuf, home: &Path, tmp: &Path) -> Self {
+    /// each as the program sees it, and is a reviewer Run when `reviewer`.
+    pub(crate) fn new(run: RunKey, cwd: PathBuf, home: &Path, tmp: &Path, reviewer: bool) -> Self {
         let writable = [guard::normal(&cwd), guard::normal(home), guard::normal(tmp)];
         Self {
             run,
             cwd,
             writable,
+            reviewer,
             next: 0,
             held: HashMap::new(),
         }
@@ -220,9 +227,13 @@ impl Permissions {
     /// Returns the crossing, or none for a tier 0 call. A write tool
     /// crosses when its path, resolved against the working folder, lies
     /// outside the workspace, the home and the temporary folder; a shell
-    /// tool when its line does; a tool the table does not know is sent as
-    /// `guard.unjudged`, which the hub refuses.
+    /// tool when its line does; a tool the table does not know, or one a
+    /// reviewer Run was not given, is sent as `guard.unjudged`, which the hub
+    /// refuses.
     fn classify(&self, tool: &str, input: &Map<String, Value>) -> Option<Crossing> {
+        if self.reviewer && tool != REPORT_TOOL && !READING_TOOLS.contains(&tool) {
+            return Some(UNJUDGED);
+        }
         if INSIDE_TOOLS.contains(&tool) || tool.starts_with(HUB_TOOLS) {
             return None;
         }
@@ -286,6 +297,7 @@ fn success(request_id: &str, response: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use std::error::Error;
     use std::path::Path;
     use std::time::Duration;
@@ -306,6 +318,7 @@ mod tests {
     use crate::worker::cli::adapter::{CliRun, SessionError, drive};
     use crate::worker::guard::Crossing;
 
+    #[cfg(target_os = "linux")]
     type TestResult = Result<(), Box<dyn Error>>;
 
     const BUFFER: usize = 1 << 20;
@@ -323,6 +336,7 @@ mod tests {
             pid: u32::MAX,
             jailed: false,
             run: RUN.parse().unwrap(),
+            reviewer: false,
             cwd: CWD.into(),
             home: HOME.into(),
             tmp: TMP.into(),
@@ -685,6 +699,11 @@ mod tests {
     }
 
     fn classify(tool: &str, input: Value) -> Option<Crossing> {
+        classify_in(false, tool, input)
+    }
+
+    /// Classes a call of a reviewer Run when `reviewer`, else of a worker's.
+    fn classify_in(reviewer: bool, tool: &str, input: Value) -> Option<Crossing> {
         let Value::Object(input) = input else {
             unreachable!("a tool input is an object")
         };
@@ -693,6 +712,7 @@ mod tests {
             CWD.into(),
             Path::new(HOME),
             Path::new(TMP),
+            reviewer,
         )
         .classify(tool, &input)
     }
@@ -717,6 +737,28 @@ mod tests {
             ("Bash", json!({})),
         ] {
             assert_eq!(classify(tool, input.clone()), None, "{tool} {input}");
+        }
+    }
+
+    #[test]
+    fn reviewer_tools_not_given_to_it_go_to_the_hub_from_claude_p() {
+        let input = json!({"command": "ls", "file_path": "src/main.rs"});
+        for tool in ["Glob", "Grep", "Read", "StructuredOutput"] {
+            assert_eq!(classify_in(true, tool, input.clone()), None, "{tool}");
+        }
+        for tool in [
+            "Bash",
+            "PowerShell",
+            "Edit",
+            "Write",
+            "NotebookEdit",
+            "Task",
+            "WebFetch",
+            "WebSearch",
+            "mcp__eawf__egress_request",
+        ] {
+            let crossing = classify_in(true, tool, input.clone());
+            assert_eq!(crossing, Some(UNJUDGED), "{tool}");
         }
     }
 

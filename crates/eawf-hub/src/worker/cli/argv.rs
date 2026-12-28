@@ -8,6 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+use eawf_config::model::AtLeastOne;
 use eawf_jail::Backend;
 use eawf_jail::provider::{ClaudeSandbox, claude_settings};
 use eawf_platform::replace::put_in_place;
@@ -15,6 +16,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::route::Launch;
+use crate::worker::guard::READING_TOOLS;
 use crate::worker::supervise::WorkerProgram;
 
 /// The longest command line Windows starts a process with, in UTF-16
@@ -70,6 +72,9 @@ pub struct Invocation<'a> {
     /// Whether the launch starts that session, resumes it or plays its
     /// salvage turn.
     pub turn: TurnKind,
+    /// Whether the Run is a reviewer Run, whose agent gets reading tools
+    /// only.
+    pub reviewer: bool,
     /// The Run settings file [`write_settings`] wrote, as the program
     /// sees it.
     pub settings: &'a Path,
@@ -80,8 +85,10 @@ pub struct Invocation<'a> {
     pub report_schema: &'a Value,
 }
 
-/// How one `claude -p` launch opens the Run's provider session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How one launch of a Claude worker opens the Run's provider session. The
+/// Run contract of the Agent SDK worker names it in these words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TurnKind {
     /// Starts the session under its id.
     Fresh,
@@ -118,15 +125,27 @@ struct RunSettings {
     sandbox: ClaudeSandbox,
 }
 
+/// Returns the turn limit Claude Code gets for the turn `turn` of a Run
+/// whose route sets `limit`; `None` means no limit. A limit of one is
+/// raised to two, the fewest that leave room for the report, and a salvage
+/// turn has those two whatever the route sets.
+pub(crate) fn turn_limit(limit: Option<AtLeastOne>, turn: TurnKind) -> Option<i64> {
+    match turn {
+        TurnKind::Salvage => Some(MIN_TURNS),
+        TurnKind::Fresh | TurnKind::Resumed => limit.map(|turns| turns.get().max(MIN_TURNS)),
+    }
+}
+
 /// Returns the program and arguments that start the Run `invocation`
 /// describes as `claude -p`, reading the Task packet and the hub's answers
 /// on standard input and writing stream-json on standard output.
 ///
 /// The jail's Claude settings give the setting sources, the strict MCP
-/// configuration and the shell tools of the host. A route turn limit of
-/// one is raised to two, the fewest that leave room for the report. A
-/// resumed or salvage turn passes `--resume` in place of `--session-id`;
-/// a salvage turn passes no tools and that fewest turn limit.
+/// configuration and the shell tools of the host. `--tools` names every
+/// built-in tool the program has at all, so what it leaves out cannot be
+/// called: a reviewer Run gets [`READING_TOOLS`] and a salvage turn none.
+/// [`turn_limit`] gives the turn limit. A resumed or salvage turn passes
+/// `--resume` in place of `--session-id`.
 ///
 /// # Errors
 ///
@@ -135,20 +154,20 @@ struct RunSettings {
 pub fn argv(invocation: &Invocation<'_>) -> Result<WorkerProgram, CommandLineTooLong> {
     let jail = claude_settings(invocation.backend);
     let route = invocation.route;
-    let salvage = invocation.turn == TurnKind::Salvage;
-    let tools: Vec<&str> = TOOLS
-        .into_iter()
-        .filter(|tool| !salvage && !jail.tools_omitted.contains(tool))
-        .chain(jail.tools_added.iter().copied().filter(|_| !salvage))
-        .collect();
+    let tools: Vec<&str> = if invocation.turn == TurnKind::Salvage {
+        Vec::new()
+    } else if invocation.reviewer {
+        READING_TOOLS.to_vec()
+    } else {
+        TOOLS
+            .into_iter()
+            .filter(|tool| !jail.tools_omitted.contains(tool))
+            .chain(jail.tools_added.iter().copied())
+            .collect()
+    };
     let session_flag = match invocation.turn {
         TurnKind::Fresh => "--session-id",
         TurnKind::Resumed | TurnKind::Salvage => "--resume",
-    };
-    let max_turns = if salvage {
-        Some(MIN_TURNS)
-    } else {
-        route.max_turns.map(|turns| turns.get().max(MIN_TURNS))
     };
     let mut args: Vec<OsString> = [
         "-p",
@@ -199,7 +218,7 @@ pub fn argv(invocation: &Invocation<'_>) -> Result<WorkerProgram, CommandLineToo
         ]
         .map(OsString::from),
     );
-    if let Some(turns) = max_turns {
+    if let Some(turns) = turn_limit(route.max_turns, invocation.turn) {
         args.extend([
             OsString::from("--max-turns"),
             OsString::from(turns.to_string()),
@@ -375,6 +394,7 @@ mod tests {
             route,
             session_id: "0f8fad5b-d9cb-469f-a165-70867728950e",
             turn: TurnKind::Fresh,
+            reviewer: false,
             settings: Path::new("home/claude-settings.json"),
             backend,
             report_schema,
@@ -413,6 +433,30 @@ mod tests {
         );
         let macos = argv(&invocation(&route, Backend::Seatbelt, &schema))?;
         assert_eq!(value(&macos.args, "--tools"), Some(GOLDEN[19]));
+        Ok(())
+    }
+
+    #[test]
+    fn reviewer_tools_of_claude_p_only_read_and_a_worker_keeps_its_list() -> TestResult {
+        let route = launch(Some(2))?;
+        let schema = json!({});
+        for backend in [Backend::Bwrap, Backend::Seatbelt, Backend::Mxc] {
+            for (reviewer, turn, tools) in [
+                (true, TurnKind::Fresh, Some("Glob,Grep,Read")),
+                (true, TurnKind::Salvage, Some("")),
+                (false, TurnKind::Salvage, Some("")),
+            ] {
+                let program = argv(&Invocation {
+                    reviewer,
+                    turn,
+                    ..invocation(&route, backend, &schema)
+                })?;
+                assert_eq!(value(&program.args, "--tools"), tools, "{backend:?}");
+                assert!(!program.args.iter().any(|arg| arg == "--mcp-config"));
+            }
+        }
+        let worker = argv(&invocation(&route, Backend::Bwrap, &schema))?;
+        assert_eq!(value(&worker.args, "--tools"), Some(GOLDEN[19]));
         Ok(())
     }
 

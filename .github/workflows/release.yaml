@@ -141,7 +141,7 @@ jobs:
   publish-npm:
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 60
     environment: release
     permissions:
       contents: read
@@ -152,6 +152,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: version
         id: version
         env:
@@ -226,7 +229,8 @@ jobs:
           npm install --global "npm@^11.5.1"
           npm --version
       # Authentication is the OIDC exchange of trusted publishing alone: a
-      # token in the environment would take precedence over it.
+      # token in the environment would take precedence over it. A run that
+      # is started again skips what npm serves already.
       - name: publish
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -241,19 +245,26 @@ jobs:
           publish() {
             local f=$1 name integrity served
             name=$(tar -xzOf "$f" package/package.json | jq -r .name)
-            integrity="sha512-$(openssl dgst -sha512 -binary "$f" | base64 -w0)"
+            integrity="sha512-$(openssl dgst -sha512 -binary "$f" | openssl base64 -A)"
             served=$(npm view "$name@$VERSION" dist.integrity 2>/dev/null || true)
             if [ "$served" = "$integrity" ]; then
               echo "$name@$VERSION: already published with equal integrity"
             elif [ -n "$served" ]; then
               echo "::error::$name@$VERSION is published with a different integrity"; exit 1
-            else
-              npm publish "$f" --access public --tag "$tag" --provenance
+            elif ! npm publish "$f" --access public --tag "$tag" --provenance 2>&1 | tee "$RUNNER_TEMP/npm-publish.log"; then
+              # npm holds an accepted upload as a staged version until it
+              # serves it, and refuses the same version meanwhile.
+              if ! grep -q E409 "$RUNNER_TEMP/npm-publish.log" \
+                || ! grep -qi 'staged version' "$RUNNER_TEMP/npm-publish.log"; then
+                echo "::error::npm refused $name@$VERSION"; exit 1
+              fi
+              echo "$name@$VERSION: uploaded before, npm does not serve it yet"
             fi
           }
-          # Platform packages first, so the main package never names a
-          # missing optional dependency. npm reads a tarball path without
-          # a leading ./ as a GitHub owner/repository shorthand.
+          # Platform packages first, and the main package only once npm
+          # serves them, so it never names a missing optional dependency:
+          # npm may take 20 minutes to serve an upload. npm reads a tarball
+          # path without a leading ./ as a GitHub owner/repository shorthand.
           last=""
           for f in ./assets/*.tgz; do
             if [ "$(tar -xzOf "$f" package/package.json | jq -r .name)" = "$main" ]; then
@@ -263,6 +274,8 @@ jobs:
             fi
           done
           [ -n "$last" ] || { echo "::error::no $main tarball in the release"; exit 1; }
+          jq -r --arg main "$main" '.npm[] | select(.name != $main) | "\(.name)@\(.version) \(.integrity)"' \
+            assets/release-manifest.json | sh scripts/npm-wait.sh
           publish "$last"
       - name: keep next at or above latest
         env:
@@ -293,7 +306,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 75
     permissions:
       contents: read
       attestations: read # the installers run gh attestation verify
@@ -301,6 +314,9 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.publish-npm.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: install script
         if: runner.os != 'Windows'
         run: |
@@ -429,8 +445,14 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      # The smoke test installs the version just published, by design. The
-      # registry may take up to 20 minutes to serve a new version.
+      - name: npm wait
+        run: |
+          set -euo pipefail
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern release-manifest.json --dir release
+          jq -r '.npm[] | "\(.name)@\(.version) \(.integrity)"' release/release-manifest.json \
+            | sh scripts/npm-wait.sh
+      # The smoke test installs the version just published, by design. An
+      # install may miss a version npm serves already, so it is retried.
       - name: npm
         run: | # zizmor: ignore[adhoc-packages]
           set -euo pipefail

@@ -20,7 +20,14 @@ import type { Query, SDKMessage, SDKResultMessage, SDKSystemMessage } from "@ant
 import type { WorkerToHub } from "./generated/WorkerToHub.js";
 import { guard } from "./guard.js";
 import { HubLink } from "./hub.js";
-import { ContractError, parseContract, sessionOptions, type RunContract } from "./options.js";
+import {
+  ContractError,
+  openingPrompt,
+  parseContract,
+  sessionOf,
+  sessionOptions,
+  type RunContract,
+} from "./options.js";
 import { NoReportError, cacheTtl, event, hello, report, type CacheTtl } from "./report.js";
 import { loadSdk, type Sdk } from "./sdk.js";
 import { Steering, openStream, parseHubLine, userMessage } from "./steer.js";
@@ -84,18 +91,24 @@ async function runSession(
   run: string,
 ): Promise<number> {
   const link = new HubLink(write);
-  const checks = guard(link, run, contract.cwd);
+  const checks = guard(link, run, contract.cwd, contract.tools);
+  const named = await sessionOf(
+    contract,
+    async (id) => (await sdk.getSessionInfo(id)) !== undefined,
+  );
   let endRun = (): void => undefined;
   const over = new Promise<void>((resolve) => {
     endRun = resolve;
   });
   const session = sdk.query({
-    prompt: openStream(userMessage(contract.prompt), over),
+    prompt: openStream(userMessage(openingPrompt(contract, named)), over),
     options: {
-      ...sessionOptions(contract),
+      ...sessionOptions(contract, named),
       canUseTool: checks.canUseTool,
       hooks: { PreToolUse: [checks.preToolUse] },
-      mcpServers: { [SERVER]: eawfServer(sdk, link) },
+      // The `tools` option limits built-in tools only, and a Run with a list
+      // has no other tool.
+      mcpServers: contract.tools === null ? { [SERVER]: eawfServer(sdk, link) } : {},
     },
   });
   const steering = new Steering(session);

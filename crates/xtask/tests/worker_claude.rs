@@ -467,7 +467,7 @@ fn worker_claude_hello_relays_a_recorded_session_as_hello_events_and_report() ->
         "hello",
         &[("WORKER_CLAUDE_LINES", &lines)],
     )?;
-    assert_tap(&tap, 24);
+    assert_tap(&tap, 27);
 
     // The hub's own closed parser reads every line the worker wrote.
     let messages = fs::read_to_string(&lines)?

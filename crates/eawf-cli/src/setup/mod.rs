@@ -343,7 +343,7 @@ mod tests {
         let roots = user.roots(&Instance::parse("test").unwrap());
         Context {
             instance: "test".to_owned(),
-            version: "0.1.0-dev.5".parse().unwrap(),
+            version: "0.1.0-dev.6".parse().unwrap(),
             user,
             roots,
             exe: home.path().join("eawf"),

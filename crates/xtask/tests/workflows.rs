@@ -1,11 +1,13 @@
 //! The CI workflows against the lanes they implement: the fast lane of
-//! `ci.yaml`, the gate lane of `gate.yaml` and the just recipes both call.
+//! `ci.yaml`, the gate lane of `gate.yaml` and the just recipes both call;
+//! and the wait for npm in the publish-npm and smoke jobs of `release.yaml`.
 //!
 //! The workflows are parsed as YAML. The step scripts that decide what runs
 //! are extracted and run with bash, as the runner's `shell: bash` runs them,
 //! on fixture repositories with stand-ins for gh and just on PATH. They run
 //! on Linux only: the jobs run on Ubuntu, and the scripts use GNU bash and
-//! tools that macOS and Windows lack.
+//! tools that macOS and Windows lack. The steps that wait for npm run on
+//! every Unix host.
 
 #[cfg(target_os = "linux")]
 mod common;
@@ -1085,13 +1087,13 @@ fn workflow_dist_checks_the_worker_bundle_inside_each_platform_tarball() -> Resu
         let folder = scratch.path().join("dist");
         fs::create_dir(&folder)?;
         fs::write(
-            folder.join("elementarno-eawf-0.1.0-dev.5.tgz"),
+            folder.join("elementarno-eawf-0.1.0-dev.6.tgz"),
             tarball(&[("package/bin/eawf.js", "launcher")])?,
         )?;
         for platform in PLATFORMS {
             let files = if platform == odd { files } else { whole };
             if !files.is_empty() {
-                let name = format!("elementarno-eawf-{platform}-0.1.0-dev.5.tgz");
+                let name = format!("elementarno-eawf-{platform}-0.1.0-dev.6.tgz");
                 fs::write(folder.join(name), tarball(files)?)?;
             }
         }
@@ -3287,4 +3289,413 @@ fn workflow_recipes_nightly_test_jobs_set_up_what_their_gate_job_does() -> Resul
         );
     }
     Ok(())
+}
+
+/// The `timeout-minutes` of the release job `name`.
+fn release_timeout(name: &str) -> Result<i64> {
+    job(&workflow("release.yaml")?, name)?
+        .as_mapping_get("timeout-minutes")
+        .and_then(YamlOwned::as_integer)
+        .with_context(|| format!("{name} has a timeout"))
+}
+
+#[test]
+fn release_npm_wait_lasts_40_minutes_and_fits_the_job_timeouts() -> Result<()> {
+    let script = fs::read_to_string(workspace_root()?.join("scripts/npm-wait.sh"))?;
+    assert!(script.contains("limit=${NPM_WAIT_LIMIT:-2400}"));
+    assert!(script.contains("interval=${NPM_WAIT_INTERVAL:-30}"));
+    // The smoke job may spend 20 more minutes in its install retries.
+    assert!(release_timeout("publish-npm")? >= 50);
+    assert!(release_timeout("smoke")? >= 70);
+    Ok(())
+}
+
+#[test]
+fn release_npm_wait_runs_from_a_checkout_that_precedes_every_other_step() -> Result<()> {
+    let release = workflow("release.yaml")?;
+    for name in ["publish-npm", "smoke"] {
+        // A later checkout would delete the downloaded assets.
+        let first = steps(job(&release, name)?)?.first().context("a step")?;
+        assert!(
+            text(first, "uses").is_some_and(|action| action.starts_with("actions/checkout@")),
+            "{name} starts with {first:?}"
+        );
+        let persists = first
+            .as_mapping_get("with")
+            .and_then(|with| with.as_mapping_get("persist-credentials"))
+            .and_then(YamlOwned::as_bool);
+        assert_eq!(persists, Some(false), "{name} keeps its token in git");
+    }
+    let smoke = job(&release, "smoke")?;
+    assert!(step_index(smoke, "npm wait")? < step_index(smoke, "npm")?);
+    Ok(())
+}
+
+#[cfg(unix)]
+mod npm_wait {
+    //! The publish step of publish-npm and the npm wait step of smoke, run
+    //! against a stand-in npm that takes uploads and serves them late.
+
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+
+    use anyhow::{Context, Result, ensure};
+    use tempfile::TempDir;
+
+    use super::{job, step, text, workflow, workspace_root};
+
+    const VERSION: &str = "0.1.0-dev.1";
+    const MAIN: &str = "eawf";
+    const PLATFORMS: [&str; 4] = [
+        "eawf-darwin-arm64",
+        "eawf-linux-arm64",
+        "eawf-linux-x64",
+        "eawf-win32-x64",
+    ];
+
+    /// An npm whose registry is the folder `$FAKE_REGISTRY`, with files per
+    /// package: `<package>.uploaded` holds the integrity of an accepted
+    /// upload and `<package>.pending` how many more views get not-found. The
+    /// file `slow` holds the seconds each view takes.
+    const FAKE_NPM: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+cd "$FAKE_REGISTRY"
+case "$1" in
+  view)
+    [ "$3" = dist.integrity ] || exit 2
+    echo "$*" >> views
+    [ ! -f slow ] || sleep "$(cat slow)"
+    package=${2#@elementarno/}
+    package=${package%@*}
+    pending=$(cat "$package.pending" 2>/dev/null || echo 0)
+    if [ ! -f "$package.uploaded" ] || [ "$pending" -gt 0 ]; then
+      [ ! -f "$package.uploaded" ] || echo $((pending - 1)) > "$package.pending"
+      echo "not-found $package" >> calls
+      echo "npm error code E404" >&2
+      exit 1
+    fi
+    echo "served $package" >> calls
+    cat "$package.uploaded"
+    ;;
+  publish)
+    package=$(basename "$2" .tgz)
+    echo "publish $package" >> calls
+    if [ -f "$package.refused" ]; then
+      echo "npm error code E403" >&2
+      exit 1
+    fi
+    if [ -f "$package.uploaded" ]; then
+      echo "npm error code E409" >&2
+      echo "npm error 409 Conflict - a staged version of this package exists" >&2
+      exit 1
+    fi
+    cp "$package.integrity" "$package.uploaded"
+    ;;
+  *) echo "fake npm: unexpected call: $*" >&2; exit 2 ;;
+esac
+"#;
+
+    /// Runs `program` in `cwd` and returns its standard output.
+    fn output_of(program: &str, args: &[&str], cwd: &Path) -> Result<String> {
+        let output = Command::new(program).args(args).current_dir(cwd).output()?;
+        ensure!(output.status.success(), "{program} {args:?}: {output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
+    /// The release's assets, the stand-in registry and the job's folder.
+    struct Fixture {
+        scratch: TempDir,
+    }
+
+    impl Fixture {
+        /// A release none of whose packages is uploaded yet.
+        fn new() -> Result<Self> {
+            let fixture = Self {
+                scratch: tempfile::tempdir()?,
+            };
+            for folder in ["bin", "registry", "work/assets", "work/scripts", "package"] {
+                fs::create_dir_all(fixture.path(folder))?;
+            }
+            for (tool, script) in [
+                ("npm", FAKE_NPM),
+                (
+                    "gh",
+                    "#!/bin/sh\nmkdir release && cp assets/release-manifest.json release/\n",
+                ),
+            ] {
+                let path = fixture.path("bin").join(tool);
+                fs::write(&path, script)?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            }
+            fs::copy(
+                workspace_root()?.join("scripts/npm-wait.sh"),
+                fixture.path("work/scripts/npm-wait.sh"),
+            )?;
+            let root = fixture.scratch.path();
+            let mut listed = Vec::new();
+            for package in PLATFORMS.into_iter().chain([MAIN]) {
+                let name = format!("@elementarno/{package}");
+                let json = serde_json::json!({"name": name, "version": VERSION});
+                fs::write(root.join("package/package.json"), json.to_string())?;
+                let tarball = format!("work/assets/{package}.tgz");
+                output_of("tar", &["-czf", &tarball, "package"], root)?;
+                let digest = output_of(
+                    "sh",
+                    &[
+                        "-c",
+                        "openssl dgst -sha512 -binary \"$1\" | openssl base64 -A",
+                        "sh",
+                        &tarball,
+                    ],
+                    root,
+                )?;
+                let integrity = format!("sha512-{digest}");
+                fixture.set(package, "integrity", &integrity)?;
+                listed.push(serde_json::json!({
+                    "name": name,
+                    "version": VERSION,
+                    "tarball": format!("{package}.tgz"),
+                    "integrity": integrity,
+                }));
+            }
+            let manifest =
+                serde_json::json!({"channel": "prerelease", "version": VERSION, "npm": listed});
+            fs::write(
+                root.join("work/assets/release-manifest.json"),
+                manifest.to_string(),
+            )?;
+            Ok(fixture)
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.scratch.path().join(name)
+        }
+
+        /// Writes the registry's file `<package>.<kind>`.
+        fn set(&self, package: &str, kind: &str, value: &str) -> Result<()> {
+            let file = self.path("registry").join(format!("{package}.{kind}"));
+            Ok(fs::write(file, format!("{value}\n"))?)
+        }
+
+        /// Has the registry hold `package` as uploaded already.
+        fn upload(&self, package: &str) -> Result<()> {
+            let registry = self.path("registry");
+            fs::copy(
+                registry.join(format!("{package}.integrity")),
+                registry.join(format!("{package}.uploaded")),
+            )?;
+            Ok(())
+        }
+
+        /// Runs the step `name` of the release job `job_name`, which polls
+        /// each second and gives up after `limit` seconds.
+        fn run(&self, job_name: &str, name: &str, limit: &str) -> Result<Output> {
+            let release = workflow("release.yaml")?;
+            let script =
+                text(step(job(&release, job_name)?, name)?, "run").context("a run script")?;
+            let mut path = vec![self.path("bin")];
+            path.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            Ok(Command::new("bash")
+                .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", script])
+                .current_dir(self.path("work"))
+                .env("PATH", std::env::join_paths(path)?)
+                .env("FAKE_REGISTRY", self.path("registry"))
+                .env("GITHUB_REPOSITORY", "fixture/eawf")
+                .env("RUNNER_TEMP", self.scratch.path())
+                .env("VERSION", VERSION)
+                .env("NPM_WAIT_INTERVAL", "1")
+                .env("NPM_WAIT_LIMIT", limit)
+                .output()?)
+        }
+
+        /// The calls the registry answered, in order.
+        fn calls(&self) -> Result<Vec<String>> {
+            Ok(fs::read_to_string(self.path("registry/calls"))?
+                .lines()
+                .map(str::to_owned)
+                .collect())
+        }
+
+        /// How often the registry answered `call`.
+        fn count(&self, call: &str) -> Result<usize> {
+            Ok(self.calls()?.iter().filter(|made| *made == call).count())
+        }
+    }
+
+    #[test]
+    fn release_publish_waits_for_every_platform_package_before_the_main_one() -> Result<()> {
+        let fixture = Fixture::new()?;
+        // One package is served from an earlier run, one is staged by it,
+        // and two are new, of which one is served late.
+        let [served, staged, new, late] = PLATFORMS;
+        fixture.upload(served)?;
+        fixture.upload(staged)?;
+        fixture.set(staged, "pending", "2")?;
+        fixture.set(late, "pending", "2")?;
+
+        let ran = fixture.run("publish-npm", "publish", "60")?;
+        ensure!(ran.status.success(), "{ran:?}");
+        let calls = fixture.calls()?;
+        let main = calls
+            .iter()
+            .position(|call| *call == format!("publish {MAIN}"))
+            .context("the main package is published")?;
+        for package in PLATFORMS {
+            ensure!(
+                calls[..main].contains(&format!("served {package}")),
+                "{package} is not served before the main package: {calls:?}"
+            );
+        }
+        ensure!(fixture.count(&format!("publish {served}"))? == 0);
+        for package in [staged, new, late, MAIN] {
+            ensure!(fixture.count(&format!("publish {package}"))? == 1);
+        }
+        ensure!(fixture.count(&format!("not-found {staged}"))? == 2);
+
+        // Started again, it finds everything served and publishes nothing.
+        fs::remove_file(fixture.path("registry/calls"))?;
+        let ran = fixture.run("publish-npm", "publish", "60")?;
+        ensure!(ran.status.success(), "{ran:?}");
+        ensure!(
+            !fixture
+                .calls()?
+                .iter()
+                .any(|call| call.starts_with("publish "))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn release_publish_fails_at_its_limit_without_the_main_package() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fixture.set(PLATFORMS[2], "pending", "1000")?;
+        let ran = fixture.run("publish-npm", "publish", "3")?;
+        ensure!(ran.status.code() == Some(1), "{ran:?}");
+        let printed = String::from_utf8(ran.stdout)?;
+        ensure!(
+            printed.contains(&format!(
+                "::error::npm does not serve @elementarno/{}@{VERSION} after 3 seconds",
+                PLATFORMS[2]
+            )),
+            "{printed}"
+        );
+        ensure!(fixture.count(&format!("publish {MAIN}"))? == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn release_publish_fails_at_once_on_a_different_integrity() -> Result<()> {
+        let fixture = Fixture::new()?;
+        // This package would hold the wait far beyond the test's time.
+        fixture.set(PLATFORMS[0], "pending", "100000")?;
+        fixture.set(PLATFORMS[1], "uploaded", "sha512-other")?;
+        // Not found before the publish, so only the wait can see it.
+        fixture.set(PLATFORMS[1], "pending", "1")?;
+        let ran = fixture.run("publish-npm", "publish", "3600")?;
+        ensure!(ran.status.code() == Some(1), "{ran:?}");
+        let printed = String::from_utf8(ran.stdout)?;
+        ensure!(printed.contains("different integrity"), "{printed}");
+        ensure!(fixture.count(&format!("served {}", PLATFORMS[1]))? == 1);
+        ensure!(fixture.count(&format!("publish {MAIN}"))? == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn release_publish_fails_on_an_upload_refused_for_another_reason() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fixture.set(PLATFORMS[3], "refused", "yes")?;
+        let ran = fixture.run("publish-npm", "publish", "60")?;
+        ensure!(ran.status.code() == Some(1), "{ran:?}");
+        ensure!(
+            String::from_utf8_lossy(&ran.stdout).contains("E403"),
+            "npm's answer is lost: {ran:?}"
+        );
+        ensure!(fixture.count(&format!("publish {MAIN}"))? == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn release_smoke_waits_for_all_packages_before_the_npm_install() -> Result<()> {
+        let fixture = Fixture::new()?;
+        for package in PLATFORMS {
+            fixture.upload(package)?;
+        }
+        let ran = fixture.run("smoke", "npm wait", "1")?;
+        ensure!(ran.status.code() == Some(1), "{ran:?}");
+        ensure!(fixture.count(&format!("served {}", PLATFORMS[0]))? == 1);
+
+        fs::remove_dir_all(fixture.path("work/release"))?;
+        fixture.upload(MAIN)?;
+        fixture.set(MAIN, "pending", "1")?;
+        fixture.set(PLATFORMS[3], "pending", "2")?;
+        let ran = fixture.run("smoke", "npm wait", "60")?;
+        ensure!(ran.status.success(), "{ran:?}");
+        ensure!(fixture.count(&format!("served {MAIN}"))? == 1);
+        ensure!(fixture.count(&format!("served {}", PLATFORMS[3]))? == 2);
+        Ok(())
+    }
+
+    #[test]
+    fn npm_wait_ends_at_its_limit_within_a_round_of_slow_answers() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fs::write(fixture.path("registry/slow"), "2")?;
+        let ran = fixture.run("smoke", "npm wait", "3")?;
+        ensure!(ran.status.code() == Some(1), "{ran:?}");
+        // The limit passes during the second answer of the first round.
+        let views = fs::read_to_string(fixture.path("registry/views"))?;
+        ensure!(views.lines().count() <= 2, "{views}");
+        ensure!(
+            views
+                .lines()
+                .all(|view| view.ends_with(" --fetch-timeout=20000 --fetch-retries=0")),
+            "{views}"
+        );
+        let printed = String::from_utf8(ran.stdout)?;
+        let error = printed
+            .lines()
+            .find(|line| line.starts_with("::error::npm does not serve "))
+            .context("the error names what is missing")?;
+        for package in PLATFORMS.into_iter().chain([MAIN]) {
+            ensure!(
+                error.contains(&format!("@elementarno/{package}@{VERSION}")),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn npm_wait_refuses_an_empty_package_list_and_reads_windows_line_ends() -> Result<()> {
+        let fixture = Fixture::new()?;
+        fixture.upload(MAIN)?;
+        let integrity = fs::read_to_string(fixture.path("registry/eawf.integrity"))?;
+        let line = format!("@elementarno/{MAIN}@{VERSION} {}\r\n", integrity.trim());
+        let path = format!(
+            "{}:{}",
+            fixture.path("bin").display(),
+            std::env::var("PATH")?
+        );
+        for (input, code) in [("", 2), ("\n", 2), (line.as_str(), 0)] {
+            let mut child = Command::new("sh")
+                .arg(workspace_root()?.join("scripts/npm-wait.sh"))
+                .env("PATH", &path)
+                .env("FAKE_REGISTRY", fixture.path("registry"))
+                .env("NPM_WAIT_LIMIT", "0")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()?;
+            child
+                .stdin
+                .take()
+                .context("a pipe")?
+                .write_all(input.as_bytes())?;
+            ensure!(child.wait()?.code() == Some(code), "{input:?}");
+        }
+        Ok(())
+    }
 }

@@ -7,6 +7,7 @@
 //! for a cap ending, one retry Run for an infrastructure ending, and a
 //! notice in place of a second retry. No model decides any of it.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
@@ -84,9 +85,12 @@ pub(crate) struct Observed {
     rate_limited: bool,
     /// Whether an assistant error refused the login.
     login_refused: bool,
-    /// The input and output tokens of every assistant message so far, the
-    /// hub's own tally against the Run's token cap.
+    /// The input and output tokens of every model reply so far, the hub's
+    /// own tally against the Run's token cap.
     tokens: u64,
+    /// The ids of the replies counted. Claude Code writes one assistant
+    /// message for each block of a reply, each with the usage of the whole.
+    replies: BTreeSet<String>,
 }
 
 impl Observed {
@@ -113,9 +117,12 @@ impl Observed {
                     Some(error) if LOGIN_ERRORS.contains(&error) => self.login_refused = true,
                     Some(_) | None => {}
                 }
-                let usage = payload
-                    .get("message")
-                    .and_then(|message| message.get("usage"));
+                let message = payload.get("message");
+                let id = message.and_then(|message| message.get("id")?.as_str());
+                if id.is_some_and(|id| !self.replies.insert(id.to_owned())) {
+                    return;
+                }
+                let usage = message.and_then(|message| message.get("usage"));
                 let count = |field: &str| {
                     usage
                         .and_then(|usage| usage.get(field))
@@ -206,6 +213,8 @@ pub(crate) enum Stop {
     AuthMismatch,
     /// Its tokens passed the Run's token cap.
     TokenCap,
+    /// It took the last turn of the Run's turn limit and needed another.
+    TurnCap,
     /// A cancel ended it.
     Cancelled,
 }
@@ -225,6 +234,7 @@ pub(crate) fn classify(
             Stop::ProtocolViolation => RunExitClass::ProtocolViolation,
             Stop::AuthMismatch => RunExitClass::AuthMismatch,
             Stop::TokenCap => RunExitClass::BudgetCap,
+            Stop::TurnCap => RunExitClass::TurnCap,
             Stop::Cancelled => RunExitClass::Cancelled,
         });
     }
@@ -371,7 +381,7 @@ pub(crate) fn after(
     }
 }
 
-/// The steer line a retry Run that resumes its session starts with.
+/// The message a retry Run that resumes its session goes on with.
 pub(crate) fn resume_steer(class: RunExitClass) -> String {
     format!(
         "the previous attempt ended by {}; continue where it stopped",
@@ -776,9 +786,11 @@ mod tests {
     use eawf_store::record::LoginAuth;
     use serde_json::{Value, json};
 
+    #[cfg(unix)]
+    use super::Ended;
     use super::{
-        After, Ended, Exit, Observed, SALVAGE_MESSAGE, Stop, after, classify, resumable,
-        resume_steer, salvages, settle, settle_salvage, tools_off,
+        After, Exit, Observed, SALVAGE_MESSAGE, Stop, after, classify, resumable, resume_steer,
+        salvages, settle, settle_salvage, tools_off,
     };
 
     #[cfg(target_os = "linux")]
@@ -1047,6 +1059,14 @@ mod tests {
         observed
             .event(&json!({"type": "assistant", "message": {"usage": {"input_tokens": u64::MAX}}}));
         assert!(observed.past(Some(u64::MAX - 1)), "the tally saturates");
+    }
+
+    #[test]
+    fn the_token_tally_counts_a_reply_of_many_blocks_once() {
+        let block = |id: &str| json!({"type": "assistant", "message": {"id": id, "usage": {"input_tokens": 100}}});
+        let observed = observe(&[block("one"), block("two"), block("one"), block("two")]);
+        assert!(observed.past(Some(199)));
+        assert!(!observed.past(Some(200)), "each reply counts once");
     }
 
     #[test]
@@ -1565,19 +1585,18 @@ mod tests {
                 .collect()
         }
 
-        /// Waits until the `sleep` worker teeing into `seen` forwarded a
-        /// message.
-        async fn first_received(seen: &std::path::Path) -> Result<Value, Box<dyn Error>> {
+        /// Waits until the `sleep` worker teeing into `seen` said hello, and
+        /// [`SETTLE`] more.
+        async fn greeted(seen: &std::path::Path) -> TestResult {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-            loop {
-                if let Some(message) = received(seen).into_iter().next() {
-                    return Ok(message);
-                }
+            while !fs::read_to_string(seen).is_ok_and(|text| text.contains("\"hello\"")) {
                 if tokio::time::Instant::now() > deadline {
-                    return Err("the worker forwarded no hub message".into());
+                    return Err("the worker said no hello".into());
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
+            tokio::time::sleep(SETTLE).await;
+            Ok(())
         }
 
         /// Files the notice of a dispatch whose Run and retry ended with
@@ -1671,7 +1690,7 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_retry_resumes_with_one_steer_line_naming_the_class() -> TestResult {
+        async fn a_cancelled_retry_that_resumes_got_no_steer_and_is_not_retried() -> TestResult {
             let root = tempfile::tempdir()?;
             let dir = fs::canonicalize(root.path())?;
             let seen = dir.join("seen.jsonl");
@@ -1680,14 +1699,8 @@ mod tests {
             let run = fixture.run().await?;
             let retry = retry_of(&fixture, &run).await?;
 
-            assert_eq!(
-                first_received(&seen).await?,
-                json!({
-                    "kind": "steer",
-                    "priority": "now",
-                    "text": "the previous attempt ended by crash; continue where it stopped",
-                })
-            );
+            greeted(&seen).await?;
+            assert!(received(&seen).is_empty(), "{:?}", received(&seen));
             let cancel = fixture
                 .control(&retry, json!({"control": "cancel"}), "cancel")
                 .await?;
@@ -1712,7 +1725,7 @@ mod tests {
             assert_eq!(ended["salvaged"], true, "{ended}");
             let launches = fixture.of("run.launch", &run)?;
             assert_eq!(launches.len(), 2, "{launches:?}");
-            assert_eq!(launches[1]["max_turns"], 1, "the salvage turn has one turn");
+            assert_eq!(launches[1]["max_turns"], 2, "the turns of a salvage turn");
             tokio::time::sleep(SETTLE).await;
             assert_eq!(opened(&fixture)?.len(), 1, "no retry and no fix Run");
             Ok(())
@@ -1737,7 +1750,7 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn the_salvage_turn_sends_the_report_now_line() -> TestResult {
+        async fn a_cancelled_salvage_turn_got_no_steer_and_ends_the_run_cancelled() -> TestResult {
             let root = tempfile::tempdir()?;
             let dir = fs::canonicalize(root.path())?;
             let seen = dir.join("seen.jsonl");
@@ -1749,10 +1762,8 @@ mod tests {
             .await?;
             let run = fixture.run().await?;
 
-            assert_eq!(
-                first_received(&seen).await?,
-                json!({"kind": "steer", "priority": "now", "text": super::super::SALVAGE_MESSAGE})
-            );
+            greeted(&seen).await?;
+            assert!(received(&seen).is_empty(), "{:?}", received(&seen));
             let cancel = fixture
                 .control(&run, json!({"control": "cancel"}), "cancel")
                 .await?;
@@ -1795,7 +1806,7 @@ mod tests {
             assert_eq!(errors[0]["code"], "token_cap_reached");
             let launches = fixture.of("run.launch", &run)?;
             assert_eq!(launches.len(), 2, "{launches:?}");
-            assert_eq!(launches[1]["max_turns"], 1);
+            assert_eq!(launches[1]["max_turns"], 2);
             Ok(())
         }
 

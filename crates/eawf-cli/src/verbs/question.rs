@@ -16,7 +16,7 @@ use eawf_model::question_read::{
 };
 use serde_json::json;
 
-use super::{DEV7, Invocation, VERSION, setup, word_not_built};
+use super::{DEV8, Invocation, VERSION, setup, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call::{self, Hub, Retry};
 use crate::usage::{Failure, UsageError};
@@ -174,7 +174,7 @@ fn reply(args: Reply, invocation: &Invocation) -> Result<(), Failure> {
         (args.except.is_some(), "--except"),
     ];
     if let Some((_, flag)) = unbuilt.iter().find(|(given, _)| *given) {
-        return Err(word_not_built(invocation, flag, DEV7).into());
+        return Err(word_not_built(invocation, flag, DEV8).into());
     }
     setup::operator_only(
         invocation,
@@ -289,7 +289,7 @@ fn other_question(key: &str) -> Failure {
     UsageError {
         message: format!("{key} is not the login question, the only one eawf answers"),
         entity_ref: Some(key.to_owned()),
-        remediation: format!("not built in {VERSION}; planned for {DEV7}"),
+        remediation: format!("not built in {VERSION}; planned for {DEV8}"),
     }
     .into()
 }

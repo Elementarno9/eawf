@@ -24,7 +24,7 @@ use eawf_model::hub_control::{ConfigProposal, ProposalLayer, ProposalOp, Propose
 use eawf_model::keys::ProjectCode;
 use serde::Serialize;
 
-use super::{DEV6, Invocation, setup, word_not_built};
+use super::{DEV7, Invocation, setup, word_not_built};
 use crate::cli::{print_envelope, print_text};
 use crate::hub_call::{self, Hub, Retry};
 use crate::usage::{Failure, UsageError};
@@ -214,7 +214,7 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
         // This release's catalogue renames and retires no key, so `--fix`
         // finds nothing to rewrite.
         Command::Check(Check { composed: true, .. }) => {
-            Err(word_not_built(invocation, "--composed", DEV6).into())
+            Err(word_not_built(invocation, "--composed", DEV7).into())
         }
         Command::Check(Check {
             fix: _,

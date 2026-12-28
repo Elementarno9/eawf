@@ -11,7 +11,8 @@
 //! by another of its names; each of these attempts is first shown to work
 //! with the jail off. A second worker of a Run never gets the target of a
 //! junction the first one put in place of a Run folder. A Run ends although a process it left holds its
-//! output, and a Codex Run reads its login and cannot write it.
+//! output, a Codex Run reads its login and cannot write it, and a Run whose
+//! worker crashes records what the worker wrote to its error output.
 //!
 //! The test binds what the rows aim at: the hub pipe of the Run's instance
 //! and a second loopback listener; it puts its marker on the clipboard,
@@ -275,6 +276,14 @@ left.on("spawn", () => {
   fs.writeSync(1, plan.report + "\n");
   process.exit(0);
 });
+"#;
+
+/// The Node program that says on its error output why it cannot go on, and
+/// exits 1 before its hello.
+const CRASHING_WORKER: &str = r#"
+const fs = require("fs");
+fs.writeSync(2, "cannot start:\n  no \"form\"\n");
+process.exit(1);
 "#;
 
 /// The Node program that puts a junction to the plan's target in place of
@@ -1050,7 +1059,7 @@ impl Fixture {
             credential: Credential::ApiKey(credential::Provider::Claude),
             proxy_port: 9,
         };
-        let started = start(&Mxc, &container.request(&self.env, entries)?, JOB_PLAN)?;
+        let started = start(&Mxc, || container.request(&self.env, entries), JOB_PLAN)?;
         let ended = started.process.wait_with_output()?;
         Ok(format!(
             "{:?}, stdout {:?}, stderr {:?}",
@@ -1840,6 +1849,26 @@ async fn run_ends_with_the_process_it_left_holding_its_output() -> TestResult {
         eprintln!("{}", fixture.diagnosis(&run));
     }
     assert!(gone, "the process the worker left ended with the Run");
+
+    // What a worker that crashes wrote to its error output outlasts it.
+    let fixture = Fixture::new("jail-crash", Confinement::Jail, CRASHING_WORKER).await?;
+    let run = fixture.dispatch().await?;
+    let ended = fixture.ended(&run).await?;
+    let errors = fixture.of("run.error", &run)?;
+    let recorded = errors
+        .iter()
+        .filter(|error| error["code"] == "worker_error_output")
+        .filter_map(|error| error["message"].as_str())
+        .collect::<String>();
+    eprintln!("crash | the Run ended {ended} | {recorded:?}");
+    let held = ended["exit_class"] == "crash" && recorded == "cannot start:\n  no \"form\"";
+    if !held {
+        eprintln!("{}", fixture.diagnosis(&run));
+    }
+    assert!(
+        held,
+        "the crash and its lines are recorded: {ended} {errors:?}"
+    );
     Ok(())
 }
 

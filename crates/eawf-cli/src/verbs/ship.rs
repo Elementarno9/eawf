@@ -7,7 +7,7 @@
 
 use clap::{Args, Subcommand};
 
-use super::{DEV7, Invocation, not_built};
+use super::{DEV8, Invocation, not_built};
 use crate::usage::Failure;
 
 /// The verbs of `eawf ship`.
@@ -44,5 +44,5 @@ pub struct Check {
 /// Returns the usage error of a verb whose handler this build does not
 /// hold, naming the release planned to build it.
 pub fn handle(_command: Command, invocation: &Invocation) -> Result<(), Failure> {
-    Err(not_built(invocation, DEV7).into())
+    Err(not_built(invocation, DEV8).into())
 }

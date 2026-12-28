@@ -18,6 +18,11 @@ pub(crate) const UNJUDGED: Crossing = Crossing {
     target_class: "none",
 };
 
+/// The built-in tools a reviewer Run's agent is given: they read files and
+/// search, and none runs a command, writes a file, reaches the network or
+/// starts another agent.
+pub(crate) const READING_TOOLS: [&str; 3] = ["Glob", "Grep", "Read"];
+
 /// The programs that take root.
 const PRIVILEGE_TOOLS: [&str; 4] = ["sudo", "su", "doas", "pkexec"];
 

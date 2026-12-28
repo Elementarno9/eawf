@@ -158,10 +158,14 @@ function stage(t) {
 function contract(dir) {
   return {
     prompt: "Implement the change.",
+    resume_prompt: null,
     cwd: dir,
     session_id: "6f9619ff-8b86-4d01-b42d-00cf4fc964ff",
+    turn: "fresh",
     model: "claude-haiku-5-5",
     effort: "low",
+    tools: null,
+    max_turns: null,
     system_prompt_append: "# Rules",
     output_schema: { type: "object" },
     claude_executable: join(dir, "claude.mjs"),
@@ -406,7 +410,7 @@ test("judge: canUseTool denies a call the hub leaves unanswered for 30 s", async
   const { module, requests, forgotten, link } = await guardModule(t);
   mock.timers.enable({ apis: ["setTimeout"] });
   t.after(() => mock.timers.reset());
-  const { canUseTool } = module.guard(link, RUN, PACKAGE);
+  const { canUseTool } = module.guard(link, RUN, PACKAGE, null);
   const signal = new AbortController().signal;
   const call = canUseTool("Bash", { command: "git push" }, { signal });
   assert.equal(requests.length, 1);
@@ -422,7 +426,7 @@ test("judge: PreToolUse denies a call the hub leaves unanswered for 30 s", async
   const { module, link } = await guardModule(t);
   mock.timers.enable({ apis: ["setTimeout"] });
   t.after(() => mock.timers.reset());
-  const { preToolUse } = module.guard(link, RUN, PACKAGE);
+  const { preToolUse } = module.guard(link, RUN, PACKAGE, null);
   const signal = new AbortController().signal;
   const input = { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "git push" } };
   const call = preToolUse.hooks[0](input, "toolu_1", { signal });
@@ -442,7 +446,7 @@ test("judge: a review answer stops the 30 s limit", async (t) => {
   const { module, requests, link } = await guardModule(t);
   mock.timers.enable({ apis: ["setTimeout"] });
   t.after(() => mock.timers.reset());
-  const { canUseTool } = module.guard(link, RUN, PACKAGE);
+  const { canUseTool } = module.guard(link, RUN, PACKAGE, null);
   const call = canUseTool("Bash", { command: "git push" }, { signal: new AbortController().signal });
   requests[0].onReply({ judgement: { decision: "review", rule_id: "repeat.denied" } });
   mock.timers.tick(60_000);
@@ -453,7 +457,7 @@ test("judge: a review answer stops the 30 s limit", async (t) => {
 
 test("judge: classifies tier 0 calls as inside and sends nothing for them", async (t) => {
   const { module, requests, link } = await guardModule(t);
-  const { canUseTool } = module.guard(link, RUN, PACKAGE);
+  const { canUseTool } = module.guard(link, RUN, PACKAGE, null);
   const signal = new AbortController().signal;
   const inside = [
     ["Read", { file_path: join(PACKAGE, "src/main.ts") }],
@@ -480,7 +484,34 @@ test("judge: classifies tier 0 calls as inside and sends nothing for them", asyn
   ];
   for (const [tool, value, expected] of crossing) {
     const input = tool === "Bash" ? { command: value } : { file_path: value };
-    assert.equal(module.classify(tool, input, PACKAGE)?.class, expected, `${tool} ${value}`);
+    assert.equal(module.classify(tool, input, PACKAGE, null)?.class, expected, `${tool} ${value}`);
+  }
+});
+
+test("reviewer tools: a tool outside the session's list goes to the hub", async (t) => {
+  const { module, requests, link } = await guardModule(t);
+  const { canUseTool, preToolUse } = module.guard(link, RUN, PACKAGE, ["Glob", "Grep", "Read"]);
+  const signal = new AbortController().signal;
+  const input = { command: "ls", file_path: "src/main.ts" };
+  for (const tool of ["Glob", "Grep", "Read", "StructuredOutput"]) {
+    assert.deepEqual(await canUseTool(tool, input, { signal }), { behavior: "allow" }, tool);
+  }
+  assert.equal(requests.length, 0);
+  for (const tool of ["Bash", "PowerShell", "Edit", "Write", "Agent", "WebFetch", "mcp__eawf__egress_request"]) {
+    requests.length = 0;
+    const asked = canUseTool(tool, input, { signal });
+    const hooked = preToolUse.hooks[0](
+      { hook_event_name: "PreToolUse", tool_name: tool, tool_input: input },
+      "toolu_1",
+      { signal },
+    );
+    assert.deepEqual(
+      requests.map(({ request }) => [request.tool, request.class]),
+      [[tool, "guard.unjudged"], [tool, "guard.unjudged"]],
+    );
+    requests.forEach(({ onReply }) => onReply({ judgement: { decision: "deny", refusal: REFUSAL } }));
+    assert.equal((await asked).behavior, "deny", tool);
+    assert.equal((await hooked).hookSpecificOutput.permissionDecision, "deny", tool);
   }
 });
 
@@ -544,7 +575,7 @@ const SHELL_LINES = [
 
 test("judge: guard classes every git push form", async (t) => {
   const { module, requests, link } = await guardModule(t);
-  const { canUseTool } = module.guard(link, RUN, PACKAGE);
+  const { canUseTool } = module.guard(link, RUN, PACKAGE, null);
   const signal = new AbortController().signal;
   for (const [command, expected] of SHELL_LINES) {
     requests.length = 0;
@@ -564,7 +595,7 @@ test("judge: an aborted call settles at once", async (t) => {
   // The clock stands still, so only a call that waits for nothing settles.
   mock.timers.enable({ apis: ["setTimeout"] });
   t.after(() => mock.timers.reset());
-  const { canUseTool, preToolUse } = module.guard(link, RUN, PACKAGE);
+  const { canUseTool, preToolUse } = module.guard(link, RUN, PACKAGE, null);
   const signal = AbortSignal.abort();
   const call = canUseTool("Bash", { command: "git push" }, { signal });
   assert.equal(await settled(call), true, "the permission prompt settles");

@@ -113,10 +113,14 @@ function stage(t) {
 function contract(dir, overrides = {}) {
   return {
     prompt: "Implement the change.",
+    resume_prompt: null,
     cwd: dir,
     session_id: "6f9619ff-8b86-4d01-b42d-00cf4fc964ff",
+    turn: "fresh",
     model: "claude-haiku-5-5",
     effort: "low",
+    tools: null,
+    max_turns: null,
     system_prompt_append: "# Rules\n\nFollow the rules.",
     output_schema: SCHEMA,
     claude_executable: join(dir, "claude.mjs"),
@@ -258,20 +262,8 @@ test("hello: ends with status 1 when claude exits before a result", (t) => {
   assert.ok(run.lines.every((line) => line.kind !== "report"));
 });
 
-test("hello: refuses a Run contract it cannot start from", async (t) => {
-  const jail = (dir, change) => contract(dir, { jail: { ...JAIL, ...change } });
-  const cases = [
-    ["not JSON", () => "{", /is not JSON/],
-    ["not an object", () => "[]", /is not a JSON object/],
-    ["a missing field", (dir) => ({ ...contract(dir), prompt: undefined }), /field prompt is not a string/],
-    ["an unknown field", (dir) => contract(dir, { resume: "x" }), /unknown field resume/],
-    ["an unknown effort", (dir) => contract(dir, { effort: "huge" }), /field effort is not one of/],
-    ["a schema that is no object", (dir) => contract(dir, { output_schema: [] }), /output_schema is not/],
-    ["Claude's sandbox on", (dir) => jail(dir, { sandbox: { enabled: true } }), /field jail/],
-    ["a settings source", (dir) => jail(dir, { settingSources: ["user"] }), /field jail/],
-    ["ambient MCP servers", (dir) => jail(dir, { strictMcpConfig: false }), /field jail/],
-    ["an extra jail option", (dir) => jail(dir, { skills: [] }), /field jail/],
-  ];
+// Runs each case as a subtest: a Run contract the worker refuses to start from.
+async function refused(t, cases) {
   for (const [name, build, message] of cases) {
     await t.test(name, (t) => {
       const dir = stage(t);
@@ -283,6 +275,26 @@ test("hello: refuses a Run contract it cannot start from", async (t) => {
       assert.equal(run.stdout, "");
     });
   }
+}
+
+test("hello: refuses a Run contract it cannot start from", async (t) => {
+  const jail = (dir, change) => contract(dir, { jail: { ...JAIL, ...change } });
+  const cases = [
+    ["not JSON", () => "{", /is not JSON/],
+    ["not an object", () => "[]", /is not a JSON object/],
+    ["a missing field", (dir) => ({ ...contract(dir), prompt: undefined }), /field prompt is not a string/],
+    ["an unknown field", (dir) => contract(dir, { resume: "x" }), /unknown field resume/],
+    ["no resume prompt field", (dir) => contract(dir, { resume_prompt: undefined }), /field resume_prompt is not/],
+    ["a fresh turn with one", (dir) => contract(dir, { resume_prompt: "x" }), /field resume_prompt is not/],
+    ["a resumed turn without one", (dir) => contract(dir, { turn: "resumed" }), /field resume_prompt is not/],
+    ["an unknown effort", (dir) => contract(dir, { effort: "huge" }), /field effort is not one of/],
+    ["a schema that is no object", (dir) => contract(dir, { output_schema: [] }), /output_schema is not/],
+    ["Claude's sandbox on", (dir) => jail(dir, { sandbox: { enabled: true } }), /field jail/],
+    ["a settings source", (dir) => jail(dir, { settingSources: ["user"] }), /field jail/],
+    ["ambient MCP servers", (dir) => jail(dir, { strictMcpConfig: false }), /field jail/],
+    ["an extra jail option", (dir) => jail(dir, { skills: [] }), /field jail/],
+  ];
+  await refused(t, cases);
 });
 
 test("isolation: turns off settings files, ambient MCP servers and the permission auto mode", (t) => {
@@ -294,6 +306,62 @@ test("isolation: turns off settings files, ambient MCP servers and the permissio
   assert.ok(argv.includes("--permission-mode=default"), argv.join(" "));
   assert.ok(argv.includes("--initialize-fields=settings"), argv.join(" "));
   assert.ok(!argv.some((arg) => arg.startsWith("--settings")), argv.join(" "));
+});
+
+// The value the arguments `argv` give `flag`, in either form.
+function flagValue(argv, flag) {
+  const at = argv.findIndex((arg) => arg === flag || arg.startsWith(`${flag}=`));
+  if (at < 0) {
+    return undefined;
+  }
+  return argv[at] === flag ? argv[at + 1] : argv[at].slice(flag.length + 1);
+}
+
+const READING = ["Glob", "Grep", "Read"];
+
+test("tools and turn limit: refuses a contract field that is missing or malformed", async (t) => {
+  await refused(t, [
+    ["no tools field", (dir) => contract(dir, { tools: undefined }), /field tools is not null/],
+    ["tools that are no list", (dir) => contract(dir, { tools: "Read" }), /field tools is not null/],
+    ["a tool that is no name", (dir) => contract(dir, { tools: ["Read", 1] }), /field tools is not null/],
+    ["no turn limit field", (dir) => contract(dir, { max_turns: undefined }), /field max_turns is not/],
+    ["a turn limit of zero", (dir) => contract(dir, { max_turns: 0 }), /field max_turns is not/],
+    ["a turn limit in part", (dir) => contract(dir, { max_turns: 1.5 }), /field max_turns is not/],
+  ]);
+});
+
+test("reviewer tools: the session of a list has only the tools of its list", (t) => {
+  const run = runContract(t, { tools: READING });
+  assert.equal(run.status, 0, run.stderr);
+  const { argv, initialize } = claudeLog(run.dir);
+  assert.equal(flagValue(argv, "--tools"), "Glob,Grep,Read", argv.join(" "));
+  // A list of tools that run unasked would leave the others in the session.
+  assert.equal(flagValue(argv, "--allowedTools"), undefined, argv.join(" "));
+  assert.deepEqual(initialize.sdkMcpServers ?? [], [], "no eawf tool asks for the network");
+  assert.equal(flagValue(argv, "--mcp-config"), undefined, argv.join(" "));
+  assert.deepEqual(run.lines.at(-1), { kind: "report", report: REPORT }, "the report still comes back");
+});
+
+test("reviewer tools: an empty list leaves the session no tool", (t) => {
+  const run = runContract(t, { tools: [] });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(flagValue(claudeLog(run.dir).argv, "--tools"), "");
+});
+
+test("reviewer tools: a worker keeps every tool and the eawf server", (t) => {
+  const run = runContract(t);
+  assert.equal(run.status, 0, run.stderr);
+  const { argv, initialize } = claudeLog(run.dir);
+  assert.equal(flagValue(argv, "--tools"), undefined, argv.join(" "));
+  assert.deepEqual(initialize.sdkMcpServers, ["eawf"]);
+});
+
+test("turn limit: the session gets the limit of the contract, or none", (t) => {
+  const limited = runContract(t, { max_turns: 2 });
+  assert.equal(limited.status, 0, limited.stderr);
+  assert.equal(flagValue(claudeLog(limited.dir).argv, "--max-turns"), "2");
+  const unlimited = runContract(t);
+  assert.equal(flagValue(claudeLog(unlimited.dir).argv, "--max-turns"), undefined);
 });
 
 test("isolation: sends auto memory and Claude's sandbox off in the initialize settings", (t) => {

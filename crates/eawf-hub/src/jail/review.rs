@@ -1063,6 +1063,20 @@ pub(crate) fn unavailable(request: &GuardJudge, rule: RuleId, tier: Tier) -> Jud
     refuse(rule.row().id, at, reason)
 }
 
+/// Returns the hub's refusal of `request`, a call of a reviewer Run,
+/// whatever the rule table says of its class: a reviewer Run is given
+/// reading tools only, and none of them asks the hub.
+pub(crate) fn reads_only(request: &GuardJudge) -> Judgement {
+    refuse(
+        RuleId::GuardUnjudged.row().id,
+        Tier::Rule,
+        format!(
+            "a reviewer Run only reads, so its {} calls are closed",
+            request.tool
+        ),
+    )
+}
+
 /// Returns the rule table's tier of the wire tier `tier`.
 const fn table_tier(tier: RefusalTier) -> Tier {
     match tier {

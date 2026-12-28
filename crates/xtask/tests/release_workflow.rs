@@ -587,7 +587,7 @@ fn release_yaml_smoke_registry_wait_check_refuses_a_shorter_wait() -> Result<()>
             "            sleep 5\n          done\n          printed=$(eawf --version)",
         ),
         (
-            "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 40",
+            "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 75",
             "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 20",
         ),
     ] {
@@ -774,7 +774,7 @@ case "$1" in
   view)
     case "$3" in
       dist.integrity)
-        line=$(grep -F -- "$2 " "${FAKE_NPM_SERVED:-/dev/null}" || true)
+        line=$(cat "${FAKE_NPM_SERVED:-/dev/null}" "$FAKE_BIN/../npm-published" 2>/dev/null | grep -F -- "$2 " || true)
         [ -n "$line" ] || { echo "npm error code E404" >&2; exit 1; }
         echo "${line#* }"
         ;;
@@ -784,7 +784,11 @@ case "$1" in
         ;;
     esac
     ;;
-  publish|dist-tag) ;;
+  publish)
+    package=$(tar -xzOf "$2" package/package.json | jq -r '"\(.name)@\(.version)"')
+    echo "$package sha512-$(openssl dgst -sha512 -binary "$2" | openssl base64 -A)" >> "$FAKE_BIN/../npm-published"
+    ;;
+  dist-tag) ;;
   install)
     case "$3" in npm@*) exit 0 ;; esac
     count=$(( $(cat "$FAKE_BIN/../npm-installs" 2>/dev/null || echo 0) + 1 ))
@@ -978,7 +982,7 @@ mod jobs {
 
     use super::common::TempRepo;
     use super::scripts::{FAKE_INSTALL_SH, Ran, Runner};
-    use super::{job, release};
+    use super::{job, release, workspace_root};
 
     const MAIN_PACKAGE: &str = "@elementarno/eawf";
 
@@ -1355,10 +1359,13 @@ mod jobs {
         fn new(version: &str) -> Result<Self> {
             let served = tempfile::tempdir()?;
             release_files(served.path(), version, OBJECT, OBJECT)?;
-            Ok(Self {
-                served,
-                cwd: tempfile::tempdir()?,
-            })
+            let cwd = tempfile::tempdir()?;
+            fs::create_dir(cwd.path().join("scripts"))?;
+            fs::copy(
+                workspace_root()?.join("scripts/npm-wait.sh"),
+                cwd.path().join("scripts/npm-wait.sh"),
+            )?;
+            Ok(Self { served, cwd })
         }
 
         fn served(&self) -> Result<&str> {

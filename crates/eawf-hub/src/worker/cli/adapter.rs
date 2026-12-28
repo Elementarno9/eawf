@@ -155,7 +155,8 @@ impl CommandError {
 
 /// Builds the `claude -p` program of a Run for the program `claude` that
 /// [`launch`] found, on the route `route`, under the provider session id
-/// `session_id`, which the turn `turn` starts or resumes: writes the Run
+/// `session_id`, which the turn `turn` starts or resumes, with the reading
+/// tools alone for a `reviewer` Run: writes the Run
 /// settings file into the private home `home`, again on each later turn of
 /// the Run, and builds the argument vector with the `AgentReport` schema,
 /// naming the settings file in `seen_home`, the private home as the program
@@ -173,6 +174,7 @@ pub fn command(
     seen_home: &Path,
     session_id: &str,
     turn: TurnKind,
+    reviewer: bool,
 ) -> Result<WorkerProgram, CommandError> {
     let backend = Backend::for_host();
     argv::write_settings(home, backend).map_err(CommandError::Settings)?;
@@ -182,6 +184,7 @@ pub fn command(
         route,
         session_id,
         turn,
+        reviewer,
         settings: &settings,
         backend,
         report_schema: &report_schema::claude(),
@@ -295,7 +298,8 @@ pub struct CliRun {
     pub login: AuthSource,
     /// The effort the route passed; `system/init` does not echo it.
     pub effort: String,
-    /// The first user message: the Task packet.
+    /// The first user message: the Task packet, or the message that goes on
+    /// with a resumed session.
     pub prompt: String,
     /// The id of the process the launch started, which a cancel signals
     /// unless `jailed`.
@@ -305,6 +309,8 @@ pub struct CliRun {
     pub jailed: bool,
     /// The Run, which its judge requests name.
     pub run: RunKey,
+    /// Whether it is a reviewer Run, whose agent only reads.
+    pub reviewer: bool,
     /// The Task worktree the program works in.
     pub cwd: PathBuf,
     /// The home folder as the program sees it.
@@ -350,7 +356,7 @@ where
     tokio::io::split(hub)
 }
 
-/// Runs the `claude -p` session of `run`: writes the Task packet as the
+/// Runs the `claude -p` session of `run`: writes its prompt as the
 /// first user line to the program through `claude_in`, reads its output
 /// through `claude_out`, and speaks the worker protocol to the hub through
 /// `hub`, until the program's output ends or the hub cancels. The program's
@@ -383,7 +389,13 @@ where
         interrupts: 0,
         interrupted: false,
         judged: HashSet::new(),
-        permissions: Permissions::new(run.run.clone(), run.cwd.clone(), &run.home, &run.tmp),
+        permissions: Permissions::new(
+            run.run.clone(),
+            run.cwd.clone(),
+            &run.home,
+            &run.tmp,
+            run.reviewer,
+        ),
     };
     session.write(&user_line(&run.prompt, None)).await;
     let mut hub_open = true;
@@ -1044,6 +1056,7 @@ mod tests {
             pid: u32::MAX,
             jailed: false,
             run: "RUN-00000001".parse().unwrap(),
+            reviewer: false,
             cwd: "/worktree".into(),
             home: "/jail/home".into(),
             tmp: "/tmp".into(),
@@ -1731,7 +1744,15 @@ mod tests {
         };
         let session = "0f8fad5b-d9cb-469f-a165-70867728950e";
         let fresh = TurnKind::Fresh;
-        let program = super::command(claude.as_os_str(), &route, &home, &home, session, fresh)?;
+        let program = super::command(
+            claude.as_os_str(),
+            &route,
+            &home,
+            &home,
+            session,
+            fresh,
+            false,
+        )?;
         assert_eq!(program.program, claude.as_os_str());
         let args: Vec<&str> = program.args.iter().filter_map(|arg| arg.to_str()).collect();
         let after = |flag: &str| {
@@ -1760,6 +1781,7 @@ mod tests {
             &missing,
             session,
             fresh,
+            false,
         );
         assert!(
             matches!(&refused, Err(CommandError::Settings(error)) if error.kind() == std::io::ErrorKind::NotFound),
@@ -1840,7 +1862,7 @@ mod tests {
         };
 
         let seen = super::seen_home(Confinement::Jail, &home, &operator);
-        let jailed = super::command(claude, &route, &home, seen, session, TurnKind::Fresh)?;
+        let jailed = super::command(claude, &route, &home, seen, session, TurnKind::Fresh, false)?;
         assert_eq!(
             settings(&jailed),
             Some(operator.join("claude-settings.json")),
@@ -1850,7 +1872,8 @@ mod tests {
         assert!(!operator.join("claude-settings.json").exists());
 
         let seen = super::seen_home(Confinement::Off, &home, &operator);
-        let unjailed = super::command(claude, &route, &home, seen, session, TurnKind::Fresh)?;
+        let unjailed =
+            super::command(claude, &route, &home, seen, session, TurnKind::Fresh, false)?;
         assert_eq!(settings(&unjailed), Some(home.join("claude-settings.json")));
         Ok(())
     }
@@ -2035,9 +2058,25 @@ mod tests {
         };
         let session = "0f8fad5b-d9cb-469f-a165-70867728950e";
         let claude = claude.as_os_str();
-        super::command(claude, &route, &home, &home, session, TurnKind::Fresh)?;
-        let salvage = super::command(claude, &route, &home, &home, session, TurnKind::Salvage)
-            .map_err(|error| format!("the salvage turn did not relaunch: {error}"))?;
+        super::command(
+            claude,
+            &route,
+            &home,
+            &home,
+            session,
+            TurnKind::Fresh,
+            false,
+        )?;
+        let salvage = super::command(
+            claude,
+            &route,
+            &home,
+            &home,
+            session,
+            TurnKind::Salvage,
+            false,
+        )
+        .map_err(|error| format!("the salvage turn did not relaunch: {error}"))?;
         let args = &salvage.args;
         let after = |flag: &str| {
             let at = args.iter().position(|arg| arg == flag)?;
@@ -2050,12 +2089,15 @@ mod tests {
         Ok(())
     }
 
+    /// The session a hub recorded before it restarted.
+    #[cfg(target_os = "linux")]
+    const RECORDED: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
     /// A fake `claude` that answers `auth status` with a plan login and
     /// otherwise records its arguments and input as `argv-<n>.txt` and
-    /// `stdin-<n>.jsonl`, the `n`th launch from 0. It writes `fresh`,
-    /// exiting 1, or under `--resume` the first two lines of `resume`,
-    /// system/init and the assistant line that opens the hello, then waits
-    /// for the hub's steer before the rest, exiting 0.
+    /// `stdin-<n>.jsonl`, the `n`th launch from 0. After the first input line
+    /// it writes `fresh`, or `resume` under `--resume`, and exits 1 when that
+    /// holds an error.
     #[cfg(target_os = "linux")]
     fn relaunching_claude(
         root: &Path,
@@ -2072,25 +2114,12 @@ mod tests {
              printf '%s\\n' \"$@\" > \"$here/argv-$n.txt\"\n\
              IFS= read -r prompt\n\
              printf '%s\\n' \"$prompt\" > \"$here/stdin-$n.jsonl\"\n\
-             if [ \"$mode\" = resume ]; then\n\
-               cat \"$here/resume-head.jsonl\"\n\
-               IFS= read -r steer\n\
-               printf '%s\\n' \"$steer\" >> \"$here/stdin-$n.jsonl\"\n\
-               cat \"$here/resume-tail.jsonl\"\n\
-             else\n\
-               cat \"$here/fresh.jsonl\"\n\
-             fi\n\
+             cat \"$here/$mode.jsonl\"\n\
              cat >> \"$here/stdin-$n.jsonl\"\n\
-             [ \"$mode\" = resume ]\n",
+             ! grep -q '\"is_error\":true' \"$here/$mode.jsonl\"\n",
         )?;
         let bin = claude.parent().ok_or("no folder")?;
-        let (head, tail) = resume.split_at(2);
-        let files = [
-            ("fresh.jsonl", fresh),
-            ("resume-head.jsonl", head),
-            ("resume-tail.jsonl", tail),
-        ];
-        for (name, lines) in files {
+        for (name, lines) in [("fresh.jsonl", fresh), ("resume.jsonl", resume)] {
             let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
             std::fs::write(bin.join(name), text)?;
         }
@@ -2109,6 +2138,16 @@ mod tests {
             .map(serde_json::from_str)
             .collect::<Result<_, _>>()?;
         Ok((args, input))
+    }
+
+    /// The texts of the user lines among the input lines `input`.
+    #[cfg(target_os = "linux")]
+    fn texts(input: &[Value]) -> Vec<&str> {
+        input
+            .iter()
+            .filter(|line| line["type"] == "user")
+            .filter_map(|line| line["message"]["content"].as_str())
+            .collect()
     }
 
     #[cfg(target_os = "linux")]
@@ -2132,7 +2171,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_turn_capped_cli_run_salvages_by_resuming_its_session_without_tools() -> TestResult {
         use crate::worker::supervise::Launcher;
-        use crate::worker::supervise::tests::{Fixture, SUBSCRIPTION};
+        use crate::worker::supervise::tests::{Fixture, PACKET, SUBSCRIPTION};
 
         let root = tempfile::tempdir()?;
         let resume = with_output("plan-login-init.jsonl", &report());
@@ -2153,8 +2192,14 @@ mod tests {
                 .all(|error| error["code"] != "run_home_unavailable"),
             "no run_home_unavailable"
         );
-        let (first, _) = launched(bin, 0)?;
+        let turn = resume.last().ok_or("no result")?["usage"]["output_tokens"].as_u64();
+        let total = fixture
+            .call("runtime.run.usage.read", json!({"run": run}))
+            .await?;
+        assert_eq!(total["output_tokens"].as_u64(), turn.map(|spent| 2 * spent));
+        let (first, input) = launched(bin, 0)?;
         assert!(after(&first, "--session-id").is_some(), "{first:?}");
+        assert_eq!(texts(&input), [PACKET]);
         let (salvage, input) = launched(bin, 1)?;
         let recorded = transcript("plan-login-init.jsonl")[0]["session_id"].clone();
         assert_eq!(
@@ -2165,11 +2210,7 @@ mod tests {
         assert!(!salvage.iter().any(|arg| arg == "--session-id"));
         assert_eq!(after(&salvage, "--tools"), Some(""));
         assert_eq!(after(&salvage, "--max-turns"), Some("2"));
-        assert!(
-            input.iter().any(|line| line["priority"] == "now"
-                && line["message"]["content"] == crate::worker::exit::SALVAGE_MESSAGE),
-            "the salvage steer reached the program: {input:?}"
-        );
+        assert_eq!(texts(&input), [crate::worker::exit::SALVAGE_MESSAGE]);
         Ok(())
     }
 
@@ -2221,11 +2262,9 @@ mod tests {
             Some(""),
             "a retry keeps its tools"
         );
-        assert!(
-            input.iter().any(|line| line["message"]["content"]
-                .as_str()
-                .is_some_and(|text| text.contains("continue where it stopped"))),
-            "the resume steer reached the program: {input:?}"
+        assert_eq!(
+            texts(&input),
+            ["the previous attempt ended by crash; continue where it stopped"]
         );
         Ok(())
     }
@@ -2295,91 +2334,51 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn resumed_cli_run_after_recovery_passes_resume() -> TestResult {
-        use eawf_model::run::{RunBinding, RunRecord};
-        use eawf_model::status::RunStatus;
-        use eawf_store::log::NewRecord;
-        use eawf_store::record::{
-            Activity, Body, EntityCreated, EntityRow, Provider, RequestStamp, RunKind, RunOpen,
-            RunSession, RunStatusSet,
-        };
-
-        use crate::worker::supervise::Launcher;
-        use crate::worker::supervise::tests::{Fixture, TASK};
+        use crate::worker::supervise::tests::restarted;
 
         let root = tempfile::tempdir()?;
         let resume = with_output("plan-login-init.jsonl", &report());
         let (claude, env) = relaunching_claude(root.path(), &[], &resume)?;
         let bin = claude.parent().ok_or("no folder")?;
-        // Recovery stops the scopes of its instance, which every test
-        // process of the user shares, so this hub has one of its own.
-        let instance = eawf_layout::Instance::parse(&format!("t{}-cli", std::process::id()))?;
-        let fixture = Fixture::with(Launcher::Drivers, &cli_layer(), |workers| {
-            workers.env = env;
-            workers.instance = instance;
-        })
-        .await?;
-        let run: eawf_model::keys::RunKey = "RUN-00000001".parse()?;
-        let session = "0f8fad5b-d9cb-469f-a165-70867728950e";
-        let left = [
-            Body::EntityCreated(EntityCreated {
-                request: RequestStamp::new("runtime.task.dispatch", "first", &json!({}))?,
-                entity: EntityRow::Run(RunRecord {
-                    key: run.clone(),
-                    binding: RunBinding::Task(TASK.parse()?),
-                    status: RunStatus::Queued,
-                    exit_class: None,
-                    salvaged: false,
-                    retry_of: None,
-                    interrupted_cause: None,
-                    worktree_disposition: None,
-                }),
-            }),
-            Body::RunOpen(Box::new(RunOpen {
-                run: run.clone(),
-                kind: RunKind::Worker,
-                provider: Provider::Claude,
-                harness: None,
-                session_ref: session.to_owned(),
-                task_key: Some(TASK.parse()?),
-                job_key: None,
-                parent_run: None,
-                retry_of: None,
-                activity: Activity::Implement,
-                rules_digest: None,
-                memory_ids: None,
-                memory_digest: None,
-                memory_bytes: None,
-            })),
-            Body::RunStatus(RunStatusSet::moved(run.clone(), RunStatus::Running, None)),
-            Body::RunSession(RunSession {
-                run: run.clone(),
-                provider_session: session.to_owned(),
-            }),
-        ];
-        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
-            .await
-            .map_err(|refusal| format!("{refusal:?}"))?;
-        for body in left {
-            let actor = "hub".to_owned();
-            state.submit(NewRecord { actor, body })?.await?;
-        }
-        drop(state);
-        let closed = fixture.hub.repos.close(&"ABC".parse()?).await;
-        drop(closed.map_err(|error| error.to_string())?);
 
-        crate::recovery::at_boot(&fixture.hub).await;
+        let fixture = restarted(&cli_layer(), RECORDED, |workers| workers.env = env).await?;
 
-        let ended = fixture.ended(run.as_str()).await?;
+        let ended = fixture.ended("RUN-00000001").await?;
         assert_eq!(ended["status"], "COMPLETED", "{ended}");
         let (args, input) = launched(bin, 0)?;
-        assert_eq!(after(&args, "--resume"), Some(session), "{args:?}");
+        assert_eq!(after(&args, "--resume"), Some(RECORDED), "{args:?}");
         assert!(!args.iter().any(|arg| arg == "--session-id"), "{args:?}");
-        assert!(
-            input
-                .iter()
-                .any(|line| line["message"]["content"] == crate::recovery::RESUME_STEER),
-            "{input:?}"
-        );
+        assert_eq!(texts(&input), [crate::recovery::RESUME_STEER]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cli_run_whose_session_is_missing_is_retried_with_its_packet() -> TestResult {
+        use crate::worker::supervise::tests::{PACKET, restarted};
+
+        let root = tempfile::tempdir()?;
+        // What Claude Code 2.1.358 prints, and all it prints.
+        let missing = json!({
+            "type": "result", "subtype": "error_during_execution", "is_error": true,
+            "num_turns": 0, "session_id": RECORDED,
+            "errors": [format!("No conversation found with session ID: {RECORDED}")],
+        });
+        let report = with_output("plan-login-init.jsonl", &report());
+        let (claude, env) = relaunching_claude(root.path(), &report, &[missing])?;
+        let bin = claude.parent().ok_or("no folder")?;
+
+        let fixture = restarted(&cli_layer(), RECORDED, |workers| workers.env = env).await?;
+
+        let ended = fixture.ended("RUN-00000001").await?;
+        assert_eq!(ended["exit_class"], "crash", "{ended}");
+        let retried = fixture.ended("RUN-00000002").await?;
+        assert_eq!(retried["status"], "COMPLETED", "{retried}");
+        let (resumed, _) = launched(bin, 0)?;
+        assert_eq!(after(&resumed, "--resume"), Some(RECORDED), "{resumed:?}");
+        let (fresh, input) = launched(bin, 1)?;
+        assert!(after(&fresh, "--session-id").is_some(), "{fresh:?}");
+        assert_eq!(texts(&input), [PACKET]);
         Ok(())
     }
 

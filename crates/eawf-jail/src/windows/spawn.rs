@@ -10,9 +10,9 @@ use std::process::{Child, Command};
 
 #[cfg(windows)]
 use super::probe::{Exited, MxcProbe};
-use super::request::ContainerRequest;
 #[cfg(windows)]
 use super::request::UiPolicy;
+use super::request::{ContainerRequest, RequestError};
 use super::session::{self, WindowStation};
 use crate::{Backend, LaunchError};
 
@@ -63,6 +63,18 @@ impl KnownLimit {
     }
 }
 
+/// Why no container started. Neither leaves a process or a container.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StartError {
+    /// A path the request names was gone, so the same start with a new
+    /// request may work.
+    #[error("{0}")]
+    PathGone(String),
+    /// Any other cause, which a new request does not change.
+    #[error("{0}")]
+    Refused(String),
+}
+
 /// The Windows calls one container start makes. The Windows caller answers
 /// through `eawf-platform` and the MXC SDK; a test answers with a stub.
 pub trait Host {
@@ -80,8 +92,9 @@ pub trait Host {
     ///
     /// # Errors
     ///
-    /// Returns the SDK's error text when no container starts.
-    fn start(&self, request: &ContainerRequest) -> Result<Self::Process, String>;
+    /// Returns [`StartError`] with the SDK's error text when no container
+    /// starts.
+    fn start(&self, request: &ContainerRequest) -> Result<Self::Process, StartError>;
 
     /// Puts `process` in a new job object holding `plan`'s limits.
     ///
@@ -103,8 +116,14 @@ pub struct Started<P> {
 
 /// Starts a Run's container through `host`: the hub's window station is
 /// read and decided by [`session::admit`] before any container start, then
-/// `request` is fitted to the host by [`ContainerRequest::on_host`], and
-/// the container starts from it and goes into a job holding `plan`.
+/// the request `render` returns is fitted to the host by
+/// [`ContainerRequest::on_host`], and the container starts from it and goes
+/// into a job holding `plan`.
+///
+/// `render` lists the host's folders anew at each call. A file may vanish
+/// between that listing and the start, so a start that fails on a path that
+/// is gone is made once more from a new request, which also denies whatever
+/// the first one denied. The first left no process behind.
 ///
 /// Returns the started container. A job that does not apply leaves the
 /// container running and is returned as [`KnownLimit::JobLimits`], which
@@ -113,27 +132,30 @@ pub struct Started<P> {
 /// # Errors
 ///
 /// Returns [`LaunchError::JailUnavailable`] when the window station refuses
-/// the Run or a path the request grants does not exist, and then no
+/// the Run, a request does not render or does not fit the host, and then no
 /// container starts, or when the SDK starts no container.
 pub fn start<H: Host>(
     host: &H,
-    request: &ContainerRequest,
+    render: impl Fn() -> Result<ContainerRequest, RequestError>,
     plan: JobPlan,
 ) -> Result<Started<H::Process>, LaunchError> {
     session::admit(&host.window_station())?;
-    let request = request
-        .clone()
-        .on_host(|path| host.exists(path))
-        .map_err(|error| LaunchError::JailUnavailable {
-            backend: Backend::Mxc,
-            reason: format!("the MXC container request does not fit this host: {error}"),
-        })?;
-    let process = host
-        .start(&request)
-        .map_err(|error| LaunchError::JailUnavailable {
-            backend: Backend::Mxc,
-            reason: format!("the MXC container did not start: {error}"),
-        })?;
+    let unavailable = |reason: String| LaunchError::JailUnavailable {
+        backend: Backend::Mxc,
+        reason,
+    };
+    let render = || render().map_err(|error| unavailable(error.to_string()));
+    let request = render()?;
+    let denied = request.filesystem.denied_paths.clone();
+    let process = match start_once(host, request) {
+        Err(StartError::PathGone(_)) => {
+            let mut request = render()?;
+            request.deny_also(denied);
+            start_once(host, request)
+        }
+        started => started,
+    }
+    .map_err(|error| unavailable(error.to_string()))?;
     let known_limit = host
         .contain(&process, &plan)
         .err()
@@ -141,6 +163,23 @@ pub fn start<H: Host>(
     Ok(Started {
         process,
         known_limit,
+    })
+}
+
+/// Fits `request` to `host` and starts its container.
+fn start_once<H: Host>(host: &H, request: ContainerRequest) -> Result<H::Process, StartError> {
+    let request = request.on_host(|path| host.exists(path)).map_err(|error| {
+        let reason = format!("the MXC container request does not fit this host: {error}");
+        if matches!(error, RequestError::Missing { .. }) {
+            StartError::PathGone(reason)
+        } else {
+            StartError::Refused(reason)
+        }
+    })?;
+    let reason = |error: String| format!("the MXC container did not start: {error}");
+    host.start(&request).map_err(|error| match error {
+        StartError::PathGone(error) => StartError::PathGone(reason(error)),
+        StartError::Refused(error) => StartError::Refused(reason(error)),
     })
 }
 
@@ -194,13 +233,20 @@ impl Host for Mxc {
         )
     }
 
-    fn start(&self, request: &ContainerRequest) -> Result<Self::Process, String> {
+    fn start(&self, request: &ContainerRequest) -> Result<Self::Process, StartError> {
         let options = mxc_sdk::v1::SpawnOptions {
             telemetry: Some(mxc_sdk::v1::TelemetryConfig {
                 enabled: Some(false),
             }),
         };
-        mxc_sdk::v1::spawn(sdk::request(request)?, options).map_err(|error| error.to_string())
+        let request = sdk::request(request).map_err(StartError::Refused)?;
+        mxc_sdk::v1::spawn(request, options).map_err(|error| {
+            start_error(
+                error.operation.as_deref(),
+                error.native_code.as_deref(),
+                error.to_string(),
+            )
+        })
     }
 
     fn contain(&self, process: &Self::Process, plan: &JobPlan) -> Result<(), String> {
@@ -210,6 +256,24 @@ impl Host for Mxc {
             plan.active_processes,
         )
         .map_err(|error| error.to_string())
+    }
+}
+
+/// Returns the SDK's start failure `text`, whose failed Windows call is
+/// `operation` with the status `native_code`.
+///
+/// Windows looks up every path of a request in the one call that makes the
+/// container's security environment, and its status says that a path is gone,
+/// not which. The process is made after that call, so none has started. The
+/// same status of any other call is about something else, such as the program.
+#[cfg(any(windows, test))]
+fn start_error(operation: Option<&str>, native_code: Option<&str>, text: String) -> StartError {
+    // ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND.
+    let gone = matches!(native_code, Some("0x80070002" | "0x80070003"));
+    if gone && operation == Some("CreateProcessSecurityEnvironment") {
+        StartError::PathGone(text)
+    } else {
+        StartError::Refused(text)
     }
 }
 
@@ -561,13 +625,16 @@ mod sdk {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
-    use super::{Host, JOB_PLAN, JobPlan, KnownLimit, Started, build_of, folder_grant, start};
+    use super::{
+        Host, JOB_PLAN, JobPlan, KnownLimit, StartError, Started, build_of, folder_grant, start,
+        start_error,
+    };
     use crate::windows::request::{
-        ContainerRequest, Direction, Filesystem, Ingress, Network, Process, RuntimeConfig,
-        UI_POLICY,
+        ContainerRequest, Direction, Filesystem, Ingress, Network, Process, RequestError,
+        RuntimeConfig, UI_POLICY,
     };
     use crate::windows::session::WindowStation;
     use crate::{Backend, LaunchError};
@@ -586,7 +653,10 @@ mod tests {
     struct Stub {
         station: WindowStation,
         missing: Vec<&'static str>,
-        start: Result<u32, String>,
+        start: Result<u32, StartError>,
+        /// How often `start` fails on a path that is gone before it answers
+        /// `start`.
+        gone: Cell<usize>,
         contain: Result<(), String>,
         calls: RefCell<Vec<Call>>,
         started: RefCell<Vec<ContainerRequest>>,
@@ -598,6 +668,7 @@ mod tests {
                 station,
                 missing: Vec::new(),
                 start: Ok(PID),
+                gone: Cell::new(0),
                 contain: Ok(()),
                 calls: RefCell::new(Vec::new()),
                 started: RefCell::new(Vec::new()),
@@ -616,11 +687,15 @@ mod tests {
             !self.missing.contains(&path)
         }
 
-        fn start(&self, request: &ContainerRequest) -> Result<u32, String> {
+        fn start(&self, request: &ContainerRequest) -> Result<u32, StartError> {
             self.calls
                 .borrow_mut()
                 .push(Call::Start(request.process.command_line.clone()));
             self.started.borrow_mut().push(request.clone());
+            if let Some(left) = self.gone.get().checked_sub(1) {
+                self.gone.set(left);
+                return Err(StartError::PathGone("a path is gone".to_owned()));
+            }
             self.start.clone()
         }
 
@@ -642,6 +717,7 @@ mod tests {
                 readwrite_paths: vec![r"C:\repo".to_owned()],
                 readonly_paths: Vec::new(),
                 denied_paths: Vec::new(),
+                checkout_entries: Vec::new(),
             },
             network: Network {
                 egress: Direction { default: "deny" },
@@ -658,7 +734,7 @@ mod tests {
     }
 
     fn started(stub: &Stub, plan: JobPlan) -> Result<Started<u32>, String> {
-        start(stub, &rendered(), plan).map_err(|error| error.to_string())
+        start(stub, || Ok(rendered()), plan).map_err(|error| error.to_string())
     }
 
     #[test]
@@ -668,7 +744,7 @@ mod tests {
             WindowStation::Unread("Access is denied.".to_owned()),
         ] {
             let stub = Stub::new(station);
-            let refused = start(&stub, &rendered(), JOB_PLAN);
+            let refused = start(&stub, || Ok(rendered()), JOB_PLAN);
             assert!(
                 matches!(
                     &refused,
@@ -795,7 +871,7 @@ mod tests {
         ];
         let mut stub = Stub::new(WindowStation::Interactive);
         stub.missing = vec![r"C:\Profiles\ABC\.aws"];
-        start(&stub, &request, JOB_PLAN).map_err(|error| error.to_string())?;
+        start(&stub, || Ok(request.clone()), JOB_PLAN).map_err(|error| error.to_string())?;
         let started = stub.started.borrow();
         let [sent] = started.as_slice() else {
             return Err(format!("{} containers started", started.len()));
@@ -809,7 +885,7 @@ mod tests {
     fn windows_spawn_refuses_a_granted_path_the_host_lacks_before_any_start() {
         let mut stub = Stub::new(WindowStation::Interactive);
         stub.missing = vec![r"C:\repo"];
-        let refused = start(&stub, &rendered(), JOB_PLAN);
+        let refused = start(&stub, || Ok(rendered()), JOB_PLAN);
         assert!(
             matches!(
                 &refused,
@@ -824,8 +900,8 @@ mod tests {
     #[test]
     fn windows_job_limits_container_start_failure_refuses_and_applies_no_job() {
         let mut stub = Stub::new(WindowStation::Interactive);
-        stub.start = Err("UnsupportedContainment".to_owned());
-        let refused = start(&stub, &rendered(), JOB_PLAN);
+        stub.start = Err(StartError::Refused("UnsupportedContainment".to_owned()));
+        let refused = start(&stub, || Ok(rendered()), JOB_PLAN);
         assert!(
             matches!(
                 &refused,
@@ -838,5 +914,166 @@ mod tests {
             *stub.calls.borrow(),
             [Call::Start(r"C:\node\node.exe worker.js".to_owned())]
         );
+    }
+
+    const KEPT: &str = r"C:\main\kept.txt";
+    const GONE: &str = r"C:\main\.gone.swp";
+    const STATE: &str = r"C:\main\closed\state";
+    const LOCAL: &str = r"C:\main\closed\local";
+
+    /// [`rendered`] with the listed entries `entries` and the denied paths
+    /// `denied`.
+    fn listing(entries: &[&str], denied: &[&str]) -> ContainerRequest {
+        let owned = |paths: &[&str]| paths.iter().map(|&path| path.to_owned()).collect();
+        let mut request = rendered();
+        request.filesystem.readonly_paths = owned(entries);
+        request.filesystem.checkout_entries = owned(entries);
+        request.filesystem.denied_paths = owned(denied);
+        request
+    }
+
+    #[test]
+    fn windows_request_starts_without_an_entry_that_vanished_after_the_listing()
+    -> Result<(), String> {
+        let mut stub = Stub::new(WindowStation::Interactive);
+        stub.missing = vec![GONE];
+        let renders = Cell::new(0);
+        start(
+            &stub,
+            || {
+                renders.set(renders.get() + 1);
+                Ok(listing(&[KEPT, GONE], &[STATE]))
+            },
+            JOB_PLAN,
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(renders.get(), 1);
+        let started = stub.started.borrow();
+        let [sent] = started.as_slice() else {
+            return Err(format!("{} starts", started.len()));
+        };
+        assert_eq!(sent.filesystem.readonly_paths, [KEPT]);
+        assert_eq!(sent.filesystem.denied_paths, [STATE]);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_is_listed_anew_once_and_keeps_every_denial_when_a_path_was_gone()
+    -> Result<(), String> {
+        let stub = Stub::new(WindowStation::Interactive);
+        stub.gone.set(1);
+        // The second listing misses a closed folder that is back by then.
+        let listings = RefCell::new(vec![
+            listing(&[KEPT], &[LOCAL]),
+            listing(&[KEPT, GONE], &[STATE, LOCAL]),
+        ]);
+        let run = start(
+            &stub,
+            || Ok(listings.borrow_mut().pop().unwrap_or_else(rendered)),
+            JOB_PLAN,
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(run.process, PID);
+        assert!(listings.borrow().is_empty());
+        let started = stub.started.borrow();
+        let [_, second] = started.as_slice() else {
+            return Err(format!("{} starts", started.len()));
+        };
+        assert_eq!(second.filesystem.readonly_paths, [KEPT]);
+        assert_eq!(second.filesystem.denied_paths, [LOCAL, STATE]);
+        let contained = |call: &&Call| matches!(call, Call::Contain(..));
+        assert_eq!(stub.calls.borrow().iter().filter(contained).count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_request_start_is_not_tried_a_third_time() {
+        let stub = Stub::new(WindowStation::Interactive);
+        stub.gone.set(2);
+        let refused = start(&stub, || Ok(rendered()), JOB_PLAN);
+        assert!(
+            matches!(
+                &refused,
+                Err(LaunchError::JailUnavailable { backend: Backend::Mxc, reason })
+                    if reason == "the MXC container did not start: a path is gone"
+            ),
+            "{refused:?}"
+        );
+        let start = Call::Start(r"C:\node\node.exe worker.js".to_owned());
+        assert_eq!(*stub.calls.borrow(), [start.clone(), start]);
+    }
+
+    #[test]
+    fn windows_request_with_a_needed_path_gone_is_rendered_twice_and_starts_nothing() {
+        let mut stub = Stub::new(WindowStation::Interactive);
+        stub.missing = vec![r"C:\repo"];
+        let renders = Cell::new(0);
+        let refused = start(
+            &stub,
+            || {
+                renders.set(renders.get() + 1);
+                Ok(rendered())
+            },
+            JOB_PLAN,
+        );
+        assert!(refused.is_err());
+        assert_eq!(renders.get(), 2);
+        assert!(stub.calls.borrow().is_empty(), "{:?}", stub.calls);
+    }
+
+    #[test]
+    fn windows_request_that_cannot_be_listed_again_starts_nothing_more() {
+        let stub = Stub::new(WindowStation::Interactive);
+        stub.gone.set(1);
+        let renders = Cell::new(0);
+        let refused = start(
+            &stub,
+            || {
+                renders.set(renders.get() + 1);
+                if renders.get() == 1 {
+                    return Ok(listing(&[KEPT], &[STATE]));
+                }
+                Err(RequestError::Unlisted {
+                    path: r"C:\main\.ea".to_owned(),
+                    reason: "denied".to_owned(),
+                })
+            },
+            JOB_PLAN,
+        );
+        assert!(
+            matches!(
+                &refused,
+                Err(LaunchError::JailUnavailable { backend: Backend::Mxc, reason })
+                    if reason == r"jail path C:\main\.ea cannot be listed: denied"
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(stub.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn windows_request_start_failure_is_a_gone_path_only_before_the_process_is_made() {
+        let environment = Some("CreateProcessSecurityEnvironment");
+        for (operation, code, gone) in [
+            (environment, Some("0x80070002"), true),
+            (environment, Some("0x80070003"), true),
+            (environment, Some("0x80070005"), false),
+            (environment, None, false),
+            (Some("CreateProcessW"), Some("0x80070002"), false),
+            (None, Some("0x80070003"), false),
+            (None, None, false),
+        ] {
+            let text = "failed".to_owned();
+            let expected = if gone {
+                StartError::PathGone(text.clone())
+            } else {
+                StartError::Refused(text.clone())
+            };
+            assert_eq!(
+                start_error(operation, code, text),
+                expected,
+                "{operation:?} {code:?}"
+            );
+        }
     }
 }

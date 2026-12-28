@@ -10,6 +10,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use eawf_config::model::AtLeastOne;
 use eawf_jail::Backend;
 use eawf_jail::env::HubEnv;
 use eawf_jail::provider::{ClaudeOptions, claude_settings};
@@ -18,6 +19,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::route::Launch;
+use crate::worker::cli::argv::{TurnKind, turn_limit};
+use crate::worker::guard::READING_TOOLS;
 use crate::worker::report_schema;
 use crate::worker::sdk_folder::{self, SdkMissing};
 use crate::worker::supervise::WorkerProgram;
@@ -71,14 +74,26 @@ impl Install {
 pub struct Contract {
     model: String,
     effort: String,
+    max_turns: Option<AtLeastOne>,
     claude_executable: PathBuf,
 }
 
 impl Contract {
     /// Returns the Run contract line, newline included, of the session
-    /// whose first message is `prompt`, which works in `cwd` under the
-    /// provider session id `session_id`. Its `jail` field is the jail's
-    /// Claude options for this host, and no system prompt is appended yet.
+    /// that works in `cwd` under the provider session id `session_id`, for
+    /// the turn `turn`. A session that starts new opens with `prompt`, the
+    /// Task packet, and one that goes on with `resume_prompt`, which every
+    /// turn but a fresh one has. The line carries both, as only the worker
+    /// finds out whether the session is there to resume. Its `jail`
+    /// field is the jail's Claude options for this host, and no system prompt
+    /// is appended yet. Its `turn` field tells the worker whether to start
+    /// that session or to resume it.
+    ///
+    /// Its `tools` field names every tool the session has: the reading tools
+    /// when the Run is a `reviewer`, none for a salvage turn, and `null`,
+    /// which leaves Claude Code's own list and the Run's eawf tools, for a
+    /// worker. Its `max_turns` field is the route's turn limit by the count
+    /// [`turn_limit`] describes, `null` without one.
     ///
     /// # Errors
     ///
@@ -87,15 +102,27 @@ impl Contract {
     pub fn line(
         &self,
         prompt: &str,
+        resume_prompt: Option<&str>,
         cwd: &Path,
         session_id: &str,
+        turn: TurnKind,
+        reviewer: bool,
     ) -> Result<Vec<u8>, serde_json::Error> {
+        let tools: Option<&[&str]> = match (turn, reviewer) {
+            (TurnKind::Salvage, _) => Some(&[]),
+            (TurnKind::Fresh | TurnKind::Resumed, true) => Some(&READING_TOOLS),
+            (TurnKind::Fresh | TurnKind::Resumed, false) => None,
+        };
         let mut line = serde_json::to_vec(&RunContract {
             prompt,
+            resume_prompt,
             cwd,
             session_id,
+            turn,
             model: &self.model,
             effort: &self.effort,
+            tools,
+            max_turns: turn_limit(self.max_turns, turn),
             system_prompt_append: "",
             output_schema: report_schema::claude(),
             claude_executable: &self.claude_executable,
@@ -111,10 +138,14 @@ impl Contract {
 #[serde(deny_unknown_fields)]
 struct RunContract<'a> {
     prompt: &'a str,
+    resume_prompt: Option<&'a str>,
     cwd: &'a Path,
     session_id: &'a str,
+    turn: TurnKind,
     model: &'a str,
     effort: &'a str,
+    tools: Option<&'a [&'a str]>,
+    max_turns: Option<i64>,
     system_prompt_append: &'a str,
     output_schema: Value,
     claude_executable: &'a Path,
@@ -125,7 +156,7 @@ struct RunContract<'a> {
 /// the Agent SDK from `install`: `node <bundle>/worker-claude.mjs
 /// --sdk-dir <SDK folder>`, with the `node` folder, the bundle and the SDK
 /// folder visible read-only in the jail, and the Run contract of the
-/// route's model and effort.
+/// route's model, effort and turn limit.
 ///
 /// # Errors
 ///
@@ -163,6 +194,7 @@ pub fn launch(install: &Install, route: &Launch) -> Result<WorkerProgram, SdkMis
         contract: Some(Contract {
             model: route.model.clone(),
             effort: route.effort.clone(),
+            max_turns: route.max_turns,
             claude_executable,
         }),
     })
@@ -223,14 +255,18 @@ pub(crate) mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use eawf_config::model::AtLeastOne;
     use eawf_jail::Backend;
     use eawf_jail::env::HubEnv;
     use eawf_jail::provider::claude_settings;
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
-    use super::{Install, launch, node_on_path};
+    #[cfg(unix)]
+    use super::node_on_path;
+    use super::{Install, launch};
     use crate::route::Launch;
+    use crate::worker::cli::argv::TurnKind;
     use crate::worker::sdk_folder::{LOCKFILE, SdkMissing};
 
     type TestResult = Result<(), Box<dyn Error>>;
@@ -239,16 +275,20 @@ pub(crate) mod tests {
     pub(crate) const VERSION: &str = "0.3.354";
 
     /// The fields of the Run contract the worker accepts, and no other.
-    const CONTRACT_FIELDS: [&str; 9] = [
+    const CONTRACT_FIELDS: [&str; 13] = [
         "claude_executable",
         "cwd",
         "effort",
         "jail",
+        "max_turns",
         "model",
         "output_schema",
         "prompt",
+        "resume_prompt",
         "session_id",
         "system_prompt_append",
+        "tools",
+        "turn",
     ];
 
     /// A worker bundle that writes its arguments, environment and Run
@@ -420,7 +460,14 @@ for await (const line of createInterface({ input: process.stdin })) {
         let program = launch(&fake.install, &route())?;
         let contract = program.contract.ok_or("the launch carries no contract")?;
 
-        let line = contract.line("Do the work", Path::new("/w/abc-0001"), "session-1")?;
+        let line = contract.line(
+            "Do the work",
+            None,
+            Path::new("/w/abc-0001"),
+            "session-1",
+            TurnKind::Fresh,
+            false,
+        )?;
 
         assert_eq!(line.last(), Some(&b'\n'));
         let value: Value = serde_json::from_slice(&line)?;
@@ -441,6 +488,7 @@ for await (const line of createInterface({ input: process.stdin })) {
             json!({"sandbox": {"enabled": false}, "settingSources": [], "strictMcpConfig": true})
         );
         assert_eq!(value["prompt"], "Do the work");
+        assert_eq!(value["resume_prompt"], Value::Null);
         assert_eq!(value["cwd"], "/w/abc-0001");
         assert_eq!(value["session_id"], "session-1");
         assert_eq!(value["model"], "claude-opus-5-5");
@@ -448,6 +496,53 @@ for await (const line of createInterface({ input: process.stdin })) {
         assert_eq!(value["system_prompt_append"], "");
         assert_eq!(value["claude_executable"], json!(fake.claude()));
         assert!(value["output_schema"].is_object());
+        assert_eq!(value["tools"], Value::Null, "a worker keeps every tool");
+        assert_eq!(value["max_turns"], Value::Null, "no limit is set");
+        Ok(())
+    }
+
+    #[test]
+    fn reviewer_tools_of_the_sdk_contract_only_read() -> TestResult {
+        let fake = FakeInstall::new(true)?;
+        let program = launch(&fake.install, &route())?;
+        let contract = program.contract.ok_or("the launch carries no contract")?;
+        let reading = json!(["Glob", "Grep", "Read"]);
+        for (turn, word, reviewer, tools) in [
+            (TurnKind::Fresh, "fresh", true, reading),
+            (TurnKind::Fresh, "fresh", false, Value::Null),
+            (TurnKind::Resumed, "resumed", false, Value::Null),
+            (TurnKind::Salvage, "salvage", false, json!([])),
+        ] {
+            let line = contract.line("p", None, Path::new("/w"), "s", turn, reviewer)?;
+            let value: Value = serde_json::from_slice(&line)?;
+            assert_eq!(value["tools"], tools, "{turn:?} {reviewer}");
+            assert_eq!(value["turn"], word, "{turn:?} {reviewer}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn turn_limit_of_the_route_is_in_the_sdk_contract() -> TestResult {
+        let fake = FakeInstall::new(true)?;
+        for (limit, turn, passed) in [
+            (None, TurnKind::Fresh, None),
+            (Some(1), TurnKind::Fresh, Some(2)),
+            (Some(2), TurnKind::Fresh, Some(2)),
+            (Some(40), TurnKind::Fresh, Some(40)),
+            (Some(40), TurnKind::Resumed, Some(40)),
+            (Some(40), TurnKind::Salvage, Some(2)),
+            (None, TurnKind::Salvage, Some(2)),
+        ] {
+            let route = Launch {
+                max_turns: limit.map(AtLeastOne::try_from).transpose()?,
+                ..route()
+            };
+            let program = launch(&fake.install, &route)?;
+            let contract = program.contract.ok_or("the launch carries no contract")?;
+            let line = contract.line("p", None, Path::new("/w"), "s", turn, false)?;
+            let value: Value = serde_json::from_slice(&line)?;
+            assert_eq!(value["max_turns"], json!(passed), "{limit:?} {turn:?}");
+        }
         Ok(())
     }
 
@@ -457,7 +552,14 @@ for await (const line of createInterface({ input: process.stdin })) {
         let program = launch(&fake.install, &route())?;
         let contract = program.contract.ok_or("the launch carries no contract")?;
 
-        let line = contract.line("Do the work", Path::new("/w/abc-0001"), "session-1")?;
+        let line = contract.line(
+            "Do the work",
+            None,
+            Path::new("/w/abc-0001"),
+            "session-1",
+            TurnKind::Fresh,
+            false,
+        )?;
 
         let value: Value = serde_json::from_slice(&line)?;
         assert_eq!(

@@ -6,6 +6,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 The history of the earlier Python line of eawf is not repeated here; this repository's initial commit 4e78618 holds its last copy (`git show 4e78618:CHANGELOG.md`).
 
+## [0.1.0-dev.6]
+
+After this update, give eawf a Claude token if your Claude workers use your plan login. Run `claude setup-token` in your own terminal, then `eawf setup --claude-token`. Claude workers on a plan login do not start without it.
+
+### Added
+
+- `eawf setup --claude-token` saves the one-year token that `claude setup-token` prints. It hides what you paste and keeps the token in a file only your user can open (on Windows also the system account). The `accounts` row of `eawf setup` names the day you saved it, and asks for a new one from 335 days on.
+- `eawf question reply` answers the login question, for example `eawf question reply QSET-0001 --pick subscription`. `eawf question list` now shows the questions the hub opened, with one command to copy for each option. Any other question still cannot be answered.
+- `eawf run show` prints the last lines a worker wrote to its error output when its Run did not complete, at most 4 KiB. The hub first removes the token and the keys it gave the worker; any other secret the worker prints stays in.
+
+### Changed
+
+- Claude workers on a plan login run on the saved token and never get your login file or your macOS keychain. Before, they shared the login of your own Claude Code sessions, so a worker could sign you out. Without a usable token a dispatch is refused with `login_missing`. A new token is used from the next Run on, with no restart.
+- With `accounts.claude.auth` set to `api_key`, the hub needs `ANTHROPIC_API_KEY` in its own environment when it starts. Without it a dispatch is refused with `login_missing`, and a waiting Run that moves to this login is cancelled with `login_changed`.
+- When you change `accounts.claude.auth`, a Run that waits to start moves to the new login. It is cancelled with `login_changed` when it cannot start on that login and no other provider can take it.
+- When a Claude plan login expires during a Run, make and save a new token: the waiting Runs then start without a restart of the hub. Signing in again with `claude` no longer helps.
+- The `claude -p` driver needs `eawf runtime certify claude-code` once for each Claude Code version you install. The check now signs in with the saved token, so save the token first.
+- A dispatch is refused with `jail_unavailable` in a repository whose main checkout is your home folder or a folder that holds it, because a worker could read your logins and keys there.
+- Agent sessions can neither answer the login question nor change a key under `accounts.`: `eawf question reply`, `eawf config set`, `eawf config unset` and `eawf config edit` refuse this in a Claude Code or Codex session with exit 2. Run them in your own terminal.
+- `eawf config set` takes a plain word as the value of a setting that holds text, such as `eawf config set --user accounts.claude.auth api_key`. Before, the word needed quotes of its own.
+- The hub refuses a tool call or a connection when it cannot record that it allowed it. Such a refusal does not count toward the reviewer's denials that stop a Run.
+- A Claude reviewer Run has only the tools Glob, Grep and Read. Before, it had the other tools of Claude Code too, such as its shell.
+- The turn limit of a route, `max_turns`, now also holds for Claude workers on the Agent SDK, the default driver, and for Codex workers. A Run that needs a turn past its limit is stopped with `turn_cap`.
+- A Codex Run stopped at its turn or token limit ends without another try to report. Before, that try began the Task again.
+- A verb or flag this build does not run names 0.1.0-dev.7 or 0.1.0-dev.8 as the release planned to build it: what was planned for 0.1.0-dev.6 and 0.1.0-dev.7 comes one release later.
+
+### Fixed
+
+- On the default driver, a Claude Run that goes on after a hub restart, as a retry or for its last report now resumes its session. Before, Claude Code refused to start it. A Run whose session is gone starts a new one, except for its last report.
+- A Claude Run stopped at a limit is asked for its report alone, and a resumed one to go on where it stopped. Before, each was first sent its whole Task again, so its last try could end with no report.
+- The token usage of a Claude Run that is resumed or steered, or that gets a last try to report, counts every turn once, also what an interrupted reply and subagents spent. Before, it showed only part of the usage.
+- The token limit `dispatch.helper_max_tokens` counts each Claude reply once. Before, it counted a reply again for each part of it, so a Run could be stopped too early.
+- A silent worker gets a full `stall_seconds` to answer its reminder before it is cancelled, also when it is past its wall time.
+- `eawf run cancel` ends a Run that is recorded as RUNNING but has no worker. On macOS and Windows it still refuses while the home folder of that Run stands.
+- The egress proxy gives up on an address that does not answer after 10 seconds, and on a host after 30 seconds. Before, a dead address could hold a worker for minutes.
+- A Run does not start in a new Task worktree that is not at its start commit: the hub removes that worktree, and the Run ends with `worktree_unavailable`. The same error names a start branch that is gone or has no commit.
+- After a restart the hub leaves the worktree of an interrupted Run as it is when git cannot read the commit to reset it to. Before, it could reset the worktree to another commit.
+- The hub waits up to 5 seconds when another program holds the lock of a git configuration file it writes. Before, the write failed at once.
+- On Linux and macOS a worker can no longer read the hub home when it lies in a folder the jail shows, such as your main checkout.
+- A Run ends FAILED, before its commit is made, when a refusal of the pre-commit hook's network proxy could not be recorded.
+- On Windows a Run starts also when a file of the main checkout disappears while its jail is made. The hub tries twice, then the Run ends with `jail_unavailable`.
+- On Windows a worker does not get a folder of the main checkout that would hold a login folder which does not exist yet, such as `.config\gh`.
+- On Windows the jail no longer names a folder in `.ea` whose name ends in a dot or a space, as Windows may take it for the folder without them, such as the one that holds the Task worktrees.
+- The npm package `@elementarno/eawf` is published only once npm serves the packages of all platforms. Before, an install soon after a release could miss the programs of your platform.
+
 ## [0.1.0-dev.5]
 
 ### Changed
