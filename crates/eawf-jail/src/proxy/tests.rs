@@ -334,7 +334,7 @@ mod unrecorded_allow {
     /// nothing connected to `upstream` yet.
     struct Sink {
         records: bool,
-        upstream: TcpListener,
+        upstream: Arc<TcpListener>,
         decisions: Mutex<Vec<EgressDecision>>,
     }
 
@@ -367,6 +367,9 @@ mod unrecorded_allow {
         }
     }
 
+    /// The reply, the decisions the sink got and the upstream.
+    type Outcome = (String, Vec<EgressDecision>, Arc<TcpListener>);
+
     /// Asks a proxy of `rules`, whose sink records only when `records`, for
     /// `to`, dialling as `dial` says for the upstream's address.
     ///
@@ -377,11 +380,13 @@ mod unrecorded_allow {
         records: bool,
         dial: fn(SocketAddr) -> Dial,
         to: &str,
-    ) -> Result<(String, Vec<EgressDecision>, TcpListener), Box<dyn std::error::Error>> {
+    ) -> Result<Outcome, Box<dyn std::error::Error>> {
         let (upstream, address) = untouched_upstream()?;
+        // Shared, not cloned: on Windows a clone waits in accept.
+        let upstream = Arc::new(upstream);
         let sink = Arc::new(Sink {
             records,
-            upstream: upstream.try_clone()?,
+            upstream: Arc::clone(&upstream),
             decisions: Mutex::default(),
         });
         let dir = scratch()?;
