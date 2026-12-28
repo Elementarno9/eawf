@@ -419,7 +419,7 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::io::{self, Write};
+    use std::io::{self, Read as _, Write};
     use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::ptr;
 
@@ -533,6 +533,12 @@ mod tests {
         // The system hands the bytes over a moment later.
         while pty.pending() == 0 {
             std::thread::yield_now();
+        }
+        // A terminal shows the echo. On macOS the change of mode waits until
+        // it has.
+        let mut shown = [0];
+        while shown != *b"\n" {
+            (&pty.user).read_exact(&mut shown).unwrap();
         }
         assert_eq!(pty.read(b"made-up\n").unwrap(), "made-up");
     }
