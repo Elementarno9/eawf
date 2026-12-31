@@ -6296,6 +6296,7 @@ cat > /dev/null
         run: String,
         /// The folder the worker makes its marks in, its `$1`.
         marks: TempDir,
+        state: Arc<crate::repo_state::RepoState>,
         _still: std::sync::mpsc::Sender<()>,
     }
 
@@ -6327,10 +6328,14 @@ cat > /dev/null
             let fixture = Fixture::with(launcher, layer, adjust).await?;
             let still = crate::scheduler::queue::testing::stop_clock();
             let run = fixture.run().await?;
+            let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+                .await
+                .map_err(|refusal| format!("{refusal:?}"))?;
             Ok(Self {
                 fixture,
                 run,
                 marks,
+                state,
                 _still: still,
             })
         }
@@ -6344,6 +6349,47 @@ cat > /dev/null
         async fn recorded(&self, kind: &str, select: impl Fn(&Value) -> bool) {
             let written = || self.fixture.of(kind, &self.run).unwrap_or_default();
             standing(|| written().iter().any(&select)).await;
+        }
+
+        /// Waits until the hub has acted on every record written so far and
+        /// has set the deadlines of its next waits, which it takes from the
+        /// clock. A record can be read before it is synced, and the hub goes
+        /// on only once it is, so a clock moved at the sight of a record
+        /// could move before the hub looks at it.
+        ///
+        /// Records are answered in the order they were queued, so the answer
+        /// to a record of the test's own says that all before it are
+        /// answered. Two such records with none between them say that the hub
+        /// answered to the first by writing nothing more.
+        async fn settled(&self) -> TestResult {
+            let mut last = None;
+            loop {
+                let own = self
+                    .state
+                    .submit(NewRecord {
+                        actor: "hub".to_owned(),
+                        body: eawf_store::record::Body::Notice(eawf_store::record::Notice {
+                            key: "settled".to_owned(),
+                            code: "settled".to_owned(),
+                            text: String::new(),
+                            subject: None,
+                            cleared: true,
+                        }),
+                    })?
+                    .await?;
+                ready_tasks_run().await;
+                if last.is_some_and(|last: u64| last + 1 == own.seq) {
+                    return Ok(());
+                }
+                last = Some(own.seq);
+            }
+        }
+
+        /// Moves the stopped clock by `time` and waits until the hub acted
+        /// on it.
+        async fn passes(&self, time: Duration) -> TestResult {
+            tokio::time::advance(time).await;
+            self.settled().await
         }
 
         /// How many stalls are recorded so far.
@@ -6383,19 +6429,13 @@ cat > /dev/null
             .map_err(|not_sent| format!("the cancel was not sent: {not_sent:?}").into())
     }
 
-    /// Lets the hub's tasks act on what they wait for, records of the
-    /// store's own thread among them, on a clock that stands still.
-    async fn acts() {
-        for _ in 0..50 {
-            std::thread::sleep(Duration::from_millis(2));
+    /// Lets every task of the current-thread runtime that is ready run to its
+    /// next wait. One turn does that for a task; the others are for the tasks
+    /// it wakes.
+    async fn ready_tasks_run() {
+        for _ in 0..20 {
             tokio::task::yield_now().await;
         }
-    }
-
-    /// Moves the stopped clock by `time` and lets the hub's tasks act on it.
-    async fn passes(time: Duration) {
-        tokio::time::advance(time).await;
-        acts().await;
     }
 
     #[tokio::test]
@@ -6403,16 +6443,16 @@ cat > /dev/null
         let deaf = Stopped::run(&format!("{DEAF}exec sleep 600"), SUBSCRIPTION).await?;
         deaf.marked("full").await;
         // The hub now waits for the worker to read an answer.
-        acts().await;
+        deaf.settled().await?;
         let worker = deaf.worker()?;
 
         let sending = deaf.cancel()?;
 
-        acts().await;
+        deaf.settled().await?;
         let last = Duration::from_millis(100);
-        passes(super::EXIT_GRACE - last).await;
+        deaf.passes(super::EXIT_GRACE - last).await?;
         assert!(!is_dead(&worker), "killed before the grace ended");
-        passes(last + TICK).await;
+        deaf.passes(last + TICK).await?;
         standing(|| is_dead(&worker)).await;
         tokio::time::resume();
         assert_eq!(sending.settled().await.status, RunStatus::Cancelled);
@@ -6428,12 +6468,12 @@ cat > /dev/null
         );
         let deaf = Stopped::run(&script, SUBSCRIPTION).await?;
         deaf.marked("full").await;
-        acts().await;
+        deaf.settled().await?;
 
         let last = Duration::from_millis(100);
-        passes(super::WRITE_GRACE - last).await;
+        deaf.passes(super::WRITE_GRACE - last).await?;
         assert!(deaf.fixture.of("run.error", &deaf.run)?.is_empty());
-        passes(last + TICK).await;
+        deaf.passes(last + TICK).await?;
         deaf.recorded("run.error", |_| true).await;
 
         tokio::time::resume();
@@ -6512,9 +6552,7 @@ exec sleep 600"#,
         with_broken_input(async |broken| {
             let last = Duration::from_millis(100);
             tokio::time::advance(super::EXIT_GRACE - last).await;
-            for _ in 0..20 {
-                tokio::task::yield_now().await;
-            }
+            ready_tasks_run().await;
             assert!(!is_dead(&broken.worker), "killed before the grace ended");
 
             // The clock moves no further, so only the kill at the end of the
@@ -6537,9 +6575,7 @@ exec sleep 600"#,
             let half = super::EXIT_GRACE / 2;
             tokio::time::advance(half).await;
             let sending = cancelling(&broken.fixture, &broken.run)?;
-            for _ in 0..20 {
-                tokio::task::yield_now().await;
-            }
+            ready_tasks_run().await;
 
             // The cancel gives the worker no more time than it had.
             tokio::time::advance(half + TICK).await;
@@ -6574,11 +6610,11 @@ exec sleep 600"#;
         worker
             .recorded("run.phase", |data| data["phase"] == "hello")
             .await;
-        acts().await;
-        passes(Duration::from_secs(301)).await;
+        worker.settled().await?;
+        worker.passes(Duration::from_secs(301)).await?;
         standing(|| worker.stalls().is_ok_and(|stalls| stalls >= 1)).await;
-        acts().await;
-        passes(Duration::from_secs(298)).await;
+        worker.settled().await?;
+        worker.passes(Duration::from_secs(298)).await?;
         assert_eq!(
             worker.stalls()?,
             1,
@@ -6589,15 +6625,15 @@ exec sleep 600"#;
         worker
             .recorded("run.phase", |data| data["phase"] == "first_event")
             .await;
-        acts().await;
-        passes(Duration::from_secs(298)).await;
+        worker.settled().await?;
+        worker.passes(Duration::from_secs(298)).await?;
         assert_eq!(worker.stalls()?, 1, "the answer did not end the silence");
-        passes(Duration::from_secs(3)).await;
+        worker.passes(Duration::from_secs(3)).await?;
         standing(|| worker.stalls().is_ok_and(|stalls| stalls >= 2)).await;
-        acts().await;
-        passes(Duration::from_secs(298)).await;
+        worker.settled().await?;
+        worker.passes(Duration::from_secs(298)).await?;
         assert_eq!(worker.stalls()?, 2, "cancelled with the second reminder");
-        passes(Duration::from_secs(3)).await;
+        worker.passes(Duration::from_secs(3)).await?;
         standing(|| worker.stalls().is_ok_and(|stalls| stalls >= 3)).await;
 
         tokio::time::resume();
@@ -6624,18 +6660,18 @@ exec sleep 600"#;
         worker
             .recorded("run.phase", |data| data["phase"] == "hello")
             .await;
-        acts().await;
-        passes(Duration::from_secs(301)).await;
+        worker.settled().await?;
+        worker.passes(Duration::from_secs(301)).await?;
         standing(|| worker.stalls().is_ok_and(|stalls| stalls >= 1)).await;
-        acts().await;
-        passes(super::WRITE_GRACE + TICK).await;
+        worker.settled().await?;
+        worker.passes(super::WRITE_GRACE + TICK).await?;
         worker
             .recorded("run.error", |data| data["code"] == "write_timeout")
             .await;
-        acts().await;
-        passes(Duration::from_secs(298)).await;
+        worker.settled().await?;
+        worker.passes(Duration::from_secs(298)).await?;
         assert_eq!(worker.stalls()?, 1, "the wait to write counted as silence");
-        passes(Duration::from_secs(3)).await;
+        worker.passes(Duration::from_secs(3)).await?;
         standing(|| worker.stalls().is_ok_and(|stalls| stalls >= 2)).await;
 
         tokio::time::resume();
@@ -6650,18 +6686,20 @@ exec sleep 600"#;
         silent
             .recorded("run.phase", |data| data["phase"] == "hello")
             .await;
-        acts().await;
+        silent.settled().await?;
         // The stall mark at 60 s falls between the cancel and the kill.
-        passes(Duration::from_secs(54)).await;
+        silent.passes(Duration::from_secs(54)).await?;
 
         let sending = silent.cancel()?;
 
         silent.marked("closed").await;
         let past_the_mark = Duration::from_secs(7);
-        passes(past_the_mark).await;
+        silent.passes(past_the_mark).await?;
         let worker = silent.worker()?;
         assert!(!is_dead(&worker), "killed before the grace ended");
-        passes(super::EXIT_GRACE - past_the_mark + TICK).await;
+        silent
+            .passes(super::EXIT_GRACE - past_the_mark + TICK)
+            .await?;
         standing(|| is_dead(&worker)).await;
         tokio::time::resume();
         assert_eq!(sending.settled().await.status, RunStatus::Cancelled);
@@ -6684,11 +6722,11 @@ while echo noise; do sleep 0.02; done"#;
         let dropped = || log.text().matches("a line after the report").count();
 
         let half = super::EXIT_GRACE / 2;
-        passes(half).await;
+        noisy.passes(half).await?;
         let before = dropped();
         standing(|| dropped() > before + 2).await;
         assert!(!is_dead(&worker), "killed before the grace ended");
-        passes(half + TICK).await;
+        noisy.passes(half + TICK).await?;
         standing(|| is_dead(&worker)).await;
 
         tokio::time::resume();
@@ -6707,23 +6745,23 @@ while echo noise; do sleep 0.02; done"#;
         let left = Stopped::run(&script, SUBSCRIPTION).await?;
         left.recorded("run.phase", |data| data["phase"] == "hello")
             .await;
-        acts().await;
+        left.settled().await?;
         let worker = left.worker()?;
 
         let sending = left.cancel()?;
 
         left.marked("closed").await;
-        passes(super::EXIT_GRACE + TICK).await;
+        left.passes(super::EXIT_GRACE + TICK).await?;
         // The hub asks on its clock whether the killed worker is gone.
         standing(|| is_dead(&worker)).await;
         while worker.exists() {
-            passes(super::EXIT_POLL).await;
+            left.passes(super::EXIT_POLL).await?;
         }
         let last = Duration::from_millis(100);
-        passes(super::OUTPUT_DRAIN - last).await;
+        left.passes(super::OUTPUT_DRAIN - last).await?;
         let still = *sending.status.borrow();
         assert_eq!(still, RunStatus::Running, "the output was cut too early");
-        passes(last + TICK).await;
+        left.passes(last + TICK).await?;
         tokio::time::resume();
         assert_eq!(sending.settled().await.status, RunStatus::Cancelled);
         Ok(())
@@ -8600,7 +8638,7 @@ tail -n +2 '{0}/lines'"#,
             .await?;
             run.recorded("run.phase", |data| data["phase"] == "hello")
                 .await;
-            acts().await;
+            run.settled().await?;
             let socket = super::proxy_socket(&run.fixture.run_home(&run.run), super::PROXY_SOCKET);
             Ok(Self { run, socket })
         }
@@ -8623,11 +8661,23 @@ tail -n +2 '{0}/lines'"#,
         async fn end(self) -> TestResult {
             let sending = self.run.cancel()?;
             self.run.marked("closed").await;
-            passes(super::EXIT_GRACE + TICK).await;
+            self.run.passes(super::EXIT_GRACE + TICK).await?;
             tokio::time::resume();
             assert_eq!(sending.settled().await.status, RunStatus::Cancelled);
             Ok(())
         }
+    }
+
+    /// How many connections the proxies of this process serve now, each on a
+    /// thread of its own.
+    fn connections() -> usize {
+        let threads = fs::read_dir("/proc/self/task").into_iter().flatten();
+        threads
+            .flatten()
+            .filter_map(|thread| fs::read_to_string(thread.path().join("comm")).ok())
+            // The kernel keeps the first 15 bytes of a name.
+            .filter(|name| name.trim_end() == "eawf-egress-con")
+            .count()
     }
 
     /// [`STALLS_SOON`] where each registry host goes to review.
@@ -8650,16 +8700,16 @@ tail -n +2 '{0}/lines'"#,
         let silent = Silent::new(&script, &strict_stalls_soon(""), reviewer.clone()).await?;
         let connection = silent.asks();
         standing(|| reviewer.1.load(super::Ordering::SeqCst) == 1).await;
-        acts().await;
+        silent.run.settled().await?;
 
-        passes(Duration::from_secs(200)).await;
+        silent.run.passes(Duration::from_secs(200)).await?;
         assert_eq!(silent.run.stalls()?, 0, "stalled as it waits for the hub");
         reviewer.0.add_permits(1);
         standing(|| connection.is_finished()).await;
-        acts().await;
-        passes(Duration::from_secs(50)).await;
+        silent.run.settled().await?;
+        silent.run.passes(Duration::from_secs(50)).await?;
         assert_eq!(silent.run.stalls()?, 0, "the wait counted as silence");
-        passes(Duration::from_secs(11)).await;
+        silent.run.passes(Duration::from_secs(11)).await?;
         silent.run.recorded("run.stall", |_| true).await;
         silent.end().await
     }
@@ -8671,9 +8721,9 @@ tail -n +2 '{0}/lines'"#,
         for _ in 0..2 {
             let connection = silent.asks();
             standing(|| connection.is_finished()).await;
-            acts().await;
+            silent.run.settled().await?;
             assert_eq!(silent.run.stalls()?, 0, "stalled before the mark");
-            passes(Duration::from_secs(50)).await;
+            silent.run.passes(Duration::from_secs(50)).await?;
         }
         silent.run.recorded("run.stall", |_| true).await;
         silent.end().await
@@ -8690,20 +8740,21 @@ tail -n +2 '{0}/lines'"#,
         let silent = Silent::new(&script, &layer, reviewer.clone()).await?;
         let _first = silent.asks();
         standing(|| reviewer.1.load(super::Ordering::SeqCst) == 1).await;
-        acts().await;
-        passes(Duration::from_secs(200)).await;
+        silent.run.settled().await?;
+        silent.run.passes(Duration::from_secs(200)).await?;
         let second = silent.asks();
-        acts().await;
-        passes(Duration::from_secs(101)).await;
+        standing(|| connections() >= 2).await;
+        silent.run.settled().await?;
+        silent.run.passes(Duration::from_secs(101)).await?;
         standing(|| reviewer.1.load(super::Ordering::SeqCst) == 2).await;
-        passes(Duration::from_secs(54)).await;
+        silent.run.passes(Duration::from_secs(54)).await?;
         assert_eq!(silent.run.stalls()?, 0, "stalled before the bound");
-        passes(Duration::from_secs(10)).await;
+        silent.run.passes(Duration::from_secs(10)).await?;
         standing(|| silent.run.stalls().is_ok_and(|stalls| stalls == 1)).await;
 
-        passes(Duration::from_secs(84)).await;
+        silent.run.passes(Duration::from_secs(84)).await?;
         assert_eq!(silent.run.stalls()?, 1, "cancelled before the wall time");
-        passes(Duration::from_secs(2)).await;
+        silent.run.passes(Duration::from_secs(2)).await?;
         standing(|| silent.run.stalls().is_ok_and(|stalls| stalls == 2)).await;
         tokio::time::resume();
         let ended = silent.run.fixture.ended(&silent.run.run).await?;
@@ -8737,11 +8788,17 @@ tail -n +2 '{0}/lines'"#,
             for reviewer in ["RUN-00000002", "RUN-00000003", "RUN-00000004"] {
                 let connection = silent.asks();
                 standing(|| has("run.phase", reviewer, "phase", phase)).await;
-                acts().await;
-                passes(crate::jail::review::REVIEW_LIMIT + TICK).await;
+                silent.run.settled().await?;
+                silent
+                    .run
+                    .passes(crate::jail::review::REVIEW_LIMIT + TICK)
+                    .await?;
                 standing(|| connection.is_finished()).await;
+                silent.run.settled().await?;
+                silent.run.passes(super::EXIT_GRACE + TICK).await?;
+                // The hub asks on its clock whether the killed worker is gone.
                 while !has("run.status", reviewer, "status", "CANCELLED") {
-                    passes(super::EXIT_GRACE + TICK).await;
+                    silent.run.passes(super::EXIT_POLL).await?;
                 }
             }
             if greets {

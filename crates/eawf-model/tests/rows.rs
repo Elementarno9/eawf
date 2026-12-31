@@ -104,10 +104,12 @@ fn entity_rows_task_parses_with_kind_or_with_origin_legacy() {
             TaskCriterion {
                 id: "c1".parse().unwrap(),
                 text: "the parser refuses an empty input".to_owned(),
+                gate_ids: Vec::new(),
             },
             TaskCriterion {
                 id: "c2".parse().unwrap(),
                 text: "the parser accepts one record".to_owned(),
+                gate_ids: Vec::new(),
             },
         ]
     );
@@ -406,4 +408,115 @@ fn entity_rows_closed_criterion_evidence_refuses_a_sha256_outside_the_digest_gra
         assert_refused::<PlanRevisionRow>(plan);
     }
     assert_refused::<CriterionEvidence>(with(evidence, "sha256", json!(1)));
+}
+
+/// Parses `line` as `T` and asserts it writes back the same bytes.
+fn assert_same_bytes<T: DeserializeOwned + Serialize>(line: &str) {
+    let written = serde_json::from_str::<T>(line).and_then(|row| serde_json::to_string(&row));
+    assert!(
+        matches!(&written, Ok(written) if written == line),
+        "{line}: {written:?}"
+    );
+}
+
+#[test]
+fn entity_rows_without_the_plan_fields_keep_their_bytes() {
+    assert_same_bytes::<TaskRow>(concat!(
+        r#"{"key":"ABC-0001","title":"t","kind":"fix","origin":null,"intent":"i","#,
+        r#""criteria":[{"id":"c1","text":"x"}],"write_claims":["a/"],"status":"DRAFT"}"#
+    ));
+    assert_same_bytes::<TaskRow>(concat!(
+        r#"{"key":"ABC-0001","title":"t","kind":null,"origin":"legacy","intent":"i","#,
+        r#""criteria":[],"write_claims":[],"effort_bucket":"M","status":"PLANNED"}"#
+    ));
+    assert_same_bytes::<TaskCriterion>(r#"{"id":"c1","text":"x"}"#);
+    assert_same_bytes::<BatchRow>(
+        r#"{"key":"BAT-0001","milestone":"MLS-0001","status":"PLANNED"}"#,
+    );
+    assert_same_bytes::<MilestoneRow>(concat!(
+        r#"{"key":"MLS-0001","track":"TRK-CORE","title":"t","description":"","#,
+        r#""status":"PLANNED"}"#
+    ));
+}
+
+/// A Task row with every field a plan sets.
+fn planned_task_row() -> Value {
+    let mut row = task_row();
+    row["criteria"] = json!([{"id": "c1", "text": "x", "gate_ids": ["G-01"]}]);
+    row["batch"] = json!("BAT-0001");
+    row["depends_on"] = json!(["ABC-0002", "ABC-0003"]);
+    row["gates"] = json!([{"id": "G-01", "argv": ["just", "test", "a b"]}]);
+    row["exclusive"] = json!(true);
+    row
+}
+
+#[test]
+fn entity_rows_with_the_plan_fields_round_trip() {
+    let mut fields = TASK_FIELDS.to_vec();
+    fields.extend(["batch", "depends_on", "gates", "exclusive"]);
+    let row: TaskRow = round_trip(&planned_task_row(), &fields).unwrap();
+    assert_eq!(row.batch.unwrap().as_str(), "BAT-0001");
+    assert_eq!(row.depends_on.len(), 2);
+    assert_eq!(row.gates[0].argv.as_slice(), ["just", "test", "a b"]);
+    assert!(row.exclusive);
+    assert_eq!(row.criteria[0].gate_ids, ["G-01"]);
+
+    let batch = json!({
+        "key": "BAT-0001", "milestone": "MLS-0001", "status": "PLANNED", "title": "Parse",
+    });
+    let row: BatchRow = round_trip(&batch, &["key", "milestone", "status", "title"]).unwrap();
+    assert_eq!(row.title.as_deref(), Some("Parse"));
+    assert_refused::<BatchRow>(with(batch, "extra", json!(1)));
+
+    let mut fields = vec!["key", "track", "title", "description", "status"];
+    fields.extend(["branch", "base"]);
+    for width in [40, 64] {
+        let milestone = json!({
+            "key": "MLS-0001",
+            "track": "TRK-CORE",
+            "title": "t",
+            "description": "",
+            "status": "ACTIVE",
+            "branch": "feature/parser",
+            "base": "a".repeat(width),
+        });
+        let row: MilestoneRow = round_trip(&milestone, &fields).unwrap();
+        assert_eq!(row.branch.as_deref(), Some("feature/parser"));
+        assert_refused::<MilestoneRow>(with(milestone, "extra", json!(1)));
+    }
+}
+
+#[test]
+fn entity_rows_refuse_malformed_plan_fields() {
+    for (field, value) in [
+        ("extra", json!(1)),
+        ("batch", json!("BAT-1")),
+        ("batch", json!("bat-0001")),
+        ("depends_on", json!(["ABC-0002", "ABC-3"])),
+        ("depends_on", json!("ABC-0002")),
+        ("gates", json!([{"id": "G-01", "argv": []}])),
+        ("gates", json!([{"id": "G-01"}])),
+        ("gates", json!([{"argv": ["just"]}])),
+        (
+            "gates",
+            json!([{"id": "G-01", "argv": ["just"], "cwd": "a"}]),
+        ),
+        ("exclusive", json!("yes")),
+    ] {
+        assert_refused::<TaskRow>(with(planned_task_row(), field, value));
+    }
+    let criterion = json!({"id": "c1", "text": "x", "gate_ids": "G-01"});
+    assert_refused::<TaskCriterion>(criterion);
+    let milestone = json!({
+        "key": "MLS-0001", "track": "TRK-CORE", "title": "t", "description": "",
+        "status": "ACTIVE", "branch": "main",
+    });
+    for base in [
+        "a".repeat(39),
+        "a".repeat(41),
+        "A".repeat(40),
+        String::new(),
+    ] {
+        assert_refused::<MilestoneRow>(with(milestone.clone(), "base", json!(base)));
+    }
 }

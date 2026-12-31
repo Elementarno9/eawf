@@ -4,6 +4,10 @@
       "description": "A Milestone key, `MLS-<NNNN>`.",
       "type": "string"
     },
+    "ObjectId": {
+      "description": "A git object id: 40 lowercase hex digits, or 64 in a SHA-256\nrepository.",
+      "type": "string"
+    },
     "StoredMilestoneStatus": {
       "description": "A Milestone status the store may write: PLANNED, ACTIVE, SEALED or\nCANCELLED. ACCEPTED and RELEASED are derived from git and the hosting\nservice, so a row carrying one is refused.",
       "oneOf": [
@@ -48,6 +52,24 @@
   "additionalProperties": false,
   "description": "The local row of a Milestone.",
   "properties": {
+    "base": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ObjectId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The commit `branch` stood at when it was activated."
+    },
+    "branch": {
+      "description": "The short name of the branch its work lands on, set when it is\nactivated.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "description": {
       "description": "The Milestone's long-form purpose.",
       "type": "string"

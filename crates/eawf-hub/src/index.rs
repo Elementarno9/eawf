@@ -11,15 +11,19 @@ use std::collections::BTreeMap;
 
 use eawf_model::decision::DecisionRow;
 use eawf_model::domain::Receipt;
-use eawf_model::keys::{Digest, MilestoneKey};
+use eawf_model::keys::{BatchKey, Digest, MilestoneKey, TaskKey};
+use eawf_model::plan::PlanRevisionProposal;
+use eawf_model::question::{OnSeal, OptionEffect, Question, QuestionStatus};
+use eawf_model::rows::BatchRow;
 use eawf_model::seal::Seal;
 use eawf_model::status::{
-    EntityRef, EntityStatus, Lifecycle, MilestoneStatus, PlanRevisionStatus, RunStatus, TaskStatus,
+    BatchStatus, EntityRef, EntityStatus, Lifecycle, MilestoneStatus, PlanRevisionStatus,
+    RunStatus, TaskStatus,
 };
 use eawf_store::record::{
     AliasKind, Body, CriterionEvidence, EntityEdit, EntityRow, Kind, LegacyDecisionRecord,
-    LegacyRef, MilestoneSealed, Notice, Payload, QuestionSetOpened, Record, RequestStamp,
-    StatusMove, StreamName,
+    LegacyRef, MilestoneSealed, Notice, Payload, PlanApplied, QuestionSetOpened, Record,
+    RequestStamp, StatusMove, StreamName,
 };
 
 use serde_json::Value;
@@ -115,7 +119,7 @@ pub enum CurrentStatus {
 pub struct RunsLoaded(());
 
 /// The projection of one repository's records.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Index {
     /// Whether the `run` stream is left on disk until its first use, as
     /// recovery leaves it; while it is, `run` records are not applied.
@@ -156,11 +160,21 @@ pub struct Index {
     /// The status of every entity a create or a move named, last first
     /// over the legacy row's.
     statuses: BTreeMap<(EntityKind, String), EntityStatus>,
-    /// The row of every entity a create admitted, its edits applied; its
-    /// status stays the created one, `statuses` holds the current.
+    /// The row of every entity a create or an applied plan admitted, its
+    /// edits applied; its status stays the admitted one, `statuses` holds
+    /// the current.
     rows: BTreeMap<(EntityKind, String), EntityRow>,
-    /// The Milestone and status of each submitted PlanRevision.
-    plans: BTreeMap<String, (String, PlanRevisionStatus)>,
+    /// The Batches of each Milestone in the order the log admitted them,
+    /// which for the Batches of a plan is plan order.
+    batches_of: BTreeMap<String, Vec<BatchKey>>,
+    /// The Tasks of each Batch in the order the log admitted them, which
+    /// for the Tasks of a plan is the order it was applied in.
+    tasks_of: BTreeMap<String, Vec<TaskKey>>,
+    /// The proposal of each submitted PlanRevision.
+    plans: BTreeMap<String, PlanRevisionProposal>,
+    /// The status a submit or an apply gave each PlanRevision, first over
+    /// the legacy row's.
+    plan_status: BTreeMap<String, PlanRevisionStatus>,
     /// How many `evidence.recorded` records were applied.
     evidence_rows: u64,
     /// The digest of each committed request and its receipt, under its
@@ -231,12 +245,15 @@ impl Index {
             Body::EntityEdited(edited) => self.edited(seq, at, &edited.request, &edited.edit),
             Body::EntityStatus(set) => self.moved(seq, at, &set.request, &set.entity),
             Body::PlanSubmitted(plan) => {
+                for replaced in self.replaced_by(&plan.proposal) {
+                    self.supersede_validated(&replaced);
+                }
                 let key = plan.proposal.key.to_string();
-                let milestone = plan.proposal.body.milestone.key.to_string();
-                let (before, after) = self.bump(EntityKind::PlanRevision, &key, 1);
-                self.plans.insert(key.clone(), (milestone, plan.status));
+                let (before, after) = self.plan_moved(&key, plan.status);
+                self.plans.insert(key.clone(), *plan.proposal);
                 self.answer(seq, at, &plan.request, key, before, Some(after));
             }
+            Body::PlanApplied(applied) => self.applied(seq, at, *applied),
             Body::RecordAppended(appended) => {
                 let entity_ref = format!("{}@{seq}", appended.kind.as_str());
                 self.answer(seq, at, &appended.request, entity_ref, None, None);
@@ -277,6 +294,9 @@ impl Index {
                 let key = opened.set.key.to_string();
                 let revision = u64::from(opened.set.revision.get());
                 self.answer(seq, at, &opened.request, key.clone(), None, Some(revision));
+                for question in &opened.questions {
+                    self.plan_cancelled(question);
+                }
                 self.question_sets.insert(key, *opened);
             }
             Body::Notice(notice) => {
@@ -361,6 +381,193 @@ impl Index {
     }
 
     fn created(&mut self, seq: u64, at: &str, request: &RequestStamp, row: EntityRow) {
+        let (key, before, after) = self.admit(row);
+        self.answer(seq, at, request, key, before, Some(after));
+    }
+
+    /// Folds one applied plan. The new rows go in before the cancelled
+    /// Tasks go out, so a Batch counts as emptied on all its Tasks.
+    fn applied(&mut self, seq: u64, at: &str, applied: PlanApplied) {
+        let key = applied.plan.to_string();
+        let (before, after) = self.plan_moved(&key, PlanRevisionStatus::Applied);
+        if let Some(parent) = &applied.supersedes {
+            self.plan_moved(parent.as_str(), PlanRevisionStatus::Superseded);
+        }
+        self.supersede_open(&applied.milestone.key);
+        self.admit(EntityRow::Milestone(applied.milestone));
+        for batch in applied.batches {
+            self.admit(EntityRow::Batch(batch));
+        }
+        for task in applied.tasks {
+            self.admit(EntityRow::Task(Box::new(task)));
+        }
+        self.cancel(&applied.cancelled);
+        if let Some(request) = &applied.request {
+            self.answer(seq, at, request, key, before, Some(after));
+        }
+    }
+
+    /// Moves the PlanRevision `key` to `status` and returns its revision
+    /// before and after.
+    fn plan_moved(&mut self, key: &str, status: PlanRevisionStatus) -> (Option<u64>, u64) {
+        self.plan_status.insert(key.to_owned(), status);
+        self.bump(EntityKind::PlanRevision, key, 1)
+    }
+
+    /// The VALIDATED plans of `milestone`, in key order.
+    pub(crate) fn validated_for(
+        &self,
+        milestone: &MilestoneKey,
+    ) -> impl Iterator<Item = &PlanRevisionProposal> {
+        self.plans()
+            .filter(move |(plan, status)| {
+                *status == PlanRevisionStatus::Validated && plan.body.milestone.key == *milestone
+            })
+            .map(|(plan, _)| plan)
+    }
+
+    /// The keys of the VALIDATED plans the submit of `child` replaces: its
+    /// parent and the other children of that parent, as only one of them
+    /// can be applied. A plan of another Milestone is never replaced.
+    fn replaced_by(&self, child: &PlanRevisionProposal) -> Vec<String> {
+        let Some(parent) = &child.parent_key else {
+            return Vec::new();
+        };
+        self.validated_for(&child.body.milestone.key)
+            .filter(|plan| plan.key == *parent || plan.parent_key.as_ref() == Some(parent))
+            .map(|plan| plan.key.to_string())
+            .collect()
+    }
+
+    /// Supersedes every VALIDATED plan of `milestone`, as none can be
+    /// applied once another plan is, or once the Milestone is CANCELLED.
+    fn supersede_open(&mut self, milestone: &MilestoneKey) {
+        let open: Vec<String> = self
+            .validated_for(milestone)
+            .map(|plan| plan.key.to_string())
+            .collect();
+        for plan in open {
+            self.supersede_validated(&plan);
+        }
+    }
+
+    /// Moves the PlanRevision `key` from VALIDATED to SUPERSEDED and
+    /// withdraws the plan question that still waits for its answer. Returns
+    /// whether the plan was VALIDATED; any other plan stays as it is.
+    fn supersede_validated(&mut self, key: &str) -> bool {
+        if self.plan_status.get(key) != Some(&PlanRevisionStatus::Validated) {
+            return false;
+        }
+        self.plan_moved(key, PlanRevisionStatus::Superseded);
+        let asked = self.question_sets.values_mut();
+        for question in asked.flat_map(|opened| &mut opened.questions) {
+            if question.status == QuestionStatus::Waiting
+                && matches!(&question.on_seal, OnSeal::ApplyPlan { plan } if plan.as_str() == key)
+            {
+                question.status = QuestionStatus::Withdrawn;
+            }
+        }
+        true
+    }
+
+    /// Folds the answer that cancels a plan, when `question` holds one: the
+    /// plan is SUPERSEDED and its Milestone, while PLANNED, CANCELLED, which
+    /// supersedes every other plan open for it and cancels its PLANNED
+    /// Batches with their open Tasks. The sealed question is the one record
+    /// of it all.
+    fn plan_cancelled(&mut self, question: &Question) {
+        let OnSeal::ApplyPlan { plan } = &question.on_seal else {
+            return;
+        };
+        if question.status != QuestionStatus::Sealed
+            || question.outcome() != Some(OptionEffect::Reject)
+            || !self.supersede_validated(plan.as_str())
+        {
+            return;
+        }
+        let Some(proposal) = self.plans.get(plan.as_str()) else {
+            return;
+        };
+        let milestone = proposal.body.milestone.key.clone();
+        let planned = EntityStatus::Milestone(MilestoneStatus::Planned);
+        if self.current_status(&EntityRef::Milestone(milestone.clone()))
+            == Some(CurrentStatus::Known(planned))
+        {
+            self.bump(EntityKind::Milestone, milestone.as_str(), 0);
+            let cancelled = EntityStatus::Milestone(MilestoneStatus::Cancelled);
+            self.set_status(EntityKind::Milestone, milestone.to_string(), cancelled);
+            self.supersede_open(&milestone);
+            let planned = EntityStatus::Batch(BatchStatus::Planned);
+            let batches: Vec<BatchKey> = self
+                .batches_there(milestone.as_str())
+                .filter(|row| {
+                    self.statuses.get(&(EntityKind::Batch, row.key.to_string())) == Some(&planned)
+                })
+                .map(|row| row.key.clone())
+                .collect();
+            let tasks: Vec<TaskKey> = batches
+                .iter()
+                .flat_map(|batch| self.batch_tasks(batch.as_str()))
+                .filter(|task| {
+                    let status = self.task_status.get(task.as_str());
+                    status.is_some_and(|status| !is_terminal(*status))
+                })
+                .cloned()
+                .collect();
+            self.set_cancelled(&tasks, batches);
+        }
+    }
+
+    /// Moves each of `tasks` to CANCELLED, and each PLANNED Batch that
+    /// leaves without a Task that is not.
+    fn cancel(&mut self, tasks: &[TaskKey]) {
+        let emptied = self.emptied_by(tasks);
+        self.set_cancelled(tasks, emptied);
+    }
+
+    /// Moves each of `tasks` and `batches` to CANCELLED.
+    fn set_cancelled(&mut self, tasks: &[TaskKey], batches: Vec<BatchKey>) {
+        for task in tasks {
+            self.bump(EntityKind::Task, task.as_str(), 0);
+            let cancelled = EntityStatus::Task(TaskStatus::Cancelled);
+            self.set_status(EntityKind::Task, task.to_string(), cancelled);
+        }
+        for batch in batches {
+            self.bump(EntityKind::Batch, batch.as_str(), 0);
+            let cancelled = EntityStatus::Batch(BatchStatus::Cancelled);
+            self.set_status(EntityKind::Batch, batch.to_string(), cancelled);
+        }
+    }
+
+    /// The PLANNED Batches that hold no Task but CANCELLED ones once each
+    /// of `tasks` is CANCELLED, in the order of `tasks`.
+    pub(crate) fn emptied_by(&self, tasks: &[TaskKey]) -> Vec<BatchKey> {
+        let mut emptied = Vec::new();
+        for task in tasks {
+            let Some(EntityRow::Task(row)) = self.row(EntityKind::Task, task.as_str()) else {
+                continue;
+            };
+            let Some(batch) = &row.batch else {
+                continue;
+            };
+            let planned = self.statuses.get(&(EntityKind::Batch, batch.to_string()))
+                == Some(&EntityStatus::Batch(BatchStatus::Planned));
+            let mut held = self.batch_tasks(batch.as_str()).iter();
+            let is_empty = held.all(|held| {
+                tasks.contains(held)
+                    || self.task_status.get(held.as_str()) == Some(&TaskStatus::Cancelled)
+            });
+            if planned && is_empty && !emptied.contains(batch) {
+                emptied.push(batch.clone());
+            }
+        }
+        emptied
+    }
+
+    /// Files `row` with its status as the entity's row, in place of an
+    /// earlier or an imported one, and returns its key and its revision
+    /// before and after.
+    fn admit(&mut self, row: EntityRow) -> (String, Option<u64>, u64) {
         let (kind, key, status) = match &row {
             EntityRow::Track(row) => (
                 EntityKind::Track,
@@ -390,8 +597,36 @@ impl Index {
         };
         let (before, after) = self.bump(kind, &key, 1);
         self.set_status(kind, key.clone(), status);
+        match &row {
+            EntityRow::Batch(row) => {
+                // A plan that adopts a Batch gives it its place too.
+                let batches = self
+                    .batches_of
+                    .entry(row.milestone.to_string())
+                    .or_default();
+                batches.retain(|batch| *batch != row.key);
+                batches.push(row.key.clone());
+            }
+            EntityRow::Task(row) => {
+                if let Some(batch) = &row.batch {
+                    self.tasks_of
+                        .entry(batch.to_string())
+                        .or_default()
+                        .push(row.key.clone());
+                }
+            }
+            EntityRow::Track(_) | EntityRow::Milestone(_) | EntityRow::Run(_) => {}
+        }
+        // A plan can adopt an imported Milestone or DRAFT Task; the reads
+        // would answer its old row beside the new one.
+        if let Some(rows) = kind
+            .collection()
+            .and_then(|collection| self.entities.get_mut(collection))
+        {
+            rows.remove(&key);
+        }
         self.rows.insert((kind, key.clone()), row);
-        self.answer(seq, at, request, key, before, Some(after));
+        (key, before, after)
     }
 
     /// Applies an edit to the created row, or to the legacy row of an
@@ -549,14 +784,16 @@ impl Index {
         let submitted = self
             .plans
             .iter()
-            .filter(|(_, (of, _))| of == milestone)
-            .map(|(key, (_, status))| (key.as_str(), Some(*status)));
+            .filter(|(_, proposal)| proposal.body.milestone.key.as_str() == milestone)
+            .map(|(key, _)| (key.as_str(), self.plan_status.get(key).copied()));
         let imported = self
             .entities(PLAN_COLLECTION)
             .filter(|(_, row)| converted(row, "milestone") == Some(milestone))
             .map(|(key, row)| {
-                let status = converted(row, STATUS_FIELD)
-                    .and_then(|raw| serde_json::from_value(Value::String(raw.to_owned())).ok());
+                let status = self.plan_status.get(key).copied().or_else(|| {
+                    let raw = converted(row, STATUS_FIELD)?;
+                    serde_json::from_value(Value::String(raw.to_owned())).ok()
+                });
                 (key, status)
             });
         let mut revisions: Vec<(&str, Option<PlanRevisionStatus>)> =
@@ -569,6 +806,75 @@ impl Index {
         }
         revisions.sort_by_key(|(key, _)| *key);
         revisions.last().and_then(|(_, status)| *status)
+    }
+
+    /// Returns the proposal of the PlanRevision `key` with its current
+    /// status; `None` for one that was not submitted through the hub, an
+    /// imported one included.
+    #[must_use]
+    pub fn plan(&self, key: &str) -> Option<(&PlanRevisionProposal, PlanRevisionStatus)> {
+        Some((self.plans.get(key)?, *self.plan_status.get(key)?))
+    }
+
+    /// Returns the proposal of every PlanRevision submitted through the hub
+    /// with its current status, in key order.
+    pub fn plans(&self) -> impl Iterator<Item = (&PlanRevisionProposal, PlanRevisionStatus)> {
+        self.plans
+            .iter()
+            .filter_map(|(key, proposal)| Some((proposal, *self.plan_status.get(key)?)))
+    }
+
+    /// Returns the row a create or an applied plan admitted for `key` of
+    /// `kind`, its edits applied and its status the admitted one; `None`
+    /// for an imported entity.
+    #[must_use]
+    pub fn row(&self, kind: EntityKind, key: &str) -> Option<&EntityRow> {
+        self.rows.get(&(kind, key.to_owned()))
+    }
+
+    /// Returns the Batches of the Milestone `milestone` in the order the
+    /// log admitted them, plan order for those of a plan, the cancelled
+    /// ones included; an imported Batch is left out.
+    #[must_use]
+    pub fn milestone_batches(&self, milestone: &str) -> &[BatchKey] {
+        self.batches_of.get(milestone).map_or(&[], Vec::as_slice)
+    }
+
+    /// The rows of [`Index::milestone_batches`] that are not CANCELLED.
+    pub(crate) fn batches_there(&self, milestone: &str) -> impl Iterator<Item = &BatchRow> {
+        let cancelled = EntityStatus::Batch(BatchStatus::Cancelled);
+        self.milestone_batches(milestone)
+            .iter()
+            .filter_map(|key| match self.row(EntityKind::Batch, key.as_str())? {
+                EntityRow::Batch(row) => Some(row),
+                EntityRow::Track(_)
+                | EntityRow::Milestone(_)
+                | EntityRow::Task(_)
+                | EntityRow::Run(_) => None,
+            })
+            .filter(move |row| {
+                self.statuses.get(&(EntityKind::Batch, row.key.to_string())) != Some(&cancelled)
+            })
+    }
+
+    /// Returns the Tasks of the Batch `batch` in the order the log admitted
+    /// them, the cancelled ones included; an imported Task is left out.
+    #[must_use]
+    pub fn batch_tasks(&self, batch: &str) -> &[TaskKey] {
+        self.tasks_of.get(batch).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the Milestone of the Batch `batch`; `None` for an imported
+    /// or unknown Batch.
+    #[must_use]
+    pub fn batch_milestone(&self, batch: &str) -> Option<&MilestoneKey> {
+        match self.row(EntityKind::Batch, batch)? {
+            EntityRow::Batch(row) => Some(&row.milestone),
+            EntityRow::Track(_)
+            | EntityRow::Milestone(_)
+            | EntityRow::Task(_)
+            | EntityRow::Run(_) => None,
+        }
     }
 
     /// Returns the request digest and the receipt of the mutation committed
@@ -664,8 +970,8 @@ impl Index {
         self.entities.get(collection)?.get(key)
     }
 
-    /// Returns the rows created through the hub, in kind and key order; an
-    /// imported entity has none.
+    /// Returns the rows created or applied through the hub, in kind and
+    /// key order; an imported entity has none.
     pub fn created_rows(&self) -> impl Iterator<Item = &EntityRow> {
         self.rows.values()
     }
@@ -973,13 +1279,17 @@ mod tests {
             criteria: Vec::new(),
             write_claims: Vec::new(),
             effort_bucket: None,
+            batch: None,
+            depends_on: Vec::new(),
+            gates: Vec::new(),
+            exclusive: false,
             status: TaskStatus::Draft,
         };
         index.apply(record(
             5,
             Body::EntityCreated(EntityCreated {
                 request: stamp("create"),
-                entity: EntityRow::Task(row),
+                entity: EntityRow::Task(Box::new(row)),
             }),
         ));
         assert_eq!(index.revision(EntityKind::Task, "ABC-0004", RUNS), Some(1));

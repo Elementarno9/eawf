@@ -13,10 +13,12 @@ use std::marker::PhantomData;
 use eawf_layout::Instance;
 use eawf_model::domain::AppendKind;
 use eawf_model::keys::{
-    BatchKey, CriterionKey, Digest, JobKey, MilestoneKey, ProjectCode, RunKey, TaskKey, TrackKey,
+    BatchKey, CriterionKey, Digest, JobKey, MilestoneKey, PlanRevisionKey, ProjectCode, RunKey,
+    TaskKey, TrackKey,
 };
 use eawf_model::plan::{EvidenceKind, PlanRevisionProposal};
 use eawf_model::question::{Question, QuestionSet};
+pub use eawf_model::rows::ObjectId;
 use eawf_model::rows::{BatchRow, BlobRef, MilestoneRow, StoredMilestoneStatus, TaskRow, TrackRow};
 use eawf_model::run::{RunExitClass, RunRecord, WorktreeDisposition};
 use eawf_model::seal::{FormError, Version};
@@ -270,49 +272,6 @@ pub enum RunStatusCause {
 pub enum EndedBy {
     /// The session expiry sweep ended a silent host session.
     Expiry,
-}
-
-/// A git object id: 40 lowercase hex digits, or 64 in a SHA-256
-/// repository.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(try_from = "String", into = "String")]
-pub struct ObjectId(String);
-
-impl ObjectId {
-    /// Returns the id as written.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for ObjectId {
-    type Error = FormError;
-
-    /// Accepts `value` when it is 40 or 64 lowercase hex digits.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`FormError`] naming the expected form otherwise.
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let hex = value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        if hex && matches!(value.len(), 40 | 64) {
-            Ok(Self(value))
-        } else {
-            Err(FormError {
-                what: "a git object id of 40 or 64 lowercase hex digits",
-                value,
-            })
-        }
-    }
-}
-
-impl From<ObjectId> for String {
-    fn from(id: ObjectId) -> Self {
-        id.0
-    }
 }
 
 /// Whether a Run is a host session or a worker the hub started.
@@ -1396,7 +1355,7 @@ pub enum EntityRow {
     /// A Batch.
     Batch(BatchRow),
     /// A Task.
-    Task(TaskRow),
+    Task(Box<TaskRow>),
     /// A Run.
     Run(RunRecord),
 }
@@ -1515,6 +1474,31 @@ pub struct PlanSubmitted {
     /// The proposal as submitted; it names the revision's key and its
     /// Milestone.
     pub proposal: Box<PlanRevisionProposal>,
+}
+
+/// `plan.applied`: an approved PlanRevision took effect. The one record is
+/// the whole change, so no log holds a plan applied in part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanApplied {
+    /// The applied revision.
+    pub plan: PlanRevisionKey,
+    /// The applied parent it takes the place of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<PlanRevisionKey>,
+    /// The Milestone's whole row, with its new status.
+    pub milestone: MilestoneRow,
+    /// The Batches the plan adds, in plan order.
+    pub batches: Vec<BatchRow>,
+    /// The Tasks the plan adds and the DRAFT Tasks it promotes, by
+    /// priority, then by plan position.
+    pub tasks: Vec<TaskRow>,
+    /// The Tasks of the parent the plan drops.
+    pub cancelled: Vec<TaskKey>,
+    /// The request that applied the plan. The hub stamps every record it
+    /// writes, so a repeated apply finds its receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestStamp>,
 }
 
 /// `record.appended`: an audit, Decision or artifact record filed by a
@@ -1644,6 +1628,8 @@ kinds! {
     EntityStatus(EntityStatusSet) = "entity.status", Some(StreamName::State);
     /// `plan.submitted`.
     PlanSubmitted(PlanSubmitted) = "plan.submitted", Some(StreamName::State);
+    /// `plan.applied`.
+    PlanApplied(Box<PlanApplied>) = "plan.applied", Some(StreamName::State);
     /// `record.appended`.
     RecordAppended(RecordAppended) = "record.appended", Some(StreamName::State);
     /// `evidence.recorded`.
@@ -2101,6 +2087,7 @@ mod tests {
             ("MemoryNoteRecord", root::<MemoryNoteRecord>()),
             ("MilestoneSealed", root::<MilestoneSealed>()),
             ("Notice", root::<Notice>()),
+            ("PlanApplied", root::<PlanApplied>()),
             ("PlanSubmitted", root::<PlanSubmitted>()),
             ("QuestionSetOpened", root::<QuestionSetOpened>()),
             ("RateLimit", root::<RateLimit>()),

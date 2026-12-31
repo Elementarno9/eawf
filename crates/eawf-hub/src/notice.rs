@@ -30,6 +30,10 @@ pub enum Cause {
     InfrastructureTwice,
     /// A Task's Run was killed out of memory a second time.
     OomTwice,
+    /// The effect of an answer the operator sealed cannot take place.
+    EffectNotRun,
+    /// A submitted plan has no plan question, as it cannot be applied.
+    PlanNotAsked,
 }
 
 impl Cause {
@@ -43,6 +47,8 @@ impl Cause {
             Self::HubRestarted => "hub_restarted",
             Self::InfrastructureTwice => "infrastructure_twice",
             Self::OomTwice => "oom_twice",
+            Self::EffectNotRun => "effect_not_run",
+            Self::PlanNotAsked => "plan_not_asked",
         }
     }
 }

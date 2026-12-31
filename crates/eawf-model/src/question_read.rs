@@ -71,7 +71,8 @@ pub struct QuestionAnswerParams {
     /// The operator's free note on each question.
     pub note: BTreeMap<QuestionKey, String>,
     /// Whether every question that a bulk answer may cover takes its
-    /// recommended option.
+    /// recommended options; an approval and a question answered in
+    /// `option_ids` never do.
     pub all_recommended: bool,
     /// The questions the bulk answer leaves out.
     pub except: Vec<QuestionKey>,
@@ -89,11 +90,13 @@ pub struct QuestionAnswerParams {
 pub struct QuestionAnswer {
     /// The key of the set that holds the questions.
     pub set_key: QuestionSetKey,
-    /// The answers sealed, in the set's order; empty when a bulk answer
-    /// covered no question and left each open.
+    /// The answers taken, in the set's order, that of a question withdrawn
+    /// for a revision included; empty when a bulk answer covered no question
+    /// and left each open.
     pub resolutions: Vec<Resolution>,
     /// The jobs the answers started; none for a login answer, whose setting
-    /// is written before the seal.
+    /// is written before the seal, nor for a plan answer, whose plan is
+    /// applied before this answer is sent.
     pub jobs: Vec<JobRef>,
     /// Whether this answer repeats the first answer to the same key.
     pub replayed: bool,

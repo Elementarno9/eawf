@@ -271,13 +271,31 @@ pub fn records(
                 })
                 .collect()
         }
-        EntityGroup::Plan => stored(|row| {
-            EntityDetail::Plan(PlanDetail {
-                body: row
-                    .get("body")
-                    .and_then(|body| serde_json::from_value(body.clone()).ok()),
-            })
-        }),
+        EntityGroup::Plan => {
+            let mut plans = stored(|row| {
+                EntityDetail::Plan(PlanDetail {
+                    body: row
+                        .get("body")
+                        .and_then(|body| serde_json::from_value(body.clone()).ok()),
+                    proposal: None,
+                })
+            });
+            plans.extend(index.plans().map(|(proposal, status)| {
+                let key = proposal.key.as_str();
+                let milestone = &proposal.body.milestone;
+                let row = json!({
+                    "key": key,
+                    "title": milestone.title,
+                    "converted": {"milestone": milestone.key},
+                });
+                let detail = EntityDetail::Plan(PlanDetail {
+                    body: None,
+                    proposal: Some(Box::new(proposal.clone())),
+                });
+                build(key, row, Some(status.as_str().to_owned()), detail)
+            }));
+            plans
+        }
         EntityGroup::Batch => stored(|row| {
             EntityDetail::Batch(BatchDetail {
                 tasks: texts(row.get("converted").and_then(|c| c.get("tasks"))),

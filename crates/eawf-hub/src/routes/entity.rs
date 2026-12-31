@@ -13,9 +13,10 @@ use eawf_model::error::{DomainError, ErrorCode};
 use eawf_model::keys::ProjectCode;
 use eawf_model::status::{Lifecycle as _, TaskStatus};
 
-use crate::index::{Index, RunsLoaded};
+use crate::index::{EntityKind, Index, RunsLoaded};
 use eawf_model::entity_read::EntityGroup;
 use eawf_model::projection::{ProjectionRow, RouteProjection, RouteReadParams, TruthField};
+use eawf_store::record::EntityRow;
 
 use crate::ops::read::{Record, collection, cursor, records};
 use crate::routes::facts::row_facts;
@@ -181,6 +182,7 @@ fn row(index: &Index, route: &str, group: EntityGroup, record: Record) -> Projec
         })
         .flatten()
         .map(str::to_owned);
+    let (title, batch) = admitted_fields(index, group, &record.key);
     ProjectionRow {
         status: TruthField::status(
             record.status.as_deref(),
@@ -191,12 +193,33 @@ fn row(index: &Index, route: &str, group: EntityGroup, record: Record) -> Projec
         urn: record.urn,
         collection: collection(group).to_owned(),
         revision: record.revision,
-        title: record.title,
-        parent_key: record.parent_key,
+        title: record.title.or(title),
+        parent_key: record.parent_key.or(batch),
         assignee_ref,
         suspension_reason: None,
         facts,
     }
+}
+
+/// Returns the title of the Batch `key` and the Batch of the Task `key`
+/// that the hub admitted; `None` for a record of another group and an
+/// imported one, whose own row states them.
+fn admitted_fields(
+    index: &Index,
+    group: EntityGroup,
+    key: &str,
+) -> (Option<String>, Option<String>) {
+    if group == EntityGroup::Batch
+        && let Some(EntityRow::Batch(row)) = index.row(EntityKind::Batch, key)
+    {
+        return (row.title.clone(), None);
+    }
+    if group == EntityGroup::Task
+        && let Some(EntityRow::Task(row)) = index.row(EntityKind::Task, key)
+    {
+        return (None, row.batch.as_ref().map(ToString::to_string));
+    }
+    (None, None)
 }
 
 /// Returns the rows of `key` and of every record filed under it through

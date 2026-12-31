@@ -262,6 +262,7 @@ fn subject(record: &Record) -> Option<(&str, &str)> {
             StatusMove::Batch(moved) => ("batch", moved.key.as_str()),
         }),
         Body::PlanSubmitted(plan) => Some(("plan_revision", plan.proposal.key.as_str())),
+        Body::PlanApplied(applied) => Some(("plan_revision", applied.plan.as_str())),
         Body::SegmentOpen(_)
         | Body::ImportAlias(_)
         | Body::LegacyDecision(_)
@@ -309,8 +310,35 @@ fn render<T: Serialize>(frame: &T) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::ENTITY_VIEWS;
+    use eawf_store::record::Record;
+    use serde_json::json;
+
+    use super::{ENTITY_VIEWS, subject};
     use crate::routes::{Owner, ROUTES};
+
+    #[test]
+    fn an_applied_plan_is_about_its_plan_revision() {
+        let line = json!({
+            "seq": 1,
+            "prev": null,
+            "at": "2027-01-14T09:12:40.118Z",
+            "kind": "plan.applied",
+            "actor": "hub",
+            "repo": "ABC",
+            "data": {
+                "plan": "PRV-0001",
+                "milestone": {
+                    "key": "MLS-0001", "track": "TRK-CORE", "title": "t",
+                    "description": "", "status": "ACTIVE",
+                },
+                "batches": [],
+                "tasks": [],
+                "cancelled": [],
+            },
+        });
+        let record = Record::parse_line(&line.to_string()).unwrap();
+        assert_eq!(subject(&record), Some(("plan_revision", "PRV-0001")));
+    }
 
     #[test]
     fn entity_views_are_entity_routes_of_the_closed_set() {

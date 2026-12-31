@@ -329,12 +329,17 @@ fn read_verbs_unknown_key_exits_1_with_identity_not_found() -> TestResult {
     Ok(())
 }
 
-/// A copy of the plan example whose proposal is keyed [`FREE_PLAN`].
+/// A copy of the plan example whose proposal is keyed [`FREE_PLAN`], has
+/// the code of the fixture's repository and names the Track it holds.
 fn plan_example(home: &Path, cwd: &Path) -> TestResult<Value> {
     let output = eawf(home, cwd, &["plan", "submit", "--example"], &[])?;
     assert_eq!(output.status.code(), Some(0));
-    let mut plan = document(&output)?;
+    let example = document(&output)?.to_string();
+    let mut plan: Value = serde_json::from_str(&example.replace("ABC", "EAWF"))?;
     plan["proposal"]["key"] = json!(FREE_PLAN);
+    let track = &mut plan["proposal"]["body"]["milestone"]["primary_track_ref"];
+    let urn = track.as_str().ok_or("primary_track_ref")?;
+    *track = json!(urn.replace("TRK-CORE", "TRK-EAWF-CORE"));
     Ok(plan)
 }
 
@@ -406,7 +411,41 @@ fn payload_check_with_the_hub_stopped_and_plan_submit_dry_run_with_it_up() -> Te
     let home = hub.home().path();
     let before = read_ok(home, &root, &["plan", "list"])?;
 
-    let valid = plan_example(home, &root)?;
+    let project: ProjectCode = code.parse()?;
+    let urn = |key: EntityKey| -> TestResult<String> {
+        Ok(Urn::new(UrnTarget::Entity {
+            workspace: project.clone(),
+            project: project.clone(),
+            repository: project.clone(),
+            key,
+        })?
+        .to_string())
+    };
+    let task = |criteria: Value, gates: Value| -> TestResult<Value> {
+        Ok(json!({
+            "urn": urn(EntityKey::Task(format!("{code}-0900").parse::<TaskKey>()?))?,
+            "batch_ref": urn(EntityKey::Batch("BAT-0900".parse()?))?,
+            "priority": "P1",
+            "intent": "Ship the first release.",
+            "criteria": criteria,
+            "gates": gates,
+            "run_purpose": null,
+        }))
+    };
+    // The example has no Batch, and a first plan needs one with a Task.
+    let mut valid = plan_example(home, &root)?;
+    let milestone = valid["proposal"]["body"]["milestone_urn"]
+        .as_str()
+        .ok_or("milestone_urn")?;
+    let repository = milestone.replace("milestone/MLS-0001", &format!("repository/{code}"));
+    valid["proposal"]["body"]["batches"] = json!([{
+        "urn": urn(EntityKey::Batch("BAT-0900".parse()?))?,
+        "repository_ref": repository,
+    }]);
+    valid["proposal"]["body"]["tasks"] = json!([task(
+        json!([criterion("c1", &["g1"])]),
+        json!([{"id": "g1", "argv": ["just", "test"]}]),
+    )?]);
     let file = dir.path().join("plan.json");
     fs::write(&file, valid.to_string())?;
     let spec = file.to_string_lossy().into_owned();
@@ -424,25 +463,11 @@ fn payload_check_with_the_hub_stopped_and_plan_submit_dry_run_with_it_up() -> Te
     );
     assert_eq!(document(&output)?["result"]["result"]["dry_run"], true);
 
-    let project: ProjectCode = "ABC".parse()?;
-    let urn = |key: EntityKey| -> TestResult<String> {
-        Ok(Urn::new(UrnTarget::Entity {
-            workspace: project.clone(),
-            project: project.clone(),
-            repository: project.clone(),
-            key,
-        })?
-        .to_string())
-    };
     let mut invalid = valid.clone();
-    invalid["proposal"]["body"]["tasks"] = json!([{
-        "urn": urn(EntityKey::Task("ABC-0900".parse::<TaskKey>()?))?,
-        "batch_ref": urn(EntityKey::Batch("BAT-0900".parse()?))?,
-        "priority": "P1",
-        "intent": "Ship the first release.",
-        "criteria": [criterion("c1", &[]), criterion("c2", &["g9"])],
-        "run_purpose": null,
-    }]);
+    invalid["proposal"]["body"]["tasks"] = json!([task(
+        json!([criterion("c1", &[]), criterion("c2", &["g9"])]),
+        json!([]),
+    )?]);
     fs::write(&file, invalid.to_string())?;
     let output = eawf(
         home,

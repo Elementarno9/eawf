@@ -7,13 +7,17 @@
 use std::collections::BTreeMap;
 
 use eawf_model::entity_read::EntityGroup;
+use eawf_store::record::EntityRow;
 use serde_json::Value;
 
-use crate::index::Index;
+use crate::index::{EntityKind, Index};
 use crate::ops::read::{Record, collection, fields as stored_fields, parent_key_of};
 
 /// The fact prefix of the criteria of a Task, numbered from 1.
 const CRITERION_FACT: &str = "criterion.";
+
+/// The fact prefix of the gates of a Task, numbered from 1.
+const GATE_FACT: &str = "gate.";
 
 /// The fact prefixes of a pending action's dispositions, by principal.
 const ANSWERED_FACT: &str = "answered.";
@@ -55,13 +59,14 @@ impl Facts {
     }
 }
 
-/// What a Task states: its due scope, priority, active Run, criteria,
-/// dependencies and write claims.
+/// What a Task states: its due scope, priority, active Run, Batch,
+/// criteria, gates, dependencies and write claims.
 fn task_facts(fields: &Value, facts: &mut Facts) {
     facts.put("due", key_of(fields.get("due_scope")));
     facts.put("updated_at", text(fields.get("updated_at")));
     facts.put("priority", text(fields.get("priority")));
     facts.put("run", key_of(fields.get("active_run_ref")));
+    facts.put("batch", text(fields.get("batch")));
     facts.put(
         "integrated",
         text(fields.pointer("/integrated_binding/head_sha")),
@@ -75,6 +80,11 @@ fn task_facts(fields: &Value, facts: &mut Facts) {
                 &format!("{CRITERION_FACT}{}", place + 1),
                 criterion_text(criterion),
             );
+        }
+    }
+    if let Some(gates) = fields.get("gates").and_then(Value::as_array) {
+        for (place, gate) in gates.iter().enumerate() {
+            facts.put(&format!("{GATE_FACT}{}", place + 1), gate_text(gate));
         }
     }
     if let Some(depends_on) = fields.get("depends_on").and_then(Value::as_array) {
@@ -113,6 +123,17 @@ fn criterion_text(criterion: &Value) -> Option<String> {
     Some([part("id"), part("kind"), stated, part("text")].join(" · "))
 }
 
+/// One gate as `<id> · <argv>`, the arguments parted by spaces.
+fn gate_text(gate: &Value) -> Option<String> {
+    let argv: Vec<&str> = gate
+        .get("argv")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    Some(format!("{} · {}", text(gate.get("id"))?, argv.join(" ")))
+}
+
 /// What a Batch states: where it merges, the head it was bound at, its
 /// Tasks, repository and Track, and that Track's active-Batch ceiling.
 fn batch_facts(index: &Index, key: &str, fields: &Value, facts: &mut Facts) {
@@ -129,7 +150,9 @@ fn batch_facts(index: &Index, key: &str, fields: &Value, facts: &mut Facts) {
         fields
             .get("task_refs")
             .and_then(Value::as_array)
-            .map(|tasks| tasks.len().to_string()),
+            .map(Vec::len)
+            .or_else(|| Some(index.batch_tasks(key).len()).filter(|count| *count > 0))
+            .map(|count| count.to_string()),
     );
     facts.put("repository", key_of(fields.get("repository_ref")));
     let ceiling = track.as_deref().and_then(|track| {
@@ -234,16 +257,37 @@ fn chain(index: &Index, group: EntityGroup, key: &str) -> BTreeMap<String, Strin
             | EntityGroup::Release
             | EntityGroup::Question => break,
         };
-        let Some(row) = index.entity(collection(at.0), &at.1) else {
-            break;
+        let parent = match index.entity(collection(at.0), &at.1) {
+            Some(row) => parent_key_of(at.0, row, stored_fields(row)),
+            None => admitted_parent(index, at.0, &at.1),
         };
-        let Some(parent) = parent_key_of(at.0, row, stored_fields(row)) else {
+        let Some(parent) = parent else {
             break;
         };
         found.insert(collection(up).to_owned(), parent.clone());
         at = (up, parent);
     }
     found
+}
+
+/// Returns the key of the record that the row of `key` of `group`, which
+/// the hub admitted, is filed under; `None` when it has none.
+fn admitted_parent(index: &Index, group: EntityGroup, key: &str) -> Option<String> {
+    let kind = if group == EntityGroup::Milestone {
+        EntityKind::Milestone
+    } else if group == EntityGroup::Batch {
+        EntityKind::Batch
+    } else if group == EntityGroup::Task {
+        EntityKind::Task
+    } else {
+        return None;
+    };
+    match index.row(kind, key)? {
+        EntityRow::Milestone(row) => Some(row.track.to_string()),
+        EntityRow::Batch(row) => Some(row.milestone.to_string()),
+        EntityRow::Task(row) => row.batch.as_ref().map(ToString::to_string),
+        EntityRow::Track(_) | EntityRow::Run(_) => None,
+    }
 }
 
 /// Returns `value` when it is a non-blank string.

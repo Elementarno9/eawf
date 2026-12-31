@@ -1247,8 +1247,9 @@ mod tests {
         use serde_json::{Value, json};
 
         use super::super::{
-            Answered, DENIALS_IN_A_ROW, DENIALS_PER_RUN, Decision, REVIEW_LIMIT, REVIEWER_TURNS,
-            ReviewFailed, Reviewed, Reviewer, ReviewerRun, Reviewing, Reviews, Scope, Verdict,
+            Answered, DENIALS_IN_A_ROW, DENIALS_PER_RUN, Decision, IDLE_WAIT, REVIEW_LIMIT,
+            REVIEWER_TURNS, ReviewFailed, Reviewed, Reviewer, ReviewerRun, Reviewing, Reviews,
+            Scope, Verdict,
         };
         use crate::index::Index;
         use crate::jail::record::{Decisions, REFUSAL_FILE};
@@ -1953,7 +1954,7 @@ mod tests {
             use std::io::{Read as _, Write as _};
             use std::net::{Ipv4Addr, TcpListener};
             use std::sync::atomic::{AtomicUsize, Ordering};
-            use std::time::Duration;
+            use std::time::{Duration, Instant};
 
             use eawf_jail::policy::JailPolicy;
             use eawf_jail::provider::Provider;
@@ -1965,9 +1966,9 @@ mod tests {
             use tokio::task::JoinHandle;
 
             use super::{
-                Activity, Arc, DENIALS_IN_A_ROW, Decision, Fixture, Judgement, Profile, Requesting,
-                Reviewer, ReviewerRun, Reviewing, Reviews, RuleId, SUBSCRIPTION, Stub, TASK,
-                TestResult, Value, forks, json, requesting_under, rows, state,
+                Activity, Arc, DENIALS_IN_A_ROW, Decision, Fixture, IDLE_WAIT, Judgement, Profile,
+                Requesting, Reviewer, ReviewerRun, Reviewing, Reviews, RuleId, SUBSCRIPTION, Stub,
+                TASK, TestResult, Value, forks, json, requesting_under, rows, state,
             };
             use crate::repo_state::RepoState;
             use crate::server::Hub;
@@ -2032,7 +2033,6 @@ mod tests {
             /// `host` with.
             fn head(endpoint: &Endpoint, host: &str) -> std::io::Result<String> {
                 let mut client = endpoint.connect()?;
-                client.set_read_timeout(Some(Duration::from_secs(15)))?;
                 write!(client, "CONNECT {host}:443 HTTP/1.1\r\n\r\n")?;
                 let mut head = Vec::new();
                 let mut byte = [0_u8; 1];
@@ -2453,19 +2453,24 @@ mod tests {
                 let under_review = run.connect("one.example.org");
                 held.started(1).await?;
                 let waiting = run.connect("two.example.net");
+                let reviews = &run.run.reviews;
+                let mut open = reviews.open.subscribe();
+                open.wait_for(|open| *open == 2).await?;
 
-                run.run.reviews.end();
-                tokio::time::timeout(Duration::from_secs(5), run.run.reviews.idle())
-                    .await
-                    .map_err(|_| "a review outlives the Run")?;
+                reviews.end();
+                // Each refusal waits for the disk, which can take any time, so
+                // only the test runner's limit ends the wait for them.
+                let began = Instant::now();
+                reviews.idle().await;
+                if *open.borrow() > 0 {
+                    assert!(began.elapsed() >= IDLE_WAIT, "idle with a review open");
+                    open.wait_for(|open| *open == 0).await?;
+                }
                 assert_eq!(held.live.load(Ordering::SeqCst), 0, "a reviewer goes on");
                 assert_eq!(reviewed(&fixture)?.len(), 2, "both refusals are recorded");
 
                 for connection in [under_review, waiting] {
-                    let head = tokio::time::timeout(Duration::from_secs(5), connection)
-                        .await
-                        .map_err(|_| "a connection outlives the Run")???;
-                    assert!(!opened(&head)?);
+                    assert!(!opened(&connection.await??)?);
                 }
                 assert!(!run.opens("late.example").await?, "nothing is asked later");
                 assert_eq!(held.stub.runs().len(), 1);

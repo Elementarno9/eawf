@@ -22,13 +22,13 @@ use eawf_model::projection::{ProjectionRow, RouteProjection, RouteReadParams, Tr
 use eawf_model::release::{ReleaseCacheFile, TargetStatus};
 use eawf_model::repo_ops::RepoEntry;
 use eawf_model::status::{BatchStatus, Lifecycle as _, MilestoneStatus};
-use eawf_store::record::Notice;
+use eawf_store::record::{EntityRow, Notice};
 use eawf_store::registry::{self as store, Registry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::git_observer::{Head, RefSnapshot};
-use crate::index::{Index, RunsLoaded, is_terminal};
+use crate::index::{EntityKind, Index, RunsLoaded, is_terminal};
 use crate::jsonrpc::RpcError;
 use crate::ops::read::{Record, collection, cursor, records};
 use crate::ops::release::cache_version;
@@ -38,7 +38,7 @@ use crate::repo_state::{Phase, RepoState};
 use crate::resolve::repo_for;
 use crate::routes::facts::row_facts;
 use crate::server::Hub;
-use crate::snapshot::{STATUS_FILE, Status};
+use crate::snapshot::{STATUS_FILE, Status, last_milestone};
 
 /// The groups whose records are questions for the operator.
 pub(crate) const QUESTION_GROUPS: [EntityGroup; 2] = [EntityGroup::Action, EntityGroup::Question];
@@ -76,8 +76,7 @@ const TAIL: u64 = 64 * 1_024;
 /// The extension of a log segment file.
 const LOG_EXTENSION: &str = "jsonl";
 
-/// The legacy collections a workspace row counts.
-const MILESTONE_COLLECTION: &str = "milestone";
+/// The legacy collection a workspace row counts.
 const BATCH_COLLECTION: &str = "batch";
 
 /// The window of a windowed route read.
@@ -717,24 +716,27 @@ fn counts(status: &Status) -> BTreeMap<String, String> {
 /// newest PLANNED one; a sealed Milestone is neither.
 fn milestone(index: &Index) -> Option<(String, String)> {
     let open = |status: MilestoneStatus| {
-        index
-            .entities(MILESTONE_COLLECTION)
-            .filter(|(key, row)| {
-                row.get("status").and_then(Value::as_str) == Some(status.as_str())
-                    && index.seal(key).is_none()
-            })
-            .last()
-            .map(|(key, _)| (key.to_owned(), status.as_str().to_owned()))
+        last_milestone(index, status).map(|key| (key, status.as_str().to_owned()))
     };
     open(MilestoneStatus::Active).or_else(|| open(MilestoneStatus::Planned))
 }
 
-/// Counts the Batches past PLANNED whose status leaves a lifecycle edge.
+/// Counts the Batches, imported or admitted by the hub, whose current
+/// status is past PLANNED and leaves a lifecycle edge.
 fn batches_in_flight(index: &Index) -> usize {
-    index
+    let imported = index
         .entities(BATCH_COLLECTION)
-        .filter(|(_, row)| {
-            let status = row.get("status").and_then(Value::as_str);
+        .map(|(key, row)| (key, row.get("status").and_then(Value::as_str)));
+    let admitted = index.created_rows().filter_map(|row| match row {
+        EntityRow::Batch(row) => Some((row.key.as_str(), Some(row.status.as_str()))),
+        EntityRow::Track(_) | EntityRow::Milestone(_) | EntityRow::Task(_) | EntityRow::Run(_) => {
+            None
+        }
+    });
+    imported
+        .chain(admitted)
+        .filter(|(key, stored)| {
+            let status = index.moved_status(EntityKind::Batch, key).or(*stored);
             BatchStatus::ALL
                 .iter()
                 .find(|known| Some(known.as_str()) == status)

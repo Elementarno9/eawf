@@ -42,6 +42,13 @@
       "additionalProperties": false,
       "description": "One declared criterion of a Task.",
       "properties": {
+        "gate_ids": {
+          "description": "The ids of the Task's gates that prove it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "id": {
           "$ref": "#/$defs/CriterionKey",
           "description": "The criterion's id, unique inside its Task."

@@ -15,6 +15,7 @@ use crate::keys::{
 };
 use crate::kind::{DeclaredKind, TaskOrigin};
 use crate::plan::EffortBucket;
+use crate::seal::FormError;
 use crate::status::{
     BatchStatus, Lifecycle, MilestoneStatus, PlanRevisionStatus, TaskStatus, TrackStatus,
 };
@@ -126,6 +127,49 @@ impl fmt::Display for RepoPath {
     }
 }
 
+/// A git object id: 40 lowercase hex digits, or 64 in a SHA-256
+/// repository.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String", into = "String")]
+pub struct ObjectId(String);
+
+impl ObjectId {
+    /// Returns the id as written.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ObjectId {
+    type Error = FormError;
+
+    /// Accepts `value` when it is 40 or 64 lowercase hex digits.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FormError`] naming the expected form otherwise.
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let hex = value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if hex && matches!(value.len(), 40 | 64) {
+            Ok(Self(value))
+        } else {
+            Err(FormError {
+                what: "a git object id of 40 or 64 lowercase hex digits",
+                value,
+            })
+        }
+    }
+}
+
+impl From<ObjectId> for String {
+    fn from(id: ObjectId) -> Self {
+        id.0
+    }
+}
+
 /// The local row of a Track.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -191,6 +235,13 @@ pub struct MilestoneRow {
     pub description: String,
     /// The Milestone's stored status.
     pub status: StoredMilestoneStatus,
+    /// The short name of the branch its work lands on, set when it is
+    /// activated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The commit `branch` stood at when it was activated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<ObjectId>,
 }
 
 /// The local row of a Batch.
@@ -203,6 +254,9 @@ pub struct BatchRow {
     pub milestone: MilestoneKey,
     /// The Batch's status.
     pub status: BatchStatus,
+    /// What the Batch delivers; `None` when no one titled it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// One declared criterion of a Task.
@@ -213,6 +267,62 @@ pub struct TaskCriterion {
     pub id: CriterionKey,
     /// What the criterion requires.
     pub text: String,
+    /// The ids of the Task's gates that prove it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_ids: Vec<String>,
+}
+
+/// A gate command line without a program to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a gate's argv is empty: it names the program first, then its arguments")]
+pub struct EmptyArgv;
+
+/// The command line of a gate, program first; never empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+#[schemars(extend("minItems" = 1))]
+pub struct GateArgv(Vec<String>);
+
+impl GateArgv {
+    /// Returns the program and its arguments.
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl TryFrom<Vec<String>> for GateArgv {
+    type Error = EmptyArgv;
+
+    /// Accepts `argv` when it names a program.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EmptyArgv`] for an empty list.
+    fn try_from(argv: Vec<String>) -> Result<Self, Self::Error> {
+        if argv.is_empty() {
+            Err(EmptyArgv)
+        } else {
+            Ok(Self(argv))
+        }
+    }
+}
+
+impl From<GateArgv> for Vec<String> {
+    fn from(argv: GateArgv) -> Self {
+        argv.0
+    }
+}
+
+/// One gate of a Task: a command whose exit status proves the criteria
+/// that name its id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGate {
+    /// The id criteria list in `gate_ids`.
+    pub id: String,
+    /// The command line, run without a shell.
+    pub argv: GateArgv,
 }
 
 /// The local row of a Task. It declares a kind, or `origin: "legacy"` on a
@@ -238,6 +348,15 @@ pub struct TaskRow {
     /// The effort bucket the Task is sized at, which its Run's route
     /// selector matches; `None` for a Task created without one.
     pub effort_bucket: Option<EffortBucket>,
+    /// The Batch the Task belongs to; `None` for a Task no plan bound.
+    pub batch: Option<BatchKey>,
+    /// The Tasks that must be COMPLETED before this one starts.
+    pub depends_on: Vec<TaskKey>,
+    /// The gates the Task's criteria name.
+    pub gates: Vec<TaskGate>,
+    /// Whether the Task runs only while no other Task of its Milestone
+    /// does.
+    pub exclusive: bool,
     /// The Task's status.
     pub status: TaskStatus,
 }
@@ -255,6 +374,14 @@ struct TaskRowWire {
     write_claims: Vec<RepoPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort_bucket: Option<EffortBucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<BatchKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<TaskKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gates: Vec<TaskGate>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    exclusive: bool,
     status: TaskStatus,
 }
 
@@ -286,6 +413,10 @@ impl TryFrom<TaskRowWire> for TaskRow {
             criteria: wire.criteria,
             write_claims: wire.write_claims,
             effort_bucket: wire.effort_bucket,
+            batch: wire.batch,
+            depends_on: wire.depends_on,
+            gates: wire.gates,
+            exclusive: wire.exclusive,
             status: wire.status,
         })
     }
@@ -306,6 +437,10 @@ impl From<TaskRow> for TaskRowWire {
             criteria: row.criteria,
             write_claims: row.write_claims,
             effort_bucket: row.effort_bucket,
+            batch: row.batch,
+            depends_on: row.depends_on,
+            gates: row.gates,
+            exclusive: row.exclusive,
             status: row.status,
         }
     }

@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::decision::DecisionRow;
-use crate::plan::EffortBucket;
+use crate::plan::{EffortBucket, PlanRevisionProposal};
 use crate::rows::BlobRef;
 use crate::seal::Version;
 use crate::urn::Urn;
@@ -164,6 +164,10 @@ pub struct MilestoneDetail {
 pub struct PlanDetail {
     /// The revision's body in the blob store.
     pub body: Option<BlobRef>,
+    /// The proposal as submitted through the hub; none for a revision
+    /// imported from eawf 0.7.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Box<PlanRevisionProposal>>,
 }
 
 /// The fields of a Batch.

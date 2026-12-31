@@ -19,7 +19,14 @@
     },
     "milestone": {
       "$ref": "#/$defs/MilestoneKey",
-      "description": "The Milestone it belongs to; it must exist."
+      "description": "The Milestone it belongs to; it must exist and be PLANNED or ACTIVE."
+    },
+    "title": {
+      "description": "What the Batch delivers, at most 72 characters; none when absent.",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "required": [

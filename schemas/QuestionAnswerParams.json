@@ -45,7 +45,7 @@
       "type": "object"
     },
     "all_recommended": {
-      "description": "Whether every question that a bulk answer may cover takes its\nrecommended option.",
+      "description": "Whether every question that a bulk answer may cover takes its\nrecommended options; an approval and a question answered in\n`option_ids` never do.",
       "type": "boolean"
     },
     "channel": {

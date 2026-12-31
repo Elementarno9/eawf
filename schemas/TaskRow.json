@@ -1,5 +1,9 @@
 {
   "$defs": {
+    "BatchKey": {
+      "description": "A Batch key, `BAT-<NNNN>`.",
+      "type": "string"
+    },
     "CriterionKey": {
       "description": "A Criterion id, `c<N>`, unique only inside its Task.",
       "type": "string"
@@ -34,6 +38,14 @@
         }
       ]
     },
+    "GateArgv": {
+      "description": "The command line of a gate, program first; never empty.",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
     "RepoPath": {
       "description": "A repository-relative path with `/` separators; a directory ends with\n`/`. It cannot leave the repository, so a write claim or an evidence\ncitation names the same file on every platform.",
       "type": "string"
@@ -42,6 +54,13 @@
       "additionalProperties": false,
       "description": "One declared criterion of a Task.",
       "properties": {
+        "gate_ids": {
+          "description": "The ids of the Task's gates that prove it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "id": {
           "$ref": "#/$defs/CriterionKey",
           "description": "The criterion's id, unique inside its Task."
@@ -54,6 +73,25 @@
       "required": [
         "id",
         "text"
+      ],
+      "type": "object"
+    },
+    "TaskGate": {
+      "additionalProperties": false,
+      "description": "One gate of a Task: a command whose exit status proves the criteria\nthat name its id.",
+      "properties": {
+        "argv": {
+          "$ref": "#/$defs/GateArgv",
+          "description": "The command line, run without a shell."
+        },
+        "id": {
+          "description": "The id criteria list in `gate_ids`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "argv"
       ],
       "type": "object"
     },
@@ -131,9 +169,25 @@
   "additionalProperties": false,
   "description": "The local row of a Task. It declares a kind, or `origin: \"legacy\"` on a\nTask imported from 0.7.4, never both and never neither: the default\nkind applies to a plan that names none, and the store writes the\nresolved value.",
   "properties": {
+    "batch": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BatchKey"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "criteria": {
       "items": {
         "$ref": "#/$defs/TaskCriterion"
+      },
+      "type": "array"
+    },
+    "depends_on": {
+      "items": {
+        "$ref": "#/$defs/TaskKey"
       },
       "type": "array"
     },
@@ -146,6 +200,15 @@
           "type": "null"
         }
       ]
+    },
+    "exclusive": {
+      "type": "boolean"
+    },
+    "gates": {
+      "items": {
+        "$ref": "#/$defs/TaskGate"
+      },
+      "type": "array"
     },
     "intent": {
       "type": "string"

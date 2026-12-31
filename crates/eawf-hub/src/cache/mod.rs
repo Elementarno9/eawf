@@ -433,6 +433,7 @@ fn apply(tx: &Transaction<'_>, record: &Record) -> Result<(), CacheError> {
         | Body::EntityEdited(_)
         | Body::EntityStatus(_)
         | Body::PlanSubmitted(_)
+        | Body::PlanApplied(_)
         | Body::RecordAppended(_)
         | Body::EvidenceRecorded(_)
         | Body::RunPhase(_)

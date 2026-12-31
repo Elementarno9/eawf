@@ -19,7 +19,7 @@ use crate::server::Hub;
 use eawf_model::domain::{
     BatchCreateDoc, CreateRequest, EditFields, EditRequest, EditTarget, MilestoneCreateDoc,
     MutationResult, Receipt, RecordAppendRequest, RecordEvidenceAnswer, RecordEvidenceParams,
-    RunCreateDoc, TaskCreateDoc, TrackCreateDoc,
+    RunCreateDoc, TaskCreateDoc, TrackCreateDoc, hidden,
 };
 use eawf_model::error::{DomainError, ErrorCode, OkStatus, RefusedStatus};
 use eawf_model::keys::{MilestoneKey, ProjectCode};
@@ -28,8 +28,8 @@ use eawf_model::repo_ops::DomainEnvelope;
 use eawf_model::rows::{BatchRow, MilestoneRow, StoredMilestoneStatus, TaskRow, TrackRow};
 use eawf_model::run::{RunBinding, RunRecord};
 use eawf_model::status::{
-    Actor, BatchStatus, EntityRef, EntityStatus, GuardContext, MilestoneStatus, RunStatus,
-    TaskStatus, TrackStatus, TransitionOutcome, TransitionRequest, check_transition,
+    Actor, BatchStatus, EntityRef, EntityStatus, GuardContext, Lifecycle as _, MilestoneStatus,
+    RunStatus, TaskStatus, TrackStatus, TransitionOutcome, TransitionRequest, check_transition,
 };
 use eawf_model::urn::{EntityKey, Urn, UrnTarget};
 use eawf_store::error::StoreError;
@@ -90,13 +90,16 @@ pub const METHODS: &[Method] = &[
     },
 ];
 
+/// The most characters the title of a created Batch holds.
+const TITLE_MAX: usize = 72;
+
 /// The actor of a record whose request names none: the hub writes it for
 /// the client.
 const HUB_ACTOR: &str = "hub";
 
 /// Why a mutation wrote nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Stop {
+pub enum Stop {
     /// Domain rules refused it; answered with every refusal in `errors[]`.
     Refused(Vec<DomainError>),
     /// A file or a program failed; answered as the internal error.
@@ -151,7 +154,7 @@ enum Decided {
 }
 
 /// The steps of [`mutate`]: the receipt and whether it is a replay.
-async fn commit<D, E>(
+pub(crate) async fn commit<D, E>(
     hub: &Arc<Hub>,
     cwd: &Path,
     actor: &str,
@@ -207,7 +210,7 @@ where
 
 /// The refusal of a store failure while a mutation of `state` was written:
 /// a typed refusal with the store's code, never an internal error.
-fn store_refusal(state: &RepoState, error: &StoreError) -> Refusal {
+pub(crate) fn store_refusal(state: &RepoState, error: &StoreError) -> Refusal {
     Refusal::Domain(DomainError {
         code: error.code(),
         message: error.to_string(),
@@ -232,6 +235,7 @@ fn committed(operation: &str, receipt: Receipt, replayed: bool) -> Result<Value,
             receipt: Some(receipt),
             replayed,
             dry_run: false,
+            question: None,
         },
         Vec::new(),
     )
@@ -438,6 +442,19 @@ fn decide_transition(
             }));
         }
     };
+    if to == EntityStatus::Task(TaskStatus::Dropped)
+        && let Some(EntityRow::Task(row)) = index.row(EntityKind::Task, &key)
+        && let Some(batch) = &row.batch
+    {
+        return Err(refusal(
+            ErrorCode::TransitionGuardFailed,
+            &key,
+            format!("{key} is a Task of {batch}, and only a plan drops a Task that has a Batch"),
+            &format!(
+                "send a child plan that drops it with eawf plan submit; a plan drops a PLANNED Task, so first run eawf task edit {key} --to PLANNED"
+            ),
+        ));
+    }
     status_record(&request.entity, from, to, stamp)
 }
 
@@ -512,7 +529,8 @@ fn stored(key: &MilestoneKey, status: MilestoneStatus) -> Result<StoredMilestone
     })
 }
 
-fn not_found(key: &str) -> Refusal {
+/// The refusal of a key that names nothing in the repository.
+pub(crate) fn not_found(key: &str) -> Refusal {
     refusal(
         ErrorCode::IdentityNotFound,
         key,
@@ -627,6 +645,8 @@ fn create_milestone(call: Call) -> Reply {
                     description: spec.description,
                     status: StoredMilestoneStatus::try_from(MilestoneStatus::Planned)
                         .map_err(|derived| Refusal::Internal(derived.to_string()))?,
+                    branch: None,
+                    base: None,
                 }),
             ))
         },
@@ -638,6 +658,14 @@ fn create_batch(call: Call) -> Reply {
         call,
         "domain.batch.create",
         |spec: BatchCreateDoc| {
+            if let Some(problem) = spec.title.as_deref().and_then(title_problem) {
+                return Err(refusal(
+                    ErrorCode::SchemaValidationFailed,
+                    spec.key.as_str(),
+                    format!("the title of {} {problem}", spec.key),
+                    "give a title of one line, or leave it out",
+                ));
+            }
             Ok((
                 EntityRef::Batch(spec.key.clone()),
                 vec![EntityRef::Milestone(spec.milestone.clone())],
@@ -645,6 +673,7 @@ fn create_batch(call: Call) -> Reply {
                     key: spec.key,
                     milestone: spec.milestone,
                     status: BatchStatus::Planned,
+                    title: spec.title,
                 }),
             ))
         },
@@ -655,10 +684,22 @@ fn create_task(call: Call) -> Reply {
     Box::pin(create(call, "domain.task.create", |spec: TaskCreateDoc| {
         let kind = DeclaredKind::resolve(&spec.key, spec.kind.as_deref(), None)
             .map_err(Refusal::Domain)?;
+        if let Some(criterion) = spec.criteria.iter().find(|c| !c.gate_ids.is_empty()) {
+            return Err(refusal(
+                ErrorCode::SchemaValidationFailed,
+                spec.key.as_str(),
+                format!(
+                    "{}: criterion {} names a gate, and a created Task declares none",
+                    spec.key,
+                    criterion.id.as_str()
+                ),
+                "leave gate_ids out, or declare the gates in a plan",
+            ));
+        }
         Ok((
             EntityRef::Task(spec.key.clone()),
             Vec::new(),
-            EntityRow::Task(TaskRow {
+            EntityRow::Task(Box::new(TaskRow {
                 key: spec.key,
                 title: spec.title,
                 kind,
@@ -666,8 +707,12 @@ fn create_task(call: Call) -> Reply {
                 criteria: spec.criteria,
                 write_claims: spec.write_claims,
                 effort_bucket: spec.effort_bucket,
+                batch: None,
+                depends_on: Vec::new(),
+                gates: Vec::new(),
+                exclusive: false,
                 status: TaskStatus::Draft,
-            }),
+            })),
         ))
     }))
 }
@@ -788,6 +833,9 @@ where
                 if index.revision(parent_kind, &parent_key, runs).is_none() {
                     return Err(not_found(&parent_key));
                 }
+                if kind == EntityKind::Batch {
+                    takes_batches(index, parent, &parent_key, runs)?;
+                }
             }
             Ok(Body::EntityCreated(EntityCreated {
                 request: stamp,
@@ -796,6 +844,50 @@ where
         },
     )
     .await
+}
+
+/// What is wrong with `title` as the title of a created Batch, as the end of
+/// a sentence; `None` for a good one.
+fn title_problem(title: &str) -> Option<String> {
+    if title.trim().is_empty() {
+        Some("is blank".to_owned())
+    } else if title.chars().count() > TITLE_MAX {
+        Some(format!("is longer than {TITLE_MAX} characters"))
+    } else if title.chars().any(hidden) {
+        Some("holds a control, bidirectional or invisible character".to_owned())
+    } else {
+        None
+    }
+}
+
+/// Accepts the Milestone `milestone`, whose key is `key`, as the parent of a
+/// new Batch while it is PLANNED or ACTIVE.
+///
+/// # Errors
+///
+/// Refuses with `transition_guard_failed` a Milestone in any other status.
+fn takes_batches(
+    index: &Index,
+    milestone: &EntityRef,
+    key: &str,
+    runs: RunsLoaded,
+) -> Result<(), Refusal> {
+    let is = match index.status(milestone, runs) {
+        Some(CurrentStatus::Known(EntityStatus::Milestone(
+            MilestoneStatus::Planned | MilestoneStatus::Active,
+        ))) => return Ok(()),
+        Some(CurrentStatus::Known(EntityStatus::Milestone(status))) => {
+            format!("is {}", status.as_str())
+        }
+        Some(CurrentStatus::Legacy(raw)) => format!("is {raw}"),
+        Some(CurrentStatus::Known(_)) | None => "has no status".to_owned(),
+    };
+    Err(refusal(
+        ErrorCode::TransitionGuardFailed,
+        key,
+        format!("{key} {is}, and only a PLANNED or ACTIVE Milestone takes a new Batch"),
+        "name a PLANNED or ACTIVE Milestone; eawf milestone list shows them",
+    ))
 }
 
 /// The URN of `entity` in the repository `project`, in its collapsed form.
@@ -819,7 +911,7 @@ fn entity_urn(project: &ProjectCode, entity: &EntityRef) -> Result<Urn, eawf_mod
 /// canonical spelling ends with, read as each kind in turn, kept when the
 /// URN built for it is `urn`. `None` for a URN of no entity of this
 /// repository.
-fn subject_of(project: &ProjectCode, urn: &Urn) -> Option<EntityRef> {
+pub(crate) fn subject_of(project: &ProjectCode, urn: &Urn) -> Option<EntityRef> {
     let canonical = urn.to_string();
     let key = canonical.rsplit('/').next()?;
     let candidates = [

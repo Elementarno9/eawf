@@ -69,6 +69,13 @@
     "status": {
       "$ref": "#/$defs/BatchStatus",
       "description": "The Batch's status."
+    },
+    "title": {
+      "description": "What the Batch delivers; `None` when no one titled it.",
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "required": [

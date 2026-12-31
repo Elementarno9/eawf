@@ -518,4 +518,71 @@ mod tests {
         assert_eq!(heads[1].head, Head::Symbolic("refs/heads/good".to_owned()));
         Ok(())
     }
+
+    /// Runs git in `cwd` with no configuration of the user or the system, off
+    /// the runtime's workers, and returns its output.
+    #[cfg(target_os = "linux")]
+    async fn git(cwd: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        let output = tokio::process::Command::from(eawf_layout::process::command("git"))
+            .args(["-c", "user.name=eawf fixture", "-c", "user.email="])
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(format!("git {args:?}: {output:?}").into());
+        }
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    /// Waits until the snapshot `observer` holds has the ref `name` at `id`.
+    /// It is looked at without [`GitObserver::fresh`], which would check
+    /// again by itself, so only the file watch can bring it.
+    #[cfg(target_os = "linux")]
+    async fn followed(observer: &super::GitObserver, name: &str, id: &str) {
+        let holds = async || {
+            let latest = observer.inner.latest.lock().await;
+            latest.refs.iter().any(|at| at.name == name && at.id == id)
+        };
+        while !holds().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watcher_follows_a_branch_in_a_new_ref_folder() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let main = root.path();
+        let commit = ["commit", "--quiet", "--allow-empty", "-m", "first"];
+        git(main, &["init", "--quiet", "--initial-branch=main"]).await?;
+        git(main, &commit).await?;
+        let first = git(main, &["rev-parse", "HEAD"]).await?;
+        let watch = crate::watcher::FileWatch::start()?;
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(super::GIT_CALLS_PER_HUB));
+        let observer = super::GitObserver::start(main, Some(&watch), gate).await?;
+
+        // The branch creates refs/heads/feature/, which the watch adds once
+        // it appears.
+        git(main, &["branch", "feature/x"]).await?;
+        followed(&observer, "refs/heads/feature/x", &first).await;
+
+        // The commit moves no ref, and the move rewrites a file in the new
+        // folder only, so the folder's own watch is what can see it.
+        let tree = [
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "on feature",
+        ];
+        let second = git(main, &tree).await?;
+        git(main, &["update-ref", "refs/heads/feature/x", &second]).await?;
+        followed(&observer, "refs/heads/feature/x", &second).await;
+        Ok(())
+    }
 }

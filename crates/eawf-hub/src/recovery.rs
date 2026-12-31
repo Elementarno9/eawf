@@ -47,6 +47,7 @@ use crate::jail::review;
 use crate::journal::{self, Continuation};
 use crate::notice::{self, Cause};
 use crate::ops::dispatch::NoStart;
+use crate::ops::effect;
 use crate::registry::Refusal;
 use crate::repo_state::RepoState;
 use crate::scheduler::login::{self, Recorded};
@@ -84,12 +85,13 @@ pub struct Recovered {
     pub continuations: Vec<Continuation>,
 }
 
-/// Recovers every repository of `hub`'s registry whose log names a Run,
-/// after it removed the Run homes no Run reads any more and took up the
-/// login pauses of all of them. The repositories recover at the same time,
-/// as the hub serves no request before the last one is done. A repository that
-/// cannot be opened or recovered is logged and left for its first
-/// request, which serves it as before.
+/// Recovers every repository of `hub`'s registry whose log names a Run or a
+/// submitted plan, after it removed the Run homes no Run reads any more and
+/// took up the login pauses of all of them; the plans come last. The
+/// repositories recover at the same time, as the hub serves no request
+/// before the last one is done. A repository that cannot be opened or
+/// recovered is logged and left for its first request, which serves it as
+/// before.
 pub async fn at_boot(hub: &Arc<Hub>) {
     hub.workers.remove_unnamed_homes().await;
     let entries = match hub.registry.list() {
@@ -107,7 +109,7 @@ pub async fn at_boot(hub: &Arc<Hub>) {
             class: eawf_layout::Class::Managed,
         };
         let log = repo.runtime_path(RuntimeKind::Log);
-        match tokio::task::spawn_blocking(move || names_a_run(&log)).await {
+        match tokio::task::spawn_blocking(move || names_work(&log)).await {
             Ok(true) => {}
             Ok(false) => continue,
             Err(error) => {
@@ -163,6 +165,7 @@ pub async fn at_boot(hub: &Arc<Hub>) {
                     tracing::error!(project = project.as_str(), %error, "recovery failed");
                 }
             }
+            effect::at_boot(&hub, &state).await;
         });
     }
     while let Some(ended) = recovering.join_next().await {
@@ -172,10 +175,11 @@ pub async fn at_boot(hub: &Arc<Hub>) {
     }
 }
 
-/// Whether the log folder `log` names a Run: it holds a segment of the run
-/// stream, or a state segment that created a Run, as a Run that was never
-/// admitted leaves no line in the run stream.
-fn names_a_run(log: &Path) -> bool {
+/// Whether the log folder `log` names a Run or a submitted plan: it holds a
+/// segment of the run stream, or a state segment that created a Run, as a
+/// Run that was never admitted leaves no line in the run stream, or that
+/// holds a plan.
+fn names_work(log: &Path) -> bool {
     let Ok(entries) = fs::read_dir(log) else {
         return false;
     };
@@ -200,6 +204,7 @@ fn names_a_run(log: &Path) -> bool {
                 .any(|line| {
                     let line = String::from_utf8_lossy(&line);
                     line.contains("entity.created") && line.contains("\"RUN-")
+                        || line.contains("plan.submitted")
                 })
         })
     })
@@ -1548,6 +1553,7 @@ async fn read_facts(state: &RepoState) -> Result<Facts, RecoveryError> {
                 | Body::EntityEdited(_)
                 | Body::EntityStatus(_)
                 | Body::PlanSubmitted(_)
+                | Body::PlanApplied(_)
                 | Body::RecordAppended(_)
                 | Body::EvidenceRecorded(_)
                 | Body::RunPhase(_)
