@@ -256,6 +256,7 @@ mod tests {
         BatchStepDone::Dispatched(DispatchedRef {
             provider_session: "session".to_owned(),
             head: None,
+            had_changes: false,
         })
     }
 
@@ -283,6 +284,8 @@ mod tests {
     fn landed() -> Result<BatchStepDone, Box<dyn Error>> {
         Ok(BatchStepDone::Landed(LandedRef {
             sha: ObjectId::try_from(SHA.to_owned())?,
+            source: ObjectId::try_from(SHA.to_owned())?,
+            onto: ObjectId::try_from(SHA.to_owned())?,
         }))
     }
 
@@ -290,6 +293,9 @@ mod tests {
         Ok(BatchStepDone::Audited(AuditedRef {
             audit_run: "RUN-00000009".parse()?,
             verdict: Verdict::Pass,
+            round: 1,
+            commit: ObjectId::try_from(SHA.to_owned())?,
+            failed: Vec::new(),
         }))
     }
 

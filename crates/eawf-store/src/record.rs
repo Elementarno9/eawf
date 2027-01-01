@@ -12,6 +12,7 @@ use std::marker::PhantomData;
 
 use eawf_layout::Instance;
 use eawf_model::domain::AppendKind;
+use eawf_model::finding::Finding;
 use eawf_model::keys::{
     BatchKey, CriterionKey, Digest, JobKey, MilestoneKey, PlanRevisionKey, ProjectCode, RunKey,
     TaskKey, TrackKey,
@@ -610,6 +611,11 @@ pub struct DispatchedRef {
     /// absent on a line written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<ObjectId>,
+    /// Whether an earlier Run had left work then that no commit has: changes
+    /// in the worktree on a path the Task may write, or a saved patch with
+    /// one; also when nobody could tell. Absent when there was none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_changes: bool,
 }
 
 /// `ref` of a `reported` step.
@@ -650,18 +656,39 @@ pub struct GatedRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AuditedRef {
-    /// The audit's Run.
+    /// The auditor Run whose report was judged.
     pub audit_run: RunKey,
-    /// Its verdict.
+    /// The hub's verdict: `pass` or `fail`.
     pub verdict: Verdict,
+    /// The round of the audit, from 1.
+    pub round: u32,
+    /// The commit that was audited.
+    pub commit: ObjectId,
+    /// The gates that failed on that commit, in the order of the Batch's
+    /// Tasks; the last ones are left out when the line would get too long.
+    pub failed: Vec<FailedGate>,
+}
+
+/// A gate that failed in an audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FailedGate {
+    /// The Task that declares the gate.
+    pub task: TaskKey,
+    /// The gate's id in that Task.
+    pub gate: String,
 }
 
 /// `ref` of a `landed` step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LandedRef {
-    /// The landed commit.
+    /// The commit of the Milestone branch the Task's work is in.
     pub sha: ObjectId,
+    /// The commit of the Task branch that landed.
+    pub source: ObjectId,
+    /// Where the Milestone branch was before the landing.
+    pub onto: ObjectId,
 }
 
 /// A completed Batch step with the reference its name calls for.
@@ -1543,6 +1570,20 @@ pub struct EvidenceRecorded {
     pub summary: String,
 }
 
+/// `finding.recorded`: a finding of an audit or a review as it stands now. A
+/// later record of the same scope, lens and finding id replaces it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FindingRecorded {
+    /// What was audited or reviewed, such as a Batch.
+    pub scope_ref: Urn,
+    /// The Task the finding is about; absent for one about the whole scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskKey>,
+    /// The finding.
+    pub finding: Finding,
+}
+
 /// Declares [`Kind`] and [`Body`] from one row per kind, so a kind's wire
 /// name, stream and payload type cannot drift apart.
 macro_rules! kinds {
@@ -1646,6 +1687,8 @@ kinds! {
     RecordAppended(RecordAppended) = "record.appended", Some(StreamName::State);
     /// `evidence.recorded`.
     EvidenceRecorded(EvidenceRecorded) = "evidence.recorded", Some(StreamName::State);
+    /// `finding.recorded`.
+    FindingRecorded(Box<FindingRecorded>) = "finding.recorded", Some(StreamName::State);
     // The two largest payloads are boxed so every other record stays small.
     /// `run.open`.
     RunOpen(Box<RunOpen>) = "run.open", Some(StreamName::Run);
@@ -2090,6 +2133,7 @@ mod tests {
             ("EntityStatusSet", root::<EntityStatusSet>()),
             ("Envelope", root::<Envelope<Value>>()),
             ("EvidenceRecorded", root::<EvidenceRecorded>()),
+            ("FindingRecorded", root::<FindingRecorded>()),
             ("ImportAlias", root::<ImportAlias>()),
             ("JailPcCheck", root::<JailPcCheck>()),
             ("LegacyDecisionRecord", root::<LegacyDecisionRecord>()),

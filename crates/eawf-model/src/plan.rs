@@ -25,6 +25,9 @@ use crate::urn::{Urn, UrnError};
 /// The guard name of the refusal of a criterion that binds no gate.
 pub const UNGATED_CRITERION: &str = "ungated_criterion";
 
+/// The guard name of the refusal of a criterion that waives its gate.
+pub const WAIVED_CRITERION: &str = "waived_criterion";
+
 /// The guard name of the refusal of a gate id no gate of the Task declares.
 pub const UNRESOLVED_GATE: &str = "unresolved_gate";
 
@@ -210,6 +213,21 @@ pub enum EffortBucket {
     /// Extra large.
     #[serde(rename = "XL")]
     Xl,
+}
+
+impl EffortBucket {
+    /// Returns how many effort units the size `bucket` stands for. One unit is
+    /// 30 minutes of a worker at work. A Task without a size counts as `M`.
+    #[must_use]
+    pub const fn units(bucket: Option<Self>) -> f64 {
+        match bucket {
+            Some(Self::Xs) => 0.5,
+            Some(Self::S) => 2.0,
+            Some(Self::M) | None => 6.0,
+            Some(Self::L) => 16.0,
+            Some(Self::Xl) => 32.0,
+        }
+    }
 }
 
 /// An appetite as a bounded stretch of calendar time, in the unit declared.
@@ -429,7 +447,9 @@ pub struct CriterionSpec {
     /// Whether the criterion must pass.
     #[serde(default = "yes")]
     pub required: bool,
-    /// Why the criterion's gate is skipped, when it is.
+    /// Why the criterion's gate should be skipped. No gate is: a plan that
+    /// states a reason is refused, and only one an earlier pre-release
+    /// stored holds it.
     pub waiver_reason: Option<String>,
     /// The product-quality characteristic the criterion targets.
     pub quality_dimension: QualityDimension,
@@ -823,7 +843,8 @@ impl From<TaskUrn> for String {
 /// The rules: a Task kind outside the closed set (`task_kind_unknown`); a
 /// Task with more than [`MAX_CRITERIA_PER_TASK`] criteria (guard
 /// [`COMPLEXITY_CEILING`], entity ref the Task key); a criterion that binds
-/// no gate and is not attested (guard [`UNGATED_CRITERION`]); a gate id no
+/// no gate and is not attested (guard [`UNGATED_CRITERION`]); a criterion that
+/// states a waiver reason (guard [`WAIVED_CRITERION`]); a gate id no
 /// gate of the criterion's Task declares, one refusal per id (guard
 /// [`UNRESOLVED_GATE`]); a criterion whose text or measurable signal names,
 /// as a word, a Batch of the plan other than its Task's or a Task of the
@@ -857,7 +878,18 @@ pub fn check(proposal: &PlanRevisionProposal) -> Vec<DomainError> {
         for criterion in &task.criteria {
             let entity_ref = format!("{key}/{}", criterion.id);
             refusals.extend(scope_refusals(task, criterion, &entity_ref, &owners));
-            let entity_ref = format!("{key}/{}", criterion.id);
+            if criterion.waiver_reason.is_some() {
+                refusals.push(DomainError {
+                    code: ErrorCode::SchemaValidationFailed,
+                    message: format!(
+                        "{entity_ref}: the criterion states a waiver_reason, but a gate can't be waived"
+                    ),
+                    entity_ref: Some(entity_ref.clone()),
+                    guard: Some(WAIVED_CRITERION.to_owned()),
+                    remediation: "set waiver_reason to null, for a stored plan in a new revision that names it as parent_key; a criterion left unmet is answered by accepting with follow-ups"
+                        .to_owned(),
+                });
+            }
             match criterion.gate_coverage(&task.gates) {
                 GateCoverage::Resolved => {}
                 GateCoverage::Ungated => {

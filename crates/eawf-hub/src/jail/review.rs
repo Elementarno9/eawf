@@ -90,7 +90,7 @@ const UNAVAILABLE: &str = "a reviewer Run gets no reviewer Run of its own";
 const PROXY_TOOL: &str = "CONNECT";
 
 /// The operation that creates a reviewer Run.
-const REVIEW: &str = "runtime.run.review";
+pub(crate) const REVIEW: &str = "runtime.run.review";
 
 /// The operation that cancels a reviewer Run nobody waits for any more.
 const REVIEW_END: &str = "runtime.run.review.end";
@@ -332,6 +332,9 @@ impl Reviewer for RunReviewer {
             let review = Review {
                 of: run.requesting.clone(),
                 greeted: Arc::clone(&run.greeted),
+                tree: None,
+                waits: false,
+                lost: Arc::default(),
                 summary,
             };
             // On a task of its own, so a review dropped midway leaves no Run
@@ -357,12 +360,15 @@ impl Reviewer for RunReviewer {
     }
 }
 
-/// A reviewer Run that was created. Dropping it cancels the Run unless it
-/// ended.
-struct Opened {
-    hub: Arc<Hub>,
-    state: Arc<RepoState>,
-    run: RunKey,
+/// A reviewer or auditor Run that was created. Dropping it cancels the Run
+/// unless it ended.
+pub(crate) struct Opened {
+    /// The hub the Run is live on.
+    pub hub: Arc<Hub>,
+    /// Its repository.
+    pub state: Arc<RepoState>,
+    /// The Run.
+    pub run: RunKey,
 }
 
 impl Drop for Opened {
@@ -475,14 +481,16 @@ fn review_key(run: &RunKey) -> String {
     format!("review:{run}")
 }
 
-/// Whether the Run `run` of `index` is a reviewer Run: one created by a
-/// review, which only reads beside the Run it was asked for. It says so from
-/// the Run's first record on, before its `run.open` names its activity and
-/// parent. `runs` proves the Runs are held.
+/// Whether the Run `run` of `index` only reads and does none of the work of
+/// the Task it is bound to: a reviewer Run, created by a review beside the Run
+/// that asked, or the auditor Run of a Batch. It says so from the Run's first
+/// record on, before its `run.open` names its activity and parent. `runs`
+/// proves the Runs are held.
 pub(crate) fn is_reviewer(index: &Index, run: &RunKey, runs: RunsLoaded) -> bool {
-    index
-        .answered(&review_key(run), runs)
-        .is_some_and(|(_, receipt)| receipt.operation == REVIEW)
+    index.is_audit_run(run.as_str())
+        || index
+            .answered(&review_key(run), runs)
+            .is_some_and(|(_, receipt)| receipt.operation == REVIEW)
 }
 
 /// The answer to one reviewed request.

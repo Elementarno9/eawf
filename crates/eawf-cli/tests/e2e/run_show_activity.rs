@@ -199,7 +199,7 @@ fn plan(gates: &[&str]) -> TestResult<Body> {
 
 /// The path of the evidence file `name` of `run`.
 fn evidence_path(run: &str, name: &str) -> String {
-    format!("evidence/{run}/{name}.txt")
+    format!("evidence/{run}/ABC-0001/{name}.txt")
 }
 
 /// The record of the evidence file `name` of `run`, its digest all `digit`.
@@ -225,6 +225,31 @@ fn gated(run: &str, passed: bool, failed: &[&str]) -> TestResult<Body> {
         }),
         at: UtcMillis::try_from("2027-01-14T09:00:00.000Z".to_owned())?,
     }))
+}
+
+/// An auditor Run has a folder for each Task of its Batch.
+#[test]
+fn shows_no_evidence_from_the_folder_of_another_task() -> TestResult {
+    let file = |task: &str| format!("evidence/{RUN}/{task}/G-01.txt");
+    let cited = |path: String| -> TestResult<Body> {
+        Ok(Body::CriterionEvidence(CriterionEvidence {
+            task: "ABC-0001".parse()?,
+            criterion: "c1".parse()?,
+            path: path.try_into()?,
+            sha256: format!("sha256:{}", "a".repeat(64)).try_into()?,
+        }))
+    };
+
+    let (text, _) = shown(vec![
+        plan(&["G-01"])?,
+        cited(file("ABC-0001"))?,
+        cited(file("ABC-0002"))?,
+        gated(RUN, true, &[])?,
+    ])?;
+
+    assert!(text.contains(&file("ABC-0001")), "{text}");
+    assert!(!text.contains(&file("ABC-0002")), "{text}");
+    Ok(())
 }
 
 #[test]
@@ -288,8 +313,8 @@ fn shows_usage_budget_stalls_errors_and_grouped_denials() -> TestResult {
          stall: 2027-01-14T08:00:00.000Z, at least 1200 s\n\
          stall: 2027-01-14T09:10:00.500Z, at least 612 s, no end recorded\n\
          last error: gate\u{fffd}_shut: the \u{fffd}gate\u{fffd}\n  is shut\n\
-         gate G-01: passed, evidence evidence/RUN-00000001/G-01.txt\n\
-         gate G-02: failed, evidence evidence/RUN-00000001/G-02.txt\n\
+         gate G-01: passed, evidence evidence/RUN-00000001/ABC-0001/G-01.txt\n\
+         gate G-02: failed, evidence evidence/RUN-00000001/ABC-0001/G-02.txt\n\
          denied: rule.a  egress  public_host  9 times, last 2027-01-14T09:00:36.000Z\n\
          denied: rule.c  egress  public_host  8 times, last 2027-01-14T09:00:35.000Z\n\
          denied: rule.b  egress  public_host  8 times, last 2027-01-14T09:00:34.000Z\n\
@@ -483,9 +508,9 @@ fn shows_only_the_last_result_of_gates_that_ran_twice() -> TestResult {
         ])
     };
     let not_run = || error(RUN, "gates_not_run", "gates_not_run: no jail");
-    let first = "gate G-01: failed, evidence evidence/RUN-00000001/G-01.txt";
-    let first_passed = "gate G-01: passed, evidence evidence/RUN-00000001/G-01.txt";
-    let second = "gate G-02: passed, evidence evidence/RUN-00000001/G-02.txt";
+    let first = "gate G-01: failed, evidence evidence/RUN-00000001/ABC-0001/G-01.txt";
+    let first_passed = "gate G-01: passed, evidence evidence/RUN-00000001/ABC-0001/G-01.txt";
+    let second = "gate G-02: passed, evidence evidence/RUN-00000001/ABC-0001/G-02.txt";
     for before in [gated(RUN, false, &["G-01"])?, not_run()?] {
         let (text, activity) = twice(before, gated(RUN, true, &[])?)?;
         assert_eq!(gate_lines(&text), [first_passed, second]);
@@ -569,9 +594,9 @@ fn keeps_a_gate_id_on_its_line_and_finds_its_evidence() -> TestResult {
     assert_eq!(
         lines[0],
         "gate a b gate G: passed\u{fffd}: failed, evidence \
-         evidence/RUN-00000001/a%20b%0agate%20G%3a%20passed%1b.txt"
+         evidence/RUN-00000001/ABC-0001/a%20b%0agate%20G%3a%20passed%1b.txt"
     );
-    let second = format!("gate {long}: passed, evidence evidence/RUN-00000001/");
+    let second = format!("gate {long}: passed, evidence evidence/RUN-00000001/ABC-0001/");
     assert!(lines[1].starts_with(&second), "{text}");
     assert_eq!(lines[2], "gate bare: passed, evidence not recorded");
     Ok(())

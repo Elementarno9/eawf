@@ -181,7 +181,8 @@ impl TestHub {
     /// Starts `eawfd hub run --foreground` with `EAWF_HOME` at `home` and
     /// its working directory at `cwd`, and waits until ping answers ready.
     fn start(home: &Path, cwd: &Path) -> Result<Self, Box<dyn Error>> {
-        let child = Command::new(env!("CARGO_BIN_EXE_eawfd"))
+        let mut eawfd = Command::new(env!("CARGO_BIN_EXE_eawfd"));
+        let child = eawf_testkit::without_logins(&mut eawfd, &home.join("operator"))
             .args(["hub", "run", "--foreground"])
             .current_dir(cwd)
             .env("EAWF_HOME", home)

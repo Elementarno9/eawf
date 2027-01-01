@@ -460,6 +460,33 @@ async fn plan_refusals_of_a_criterion_id_used_twice_in_a_task() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_refusals_of_a_waived_gate_at_the_submit_and_of_a_stored_plan_at_the_apply()
+-> TestResult {
+    let fixture = Fixture::new().await?;
+    let mut waived = first_plan();
+    waived["body"]["tasks"][0]["criteria"][0]["waiver_reason"] = json!("no device");
+    let key = waived["body"]["tasks"][0]["urn"]
+        .as_str()
+        .and_then(|urn| urn.rsplit('/').next())
+        .ok_or("a Task key")?
+        .to_owned();
+    let refused = schema(&format!("{key}/c1"));
+    assert_eq!(fixture.submit_refusals(&waived).await?, refused);
+
+    // An earlier pre-release took such a plan, which is still read.
+    let proposal = serde_json::from_value(waived)?;
+    fixture
+        .commit(Body::PlanSubmitted(PlanSubmitted {
+            request: RequestStamp::new("submit", "earlier", &json!({}))?,
+            status: PlanRevisionStatus::Validated,
+            proposal: Box::new(proposal),
+        }))
+        .await?;
+    assert_eq!(fixture.apply_refusals("PRV-0001").await?, refused);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_refusals_of_a_gate_id_used_twice_in_a_task() -> TestResult {
     let fixture = Fixture::new().await?;
     let mut plan = first_plan();

@@ -2,7 +2,9 @@
 //! their policy, the Run record and the one Finding model.
 
 use eawf_model::error::{ErrorCode, ExitCode};
-use eawf_model::finding::{Finding, FindingDisposition, FindingKind, FindingLens, FindingSeverity};
+use eawf_model::finding::{
+    AuditVerdict, Finding, FindingDisposition, FindingKind, FindingLens, FindingSeverity,
+};
 use eawf_model::keys::{JobKey, RunKey, TaskKey};
 use eawf_model::kind::{DeclaredKind, TaskKind, TaskOrigin};
 use eawf_model::run::{
@@ -405,6 +407,78 @@ fn finding_one_model_refuses_an_unknown_field_and_a_malformed_id() {
     assert_refused::<Finding>(with(review_finding(), "round", json!(2)));
     assert_refused::<Finding>(with(audit_finding(), "id", json!("R0-01")));
     assert_refused::<Finding>(with(audit_finding(), "criterion_id", json!("CR-1")));
+}
+
+fn audit_verdict() -> Value {
+    json!({
+        "criteria": [{
+            "task": TASK,
+            "criterion": "c1",
+            "outcome": "not_attempted",
+            "evidence": null,
+        }],
+        "findings": [{
+            "task": null,
+            "criterion": null,
+            "kind": "defect",
+            "severity": "major",
+            "paths": ["src/lib.rs"],
+            "evidence": "src/lib.rs:12",
+        }],
+    })
+}
+
+#[test]
+fn audit_verdict_takes_null_or_no_optional_field_and_refuses_an_unknown_one() {
+    let full: AuditVerdict = serde_json::from_value(audit_verdict()).unwrap();
+    assert_eq!(serde_json::to_value(&full).unwrap(), audit_verdict());
+    for (pointer, field) in [
+        ("/criteria/0", "evidence"),
+        ("/findings/0", "task"),
+        ("/findings/0", "criterion"),
+    ] {
+        let mut value = audit_verdict();
+        let object = value.pointer_mut(pointer).unwrap().as_object_mut().unwrap();
+        object.remove(field);
+        assert_eq!(
+            serde_json::from_value::<AuditVerdict>(value).unwrap(),
+            full,
+            "{pointer}/{field}"
+        );
+    }
+    for pointer in ["", "/criteria/0", "/findings/0"] {
+        let mut value = audit_verdict();
+        value.pointer_mut(pointer).unwrap()["verdict"] = json!("pass");
+        assert_refused::<AuditVerdict>(value);
+    }
+}
+
+#[test]
+fn audit_verdict_refuses_a_missing_part_and_a_value_outside_its_form() {
+    for (pointer, field) in [
+        ("", "criteria"),
+        ("", "findings"),
+        ("/criteria/0", "task"),
+        ("/criteria/0", "criterion"),
+        ("/criteria/0", "outcome"),
+        ("/findings/0", "severity"),
+        ("/findings/0", "evidence"),
+    ] {
+        let mut value = audit_verdict();
+        let object = value.pointer_mut(pointer).unwrap().as_object_mut().unwrap();
+        object.remove(field);
+        assert_refused::<AuditVerdict>(value);
+    }
+    for (pointer, bad) in [
+        ("/criteria/0/outcome", json!("pass")),
+        ("/criteria/0/task", json!("1")),
+        ("/findings/0/severity", json!("info")),
+        ("/findings/0/paths/0", json!("../outside")),
+    ] {
+        let mut value = audit_verdict();
+        *value.pointer_mut(pointer).unwrap() = bad;
+        assert_refused::<AuditVerdict>(value);
+    }
 }
 
 #[test]

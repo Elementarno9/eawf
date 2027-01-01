@@ -564,7 +564,8 @@ impl DeepHome {
 
     /// Starts `eawfd hub run --foreground` in the home, its stderr piped.
     fn start(&mut self) -> io::Result<&mut std::process::Child> {
-        let child = eawf_layout::process::command(&self.eawfd)
+        let mut eawfd = eawf_layout::process::command(&self.eawfd);
+        let child = eawf_testkit::without_logins(&mut eawfd, &self.home.join("operator"))
             .args(["hub", "run", "--foreground"])
             .current_dir(&self.home)
             .env("EAWF_HOME", &self.home)

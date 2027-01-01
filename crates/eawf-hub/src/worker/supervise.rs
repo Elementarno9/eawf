@@ -59,8 +59,8 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::index::{EntityKind, is_terminal};
-use crate::jail::commit::{CommitError, GateJail, HOOK_LIMIT, Reported};
+use crate::index::is_terminal;
+use crate::jail::commit::{CommitError, GateJail, HOOK_LIMIT, Reported, commit_reported};
 use crate::jail::egress::{self, Egress};
 use crate::jail::gates::{self, GATE_LIMIT, GateError, GateSettings, Occupied, Proof};
 use crate::jail::judge;
@@ -69,9 +69,12 @@ use crate::jail::review::{Answered, REVIEW_LIMIT, Reviewer, Reviews, RunReviewer
 use crate::journal;
 use crate::ops::dispatch::run_status;
 use crate::ops::stalls::{Fired, StallWatch};
+use crate::recovery::{self, Recovering};
 use crate::registry::Identity;
 use crate::repo_state::RepoState;
 use crate::route::{Availability, Cause, Launch};
+use crate::scheduler::batch::Loops;
+use crate::scheduler::fix;
 use crate::scheduler::queue::Scheduler;
 use crate::server::Hub;
 use crate::worker::cli::argv::{TurnKind, turn_limit};
@@ -131,12 +134,10 @@ const GATE_PROXY_SOCKET: &str = "gate-proxy.sock";
 
 /// The home folder of the gate jail, in the Run home beside the worker's
 /// private home. The Run's own jail does not show it.
-#[cfg(target_os = "linux")]
 pub(crate) const GATE_HOME: &str = "gate-home";
 
 /// The gate jail's temporary folder and tool cache, in its home, so a hook
 /// neither sees nor changes what a worker left in its own.
-#[cfg(target_os = "linux")]
 pub(crate) const GATE_FOLDERS: [&str; 2] = ["tmp", "cache"];
 
 /// The relay program's name, shipped beside the hub.
@@ -296,6 +297,10 @@ pub struct Workers {
     pub(crate) certifying: tokio::sync::Mutex<()>,
     /// The Task worktrees gates run in, each for one call at a time.
     pub(crate) gated: Occupied,
+    /// The Batch loops of the repositories.
+    pub(crate) loops: Loops,
+    /// The Tasks whose work recovery finishes, which no dispatch may take.
+    pub(crate) recovering: Recovering,
     /// The live Runs, which each Run's [`LiveEntry`] shares.
     live: Arc<LiveRuns>,
 }
@@ -531,6 +536,8 @@ impl Workers {
             raising_login: tokio::sync::Mutex::new(()),
             certifying: tokio::sync::Mutex::new(()),
             gated: Occupied::default(),
+            loops: Loops::default(),
+            recovering: Recovering::default(),
             live: Arc::new(LiveRuns {
                 runs: Mutex::new(BTreeMap::new()),
                 count: watch::Sender::new(0),
@@ -1533,20 +1540,64 @@ pub(crate) struct Start {
     pub review: Option<Review>,
 }
 
-/// The review a reviewer Run is started for. It reads the worktree of the
-/// Run that asked beside that Run, so it gets nothing that follows the end
-/// of other Runs: no salvage turn, no commit and no retry.
+/// The review a reviewer Run is started for, or the audit an auditor Run is.
+/// It reads a worktree others work or worked in, so it gets nothing that
+/// follows the end of other Runs: no salvage turn, no commit and no retry.
 #[derive(Debug)]
 pub(crate) struct Review {
-    /// The Run whose call it reviews.
+    /// The Run whose call it reviews, or the last Run of the Task an auditor
+    /// is bound to.
     pub of: RunKey,
+    /// The worktree an auditor reads, which whoever asked made and removes;
+    /// `None` for a reviewer, which reads that of its Task.
+    pub tree: Option<TaskWorktree>,
     /// Set once its worker said hello.
     pub greeted: Arc<OnceLock<()>>,
+    /// Whether an auditor was routed on a login that is rate limited, as no
+    /// other is free sooner, and so waits for it.
+    pub waits: bool,
+    /// Set when the Run failed for its login, before `summary` drops.
+    pub lost: Arc<OnceLock<LoginLost>>,
     /// Takes the summary of its report once it ended COMPLETED, and `None`
-    /// once it ran and ended with no valid report. It drops unused when the
+    /// once it ran and ended with no valid report, for an auditor one with
+    /// another verdict than `pass` too. It drops unused when the
     /// Run could not decide: it never started, was cancelled, or its login
     /// took no more work.
     pub summary: oneshot::Sender<Option<String>>,
+}
+
+/// How the login of a Run kept it from its work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LoginLost {
+    /// It is rate limited, which a pause of the login holds.
+    Limited,
+    /// It is missing, expired or another one than the settings name.
+    Gone(String),
+}
+
+impl LoginLost {
+    /// Reads `ending`; `None` for one that has another cause.
+    fn of(ending: &Ending) -> Option<Self> {
+        let said = ending.error.as_ref();
+        let text = || said.map_or_else(String::new, |(_, message)| message.clone());
+        match ending.exit_class {
+            Some(RunExitClass::RateLimited) => Some(Self::Limited),
+            Some(RunExitClass::LoginExpired | RunExitClass::AuthMismatch) => {
+                Some(Self::Gone(text()))
+            }
+            _ => said
+                .is_some_and(|(code, _)| code == ErrorCode::LoginMissing.as_str())
+                .then(|| Self::Gone(text())),
+        }
+    }
+}
+
+impl Review {
+    /// Returns whether this is the audit of a Batch, which has a worktree of
+    /// its own, and not the review of one call.
+    pub(crate) const fn is_audit(&self) -> bool {
+        self.tree.is_some()
+    }
 }
 
 impl Start {
@@ -1651,8 +1702,18 @@ impl Ending {
     }
 }
 
+/// The verdict `verdict` of a worker as a step of its Batch holds it.
+pub(crate) const fn stored_verdict(verdict: Verdict) -> record::Verdict {
+    match verdict {
+        Verdict::Pass => record::Verdict::Pass,
+        Verdict::PassWithFollowups => record::Verdict::PassWithFollowups,
+        Verdict::Fail => record::Verdict::Fail,
+        Verdict::Blocked => record::Verdict::Blocked,
+    }
+}
+
 /// Whether `report` says the Task's work is done.
-const fn delivers(report: &AgentReport) -> bool {
+pub(crate) const fn delivers(report: &AgentReport) -> bool {
     match report.verdict {
         Verdict::Pass | Verdict::PassWithFollowups => true,
         Verdict::Fail | Verdict::Blocked => false,
@@ -1900,6 +1961,8 @@ pub(crate) async fn supervise(
     controls: Controls,
     status: &watch::Sender<RunStatus>,
 ) -> Option<(Start, Channels)> {
+    // What the Run comes to is for the loop of its Batch.
+    hub.workers.loops.follow(state);
     if let Some(retry) = &mut start.retry_of {
         // The login may have changed while the retry waited for admission.
         let provider = start.route.provider;
@@ -1929,12 +1992,24 @@ pub(crate) async fn supervise(
     let launched = SystemTime::now();
     let (ending, mut left) = supervise_run(hub, state, &start, controls, status).await;
     if let Some(review) = start.review {
-        let ran = left.auth.is_some() && gave_up(ending.exit_class);
-        let summary = ending
+        // A call is not held up for a worker that never spoke; an audit gets
+        // one more Run for it.
+        let is_audit = review.is_audit();
+        let spoke = left.auth.is_some() || is_audit;
+        if let Some(lost) = LoginLost::of(&ending) {
+            let _ = review.lost.set(lost);
+        }
+        let ran = spoke && gave_up(ending.exit_class);
+        let report = ending
             .report
-            .filter(|_| ending.status == RunStatus::Completed)
-            .map(|report| report.summary);
-        if summary.is_some() || ran {
+            .filter(|_| ending.status == RunStatus::Completed);
+        // An auditor is told to end with `pass`, whatever it found, so what
+        // comes with another verdict is not what it was asked for.
+        let (is_odd, summary) = match report {
+            Some(report) if is_audit && report.verdict != Verdict::Pass => (true, None),
+            report => (false, report.map(|report| report.summary)),
+        };
+        if summary.is_some() || ran || is_odd {
             // The Run that asked may have ended meanwhile.
             let _ = review.summary.send(summary);
         }
@@ -2266,8 +2341,8 @@ struct RunContext<'a> {
     /// The Run's reviews and their verdict cache.
     reviews: &'a Reviews,
     /// The commit the Task's worktree was at before the Run's first worker,
-    /// set for a Task with a Batch.
-    head: OnceLock<ObjectId>,
+    /// and whether it held changes then, set for a Task with a Batch.
+    head: OnceLock<(ObjectId, bool)>,
     /// The loopback port the Run's egress proxy listens on.
     #[cfg(not(target_os = "linux"))]
     proxy_port: u16,
@@ -2350,9 +2425,14 @@ async fn work(
         .repo()
         .worktree(&run.start.task.as_str().to_lowercase());
     let task = run.start.task.clone();
+    let own = run
+        .start
+        .review
+        .as_ref()
+        .and_then(|review| review.tree.clone());
     // The worktree is the one of the Run under review: were it gone, a new
     // one would be nobody's.
-    if run.start.review.is_some() && !path.exists() {
+    if run.start.review.is_some() && own.is_none() && !path.exists() {
         let message = format!("{task} has no worktree to review in");
         return (
             Ending::refused("worktree_unavailable", message),
@@ -2361,7 +2441,11 @@ async fn work(
     }
     let made = {
         let main = main.clone();
-        tokio::task::spawn_blocking(move || worktree::ensure(&main, &path, &task)).await
+        tokio::task::spawn_blocking(move || match own {
+            Some(tree) => worktree::verify_pointers(&tree, &main).map(|()| tree),
+            None => worktree::ensure(&main, &path, &task),
+        })
+        .await
     };
     let tree = match made {
         // The macOS and Windows jails match resolved paths, and git names
@@ -2389,7 +2473,7 @@ async fn work(
         }
     };
     if run.start.batch.is_some() {
-        match worktree_head(&main, &tree).await {
+        match worktree_head(run.state, &tree, &run.start.task).await {
             Ok(head) => {
                 run.head.get_or_init(|| head);
             }
@@ -2472,21 +2556,34 @@ async fn work(
     (ending, left)
 }
 
-/// Reads the commit the branch of the Task worktree `tree` of the main
-/// checkout `main` is at.
+/// Reads the commit the branch of the worktree `tree` of `task` in `state` is
+/// at, and whether an earlier Run left work on a path the Task may write: a
+/// change in the worktree that no commit has, or one in a saved patch.
 ///
 /// # Errors
 ///
-/// Returns why git named none.
-async fn worktree_head(main: &Path, tree: &TaskWorktree) -> Result<ObjectId, String> {
-    let (main, branch) = (main.to_path_buf(), format!("refs/heads/{}", tree.branch));
+/// Returns why git named no commit or cannot tell, or the log cannot be read.
+async fn worktree_head(
+    state: &RepoState,
+    tree: &TaskWorktree,
+    task: &TaskKey,
+) -> Result<(ObjectId, bool), String> {
+    let runs = state.load_runs().await.map_err(|error| error.to_string())?;
+    let is_saved = !recovery::saved_work(state, runs, task).await.is_empty();
+    let main = state.repo().main_root.clone();
+    let claims = state.read(|index| index.write_claims(task.as_str()).to_vec());
+    let (root, branch) = (tree.path.clone(), format!("refs/heads/{}", tree.branch));
     let read = tokio::task::spawn_blocking(move || {
-        eawf_git::repo::branch_commit(&main, &branch, eawf_git::CALL_LIMIT)
+        let head = eawf_git::repo::branch_commit(&main, &branch, eawf_git::CALL_LIMIT)
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("{branch} names no commit"))
+            .ok_or_else(|| format!("{branch} names no commit"))?;
+        let changed = eawf_git::commit::changed_paths(&root).map_err(|error| error.to_string())?;
+        let is_work = |path: &Vec<u8>| fix::is_claimed(&claims, &String::from_utf8_lossy(path));
+        Ok::<_, String>((head, changed.iter().any(is_work)))
     });
-    let head = read.await.map_err(|error| error.to_string())??;
-    ObjectId::try_from(head).map_err(|error| error.to_string())
+    let (head, is_left) = read.await.map_err(|error| error.to_string())??;
+    let head = ObjectId::try_from(head).map_err(|error| error.to_string())?;
+    Ok((head, is_left || is_saved))
 }
 
 /// Commits the paths the report of a Run that ended COMPLETED lists, in
@@ -2535,24 +2632,6 @@ async fn commit(
     if !delivers(report) {
         return;
     }
-    let claims = run.state.read(|index| {
-        if let Some(record::EntityRow::Task(row)) = index.row(EntityKind::Task, start.task.as_str())
-        {
-            row.write_claims.clone()
-        } else {
-            Vec::new()
-        }
-    });
-    let reported = Reported {
-        batch: batch.clone(),
-        task: start.task.clone(),
-        run: start.run.clone(),
-        main: main.to_path_buf(),
-        tree: tree.clone(),
-        paths: report.changed_paths.clone(),
-        claims,
-        message: format!("{}\n\n{}", start.title, report.summary),
-    };
     let gate = Writable::of(run.folders, tree).and_then(|_| {
         gate_jail(
             run.workers,
@@ -2580,13 +2659,11 @@ async fn commit(
         drop(proxy);
         run.decisions.seal()
     };
-    let committed = crate::jail::commit::commit_reported(
-        run.state,
-        reported,
-        gate,
-        controls.cancelled(),
-        sealed,
-    )
+    let committed = async {
+        let reported = reported(run.state, start, &batch, tree, report).await?;
+        let cancelled = controls.cancelled();
+        commit_reported(run.state, reported, gate, cancelled, sealed).await
+    }
     .await;
     let error = match committed {
         Ok(committed) => return prove(run, tree, (batch, committed.sha), ending, controls).await,
@@ -2595,6 +2672,9 @@ async fn commit(
     };
     ending.commit_refused = true;
     if !matches!(error, CommitError::Unrecorded(_)) {
+        for body in hook_output(run.workers, &start.run, &error) {
+            run.recorder.write(body).await;
+        }
         run.recorder
             .error(error.code().to_owned(), error.to_string())
             .await;
@@ -2611,6 +2691,136 @@ async fn commit(
         ending.salvaged = settled.salvaged;
         ending.error = Some(("denial_unrecorded".to_owned(), unrecorded.to_string()));
     }
+}
+
+/// The most bytes of the output of a pre-commit hook that a Run records.
+const HOOK_OUTPUT_MAX: usize = 4 << 10;
+
+/// The records of `run` that hold the end of what the pre-commit hook printed
+/// when it refused the commit, as `error` says, without the secrets of the
+/// environment of `workers`; none for another error. The next worker of the
+/// Task reads them.
+pub(crate) fn hook_output(workers: &Workers, run: &RunKey, error: &CommitError) -> Vec<Body> {
+    let CommitError::PreCommit { output, .. } = error else {
+        return Vec::new();
+    };
+    let secrets = Secrets::of(&workers.env);
+    let text = error_output::scrubbed(output.as_bytes(), false, &secrets);
+    let start = text.ceil_char_boundary(text.len().saturating_sub(HOOK_OUTPUT_MAX));
+    error_output::messages(&text[start..])
+        .into_iter()
+        .map(|message| {
+            Body::RunError(RunError {
+                run: run.clone(),
+                code: "pre_commit_output".to_owned(),
+                class: ErrorSide::Worker,
+                message,
+                diagnostic_ref: None,
+            })
+        })
+        .collect()
+}
+
+/// The commit that `report` of the Run `start` of `batch` asks for in its Task
+/// worktree `tree` of the repository `state`.
+///
+/// # Errors
+///
+/// Returns [`CommitError::NotBegun`] when the log cannot be read.
+async fn reported(
+    state: &RepoState,
+    start: &Start,
+    batch: &BatchKey,
+    tree: &TaskWorktree,
+    report: &AgentReport,
+) -> Result<Reported, CommitError> {
+    let runs = state.load_runs().await.map_err(CommitError::NotBegun)?;
+    let (claims, merged, worked_since) = state.read(|index| {
+        (
+            index.write_claims(start.task.as_str()).to_vec(),
+            fix::merged(index, runs, &start.task),
+            fix::worked_since(index, runs, batch, (&start.task, &start.run)),
+        )
+    });
+    Ok(Reported {
+        batch: batch.clone(),
+        task: start.task.clone(),
+        run: start.run.clone(),
+        main: state.repo().main_root.clone(),
+        tree: tree.clone(),
+        paths: report.changed_paths.clone(),
+        claims,
+        message: format!("{}\n\n{}", start.title, report.summary),
+        merged,
+        worked_since,
+    })
+}
+
+/// Commits in the Task worktree `tree` what `report` lists, the report an
+/// earlier hub stored for the Run `start` of `batch` in `state` and stopped
+/// before its commit had each record. No worker starts: the pre-commit hook
+/// runs in the gate jail of the Run, in a Run home that goes when this ends.
+/// No cancel ends it, as the Run is over.
+///
+/// Returns the commit.
+///
+/// # Errors
+///
+/// As [`crate::jail::commit::commit_reported`], and [`CommitError::Jail`] also
+/// when the Run home cannot be made.
+pub(crate) async fn commit_ended(
+    workers: &Workers,
+    state: &Arc<RepoState>,
+    start: &Start,
+    batch: &BatchKey,
+    (tree, report): (&TaskWorktree, &AgentReport),
+) -> Result<ObjectId, CommitError> {
+    let unavailable = |error: &dyn std::fmt::Display| {
+        CommitError::Jail(eawf_jail::LaunchError::JailUnavailable {
+            backend: eawf_jail::Backend::for_host(),
+            reason: error.to_string(),
+        })
+    };
+    // Without it the hook would count as one that failed.
+    #[cfg(target_os = "linux")]
+    crate::jail::backend_ready(workers.confinement, &workers.bwrap)?;
+    let binding = RunBinding::Task(start.task.clone());
+    let digest = JailPolicy::compile(start.profile, start.activity, &binding).digest();
+    let digest = digest.map_err(|error| unavailable(&error))?;
+    let home = workers.run_home(state.project(), &start.run);
+    private_folders()
+        .create(&home)
+        .map_err(|error| unavailable(&error))?;
+    let committed = async {
+        let decisions = Arc::new(Decisions::new(
+            start.run.clone(),
+            store_activity(start.activity),
+            digest,
+            Arc::clone(state),
+            home.join(GATE_HOME)
+                .join(GATE_FOLDERS[0])
+                .join(REFUSAL_FILE),
+        ));
+        let (gate, proxy) = gate_jail(
+            workers,
+            &state.repo().main_root,
+            &home,
+            tree,
+            (state.project(), &start.run),
+            &gate_settings(start),
+            &decisions,
+        )?;
+        let sealed = move || {
+            drop(proxy);
+            decisions.seal()
+        };
+        let reported = reported(state, start, batch, tree, report).await?;
+        let cancelled = std::future::pending();
+        commit_reported(state, reported, gate, cancelled, sealed).await
+    }
+    .await;
+    workers.remove_run_home(state.project(), &start.run).await;
+    committed.map(|committed| committed.sha)
 }
 
 /// Runs the gates of the Run's Task on `commit`, which the hub made of its
@@ -2648,7 +2858,7 @@ async fn prove(
 }
 
 /// What the gate jails of the Run `start` are made from.
-fn gate_settings(start: &Start) -> GateSettings {
+pub(crate) fn gate_settings(start: &Start) -> GateSettings {
     GateSettings {
         activity: start.activity,
         profile: start.profile,
@@ -3557,8 +3767,9 @@ struct Steps<'a> {
     batch: &'a BatchKey,
     task: &'a TaskKey,
     run: &'a RunKey,
-    /// The commit the worktree was at before the Run's first worker.
-    head: Option<&'a ObjectId>,
+    /// The commit the worktree was at before the Run's first worker, and
+    /// whether an earlier Run left work; `None` when nobody looked.
+    head: Option<&'a (ObjectId, bool)>,
     /// The session the worker was started for.
     session: String,
     /// Whether the worker's session is open.
@@ -3586,7 +3797,8 @@ impl Steps<'_> {
         if stands != Some(true) {
             self.journal(BatchStepDone::Dispatched(DispatchedRef {
                 provider_session: session.to_owned(),
-                head: self.head.cloned(),
+                head: self.head.map(|(head, _)| head.clone()),
+                had_changes: self.head.is_none_or(|(_, had_changes)| *had_changes),
             }))
             .await;
         }
@@ -3597,12 +3809,7 @@ impl Steps<'_> {
     async fn reported(&mut self, report: &AgentReport) {
         let session = self.session.clone();
         self.opened(&session).await;
-        let verdict = match report.verdict {
-            Verdict::Pass => record::Verdict::Pass,
-            Verdict::PassWithFollowups => record::Verdict::PassWithFollowups,
-            Verdict::Fail => record::Verdict::Fail,
-            Verdict::Blocked => record::Verdict::Blocked,
-        };
+        let verdict = stored_verdict(report.verdict);
         self.journal(BatchStepDone::Reported(ReportedRef { verdict }))
             .await;
     }
@@ -4769,6 +4976,7 @@ pub(crate) mod tests {
             write_claims: &[],
             in_batch: false,
             left: &packet::Left::Files(left.iter().map(new).collect()),
+            lost: None,
             reason: None,
             jail: None,
         })?)
@@ -10053,7 +10261,10 @@ tail -n +2 '{dir}/lines'
         };
         let review = super::Review {
             of: requesting,
+            tree: None,
             greeted,
+            waits: false,
+            lost: Arc::default(),
             summary,
         };
 
@@ -10625,7 +10836,7 @@ printf 'listed\n' > listed.txt
             .map(drop)
     }
 
-    mod dispatch_guards {
+    pub(crate) mod dispatch_guards {
         use super::*;
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10665,7 +10876,7 @@ printf 'listed\n' > listed.txt
 
         /// The proposal `key` for MLS-0001, a child of `parent`, which drops
         /// the Tasks `dropped` and adds nothing.
-        fn proposal(key: &str, parent: Option<&str>, dropped: &[&str]) -> Value {
+        pub(crate) fn proposal(key: &str, parent: Option<&str>, dropped: &[&str]) -> Value {
             let urn = |kind: &str, key: &str| ["eawf", "://ABC/", kind, "/", key].concat();
             let dropped: Vec<Value> = dropped
                 .iter()
@@ -11261,7 +11472,7 @@ printf 'listed\n' > listed.txt
             );
             assert!(
                 text.ends_with(
-                    "; ABC-0001 is FAILED, and no command of this version moves a FAILED Task"
+                    "; ABC-0001 is FAILED, and the fix loop starts another Run of it or asks you"
                 ),
                 "{text}"
             );
@@ -11320,6 +11531,39 @@ exec sleep 45"#,
             moved_through(&fixture, TASK, &["CLAIMED", "RUNNING", "FAILED"]).await?;
             let errors = fixture.of("run.error", &run)?;
             assert_eq!(errors[0]["code"], "pre_commit_failed", "{errors:?}");
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn record_the_end_of_what_a_hook_printed_without_a_key() -> TestResult {
+            const KEY: &str = "made-up-value-of-a-key";
+            let fixture = Fixture::with(editing_worker()?, SUBSCRIPTION, |workers| {
+                workers.env.insert("OPENAI_API_KEY".into(), KEY.into());
+            })
+            .await?;
+            plan(&fixture, &[planned(TASK, &["listed.txt"])]).await?;
+            let hook = format!(
+                "#!/bin/sh\necho first\nfor i in $(seq 400); do echo 'a line of it'; done\necho 'the last has {KEY} in it'\nexit 3\n"
+            );
+            install_hook(&fixture.main, &hook)?;
+
+            let run = fixture.run().await?;
+            fixture.ended(&run).await?;
+            moved_through(&fixture, TASK, &["CLAIMED", "RUNNING", "FAILED"]).await?;
+
+            let mut errors = fixture.of("run.error", &run)?;
+            let refused = errors.pop().ok_or("no error")?;
+            assert_eq!(refused["code"], "pre_commit_failed");
+            let mut printed = String::new();
+            for error in &errors {
+                assert_eq!(error["code"], "pre_commit_output");
+                assert_eq!(error["class"], "worker");
+                printed.push_str(error["message"].as_str().ok_or("no message")?);
+            }
+            assert!(!printed.contains(KEY), "{printed}");
+            assert!(!printed.contains("first"), "{printed}");
+            assert!(printed.contains("the last has "), "{printed}");
+            assert!((3_000..=4 << 10).contains(&printed.len()), "{printed}");
             Ok(())
         }
 
@@ -11897,7 +12141,8 @@ exec sleep 45"#,
         let evidence = repo_at(&fixture.main).local(eawf_layout::LocalKind::Evidence)?;
         let mut texts = std::collections::BTreeMap::new();
         for (id, _) in gates {
-            let file = evidence.join(proof.run.as_str()).join(format!("{id}.txt"));
+            let folder = evidence.join(proof.run.as_str()).join(proof.task.as_str());
+            let file = folder.join(format!("{id}.txt"));
             texts.insert((*id).to_owned(), fs::read_to_string(file)?);
         }
         Ok((ran.failed, texts))
@@ -11947,6 +12192,43 @@ exec sleep 45"#,
         let decided = fixture.of("sandbox_decision", "RUN-00000001")?;
         let refused = decided.iter().filter(|row| row["decision"] == "deny");
         assert_eq!(refused.count(), 1, "{decided:?}");
+        Ok(())
+    }
+
+    /// The jail of a worker shows the same worktree and git folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs /usr/bin/bwrap and the user's systemd"]
+    async fn gate_jail_under_bwrap_shows_the_copy_of_a_saved_patch_and_not_the_patch() -> TestResult
+    {
+        let fixture = jailed_fixture().await?;
+        let repo = repo_at(&fixture.main);
+        let saved = repo
+            .runtime(RuntimeKind::Recovery)?
+            .join("RUN-00000001.patch");
+        let work = "diff --git a/work b/work\nnew file mode 100644\n--- /dev/null\n+++ b/work\n@@ -0,0 +1 @@\n+the work\n";
+        fs::write(&saved, work)?;
+        let gated = Gated::new(&fixture).await?;
+        let offered = crate::recovery::offer_patch(
+            &fixture.main,
+            &gated.tree.path,
+            &gated.start.task,
+            std::slice::from_ref(&saved),
+        )?;
+        let Some(packet::Lost::Saved(copy)) = offered else {
+            return Err(format!("no copy was made: {offered:?}").into());
+        };
+        let (gate, _proxy) = gated.gate_jail(&fixture)?;
+        let cat = |file: &Path| {
+            let args = [file.as_os_str().to_owned()];
+            let mut command = gate.jail.command(&gate.hub, "cat".as_ref(), &args)?;
+            Ok::<_, Box<dyn Error>>(command.stdin(std::process::Stdio::null()).output()?)
+        };
+
+        let hidden = cat(&saved)?;
+        let hidden = String::from_utf8_lossy(&hidden.stderr);
+        assert!(hidden.contains("No such file or directory"), "{hidden}");
+        let shown = cat(&copy)?;
+        assert_eq!(shown.stdout, work.as_bytes(), "{shown:?}");
         Ok(())
     }
 
@@ -12262,6 +12544,131 @@ exit 0
                 jail.workspace
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_verdict_comes_from_a_jail_that_only_reads_the_audited_worktree() -> TestResult {
+        let fixture = Fixture::new(scenario("report")?, SUBSCRIPTION).await?;
+        let mut gated = Gated::new(&fixture).await?;
+        let path = repo_at(&fixture.main).worktree("audit-bat-0001");
+        let branch = format!(".git/refs/heads/{MILESTONE_BRANCH}");
+        let head = fs::read_to_string(fixture.main.join(branch))?;
+        let tree =
+            eawf_git::worktree::make_audit(&fixture.main, &path, MILESTONE_BRANCH, head.trim())?;
+        gated.start.activity = super::Activity::Review;
+        let jail = run_jail(
+            &fixture.hub.workers,
+            &fixture.main,
+            &gated.folders,
+            &Writable::of(&gated.folders, &tree)?,
+            (&fixture.project, &gated.start),
+            &gated.start.program,
+            None,
+        );
+        assert!(
+            matches!(
+                &jail.workspace,
+                eawf_jail::Workspace::ReadOnlyWorktree { path: read, .. } if *read == path
+            ),
+            "{:?}",
+            jail.workspace
+        );
+        Ok(())
+    }
+
+    /// A Batch with the one landed Task ABC-0002, whose gate writes in the
+    /// worktree as a build does, audited by a worker in the jail that calls its criterion met only when it read the file of the
+    /// commit and could write neither to the worktree nor to its git folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs /usr/bin/bwrap and the user's systemd"]
+    async fn audit_verdict_of_an_auditor_under_bwrap_that_cannot_write_the_worktree() -> TestResult
+    {
+        use eawf_store::record;
+
+        let fake = fake_worker()?;
+        let profile = fake.parent().ok_or("no parent")?;
+        let Launcher::Program(mut worker) = shell_worker(
+            r#"
+outcome=unmet
+if [ -s .gitignore ] && ! echo planted > planted && ! echo planted >> .gitignore \
+  && ! echo planted > "$(git rev-parse --git-dir)/planted"; then outcome=met; fi
+"$0" report | sed "s|\"summary\":\"[^\"]*\"|\"summary\":\"{\\\\\"criteria\\\\\":[{\\\\\"task\\\\\":\\\\\"ABC-0002\\\\\",\\\\\"criterion\\\\\":\\\\\"c1\\\\\",\\\\\"outcome\\\\\":\\\\\"$outcome\\\\\",\\\\\"evidence\\\\\":null}],\\\\\"findings\\\\\":[]}\"|g"
+"#,
+        )?
+        else {
+            return Err("the worker is no program".into());
+        };
+        worker.folders = vec![profile.to_path_buf()];
+        let relay = eawf_testkit::binary::sibling("eawf-jail-relay", profile)?;
+        let instance = own_instance()?;
+        let layer = format!(
+            "{SUBSCRIPTION}[routing.routes]\n\
+             \"review/auditor\" = {{ provider = \"claude\", model = \"claude-opus-5-5\", effort = \"high\" }}\n"
+        );
+        let fixture = Fixture::with(Launcher::Program(worker), &layer, |workers| {
+            workers.confinement = Confinement::Jail;
+            workers.relay = relay;
+            use_systemd(workers, instance);
+        })
+        .await?;
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let branch = format!(".git/refs/heads/{MILESTONE_BRANCH}");
+        let head = fs::read_to_string(fixture.main.join(branch))?;
+        let head = head.trim();
+        let digest = format!("sha256:{}", "0".repeat(64));
+        for body in [
+            record::Body::PlanApplied(serde_json::from_value(json!({
+                "plan": "PRV-0001",
+                "milestone": {
+                    "key": "MLS-0001", "track": "TRK-CORE", "title": "m", "description": "",
+                    "status": "ACTIVE", "branch": MILESTONE_BRANCH, "base": head,
+                },
+                "batches": [
+                    {"key": "BAT-0001", "milestone": "MLS-0001", "status": "ACTIVE", "title": "b"},
+                ],
+                "tasks": [{
+                    "key": "ABC-0002", "title": "t", "kind": "feature", "origin": null,
+                    "intent": "i", "write_claims": [], "batch": "BAT-0001",
+                    "gates": [{"id": "G-01", "argv": ["sh", "-c", "echo built > built"]}],
+                    "criteria": [{"id": "c1", "text": "it works", "gate_ids": ["G-01"]}],
+                    "status": "COMPLETED",
+                }],
+                "cancelled": [],
+            }))?),
+            record::Body::EntityCreated(serde_json::from_value(json!({
+                "request": {
+                    "operation": "runtime.task.dispatch", "idempotency_key": "work",
+                    "digest": digest,
+                },
+                "entity": {"kind": "run", "row": {
+                    "key": "RUN-00000001", "task_key": "ABC-0002", "job_key": null,
+                    "status": "COMPLETED", "exit_class": null, "salvaged": false,
+                    "retry_of": null, "interrupted_cause": null, "worktree_disposition": null,
+                }},
+            }))?),
+            record::Body::BatchStep(serde_json::from_value(json!({
+                "batch": "BAT-0001", "task": "ABC-0002", "run": "RUN-00000001",
+                "step": "landed",
+                "ref": {"sha": head, "source": head, "onto": head}, "at": "2026-01-01T00:00:01.000Z",
+            }))?),
+        ] {
+            let actor = "hub".to_owned();
+            state.submit(NewRecord { actor, body })?.await?;
+        }
+
+        let audited = crate::scheduler::audit::audit(
+            &fixture.hub,
+            &state,
+            &"BAT-0001".parse()?,
+            std::num::NonZeroU32::MIN,
+            &head.to_owned().try_into()?,
+        )
+        .await?;
+
+        assert_eq!(audited.verdict, record::Verdict::Pass, "{audited:?}");
         Ok(())
     }
 

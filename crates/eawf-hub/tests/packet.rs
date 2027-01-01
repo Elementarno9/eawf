@@ -56,6 +56,7 @@ impl Values {
             claims: vec!["src/a".parse()?, "docs/".parse()?],
             left: Left::Files(vec![file("src/a/new.rs", Change::New)]),
             reason: Some(Reason {
+                orders: Vec::new(),
                 cause: "The gate failed.".to_owned(),
                 output: "assertion failed".to_owned(),
             }),
@@ -86,6 +87,7 @@ impl Values {
             write_claims: &self.claims,
             in_batch: false,
             left: &self.left,
+            lost: None,
             reason: self.reason.as_ref(),
             jail,
         })
@@ -243,6 +245,7 @@ fn packet_shows_the_code_of_a_character_that_hides_or_reorders_text() -> TestRes
         values.criteria[0].text.clone_from(&text);
         values.left = Left::Files(vec![file(&text, Change::New)]);
         values.reason = Some(Reason {
+            orders: Vec::new(),
             cause: text.clone(),
             output: text.clone(),
         });
@@ -303,6 +306,7 @@ fn packet_keeps_hostile_text_inside_its_part() -> TestResult {
     values.claims = vec![attack.parse()?];
     values.left = Left::Files(vec![file(&attack, Change::Changed)]);
     values.reason = Some(Reason {
+        orders: Vec::new(),
         cause: attack.clone(),
         output: attack.clone(),
     });
@@ -347,6 +351,7 @@ fn packet_limits_cut_the_file_list_first_and_count_what_is_missing() -> TestResu
     let mut values = Values::full()?;
     let output = "é line of output\n".repeat(1000);
     values.reason = Some(Reason {
+        orders: Vec::new(),
         cause: "The gate failed.".to_owned(),
         output: output.clone(),
     });
@@ -377,6 +382,7 @@ fn packet_limits_cut_the_middle_of_the_output_next() -> TestResult {
         values.left = Left::Files(many_files());
         let output = format!("first\n{}last", unit.repeat(100_000));
         values.reason = Some(Reason {
+            orders: Vec::new(),
             cause: "The gate failed.".to_owned(),
             output: output.clone(),
         });
@@ -423,6 +429,7 @@ fn packet_limits_take_a_packet_of_the_exact_size_and_refuse_one_byte_more() -> T
     values.intent = "x".repeat(PACKET_MAX - rest - 2000);
     values.left = Left::Files(many_files());
     values.reason = Some(Reason {
+        orders: Vec::new(),
         cause: "The gate failed.".to_owned(),
         output: "output\n".repeat(20_000),
     });
@@ -433,6 +440,7 @@ fn packet_limits_take_a_packet_of_the_exact_size_and_refuse_one_byte_more() -> T
 #[test]
 fn packet_limits_take_whole_parts_that_fill_the_packet_to_the_last_byte() -> TestResult {
     let output = Reason {
+        orders: Vec::new(),
         cause: "The gate failed.".to_owned(),
         output: "short".to_owned(),
     };

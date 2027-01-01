@@ -2,7 +2,23 @@
 //! protocol over standard input and output and plays one named scenario,
 //! so no test needs a provider login.
 //!
-//! Usage: `fake-worker <scenario>`.
+//! Usage: `fake-worker <scenario>`, `fake-worker audit <folder>`,
+//! `fake-worker work|fail|blocked <path>...` or
+//! `fake-worker <entry> --sdk-dir <folder>`.
+//!
+//! The last form is the command line the hub gives Node.js, so a copy of this
+//! program named `node` stands in for a Claude worker. It reads the packet in
+//! its Run contract and knows nothing else of its work:
+//!
+//! - For a Task it writes the first write claim that is a file, with the key
+//!   of the Task in it, and ends as `report` with that path and with each
+//!   criterion of the packet met. A line `fake: <behaviour>` in the intent
+//!   picks another end: `unlisted` changes a second file beside that one and
+//!   does not report it, `blocked` ends as the scenario of that name, and
+//!   `crash` does so once the file is written.
+//! - For an audit it ends as `report` with a verdict that calls each criterion
+//!   of each Task met.
+//! - A packet without what this needs is an error.
 //!
 //! Every scenario but `wrong_auth`, `no_login` and `no_login_report` opens
 //! with a `hello` naming a plan login, then forwards a provider `system` `init` message as an `event`.
@@ -24,21 +40,29 @@
 //! | `oom` | one assistant turn, then it writes to 256 MiB of memory, which a smaller memory cap kills out of memory; uncapped, exit status 4 |
 //! | `sleep` | one `event` per hub message read, holding it under `message`, until a `cancel` or the end of input |
 //! | `usage` | three assistant turns, a `success` result with their summed usage, and the `report` |
+//! | `audit` | it saves its first input line as `told-<n>` in `<folder>`, `<n>` the first free number from 1, then ends as `report` with the text of `summary-<n>` there as the summary; with no such file, as `crash` |
+//! | `work` | as `report`, naming each `<path>` as one it changed |
+//! | `fail` | as `work`, with the verdict `fail` and the criterion not met |
+//! | `blocked` | as `fail`, with the verdict `blocked` and a question set titled "Pick the parser" |
 //!
 //! Every line written is flushed at once, so a reader sees it while the
 //! worker runs. The hub messages `sleep` reads are not answered.
 //!
 //! Exit status: 0 when the scenario ends as scripted; 3 for `crash`; 4
 //! for an `oom` no memory cap killed; 1
-//! when standard output cannot be written or `sleep` reads a line that is
-//! no hub message; 2 on a bad command line, printing the usage and the
+//! when standard output cannot be written, `sleep` reads a line that is
+//! no hub message or a packet lacks a part; 2 on a bad command line, printing the usage and the
 //! scenario names to standard error.
 
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eawf_model::keys::CriterionKey;
+use eawf_model::finding::{AuditVerdict, AuditedCriterion};
+use eawf_model::keys::{CriterionKey, TaskKey};
+use eawf_model::question::QuestionSet;
+use eawf_model::rows::RepoPath;
 use eawf_model::seal::Outcome;
 use eawf_model::worker::{
     AgentReport, AuthSource, CacheTtl, CriterionReport, Hello, HubControl, HubToWorker,
@@ -70,6 +94,25 @@ const UNCAPPED_STATUS: u8 = 4;
 /// The memory `oom` writes to: enough to pass a test's small cap, little
 /// enough to be harmless uncapped.
 const OOM_BYTES: usize = 256 << 20;
+
+/// The scenario that takes a folder.
+const AUDIT: &str = "audit";
+
+/// The scenarios that take paths, each with the verdict of its report.
+const WORKS: [(&str, Verdict); 3] = [
+    ("work", Verdict::Pass),
+    ("fail", Verdict::Fail),
+    ("blocked", Verdict::Blocked),
+];
+
+/// The option by which the hub names the SDK folder to Node.js.
+const SDK_DIR: &str = "--sdk-dir";
+
+/// What begins the line of an intent that picks a behaviour.
+const BEHAVIOUR: &str = "fake: ";
+
+/// The summary of every report but that of an audit.
+const SUMMARY: &str = "The fake worker played its scenario.";
 
 /// The size of one page `oom` writes to, so each page is backed.
 const PAGE_BYTES: usize = 4096;
@@ -120,6 +163,29 @@ const SCENARIOS: [(&str, Scenario); 16] = [
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut worker = Worker {
+        out: io::stdout().lock(),
+        sent: 0,
+        changed: Vec::new(),
+        verdict: Verdict::Pass,
+        criteria: None,
+    };
+    if let [_, option, _] = args.as_slice()
+        && option == SDK_DIR
+    {
+        return ended(launched(io::stdin().lock(), &mut worker));
+    }
+    if let [name, folder] = args.as_slice()
+        && name == AUDIT
+    {
+        return ended(audit(Path::new(folder), &mut worker));
+    }
+    if let [name, paths @ ..] = args.as_slice()
+        && let Some((_, verdict)) = WORKS.iter().find(|(known, _)| known == name)
+    {
+        worker.verdict = *verdict;
+        return ended(work(paths, &mut worker));
+    }
     let scenario = match args.as_slice() {
         [name] => SCENARIOS
             .iter()
@@ -129,15 +195,19 @@ fn main() -> ExitCode {
     };
     let Some(scenario) = scenario else {
         let names: Vec<&str> = SCENARIOS.iter().map(|&(name, _)| name).collect();
-        eprintln!("usage: fake-worker <scenario>");
+        let works = WORKS.map(|(name, _)| name).join("|");
+        eprintln!(
+            "usage: fake-worker <scenario> | {AUDIT} <folder> | {works} <path>... | <entry> {SDK_DIR} <folder>"
+        );
         eprintln!("scenarios: {}", names.join(" "));
         return ExitCode::from(2);
     };
-    let mut worker = Worker {
-        out: io::stdout().lock(),
-        sent: 0,
-    };
-    match play(scenario, &mut worker) {
+    ended(play(scenario, &mut worker))
+}
+
+/// The exit status of a scenario that came to `played`; an error is printed.
+fn ended(played: io::Result<ExitCode>) -> ExitCode {
+    match played {
         Ok(status) => status,
         Err(error) => {
             eprintln!("fake-worker: {error}");
@@ -173,8 +243,10 @@ fn play(scenario: Scenario, worker: &mut Worker<impl Write>) -> io::Result<ExitC
     worker.hello(auth)?;
     worker.init()?;
     match scenario {
-        Scenario::Report | Scenario::WrongAuth | Scenario::NoLoginReport => worker.finish(1)?,
-        Scenario::Usage => worker.finish(3)?,
+        Scenario::Report | Scenario::WrongAuth | Scenario::NoLoginReport => {
+            worker.finish(1, SUMMARY)?
+        }
+        Scenario::Usage => worker.finish(3, SUMMARY)?,
         Scenario::NoReport => {
             worker.assistant(None)?;
             worker.result("success", 1, None)?;
@@ -209,12 +281,237 @@ fn play(scenario: Scenario, worker: &mut Worker<impl Write>) -> io::Result<ExitC
     Ok(ExitCode::SUCCESS)
 }
 
+/// Plays one turn of `audit` in `folder`.
+///
+/// # Errors
+///
+/// Returns the error of reading or writing a line or a file.
+fn audit(folder: &Path, worker: &mut Worker<impl Write>) -> io::Result<ExitCode> {
+    let mut told = String::new();
+    io::stdin().lock().read_line(&mut told)?;
+    let mut number = 1;
+    while folder.join(format!("told-{number}")).exists() {
+        number += 1;
+    }
+    std::fs::write(folder.join(format!("told-{number}")), told)?;
+    let summary = folder.join(format!("summary-{number}"));
+    if !summary.exists() {
+        return play(Scenario::Crash, worker);
+    }
+    worker.hello(AuthSource::Subscription)?;
+    worker.init()?;
+    worker.finish(1, &std::fs::read_to_string(summary)?)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Plays `report` for the changed `paths`.
+///
+/// # Errors
+///
+/// Returns the error of writing a line, and that of a path no report may
+/// name.
+fn work(paths: &[String], worker: &mut Worker<impl Write>) -> io::Result<ExitCode> {
+    for path in paths {
+        let path = RepoPath::try_from(path.clone()).map_err(io::Error::other)?;
+        worker.changed.push(path);
+    }
+    play(Scenario::Report, worker)
+}
+
+/// Does what the packet of the Run contract asks for, the first line of
+/// `input`.
+///
+/// # Errors
+///
+/// Returns the error of reading or writing a line or a file, and `InvalidData`
+/// for a contract or a packet that lacks what the work needs.
+fn launched(mut input: impl BufRead, worker: &mut Worker<impl Write>) -> io::Result<ExitCode> {
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    let contract: Value = serde_json::from_str(&line)?;
+    let field = |name: &str| {
+        let value = contract[name].as_str();
+        value.ok_or_else(|| lacks(&format!("the Run contract has no {name}")))
+    };
+    let (packet, folder) = (field("prompt")?, Path::new(field("cwd")?));
+    if packet.starts_with("# Audit of ") {
+        worker.criteria = Some(Vec::new());
+        let verdict = serde_json::to_string(&all_met(packet)?)?;
+        worker.hello(AuthSource::Subscription)?;
+        worker.init()?;
+        worker.finish(1, &verdict)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let asked = Asked::read(packet)?;
+    let file = asked
+        .claims
+        .iter()
+        .find(|claim| !claim.ends_with('/') && !folder.join(claim).is_dir())
+        .ok_or_else(|| lacks("the packet claims no file"))?;
+    let behaviour = asked.behaviour.as_deref();
+    let scenario = match behaviour {
+        None | Some("unlisted") => Scenario::Report,
+        Some("blocked") => {
+            worker.verdict = Verdict::Blocked;
+            Scenario::Report
+        }
+        Some("crash") => Scenario::Crash,
+        Some(other) => return Err(lacks(&format!("no behaviour is named {other:?}"))),
+    };
+    let text = format!("{}\n", asked.task);
+    let path = folder.join(file);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, &text)?;
+    if behaviour == Some("unlisted") {
+        std::fs::write(folder.join(format!("{file}.unlisted")), &text)?;
+    }
+    let file = RepoPath::try_from(file.clone()).map_err(io::Error::other)?;
+    worker.changed.push(file);
+    worker.criteria = Some(asked.criteria);
+    play(scenario, worker)
+}
+
+/// The error of a contract or a packet that is wrong as `what` says.
+fn lacks(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+/// What the packet of a Task asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct Asked {
+    /// The Task.
+    task: TaskKey,
+    /// What its intent has after [`BEHAVIOUR`].
+    behaviour: Option<String>,
+    /// Its criteria.
+    criteria: Vec<CriterionKey>,
+    /// The paths it may change.
+    claims: Vec<String>,
+}
+
+impl Asked {
+    /// Reads `packet`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidData` when it names no Task, no criterion or no write
+    /// claim, and the error of one in a form this program does not read.
+    fn read(packet: &str) -> io::Result<Self> {
+        let first = packet.lines().next().unwrap_or_default();
+        let task = first
+            .strip_prefix("# Task ")
+            .ok_or_else(|| lacks("the packet names no Task"))?;
+        let asked = Self {
+            task: task.parse().map_err(io::Error::other)?,
+            behaviour: part(packet, "## Intent")
+                .find_map(|line| line.strip_prefix("> ")?.strip_prefix(BEHAVIOUR))
+                .map(str::to_owned),
+            criteria: criteria(part(packet, "## Criteria"))?,
+            claims: part(packet, "## Write claims")
+                .filter_map(|line| line.strip_prefix("- "))
+                .map(unquoted)
+                .collect::<io::Result<_>>()?,
+        };
+        if asked.criteria.is_empty() {
+            return Err(lacks("the packet has no criterion"));
+        }
+        if asked.claims.is_empty() {
+            return Err(lacks("the packet has no write claim"));
+        }
+        Ok(asked)
+    }
+}
+
+/// The verdict that calls each criterion met that the packet of an audit names.
+///
+/// # Errors
+///
+/// Returns `InvalidData` when it names no Task, or one without a criterion.
+fn all_met(packet: &str) -> io::Result<AuditVerdict> {
+    let mut found = Vec::new();
+    for heading in packet.lines().filter(|line| line.starts_with("## Task ")) {
+        let words = heading.trim_start_matches("## Task ");
+        let task = words.split_once(": ").map_or(words, |parts| parts.0);
+        let task: TaskKey = task.parse().map_err(io::Error::other)?;
+        let listed = part(packet, heading)
+            .skip_while(|line| *line != "Criteria:")
+            .skip(2)
+            .take_while(|line| !line.is_empty());
+        let criteria = criteria(listed)?;
+        if criteria.is_empty() {
+            return Err(lacks(&format!("the packet has no criterion of {task}")));
+        }
+        found.extend(criteria.into_iter().map(|criterion| AuditedCriterion {
+            task: task.clone(),
+            criterion,
+            outcome: Outcome::Met,
+            evidence: Some("fake-worker audit".to_owned()),
+        }));
+    }
+    if found.is_empty() {
+        return Err(lacks("the packet names no Task"));
+    }
+    Ok(AuditVerdict {
+        criteria: found,
+        findings: Vec::new(),
+    })
+}
+
+/// The lines of `packet` below its line `heading`, up to the next heading.
+fn part<'p>(packet: &'p str, heading: &str) -> impl Iterator<Item = &'p str> {
+    packet
+        .lines()
+        .skip_while(move |line| *line != heading)
+        .skip(1)
+        .take_while(|line| !line.starts_with('#'))
+}
+
+/// The criteria the items of `lines` name.
+///
+/// # Errors
+///
+/// Returns the key error of an item that begins with no criterion.
+fn criteria<'p>(lines: impl Iterator<Item = &'p str>) -> io::Result<Vec<CriterionKey>> {
+    lines
+        .filter_map(|line| line.strip_prefix("- "))
+        .map(|item| {
+            let id = item.split_once(": ").map_or(item, |parts| parts.0);
+            id.parse().map_err(io::Error::other)
+        })
+        .collect()
+}
+
+/// The text a packet has in double quotes as `text`.
+///
+/// # Errors
+///
+/// Returns `InvalidData` for one with an escape, which no fixture needs.
+fn unquoted(text: &str) -> io::Result<String> {
+    text.strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+        .filter(|text| !text.contains('\\'))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            lacks(&format!(
+                "the packet has a path this worker cannot read: {text}"
+            ))
+        })
+}
+
 /// The writing end of the protocol.
 struct Worker<W> {
     /// Where the lines go.
     out: W,
     /// The provider messages forwarded so far, which numbers their ids.
     sent: u64,
+    /// The paths its report names as changed.
+    changed: Vec<RepoPath>,
+    /// The verdict of its report.
+    verdict: Verdict,
+    /// The criteria its report names; `None` for `c1` alone.
+    criteria: Option<Vec<CriterionKey>>,
 }
 
 impl<W: Write> Worker<W> {
@@ -321,12 +618,24 @@ impl<W: Write> Worker<W> {
         }))
     }
 
-    /// Plays `turns` assistant turns, a `success` result and the report.
-    fn finish(&mut self, turns: u64) -> io::Result<()> {
+    /// Plays `turns` assistant turns, a `success` result and the report
+    /// with `summary`.
+    fn finish(&mut self, turns: u64, summary: &str) -> io::Result<()> {
         for _ in 0..turns {
             self.assistant(None)?;
         }
-        let report = report()?;
+        let mut report = report(summary)?;
+        report.changed_paths.clone_from(&self.changed);
+        report.verdict = self.verdict;
+        if let Some(criteria) = &self.criteria {
+            report.criteria = criteria.iter().cloned().map(met).collect();
+        }
+        if matches!(self.verdict, Verdict::Fail | Verdict::Blocked) {
+            report.criteria[0].outcome = Outcome::Unmet;
+        }
+        if self.verdict == Verdict::Blocked {
+            report.question_set = Some(questions()?);
+        }
         self.result("success", turns, Some(serde_json::to_value(&report)?))?;
         self.send(&WorkerToHub::Report(Box::new(ReportMessage { report })))
     }
@@ -379,24 +688,253 @@ fn usage(turns: u64) -> Value {
     })
 }
 
-/// The report of a Run that met its one criterion.
+/// The question set of a `blocked` report.
+///
+/// # Errors
+///
+/// Returns the error of a set that is none any more.
+fn questions() -> io::Result<QuestionSet> {
+    let scope = ["eawf", "://ABC/task/ABC-0001"].concat();
+    Ok(serde_json::from_value(json!({
+        "key": "QSET-0001", "revision": 1, "title": "Pick the parser",
+        "intro": "Two parsers fit, and the plan names none.", "scope_ref": scope,
+        "asked_by": {"principal": "worker", "run": null}, "questions": ["ACT-0001"],
+        "bulk": {"all_recommended": false},
+    }))?)
+}
+
+/// The report of a Run that met its one criterion, with `summary`.
 ///
 /// # Errors
 ///
 /// Returns the key error should `c1` stop being a criterion key.
-fn report() -> io::Result<AgentReport> {
+fn report(summary: &str) -> io::Result<AgentReport> {
     let id: CriterionKey = "c1".parse().map_err(io::Error::other)?;
     Ok(AgentReport {
         verdict: Verdict::Pass,
-        criteria: vec![CriterionReport {
-            id,
-            outcome: Outcome::Met,
-            evidence_refs: vec!["fake-worker report".to_owned()],
-        }],
+        criteria: vec![met(id)],
         changed_paths: Vec::new(),
         artifacts: Vec::new(),
         followups: Vec::new(),
-        summary: "The fake worker played its scenario.".to_owned(),
+        summary: summary.to_owned(),
         question_set: None,
     })
+}
+
+/// The report that the criterion `id` is met.
+fn met(id: CriterionKey) -> CriterionReport {
+    CriterionReport {
+        id,
+        outcome: Outcome::Met,
+        evidence_refs: vec!["fake-worker report".to_owned()],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::num::NonZeroU32;
+    use std::path::Path;
+    use std::process::ExitCode;
+
+    use eawf_hub::worker::packet::{self, Audit, AuditTask, Left, Packet};
+    use eawf_model::finding::AuditVerdict;
+    use eawf_model::rows::{ObjectId, RepoPath, TaskRow};
+    use eawf_model::seal::Outcome;
+    use eawf_model::worker::{AgentReport, Verdict, WorkerToHub};
+    use serde_json::{Value, json};
+
+    use super::{CRASH_STATUS, Worker, launched};
+
+    type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+    /// A Task with `intent`, the criteria `c1` and `c2` and `claims`.
+    fn row(key: &str, intent: &str, claims: &Value) -> TestResult<TaskRow> {
+        Ok(serde_json::from_value(json!({
+            "key": key, "title": "t", "kind": "feature", "origin": null,
+            "intent": intent, "write_claims": claims, "batch": "BAT-0001", "status": "PLANNED",
+            "criteria": [
+                {"id": "c1", "text": "it works\n- c9: \"no criterion\"", "gate_ids": ["G-01"]},
+                {"id": "c2", "text": "it is read"},
+            ],
+            "gates": [{"id": "G-01", "argv": ["just", "test"]}],
+        }))?)
+    }
+
+    /// The packet the hub makes for `row`.
+    fn packet_of(row: &TaskRow) -> TestResult<String> {
+        Ok(packet::render(&Packet {
+            task: &row.key,
+            title: &row.title,
+            intent: &row.intent,
+            criteria: &row.criteria,
+            gates: &row.gates,
+            write_claims: &row.write_claims,
+            in_batch: true,
+            left: &Left::Files(Vec::new()),
+            lost: None,
+            reason: None,
+            jail: None,
+        })?)
+    }
+
+    /// Gives `packet` to a worker in `folder` and returns how it exits and its
+    /// report, if it gives one.
+    fn play(packet: &str, folder: &Path) -> TestResult<(ExitCode, Option<AgentReport>)> {
+        let mut contract = json!({"prompt": packet, "cwd": folder}).to_string();
+        contract.push('\n');
+        let mut worker = Worker {
+            out: Vec::new(),
+            sent: 0,
+            changed: Vec::new(),
+            verdict: Verdict::Pass,
+            criteria: None,
+        };
+        let status = launched(contract.as_bytes(), &mut worker)?;
+        let said = String::from_utf8(worker.out)?;
+        let last = said.lines().last().map(WorkerToHub::parse).transpose()?;
+        let report = match last {
+            Some(WorkerToHub::Report(message)) => Some(message.report),
+            _ => None,
+        };
+        Ok((status, report))
+    }
+
+    /// The criteria of `report`, each with its outcome.
+    fn outcomes(report: &AgentReport) -> Vec<(&str, Outcome)> {
+        let criteria = report.criteria.iter();
+        criteria.map(|one| (one.id.as_str(), one.outcome)).collect()
+    }
+
+    #[test]
+    fn writes_the_first_file_it_may_and_reports_each_criterion_met() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        std::fs::create_dir(folder.path().join("docs"))?;
+        let claims = json!(["notes/", "docs", "src/new/a.txt", "src/b.txt"]);
+        // A heading and a claim that stand in text are none.
+        let intent = "why\n## Write claims\n- \"src/other.txt\"";
+
+        let (status, report) = play(
+            &packet_of(&row("ABC-0007", intent, &claims)?)?,
+            folder.path(),
+        )?;
+
+        assert_eq!(status, ExitCode::SUCCESS);
+        let report = report.ok_or("no report")?;
+        assert_eq!(report.verdict, Verdict::Pass);
+        let changed: Vec<&str> = report.changed_paths.iter().map(RepoPath::as_str).collect();
+        assert_eq!(changed, ["src/new/a.txt"]);
+        assert_eq!(
+            outcomes(&report),
+            [("c1", Outcome::Met), ("c2", Outcome::Met)]
+        );
+        let written = std::fs::read_to_string(folder.path().join("src/new/a.txt"))?;
+        assert_eq!(written, "ABC-0007\n");
+        assert!(!folder.path().join("src/b.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn plays_the_behaviour_its_intent_names() -> TestResult {
+        let played = |behaviour: &str| {
+            let folder = tempfile::tempdir()?;
+            let intent = format!("why\nfake: {behaviour}");
+            let row = row("ABC-0001", &intent, &json!(["a"]))?;
+            let (status, report) = play(&packet_of(&row)?, folder.path())?;
+            assert!(folder.path().join("a").exists(), "{behaviour}");
+            let has_more = folder.path().join("a.unlisted").exists();
+            Ok::<_, Box<dyn Error>>((status, report, has_more))
+        };
+
+        let (_, report, has_more) = played("unlisted")?;
+        let report = report.ok_or("no report")?;
+        assert!(has_more);
+        assert_eq!(
+            (report.verdict, report.changed_paths.len()),
+            (Verdict::Pass, 1)
+        );
+
+        let (_, report, has_more) = played("blocked")?;
+        let report = report.ok_or("no report")?;
+        assert!(!has_more);
+        assert_eq!(report.verdict, Verdict::Blocked);
+        assert!(report.question_set.is_some());
+
+        let (status, report, _) = played("crash")?;
+        assert_eq!(status, ExitCode::from(CRASH_STATUS));
+        assert_eq!(report, None);
+
+        assert!(played("dance").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_packet_without_claims_or_criteria() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let whole = row("ABC-0001", "why", &json!(["a"]))?;
+        let mut no_claims = whole.clone();
+        no_claims.write_claims.clear();
+        let mut no_criteria = whole.clone();
+        no_criteria.criteria.clear();
+        let mut no_file = whole;
+        no_file.write_claims = row("ABC-0001", "why", &json!(["src/"]))?.write_claims;
+        for row in [no_claims, no_criteria, no_file] {
+            assert!(play(&packet_of(&row)?, folder.path()).is_err(), "{row:?}");
+        }
+        assert_eq!(std::fs::read_dir(folder.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn calls_each_criterion_of_each_audited_task_met() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let rows = [
+            row("ABC-0001", "why\n## Task ABC-0009: \"none\"", &json!(["a"]))?,
+            row("ABC-0002", "why", &json!(["b"]))?,
+        ];
+        let tasks: Vec<AuditTask<'_>> = rows
+            .iter()
+            .map(|row| AuditTask {
+                row,
+                gates: Vec::new(),
+                kept: vec!["refs/eawf/kept/ABC-0001/RUN-00000001".to_owned()],
+                left_out: vec!["c9: none".to_owned()],
+            })
+            .collect();
+        let (from, to) = (
+            ObjectId::try_from("1".repeat(40))?,
+            ObjectId::try_from("2".repeat(40))?,
+        );
+        let text = packet::audit(&Audit {
+            batch: &"BAT-0001".parse()?,
+            round: NonZeroU32::MIN,
+            range: (&from, &to),
+            tasks: &tasks,
+            changed: &[],
+            deleted: &[],
+            diffs: &[],
+            open: &[],
+            fixed: &[],
+            since: None,
+            jail: None,
+        })?;
+
+        let (_, report) = play(&text, folder.path())?;
+
+        let report = report.ok_or("no report")?;
+        assert!(report.criteria.is_empty() && report.changed_paths.is_empty());
+        let said: AuditVerdict = serde_json::from_str(&report.summary)?;
+        let met: Vec<String> = said
+            .criteria
+            .iter()
+            .filter(|one| one.outcome == Outcome::Met)
+            .map(|one| format!("{} {}", one.task, one.criterion))
+            .collect();
+        assert_eq!(
+            met,
+            ["ABC-0001 c1", "ABC-0001 c2", "ABC-0002 c1", "ABC-0002 c2"]
+        );
+        assert!(said.findings.is_empty());
+        Ok(())
+    }
 }

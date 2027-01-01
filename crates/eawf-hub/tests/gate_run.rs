@@ -132,6 +132,8 @@ impl Fixture {
         let identity = Identity::running(instance.clone(), home);
         let mut workers = Workers::host(&identity);
         workers.operator_home = base.join("operator");
+        workers.user_config = base.join("config.toml");
+        workers.claude_token = base.join("token");
         workers.env.clear();
         fs::create_dir_all(&workers.operator_home)?;
         let settings = Settings::new(WriterInfo {
@@ -160,6 +162,16 @@ impl Fixture {
     /// Plans the Task with `gates`, the ids and command lines, and `criteria`,
     /// the ids with the gates each names.
     async fn plan(&self, gates: &[(&str, &[&str])], criteria: &[(&str, &[&str])]) -> TestResult {
+        self.plan_task(TASK, gates, criteria).await
+    }
+
+    /// [`Fixture::plan`] for the Task `task` of the same Batch.
+    async fn plan_task(
+        &self,
+        task: &str,
+        gates: &[(&str, &[&str])],
+        criteria: &[(&str, &[&str])],
+    ) -> TestResult {
         let gates: Vec<Value> = gates
             .iter()
             .map(|(id, argv)| json!({"id": id, "argv": argv}))
@@ -178,7 +190,7 @@ impl Fixture {
                 "key": BATCH, "milestone": "MLS-0001", "status": "ACTIVE", "title": "b",
             }],
             "tasks": [{
-                "key": TASK, "title": "t", "kind": "feature", "origin": null, "intent": "i",
+                "key": task, "title": "t", "kind": "feature", "origin": null, "intent": "i",
                 "criteria": criteria, "write_claims": ["src"],
                 "batch": BATCH, "gates": gates, "status": "RUNNING",
             }],
@@ -368,7 +380,7 @@ mod linux {
         }
 
         fn evidence_folder(&self) -> Result<PathBuf, Box<dyn Error>> {
-            Ok(self.repo.local(LocalKind::Evidence)?.join(RUN))
+            Ok(self.repo.local(LocalKind::Evidence)?.join(RUN).join(TASK))
         }
 
         /// The names and texts of the evidence files.
@@ -443,6 +455,7 @@ mod linux {
             BatchStepDone::Dispatched(DispatchedRef {
                 provider_session: "session".to_owned(),
                 head: Some(commit.clone()),
+                had_changes: false,
             }),
             BatchStepDone::Reported(ReportedRef {
                 verdict: Verdict::Pass,
@@ -493,6 +506,39 @@ mod linux {
             let path = row["path"].as_str().ok_or("no path")?;
             let cited = fixture.repo.main_root.join(path);
             assert_eq!(fs::read_to_string(cited)?, *text);
+        }
+        Ok(())
+    }
+
+    /// An audit runs the gates of every Task of its Batch in one Run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gate_run_keeps_apart_the_evidence_of_two_tasks_with_one_gate_id() -> TestResult {
+        let fixture = unjailed().await?;
+        let tasks = [(TASK, "first"), ("ABC-0002", "second")];
+        for (task, printed) in tasks {
+            fixture
+                .plan_task(task, &[("G-01", &["echo", printed])], &[("c1", &["G-01"])])
+                .await?;
+        }
+        for (task, _) in tasks {
+            let mut proof = fixture.proof()?;
+            proof.task = task.parse()?;
+            let pending = std::future::pending();
+            let gated = run_gates(&fixture.workers, &fixture.state, &proof, pending).await?;
+            assert!(gated.passed, "{gated:?}");
+        }
+
+        let rows = fixture.evidence_rows()?;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for (row, (task, printed)) in rows.iter().zip(tasks) {
+            assert_eq!(row["task"], task);
+            let path = row["path"].as_str().ok_or("no path")?;
+            let folder = format!("/{RUN}/{task}/G-01.txt");
+            assert!(path.ends_with(&folder), "{path}");
+            let text = fs::read_to_string(fixture.repo.main_root.join(path))?;
+            assert!(text.ends_with(&format!("output:\n{printed}\n")), "{text}");
+            let sha256 = format!("sha256:{}", sha256_hex(text.as_bytes()));
+            assert_eq!(row["sha256"], sha256);
         }
         Ok(())
     }

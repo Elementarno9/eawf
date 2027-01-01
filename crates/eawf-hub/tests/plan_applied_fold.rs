@@ -816,3 +816,107 @@ async fn plan_applied_fold_counts_the_batches_in_flight_by_their_current_status(
     assert_eq!(facts["batches_in_flight"], "3", "{workspace}");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_applied_fold_keeps_the_imported_batches_of_a_milestone_a_plan_extends() -> TestResult
+{
+    let fixture = Fixture::new()?;
+    let hub = fixture.hub()?;
+    let state = fixture.state(&hub).await?;
+    let under = json!({"milestone": "MLS-0001"});
+    for body in [
+        imported(
+            "milestone",
+            "MLS-0001",
+            "ACTIVE",
+            json!({"batches": ["BAT-0009", "BAT-0007"]}),
+        ),
+        imported("batch", "BAT-0007", "COMPLETED", under.clone()),
+        imported("batch", "BAT-0009", "COMPLETED", under),
+        imported(
+            "batch",
+            "BAT-0008",
+            "COMPLETED",
+            json!({"milestone": "MLS-0002"}),
+        ),
+    ] {
+        commit(&state, body).await?;
+    }
+    let batches = async || -> Result<Value, Box<dyn Error>> {
+        let params = json!({"group": "milestone", "key": "MLS-0001"});
+        let mut shown = fixture.call(&hub, "entity.show", params).await?;
+        Ok(shown["record"]["detail"]["milestone"]["batches"].take())
+    };
+    assert_eq!(batches().await?, json!(["BAT-0009", "BAT-0007"]));
+
+    let mut child = child_plan()?;
+    if let Body::PlanApplied(applied) = &mut child {
+        applied.cancelled.clear();
+    }
+    commit(&state, child).await?;
+    assert_eq!(
+        batches().await?,
+        json!(["BAT-0009", "BAT-0007", "BAT-0004"])
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_rows_show_the_values_they_state_themselves() -> TestResult {
+    let fixture = Fixture::new()?;
+    let hub = fixture.hub()?;
+    let state = fixture.state(&hub).await?;
+    for (collection, key, row) in [
+        (
+            "milestone",
+            "MLS-0001",
+            json!({"status": "ACTIVE", "target_date": "2026-11-05"}),
+        ),
+        (
+            "batch",
+            "BAT-0001",
+            json!({"status": "ACTIVE", "target_branch": "feature/old",
+                "converted": {"milestone": "MLS-0001"}}),
+        ),
+        (
+            "task",
+            "ABC-0001",
+            json!({"status": "PLANNED", "priority": "P3", "converted": {"batch": "BAT-0001"}}),
+        ),
+    ] {
+        let body = Body::LegacyEntity(LegacyEntity {
+            collection: collection.to_owned(),
+            key: key.to_owned(),
+            row,
+        });
+        commit(&state, body).await?;
+    }
+
+    for (route, key, fact, value) in [
+        (
+            "milestone.acceptance",
+            "MLS-0001",
+            "target_date",
+            "2026-11-05",
+        ),
+        ("batch.detail", "BAT-0001", "target_branch", "feature/old"),
+        ("task.detail", "ABC-0001", "priority", "P3"),
+    ] {
+        let read = fixture
+            .call(&hub, "projection.read", json!({"route": route, "key": key}))
+            .await?;
+        let rows = read["rows"].as_array().ok_or("rows")?;
+        let row = rows.iter().find(|row| row["key"] == key);
+        let row = row.ok_or_else(|| format!("{key}: {read}"))?;
+        assert_eq!(row["facts"][fact], value, "{row}");
+    }
+    let shown = fixture
+        .call(
+            &hub,
+            "entity.show",
+            json!({"group": "task", "key": "ABC-0001"}),
+        )
+        .await?;
+    assert_eq!(shown["record"]["detail"]["task"]["priority"], "P3");
+    Ok(())
+}

@@ -156,6 +156,30 @@ impl Fixture {
         }
     }
 
+    /// The record `entity.show` answers for `key` of `group`.
+    async fn show(&self, group: &str, key: &str) -> Result<Value, Box<dyn Error>> {
+        let params = json!({"cwd": self.main, "group": group, "key": key});
+        let hub = Arc::clone(&self.hub);
+        let call = Call { hub, params };
+        let mut answer = self.hub.dispatch.call("entity.show", call).await?;
+        if answer["record"].is_object() {
+            Ok(answer["record"].take())
+        } else {
+            Err(format!("{key}: {answer}").into())
+        }
+    }
+
+    /// The facts of the row `key` of `route`.
+    async fn facts(&self, route: &str, key: &str) -> Result<Value, Box<dyn Error>> {
+        let params = json!({"cwd": self.main, "route": route, "key": key});
+        let hub = Arc::clone(&self.hub);
+        let call = Call { hub, params };
+        let answer = self.hub.dispatch.call("projection.read", call).await?;
+        let rows = answer["rows"].as_array();
+        let row = rows.and_then(|rows| rows.iter().find(|row| row["key"] == key));
+        Ok(row.ok_or_else(|| format!("{key}: {answer}"))?["facts"].clone())
+    }
+
     async fn create(&self, kind: &str, key: &str, spec: Value) -> TestResult {
         self.call(
             &format!("domain.{kind}.create"),
@@ -610,5 +634,168 @@ async fn plan_apply_takes_a_child_that_repairs_a_plan_never_applied_as_a_first_p
         ["ABC-0002", "ABC-0003"]
     );
     assert!(fixture.batch_tasks("BAT-0001").await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_apply_lets_the_reads_answer_what_the_applied_plans_state() -> TestResult {
+    let fixture = Fixture::new().await?;
+    let mut first = first_plan();
+    first["body"]["milestone"]["target_date"] = json!("2027-03-01");
+    // ABC-0002 has a second criterion, of another kind.
+    let criteria = &mut first["body"]["tasks"][1]["criteria"];
+    let mut second = criteria[0].clone();
+    second["id"] = json!("c2");
+    second["kind"] = json!("structural");
+    criteria.as_array_mut().ok_or("criteria")?.push(second);
+    fixture.submit(first).await?;
+    fixture.apply("PRV-0001").await?;
+    // The child replaces its parent, whose Tasks still are what it stated.
+    let child = plan(
+        "PRV-0002",
+        Some("PRV-0001"),
+        &["BAT-0003"],
+        vec![task("ABC-0004", "BAT-0003", "P0", &[])],
+    );
+    fixture.submit(child).await?;
+    fixture.apply("PRV-0002").await?;
+    // A plan that is not applied states nothing.
+    let mut open = plan("PRV-0003", Some("PRV-0002"), &["BAT-0004"], Vec::new());
+    open["body"]["tasks"] = json!([task("ABC-0005", "BAT-0004", "P0", &[])]);
+    fixture.submit(open).await?;
+    fixture
+        .create(
+            "task",
+            "ABC-0006",
+            json!({
+                "key": "ABC-0006", "title": "t", "intent": "i",
+                "criteria": [{"id": "c1", "text": "it works"}],
+            }),
+        )
+        .await?;
+
+    // A restarted hub reads the same from the log.
+    let fixture = fixture.restart()?;
+    fixture.state().await?;
+
+    let milestone = fixture.show("milestone", "MLS-0001").await?;
+    assert_eq!(
+        milestone["detail"]["milestone"]["batches"],
+        json!(["BAT-0002", "BAT-0001", "BAT-0003"]),
+        "plan order: {milestone}"
+    );
+    for (key, batch, priority) in [
+        ("ABC-0001", json!("BAT-0001"), json!("P1")),
+        ("ABC-0003", json!("BAT-0002"), json!("P2")),
+        ("ABC-0004", json!("BAT-0003"), json!("P0")),
+        ("ABC-0006", json!(null), json!(null)),
+    ] {
+        let shown = fixture.show("task", key).await?;
+        assert_eq!(shown["detail"]["task"]["priority"], priority, "{shown}");
+        assert_eq!(shown["parent"], batch, "{shown}");
+        let facts = fixture.facts("task.detail", key).await?;
+        assert_eq!(facts["priority"], priority, "{facts}");
+    }
+
+    let facts = fixture.facts("task.detail", "ABC-0002").await?;
+    assert_eq!(
+        facts["criterion.1"],
+        "c1 \u{b7} behavioral \u{b7} gates G-01 \u{b7} it parses"
+    );
+    assert_eq!(
+        facts["criterion.2"],
+        "c2 \u{b7} structural \u{b7} gates G-01 \u{b7} it parses"
+    );
+    let facts = fixture.facts("batch.detail", "BAT-0003").await?;
+    assert_eq!(facts["target_branch"], BRANCH, "{facts}");
+    assert_eq!(facts["repository"], "ABC", "{facts}");
+    // One made by hand is of the same repository, and has no branch yet.
+    fixture
+        .create(
+            "milestone",
+            "MLS-0002",
+            json!({"key": "MLS-0002", "track": "TRK-CORE", "title": "t", "description": "d"}),
+        )
+        .await?;
+    let spec = json!({"key": "BAT-0009", "milestone": "MLS-0002"});
+    fixture.create("batch", "BAT-0009", spec).await?;
+    let facts = fixture.facts("batch.detail", "BAT-0009").await?;
+    assert_eq!(facts["repository"], "ABC", "{facts}");
+    assert_eq!(facts["target_branch"], json!(null), "{facts}");
+    let facts = fixture.facts("milestone.acceptance", "MLS-0001").await?;
+    assert_eq!(facts["target_date"], "2027-03-01", "{facts}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_apply_keeps_what_an_adopted_milestone_has_and_the_plan_does_not_state() -> TestResult
+{
+    for (stated, shown) in [
+        (json!(null), "2026-11-05"),
+        (json!("2027-03-01"), "2027-03-01"),
+    ] {
+        let fixture = Fixture::new().await?;
+        let state = fixture.state().await?;
+        let under = json!({"milestone": "MLS-0001"});
+        for (collection, key, row) in [
+            (
+                "milestone",
+                "MLS-0001",
+                json!({
+                    "status": "PLANNED", "target_date": "2026-11-05",
+                    "converted": {"batches": ["BAT-0009", "BAT-0007"]},
+                }),
+            ),
+            (
+                "batch",
+                "BAT-0007",
+                json!({"status": "CANCELLED", "converted": under}),
+            ),
+            (
+                "batch",
+                "BAT-0009",
+                json!({"status": "CANCELLED", "converted": under}),
+            ),
+        ] {
+            let body = Body::LegacyEntity(LegacyEntity {
+                collection: collection.to_owned(),
+                key: key.to_owned(),
+                row,
+            });
+            let actor = "importer".to_owned();
+            state.submit(NewRecord { actor, body })?.await?;
+        }
+        drop(state);
+        let date = async |fixture: &Fixture| -> Result<Value, Box<dyn Error>> {
+            let mut facts = fixture.facts("milestone.acceptance", "MLS-0001").await?;
+            Ok(facts["target_date"].take())
+        };
+
+        let mut first = first_plan();
+        first["body"]["milestone"]["target_date"] = stated;
+        fixture.submit(first).await?;
+        fixture.apply("PRV-0001").await?;
+        assert_eq!(date(&fixture).await?, shown);
+
+        // A child leaves the Milestone as it is, its date too.
+        let mut child = plan(
+            "PRV-0002",
+            Some("PRV-0001"),
+            &["BAT-0003"],
+            vec![task("ABC-0004", "BAT-0003", "P1", &[])],
+        );
+        child["body"]["milestone"]["target_date"] = json!("2028-01-01");
+        fixture.submit(child).await?;
+        fixture.apply("PRV-0002").await?;
+
+        let fixture = fixture.restart()?;
+        fixture.state().await?;
+        assert_eq!(date(&fixture).await?, shown);
+        let milestone = fixture.show("milestone", "MLS-0001").await?;
+        assert_eq!(
+            milestone["detail"]["milestone"]["batches"],
+            json!(["BAT-0009", "BAT-0007", "BAT-0002", "BAT-0001", "BAT-0003"])
+        );
+    }
     Ok(())
 }

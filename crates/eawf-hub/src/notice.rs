@@ -20,12 +20,21 @@ const HUB_ACTOR: &str = "hub";
 pub enum Cause {
     /// A Run has waited for admission with no live worker Run.
     AdmissionWaiting,
-    /// A provider login is rate limited and admission on it paused.
+    /// A provider login is rate limited and admission on it paused, or rate
+    /// limits ended every auditor Run of a Batch.
     RateLimited,
     /// A provider login is no longer signed in and admission on it paused.
     LoginExpired,
+    /// No provider login can take an audit: each is missing, expired or not
+    /// the one the settings name.
+    LoginMissing,
     /// The hub restarted and resumed or dispatched Runs again.
     HubRestarted,
+    /// A Run of a Batch waits for the operator, as a process of it may be left
+    /// or its report cannot be read.
+    RunInDoubt,
+    /// The Runs an earlier hub left in a repository were not recovered.
+    NotRecovered,
     /// The retry of a Task's failed Run could not be written.
     RetryNotWritten,
     /// A Task's retry ended on a second infrastructure failure.
@@ -39,6 +48,20 @@ pub enum Cause {
     /// No result of the gates of a Task is recorded on its commit; a gate can
     /// have failed before that.
     GatesNotRun,
+    /// A ready Task of an ACTIVE Batch gets no worker.
+    DispatchWaits,
+    /// The proved work of a Task cannot land yet; the hub tries again.
+    LandingWaits,
+    /// The proved work of a Task does not apply on its Milestone's branch.
+    LandingConflict,
+    /// What the operator did in a Task's worktree was taken out of it and kept.
+    WorkKept,
+    /// The audit of a Batch gave no verdict; the hub tries again.
+    AuditWaits,
+    /// The audit of a Batch gave no verdict and is not tried again by itself.
+    AuditHeld,
+    /// A Batch whose Tasks are all over cannot be completed.
+    BatchHeld,
 }
 
 impl Cause {
@@ -49,13 +72,23 @@ impl Cause {
             Self::AdmissionWaiting => "admission_waiting",
             Self::RateLimited => "rate_limited",
             Self::LoginExpired => "login_expired",
+            Self::LoginMissing => "login_missing",
             Self::HubRestarted => "hub_restarted",
+            Self::RunInDoubt => "run_in_doubt",
+            Self::NotRecovered => "not_recovered",
             Self::RetryNotWritten => "retry_not_written",
             Self::InfrastructureTwice => "infrastructure_twice",
             Self::OomTwice => "oom_twice",
             Self::EffectNotRun => "effect_not_run",
             Self::PlanNotAsked => "plan_not_asked",
             Self::GatesNotRun => "gates_not_run",
+            Self::DispatchWaits => "dispatch_waits",
+            Self::LandingWaits => "landing_waits",
+            Self::LandingConflict => "landing_conflict",
+            Self::WorkKept => "work_kept",
+            Self::AuditWaits => "audit_waits",
+            Self::AuditHeld => "audit_held",
+            Self::BatchHeld => "batch_held",
         }
     }
 }
@@ -107,4 +140,28 @@ pub async fn file(
             body: Body::Notice(notice),
         })?
         .await
+}
+
+/// Clears `notice` of `state`, which stands, with `text` for why it holds no
+/// longer.
+///
+/// # Errors
+///
+/// As [`file`].
+pub(crate) async fn clear(
+    state: &RepoState,
+    notice: Notice,
+    text: String,
+) -> Result<(), StoreError> {
+    state
+        .submit(NewRecord {
+            actor: HUB_ACTOR.to_owned(),
+            body: Body::Notice(Notice {
+                text,
+                cleared: true,
+                ..notice
+            }),
+        })?
+        .await
+        .map(drop)
 }

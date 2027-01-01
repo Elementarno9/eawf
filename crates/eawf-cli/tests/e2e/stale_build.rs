@@ -41,10 +41,10 @@ impl CopiedHub {
             .path()
             .join(format!("eawfd{}", std::env::consts::EXE_SUFFIX));
         fs::copy(eawf_testkit::binary::eawfd()?, &exe)?;
-        let child = command(&exe)
+        let mut eawfd = command(&exe);
+        let child = home
+            .select(&mut eawfd)
             .args(["hub", "run", "--foreground"])
-            .env("EAWF_HOME", home.path())
-            .env_remove("EAWF_INSTANCE")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())

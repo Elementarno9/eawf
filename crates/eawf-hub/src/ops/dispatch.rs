@@ -11,8 +11,9 @@
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use eawf_config::catalogue::CATALOGUE;
 use eawf_config::load::{self, LayerInputs, LayerText};
@@ -56,7 +57,7 @@ use crate::registry::Refusal;
 use crate::repo_state::RepoState;
 use crate::resolve::repo_for;
 use crate::route::{self, Cause, Outcome, Role, RouteQuery, RouteSettings};
-use crate::scheduler::queue;
+use crate::scheduler::{fix, queue};
 use crate::server::Hub;
 use crate::worker::login;
 use crate::worker::packet::{self, Jail, Left, Packet};
@@ -128,7 +129,7 @@ pub(crate) struct Logins {
 ///
 /// Refuses a Task that does not exist with `identity_not_found`; one with a
 /// Batch whose guards do not hold with `transition_guard_failed`, as
-/// [`guarded`] says; one with a
+/// [`not_recovering`] and [`guarded`] say; one with a
 /// Run that has not ended with `child_scope_active`, as both would work in the
 /// Task's one worktree; a setting that cannot be read with its load code; a
 /// route no provider can take now with `run_admission_refused`, or
@@ -158,6 +159,7 @@ async fn dispatched(
         if let Some(answer) = replayed(&state, &task, &stamp, runs)? {
             return Ok(answer);
         }
+        not_recovering(hub, state.project(), &task)?;
         state
             .read(|index| guarded(index, runs, state.project(), &task))
             .map_err(Refusal::Domain)?;
@@ -176,6 +178,7 @@ async fn dispatched(
         if let Some(answer) = replayed(&state, &task, &stamp, runs)? {
             return Ok(answer);
         }
+        not_recovering(hub, state.project(), &task)?;
         state
             .read(|index| guarded(index, runs, state.project(), &task))
             .map_err(Refusal::Domain)?;
@@ -245,6 +248,7 @@ async fn dispatched(
         .await
         .map_err(|error| store_refusal(&state, &error))?;
     queue::clear_missing_retry(&state, &task, &run).await;
+    crate::recovery::clear_doubts(&state, &task, &run).await;
     let channels = hub.workers.register(&run, state.project());
     drop(alone);
     if start.route.fallback == Some(Cause::LoginUnset) {
@@ -266,7 +270,7 @@ async fn dispatched(
 }
 
 /// The Runs that do the work of `task` with their status, in key order. A
-/// reviewer Run only reads beside one of them, so it is not among them.
+/// reviewer or auditor Run does none of it, so it is not among them.
 pub(crate) fn runs_of(index: &Index, runs: RunsLoaded, task: &TaskKey) -> Vec<(RunKey, RunStatus)> {
     index
         .created_rows()
@@ -511,6 +515,27 @@ fn overlap<'p>(own: &'p [RepoPath], other: &'p [RepoPath]) -> Option<(&'p RepoPa
     })
 }
 
+/// Checks that recovery of the repository `project` is not at work on `task`.
+///
+/// # Errors
+///
+/// Refuses with `transition_guard_failed` and the guard `recovering` while it
+/// is.
+fn not_recovering(hub: &Hub, project: &ProjectCode, task: &TaskKey) -> Result<(), Refusal> {
+    if !hub.workers.recovering.holds(project, task) {
+        return Ok(());
+    }
+    Err(Refusal::Domain(DomainError {
+        code: ErrorCode::TransitionGuardFailed,
+        message: format!(
+            "{task} is not dispatched: the hub restarted and still finishes its work from before"
+        ),
+        entity_ref: Some(task.to_string()),
+        guard: Some("recovering".to_owned()),
+        remediation: format!("wait until {task} is no longer RUNNING"),
+    }))
+}
+
 /// Checks that each of `earlier`, the Runs of `task`, has ended.
 ///
 /// # Errors
@@ -625,6 +650,8 @@ pub(crate) async fn start_for(
         prompt: None,
         gone,
         max_turns: None,
+        other_than: None,
+        shut: Vec::new(),
         review: None,
     };
     start_on(hub, state, task, run, work).await
@@ -657,9 +684,148 @@ pub(crate) async fn start_review(
         // The Run it reviews for is at work.
         gone: false,
         max_turns: Some(max_turns),
+        other_than: None,
+        shut: Vec::new(),
         review: Some(review),
     };
     start_on(hub, state, &asked.task, run, work).await
+}
+
+/// A provider whose login cannot take an audit or just lost one.
+#[derive(Debug, Clone)]
+pub(crate) struct Shut {
+    /// The provider.
+    pub provider: Provider,
+    /// Why it cannot, with what the operator can do about it; `None` when it
+    /// lost an auditor Run to a rate limit, so that it takes the audit again
+    /// only when the other provider cannot.
+    pub why: Option<String>,
+}
+
+/// How long an audit waits for a rate-limited login before the other provider
+/// takes it.
+const AUDIT_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// What keeps an audit from a login that is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// It is rate limited until then, longer than an audit waits.
+    Limited(SystemTime),
+    /// It expired, and only the operator renews it.
+    Expired,
+}
+
+/// Returns what keeps an audit from the login of `provider` with `auth` now.
+pub(crate) fn audit_hold(hub: &Hub, provider: Provider, auth: LoginAuth) -> Option<Hold> {
+    let logins = &hub.scheduler.logins;
+    match logins.rate_limited_until(provider, auth) {
+        Some(until) => (until > SystemTime::now() + AUDIT_WAIT).then_some(Hold::Limited(until)),
+        None => logins.paused(provider, auth).then_some(Hold::Expired),
+    }
+}
+
+/// What the operator does to sign `provider` in again.
+const fn sign_in(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => {
+            "make a token with claude setup-token and save it with eawf setup --claude-token"
+        }
+        Provider::Codex => "sign in with codex login",
+    }
+}
+
+/// Returns `said`, which tells how `provider` has no login, with what the
+/// operator does about it. What a missing credential says names that already.
+pub(crate) fn remedied(provider: Provider, said: &str) -> String {
+    match said.strip_prefix("login_missing: ") {
+        Some(said) => said.to_owned(),
+        None => format!("{said} ({})", sign_in(provider)),
+    }
+}
+
+/// Resolves what the auditor Run `run` of `batch`, in the repository `state`,
+/// launches, bound to `task` and awaited by `review`, as [`start_for`] does
+/// for a Run of a Task: on the route of activity `review` and role `auditor`,
+/// and not on the provider `other_than` when the other one can take it. Its
+/// prompt is empty and the caller's to set. Nothing is written.
+///
+/// A provider of `shut`, one that is not signed in and one that
+/// [`audit_hold`] holds leave the audit to the other one. When only rate
+/// limits are in the way, the login that is free first takes it and waits; of
+/// two that are free, the one that did not lose the last Run.
+///
+/// # Errors
+///
+/// As [`start_for`], and `login_missing` naming each login and its remedy when
+/// a login keeps every provider that could start from it.
+pub(crate) async fn start_audit(
+    hub: &Hub,
+    state: &RepoState,
+    run: RunKey,
+    (batch, task): (&BatchKey, &TaskKey),
+    other_than: Option<Provider>,
+    shut: &[Shut],
+    review: Review,
+) -> Result<Start, NoStart> {
+    let work = Work {
+        activity: Activity::Review,
+        role: Role::Auditor,
+        batch: None,
+        size: None,
+        title: format!("Audit {batch}"),
+        prompt: Some(String::new()),
+        gone: false,
+        max_turns: None,
+        other_than,
+        shut: shut.to_vec(),
+        review: Some(review),
+    };
+    start_on(hub, state, task, run, work).await
+}
+
+/// Returns the tool folders that the gates of `task` get after a Run on
+/// `provider` in the repository `state`, as [`start_for`] would start it now.
+///
+/// # Errors
+///
+/// Refuses a setting that is not of its form with `schema_validation_failed`,
+/// a jail that cannot start here with `jail_unavailable`, and a provider whose
+/// worker cannot start here with `driver_not_certified`.
+pub(crate) fn gate_folders(
+    hub: &Hub,
+    state: &RepoState,
+    task: &TaskKey,
+    provider: Provider,
+) -> Result<Vec<PathBuf>, Refusal> {
+    let effective = effective(&hub.workers.user_config, state.repo())?;
+    let logins = logins(&effective).map_err(|message| {
+        refusal(
+            ErrorCode::SchemaValidationFailed,
+            task.as_str(),
+            message,
+            "correct the setting, then audit again",
+        )
+    })?;
+    // A gate gets no login and no model, so neither counts.
+    let launch = route::Launch {
+        provider,
+        model: String::new(),
+        effort_requested: String::new(),
+        effort: String::new(),
+        max_turns: None,
+        fallback: None,
+    };
+    supervise::prepare(&hub.workers, &launch, ClaudeAuth::None, logins.driver)
+        .map_err(Refusal::Domain)?
+        .map(|program| program.folders)
+        .map_err(|missing| {
+            refusal(
+                ErrorCode::DriverNotCertified,
+                task.as_str(),
+                missing.to_string(),
+                "install the worker that ran the Task again, then audit again",
+            )
+        })
 }
 
 /// What one Run of a Task is started to do.
@@ -667,18 +833,23 @@ struct Work {
     activity: Activity,
     role: Role,
     /// The Batch the Run is created for; `None` when its Task has none then
-    /// and for a review.
+    /// and for a review or an audit.
     batch: Option<BatchKey>,
     /// The Task's effort bucket, where it picks the route.
     size: Option<EffortBucket>,
     title: String,
-    /// The whole prompt of a reviewer Run; `None` for a Run that gets the
+    /// The whole prompt of a reviewer Run, empty for an auditor Run, whose
+    /// caller sets it later; `None` for a Run that gets the
     /// packet of its Task.
     prompt: Option<String>,
     /// Whether every process of the Task's earlier Runs is known to be gone.
     gone: bool,
     /// The turn limit in place of the route's.
     max_turns: Option<AtLeastOne>,
+    /// The provider to leave to others when the other one can take the Run.
+    other_than: Option<Provider>,
+    /// The providers that lost earlier auditor Runs, the last one last.
+    shut: Vec<Shut>,
     review: Option<Review>,
 }
 
@@ -711,13 +882,25 @@ async fn start_on(
             "correct the setting, then dispatch again",
         )
     })?;
-    let query = RouteQuery {
+    let audits = work.review.as_ref().is_some_and(Review::is_audit);
+    let mut shut = work.shut;
+    let mut review = work.review;
+    let mut query = RouteQuery {
         activity: Some(route_activity(work.activity)),
         role: work.role,
         size: work.size,
-        other_than: None,
+        other_than: shut
+            .last()
+            .map_or(work.other_than, |one| Some(one.provider)),
     };
     let mut availability = hub.workers.availability();
+    let held_back = shut.iter().filter(|one| one.why.is_some());
+    availability
+        .held
+        .extend(held_back.map(|one| (one.provider, FallbackCause::Unavailable)));
+    let now = SystemTime::now();
+    // The login of an audit that is free again first.
+    let mut limited = None;
     let mut not_launchable = None;
     let (launch, program, selector, auth) = loop {
         let resolution = route::resolve(&settings, &availability, &query);
@@ -746,7 +929,52 @@ async fn start_on(
                         // Each launch reads the credential anew; here it
                         // only has to be there.
                         match hub.workers.credential(launch.provider, auth) {
-                            Ok(_) => break (launch, program, resolution.selector, auth),
+                            Ok(_) => {
+                                let hold = audits
+                                    .then(|| audit_hold(hub, launch.provider, auth))
+                                    .flatten();
+                                let provider = launch.provider;
+                                // One that lost a Run to a limit comes last,
+                                // however short its pause is.
+                                let hold = hold.or_else(|| {
+                                    let limits = &hub.scheduler.logins;
+                                    let until = limits.rate_limited_until(provider, auth);
+                                    shut.iter()
+                                        .any(|one| one.provider == provider)
+                                        .then(|| Hold::Limited(until.map_or(now, |at| at.max(now))))
+                                });
+                                let taken = (launch.clone(), program, resolution.selector, auth);
+                                match hold {
+                                    None => break taken,
+                                    Some(Hold::Limited(until)) => {
+                                        if limited.as_ref().is_none_or(|(at, _)| until < *at) {
+                                            limited = Some((until, taken));
+                                        }
+                                    }
+                                    Some(Hold::Expired) => shut.push(Shut {
+                                        provider,
+                                        why: Some(remedied(
+                                            provider,
+                                            &format!("the login of {provider:?} expired"),
+                                        )),
+                                    }),
+                                }
+                            }
+                            Err(missing) if audits => shut.push(Shut {
+                                provider: launch.provider,
+                                why: Some(match auth {
+                                    LoginAuth::Subscription => {
+                                        remedied(launch.provider, &missing.message)
+                                    }
+                                    LoginAuth::ApiKey => format!(
+                                        "{} ({})",
+                                        remedied(launch.provider, &missing.message),
+                                        missing
+                                            .remediation
+                                            .trim_end_matches(", then dispatch again")
+                                    ),
+                                }),
+                            }),
                             // The route fell back to a provider that is not
                             // signed in here, so it goes on without it.
                             Err(missing) if launch.fallback.is_some() => {
@@ -777,9 +1005,42 @@ async fn start_on(
                 // A provider that cannot start here is held for this
                 // dispatch, so the route falls back as for an uncertified
                 // runtime.
+                if audits {
+                    query.other_than = Some(launch.provider);
+                }
                 availability
                     .held
                     .push((launch.provider, FallbackCause::Unavailable));
+            }
+            Outcome::Session { .. } | Outcome::Held { .. } if limited.is_some() => {
+                if let Some((_, taken)) = limited {
+                    if let Some(review) = &mut review {
+                        review.waits = true;
+                    }
+                    break taken;
+                }
+            }
+            Outcome::Session { .. } | Outcome::Held { .. }
+                if audits
+                    && (shut.iter().any(|one| one.why.is_some())
+                        || matches!(logins.claude, None | Some(ClaudeAuth::None))) =>
+            {
+                if matches!(logins.claude, None | Some(ClaudeAuth::None)) {
+                    let why =
+                        "no Claude login is set (set accounts.claude.auth with eawf config set)";
+                    shut.push(Shut {
+                        provider: Provider::Claude,
+                        why: Some(why.to_owned()),
+                    });
+                }
+                let why: Vec<&str> = shut.iter().filter_map(|one| one.why.as_deref()).collect();
+                return Err(refusal(
+                    ErrorCode::LoginMissing,
+                    task.as_str(),
+                    why.join("; "),
+                    "sign one of them in, then audit again",
+                )
+                .into());
             }
             Outcome::Session { cause } => return Err(NoStart::Session(cause)),
             Outcome::Held { cause } => {
@@ -844,7 +1105,7 @@ async fn start_on(
         opened: None,
         retry_of: None,
         gone: work.gone,
-        review: work.review,
+        review,
     };
     if has_packet {
         start.prompt = task_packet(hub, state, &start).await?;
@@ -1022,6 +1283,7 @@ async fn cancelled(
             .await
             .map_err(refused)?;
         queue::clear(state, run, "was cancelled").await;
+        crate::recovery::clear_doubt(state, run, "it was cancelled").await;
         return Ok(Ok(Sent {
             status,
             replayed: false,
@@ -1061,7 +1323,14 @@ pub(crate) async fn task_packet(
     let task = &start.task;
     let row = state.read(|index| task_row(index, task).cloned());
     let row = row.as_ref();
+    // First, as git refuses a worktree with a link at the name of the copy.
+    let lost = crate::recovery::lost_work(state, start).await;
     let left = left_in_worktree(state.repo(), task, start.gone).await?;
+    let runs = state
+        .load_runs()
+        .await
+        .map_err(|error| Refusal::Internal(error.to_string()))?;
+    let reason = fix::reason(state, runs, (task, &start.run), &left).await;
     let binding = RunBinding::Task(task.clone());
     let policy = JailPolicy::compile(start.profile, start.activity, &binding);
     let jail = (hub.workers.confinement == Confinement::Jail).then_some(Jail {
@@ -1083,18 +1352,26 @@ pub(crate) async fn task_packet(
         write_claims: row.map_or(&[], |row| &row.write_claims),
         in_batch: start.batch.is_some(),
         left: &left,
-        reason: None,
+        lost: lost.as_ref(),
+        reason: reason.as_ref(),
         jail,
     })
     .map_err(|error| {
-        refusal(
-            ErrorCode::RunAdmissionRefused,
-            task.as_str(),
-            format!("{task} is not dispatched: {error}"),
-            "shorten the intent, the criteria or the write claims of the Task, or split it",
-        )
+        Refusal::Domain(DomainError {
+            code: ErrorCode::RunAdmissionRefused,
+            message: format!("{task} is not dispatched: {error}"),
+            entity_ref: Some(task.to_string()),
+            guard: Some(PACKET_SIZE.to_owned()),
+            remediation:
+                "shorten the intent, the criteria or the write claims of the Task, or split it"
+                    .to_owned(),
+        })
     })
 }
+
+/// The guard that refuses a Task whose packet no worker may be given. Another
+/// try ends the same way until the Task is another one.
+pub(crate) const PACKET_SIZE: &str = "packet_size";
 
 /// Reads what an earlier Run left in the worktree of `task` in `repo`, when
 /// it has one, as [`packet::left_files`] does with `gone`;

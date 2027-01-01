@@ -54,7 +54,8 @@ pub enum LocalKind {
     Reports,
     /// `archive/`: folders moved aside by tidy.
     Archive,
-    /// `evidence/`: what each gate of a Task printed, one folder per Run.
+    /// `evidence/`: what each gate of a Task printed, in
+    /// `<Run>/<Task>/<gate>.txt`.
     Evidence,
 }
 
@@ -76,7 +77,7 @@ impl LocalKind {
 const EVIDENCE_NAME_MAX: usize = 180;
 
 /// Returns the name of the evidence file of the gate `id` in the folder of
-/// its Run: one plain file name for any id, and another one for each. What is
+/// its Run and Task: one plain file name for any id, and another one for each. What is
 /// not a letter, a digit, `-`, `_` or `.` is written as `%` and its two
 /// hexadecimal digits, and a long id is cut and ends with its digest.
 ///

@@ -481,6 +481,7 @@ async fn writer_recovery_replays_imported_state_with_index_counts_equal_to_the_r
                 | Body::PlanApplied(_)
                 | Body::RecordAppended(_)
                 | Body::EvidenceRecorded(_)
+                | Body::FindingRecorded(_)
                 | Body::RunOpen(_)
                 | Body::RunLaunch(_)
                 | Body::RunPhase(_)

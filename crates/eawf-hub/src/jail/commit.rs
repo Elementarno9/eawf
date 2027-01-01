@@ -62,6 +62,14 @@ const PRE_COMMIT: &str = "mkdir -p \"$HOME/objects\" && \
     GIT_OBJECT_DIRECTORY=\"$HOME/objects\" GIT_ALTERNATE_OBJECT_DIRECTORIES=\"$1\" \
     exec git hook run $2 pre-commit 2>&1";
 
+/// The `run.error` code of a commit refused for the conflict markers it would
+/// hold.
+pub(crate) const CONFLICT_MARKERS: &str = "conflict_markers";
+
+/// The `run.error` code of a Task with no change and no commit, whose earlier
+/// Run did work.
+pub(crate) const WORK_MISSING: &str = "work_missing";
+
 /// The actor of the records of a commit.
 const HUB_ACTOR: &str = "hub";
 
@@ -140,6 +148,32 @@ pub enum CommitError {
     Unchanged {
         /// The Task whose report it is.
         task: TaskKey,
+    },
+    /// Files still hold conflict markers of the merge the Task started over
+    /// with.
+    #[error("conflict_markers: {task} still has the conflict markers of its merge in {paths}")]
+    Markers {
+        /// The Task.
+        task: TaskKey,
+        /// The files.
+        paths: String,
+    },
+    /// The Task has no change and no commit, and an earlier Run of it did
+    /// work.
+    #[error(
+        "work_missing: {task} reported no change, and neither its worktree nor a commit of it has the work an earlier Run did"
+    )]
+    WorkMissing {
+        /// The Task.
+        task: TaskKey,
+    },
+    /// A changed file could not be searched for conflict markers.
+    #[error("the changed files of {task} were not searched for conflict markers: {reason}")]
+    NotSearched {
+        /// The Task.
+        task: TaskKey,
+        /// Why not.
+        reason: String,
     },
     /// The gate jail the pre-commit hook runs in did not start.
     #[error(transparent)]
@@ -251,6 +285,8 @@ impl CommitError {
             Self::HeadMoved { .. } => "head_moved",
             Self::ChangedAfter { .. } => "changes_after_commit",
             Self::Unchanged { .. } => "nothing_to_commit",
+            Self::Markers { .. } => CONFLICT_MARKERS,
+            Self::WorkMissing { .. } => WORK_MISSING,
             Self::Jail(_) => "jail_unavailable",
             Self::PreCommit { .. }
             | Self::HookChanged { .. }
@@ -268,6 +304,7 @@ impl CommitError {
             | Self::Stage(_)
             | Self::Worktree(_)
             | Self::ObjectId(_)
+            | Self::NotSearched { .. }
             | Self::NotBegun(_)
             | Self::Joined(_) => "commit_refused",
         }
@@ -313,6 +350,13 @@ pub struct Reported {
     pub claims: Vec<RepoPath>,
     /// The commit message before its trailers.
     pub message: String,
+    /// The last commit of the Task in the merge it started over with last;
+    /// `None` when its work met no conflict.
+    pub merged: Option<ObjectId>,
+    /// The commit the Task started at, when an earlier Run of it did work and
+    /// nobody said that the branch has it already: a report of no change is
+    /// then refused unless a commit of the Task is there since.
+    pub worked_since: Option<ObjectId>,
 }
 
 /// What the journal says of the commit a Run's report asks for.
@@ -437,6 +481,23 @@ fn text_digest(text: &[u8]) -> Result<Digest, CommitError> {
     Digest::try_from(format!("sha256:{}", sha256_hex(text))).map_err(|error| not_encoded(&error))
 }
 
+/// Whether the commit `head` of the repository of `main` is the one the hub
+/// announced with `intent` before it made it.
+///
+/// # Errors
+///
+/// Returns [`CommitError::Git`] when git cannot read the commit.
+pub(crate) fn is_announced(
+    main: &Path,
+    intent: &CommitIntent,
+    head: &str,
+) -> Result<bool, CommitError> {
+    let found = eawf_git::commit::read_commit(main, head)?;
+    Ok(found.parents == [intent.base_head.as_str()]
+        && found.tree == intent.tree.as_str()
+        && text_digest(&found.text)? == intent.message_sha256)
+}
+
 /// The error of a `commit.intent` with a field that does not form.
 fn not_encoded(reason: &impl ToString) -> CommitError {
     CommitError::NotBegun(StoreError::Encode {
@@ -484,11 +545,8 @@ fn begin(
     if let Some(base) = base
         && *base != head
     {
-        let found = eawf_git::commit::read_commit(main, head.as_str())?;
         if let Some(intent) = intent
-            && found.parents == [base.as_str()]
-            && found.tree == intent.tree.as_str()
-            && text_digest(&found.text)? == intent.message_sha256
+            && is_announced(main, intent, head.as_str())?
         {
             return Ok(Begun::Made(CommittedRef {
                 sha: head,
@@ -504,7 +562,27 @@ fn begin(
     }
     let changed = eawf_git::commit::changed_paths(root)?;
     claims::check(task, &changed, &reported.paths, &reported.claims)?;
+    if let Some(tip) = &reported.merged {
+        // Until a commit holds the merge, the branch is where it was made.
+        let sides = (head.as_str(), tip.as_str());
+        let marked = eawf_git::worktree::marked(root, &changed, sides);
+        let marked = marked.map_err(|error| CommitError::NotSearched {
+            task: task.clone(),
+            reason: error.to_string(),
+        })?;
+        if let Some(paths) = claims::named(marked.iter().map(Vec::as_slice)) {
+            return Err(CommitError::Markers {
+                task: task.clone(),
+                paths,
+            });
+        }
+    }
     if changed.is_empty() {
+        if let Some(start) = &reported.worked_since
+            && !eawf_git::worktree::has_own_commit(main, task, (start.as_str(), head.as_str()))?
+        {
+            return Err(CommitError::WorkMissing { task: task.clone() });
+        }
         let tree = eawf_git::commit::read_commit(main, head.as_str())?.tree;
         return Ok(Begun::Nothing(CommittedRef {
             sha: head,
@@ -590,6 +668,10 @@ fn check_after_hook(reported: &Reported, snapshot: &Snapshot) -> Result<(), Comm
 /// [`CommitError::Git`] when git refuses to stage or commit, as for a
 /// branch that moved after its head was read,
 /// [`CommitError::Unchanged`] when the paths hold no change,
+/// [`CommitError::Markers`] when a changed file holds a conflict marker of the
+/// merge the Task started over with, [`CommitError::NotSearched`] when one
+/// cannot be read for it, [`CommitError::WorkMissing`] when nothing is left of
+/// the work an earlier Run did and nobody said that this is right,
 /// [`CommitError::Jail`] when the gate jail does not start,
 /// [`CommitError::PreCommit`] when the hook exits other than 0,
 /// [`CommitError::Hook`] when its output cannot be read,
@@ -1398,6 +1480,7 @@ mod tests {
             BatchStepDone::Dispatched(DispatchedRef {
                 provider_session: SEEDED.to_owned(),
                 head: Some(super::head_of(&reported.main, &reported.tree)?),
+                had_changes: false,
             }),
             BatchStepDone::Reported(ReportedRef {
                 verdict: Verdict::Pass,
@@ -1531,6 +1614,8 @@ mod tests {
                 claims: paths.clone(),
                 paths,
                 message: "feat: do the work\n\nThe work.".to_owned(),
+                merged: None,
+                worked_since: None,
             })
         }
 

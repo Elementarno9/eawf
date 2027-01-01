@@ -7,11 +7,12 @@
 use std::collections::BTreeMap;
 
 use eawf_model::entity_read::EntityGroup;
+use eawf_model::plan::CriterionSpec;
 use eawf_store::record::EntityRow;
 use serde_json::Value;
 
 use crate::index::{EntityKind, Index};
-use crate::ops::read::{Record, collection, fields as stored_fields, parent_key_of};
+use crate::ops::read::{Record, collection, fields as stored_fields, parent_key_of, priority_of};
 
 /// The fact prefix of the criteria of a Task, numbered from 1.
 const CRITERION_FACT: &str = "criterion.";
@@ -30,10 +31,13 @@ pub fn row_facts(index: &Index, group: EntityGroup, record: &Record) -> BTreeMap
     let fields = stored_fields(&record.row);
     let mut facts = Facts::default();
     match group {
-        EntityGroup::Task => task_facts(fields, &mut facts),
+        EntityGroup::Task => task_facts(index, &record.key, fields, &mut facts),
         EntityGroup::Batch => batch_facts(index, &record.key, fields, &mut facts),
-        EntityGroup::Track | EntityGroup::Milestone => {
-            facts.put("target_date", text(fields.get("target_date")));
+        EntityGroup::Track => facts.put("target_date", text(fields.get("target_date"))),
+        EntityGroup::Milestone => {
+            let planned = index.planned_milestone(&record.key);
+            let planned = planned.and_then(|planned| planned.target_date.clone());
+            facts.put("target_date", planned.or(text(fields.get("target_date"))));
         }
         EntityGroup::Action => action_facts(index, fields, &mut facts),
         EntityGroup::Question => question_facts(fields, &mut facts),
@@ -61,10 +65,10 @@ impl Facts {
 
 /// What a Task states: its due scope, priority, active Run, Batch,
 /// criteria, gates, dependencies and write claims.
-fn task_facts(fields: &Value, facts: &mut Facts) {
+fn task_facts(index: &Index, key: &str, fields: &Value, facts: &mut Facts) {
     facts.put("due", key_of(fields.get("due_scope")));
     facts.put("updated_at", text(fields.get("updated_at")));
-    facts.put("priority", text(fields.get("priority")));
+    facts.put("priority", priority_of(index, key, fields));
     facts.put("run", key_of(fields.get("active_run_ref")));
     facts.put("batch", text(fields.get("batch")));
     facts.put(
@@ -75,10 +79,16 @@ fn task_facts(fields: &Value, facts: &mut Facts) {
         && !criteria.is_empty()
     {
         facts.put("criteria", Some(criteria.len().to_string()));
+        let planned = index
+            .planned_task(key)
+            .map_or(&[][..], |task| task.criteria.as_slice());
         for (place, criterion) in criteria.iter().enumerate() {
             facts.put(
                 &format!("{CRITERION_FACT}{}", place + 1),
-                criterion_text(criterion),
+                criterion_text(
+                    criterion,
+                    planned.iter().find(|planned| criterion["id"] == planned.id),
+                ),
             );
         }
     }
@@ -101,8 +111,9 @@ fn task_facts(fields: &Value, facts: &mut Facts) {
 }
 
 /// One criterion as `<id> · <kind> · <gates> · <text>`; a waived one
-/// runs no gate.
-fn criterion_text(criterion: &Value) -> Option<String> {
+/// runs no gate. The row of a Task that a plan filed does not hold the kind,
+/// which `planned` states.
+fn criterion_text(criterion: &Value, planned: Option<&CriterionSpec>) -> Option<String> {
     if !criterion.is_object() {
         return None;
     }
@@ -120,7 +131,8 @@ fn criterion_text(criterion: &Value) -> Option<String> {
         format!("gates {}", gates.join(","))
     };
     let part = |name: &str| text(criterion.get(name)).unwrap_or_else(|| "?".to_owned());
-    Some([part("id"), part("kind"), stated, part("text")].join(" · "))
+    let kind = planned.map_or_else(|| part("kind"), |planned| planned.kind.clone());
+    Some([part("id"), kind, stated, part("text")].join(" · "))
 }
 
 /// One gate as `<id> · <argv>`, the arguments parted by spaces.
@@ -138,7 +150,19 @@ fn gate_text(gate: &Value) -> Option<String> {
 /// Tasks, repository and Track, and that Track's active-Batch ceiling.
 fn batch_facts(index: &Index, key: &str, fields: &Value, facts: &mut Facts) {
     let track = chain(index, EntityGroup::Batch, key).remove("track");
-    facts.put("target_branch", text(fields.get("target_branch")));
+    // A Batch the hub filed lands on the branch of its Milestone.
+    let branch = index.batch_milestone(key).and_then(|milestone| {
+        let row = index.row(EntityKind::Milestone, milestone.as_str())?;
+        if let EntityRow::Milestone(row) = row {
+            row.branch.clone()
+        } else {
+            None
+        }
+    });
+    facts.put(
+        "target_branch",
+        text(fields.get("target_branch")).or(branch),
+    );
     facts.put(
         "head",
         text(fields.pointer("/current_head_binding/head_sha")),

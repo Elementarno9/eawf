@@ -269,6 +269,7 @@ fn subject(record: &Record) -> Option<(&str, &str)> {
         | Body::MemoryNote(_)
         | Body::RecordAppended(_)
         | Body::EvidenceRecorded(_)
+        | Body::FindingRecorded(_)
         | Body::RunOpen(_)
         | Body::RunLaunch(_)
         | Body::RunPhase(_)

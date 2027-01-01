@@ -23,8 +23,9 @@ pub type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 /// The variables that mark an agent session.
 pub const SESSIONS: [&str; 2] = ["CLAUDECODE", "CODEX_THREAD_ID"];
 
-/// The user file of the test's operator.
-const USER: &str = "schema_version = \"2.0\"\n\n[operator]\nprincipal = \"OP-0001\"\n";
+/// The user file of the test's operator, whose session starts the workers, so
+/// an applied plan starts none.
+const USER: &str = "schema_version = \"2.0\"\n\n[operator]\nprincipal = \"OP-0001\"\n\n[dispatch]\ndriver = \"session\"\n";
 
 fn git(dir: &Path, args: &[&str]) -> TestResult {
     let output = command("git")
@@ -235,6 +236,22 @@ impl World {
         Ok(question.ok_or("no question")?["status"].clone())
     }
 
+    /// Waits until the hub made `BAT-0001` ACTIVE, which it does by itself once
+    /// a plan is applied.
+    fn first_batch_starts(&self) -> TestResult {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status = self.ok(&["status"])?;
+            if status.contains("batch: BAT-0001 ACTIVE\n") {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(status.into());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// The number of records in the repository's log.
     pub fn records(&self) -> TestResult<usize> {
         let mut count = 0;
@@ -417,6 +434,7 @@ fn plan_answer_applies_the_plan_and_approve_and_apply_only_cite_it() -> TestResu
         ],
     );
 
+    world.first_batch_starts()?;
     let applied = world.records()?;
     let approve = world.ok(&["plan", "approve", "PRV-0001"])?;
     assert_eq!(
@@ -923,6 +941,7 @@ fn plan_answer_sent_again_after_its_plan_was_replaced_says_so() -> TestResult {
     assert!(!none_open.contains("ACTIVE"), "{none_open}");
 
     world.submit(&child("PRV-0003", "PRV-0002", "BAT-0004", "ABC-0005"))?;
+    world.first_batch_starts()?;
     let written = world.records()?;
     let open = world.ok(&again)?;
     holds(

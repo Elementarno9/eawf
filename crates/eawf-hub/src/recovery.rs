@@ -17,44 +17,66 @@
 //! last hub hold again before any of these Runs is admitted. A drain leaves
 //! its Runs INTERRUPTED with cause `drain` and a checkpoint, so they resume
 //! and no notice is filed.
+//!
+//! A Task of a Batch goes on from its own last step. A Run whose report is
+//! stored is COMPLETED and gets no more worker turns: its commit and its
+//! gates run again without a worker, after the boot, and its Task moves as
+//! they say. A Run that cannot resume leaves its Task PLANNED, and the next
+//! packet names the patch of its work. A Run that may still have a process is
+//! left INTERRUPTED with a notice, as a second worker beside it would write
+//! the same worktree. Each repair writes only the records that are missing, so
+//! one that is stopped is taken up again at the next start.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{BufRead as _, Write as _};
+use std::io::{BufRead as _, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eawf_git::worktree::{TaskWorktree, WorktreeError};
+use eawf_git::worktree::{PATCH, Strays, TaskWorktree, WorktreeError};
 use eawf_git::{GitError, Hold};
 use eawf_layout::RuntimeKind;
 use eawf_model::error::DomainError;
-use eawf_model::keys::{ProjectCode, RunKey, TaskKey};
+use eawf_model::keys::{BatchKey, ProjectCode, RunKey, TaskKey};
 use eawf_model::run::{ExitPolicy, RunBinding, RunExitClass, RunRecord, WorktreeDisposition};
-use eawf_model::status::{EntityRef, EntityStatus, RunStatus, TaskStatus};
+use eawf_model::status::{
+    BatchStatus, EntityRef, EntityStatus, Lifecycle as _, MilestoneStatus, RunStatus, TaskStatus,
+};
+use eawf_model::urn::Urn;
+use eawf_model::worker::AgentReport;
+use eawf_platform::replace::{sync_names, write_private};
 use eawf_store::error::StoreError;
 use eawf_store::log::NewRecord;
 use tokio::task::{JoinHandle, JoinSet};
 
 use eawf_store::record::{
-    BatchStep, BatchStepDone, Body, EntityRow, ErrorSide, LoginPaused, ObjectId, Payload, RunError,
-    RunStatusCause, RunStatusSet, UtcMillis,
+    BatchStep, BatchStepDone, Body, CommitIntent, DispatchedRef, EntityRow, ErrorSide, Kind,
+    LoginPaused, Notice, ObjectId, Payload, ReportedRef, RunError, RunReport, RunStatusCause,
+    RunStatusSet, UtcMillis,
 };
 
-use crate::index::{CurrentStatus, Index, RunsLoaded, is_terminal};
+use crate::index::{CurrentStatus, EntityKind, Index, RunsLoaded, is_terminal};
+use crate::jail::commit::CommitError;
+use crate::jail::gates::{self, GATE_LIMIT, GateError, Proof};
 use crate::jail::review;
 use crate::journal::{self, Continuation};
 use crate::notice::{self, Cause};
-use crate::ops::dispatch::NoStart;
+use crate::ops::dispatch::{NoStart, run_status, runs_of};
 use crate::ops::effect;
 use crate::registry::Refusal;
 use crate::repo_state::RepoState;
+use crate::scheduler::fix::{self, LAND_CONFLICT, REPORT_UNREADABLE};
 use crate::scheduler::login::{self, Recorded};
 use crate::scheduler::queue;
 use crate::server::Hub;
 use crate::worker::exit;
-use crate::worker::supervise::{Left, MEMORY_MAX_BYTES, Retry, Start};
+use crate::worker::packet::{Lost, PATCH_MAX};
+use crate::worker::supervise::{
+    Left, MEMORY_MAX_BYTES, Retry, Start, commit_ended, delivers, gate_settings, hook_output,
+    stored_verdict,
+};
 use crate::worker::task_status::{self, RunMove};
 
 /// The actor of every record recovery writes.
@@ -82,6 +104,15 @@ pub struct Recovered {
     /// The interrupted Runs whose worktree is still being reset, which the
     /// boot does not wait for.
     pub late: Vec<RunKey>,
+    /// The Tasks of a Batch that are PLANNED again, as their Run was lost
+    /// with the hub.
+    pub planned: Vec<TaskKey>,
+    /// The Tasks of a Batch whose worker is done and whose commit or gates
+    /// still run, which the boot does not wait for.
+    pub finishing: Vec<TaskKey>,
+    /// The interrupted Runs of a Batch that may still have a process, left as
+    /// they are.
+    pub in_doubt: Vec<RunKey>,
     /// Where each Batch loop not landed continues.
     pub continuations: Vec<Continuation>,
 }
@@ -92,7 +123,8 @@ pub struct Recovered {
 /// repositories recover at the same time, as the hub serves no request
 /// before the last one is done. A repository that cannot be opened or
 /// recovered is logged and left for its first request, which serves it as
-/// before.
+/// before; what its plans are owed is done once it opens, as [`open_later`]
+/// says.
 pub async fn at_boot(hub: &Arc<Hub>) {
     hub.workers.remove_unnamed_homes().await;
     let entries = match hub.registry.list() {
@@ -125,6 +157,7 @@ pub async fn at_boot(hub: &Arc<Hub>) {
                     ?error,
                     "recovery skipped: the repository did not open"
                 );
+                tokio::spawn(open_later(Arc::downgrade(hub), entry.main_root));
                 continue;
             }
         };
@@ -143,6 +176,7 @@ pub async fn at_boot(hub: &Arc<Hub>) {
             }
             Err(error) => {
                 tracing::error!(project = entry.code.as_str(), %error, "recovery failed");
+                not_recovered(hub, &state, &error.to_string()).await;
             }
         }
     }
@@ -160,10 +194,14 @@ pub async fn at_boot(hub: &Arc<Hub>) {
                     dispatched = recovered.dispatched.len(),
                     reset = recovered.reset.len(),
                     late = recovered.late.len(),
+                    planned = recovered.planned.len(),
+                    finishing = recovered.finishing.len(),
+                    in_doubt = recovered.in_doubt.len(),
                     "recovered"
                 ),
                 Err(error) => {
                     tracing::error!(project = project.as_str(), %error, "recovery failed");
+                    not_recovered(&hub, &state, &error.to_string()).await;
                 }
             }
             effect::at_boot(&hub, &state).await;
@@ -176,7 +214,111 @@ pub async fn at_boot(hub: &Arc<Hub>) {
     }
 }
 
-/// Whether the log folder `log` names a Run or a submitted plan: it holds a
+/// How long what a start could not do waits before it is tried again.
+const AGAIN: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(30)
+};
+
+/// The longest wait between two tries to open a repository.
+const OPEN_AGAIN_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// Opens the repository at `root`, which did not open when the hub started,
+/// as soon as it can be, then does what its plans are owed: an approved plan
+/// is applied or leaves its notice. Its Runs are left for the next start of
+/// the hub, as requests may have started others by now, and a notice says so.
+/// It ends with the hub.
+async fn open_later(hub: Weak<Hub>, root: PathBuf) {
+    let mut wait = AGAIN;
+    loop {
+        {
+            let Some(hub) = hub.upgrade().filter(|hub| !hub.repos.is_draining()) else {
+                return;
+            };
+            if let Ok(state) = crate::resolve::repo_for(&hub, &root).await {
+                not_recovered(&hub, &state, "its repository did not open").await;
+                effect::at_boot(&hub, &state).await;
+                hub.workers.loops.follow(&state);
+                return;
+            }
+        }
+        tokio::time::sleep(wait).await;
+        wait = OPEN_AGAIN_MAX.min(wait * 2);
+    }
+}
+
+/// Files the notice that what an earlier hub left in `state` was not
+/// recovered, for the reason `why`, when a Run or a Task there waits for that.
+/// One that cannot be filed is logged.
+async fn not_recovered(hub: &Hub, state: &RepoState, why: &str) {
+    let project = state.project();
+    // A dispatch writes its Run and makes it live under this guard.
+    let alone = state.mutating().await;
+    let waits = match state.load_runs_locked(&alone).await {
+        Ok(runs) => state.read(|index| {
+            let is_left = |run: &RunKey| !hub.workers.is_live(project, run);
+            index.runs(runs).any(|(run, status)| {
+                !is_terminal(status) && run.parse().is_ok_and(|run| is_left(&run))
+            }) || unfinished(index, runs)
+                .iter()
+                .any(|one| one.last.as_ref().is_none_or(|(run, _)| is_left(run)))
+        }),
+        // What cannot be read may hold some.
+        Err(_) => true,
+    };
+    if !waits {
+        return;
+    }
+    let text = format!(
+        "{project} was not recovered when the hub started: {why}. What an earlier hub left at work there waits until you run eawf hub restart"
+    );
+    if let Err(error) = notice::file(state, Cause::NotRecovered, None, text).await {
+        tracing::error!(project = project.as_str(), %error, "the notice was not filed");
+    }
+}
+
+/// The Tasks whose work recovery finishes after the boot, by project and key:
+/// a dispatch may take none of them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Recovering(Arc<Mutex<BTreeSet<(String, String)>>>);
+
+impl Recovering {
+    /// Holds `task` of the repository `project` until what this returns is
+    /// dropped.
+    fn hold(&self, project: &ProjectCode, task: &TaskKey) -> Held {
+        let held = (project.to_string(), task.to_string());
+        self.lock().insert(held.clone());
+        Held {
+            all: self.clone(),
+            held,
+        }
+    }
+
+    /// Whether recovery holds `task` of the repository `project`.
+    pub(crate) fn holds(&self, project: &ProjectCode, task: &TaskKey) -> bool {
+        self.lock()
+            .contains(&(project.to_string(), task.to_string()))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeSet<(String, String)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The hold of recovery on one Task, which its drop ends.
+struct Held {
+    all: Recovering,
+    held: (String, String),
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.all.lock().remove(&self.held);
+    }
+}
+
+/// Whether the log folder `log` names a Run or a plan: it holds a
 /// segment of the run stream, or a state segment that created a Run, as a
 /// Run that was never admitted leaves no line in the run stream, or that
 /// holds a plan.
@@ -206,6 +348,7 @@ fn names_work(log: &Path) -> bool {
                     let line = String::from_utf8_lossy(&line);
                     line.contains("entity.created") && line.contains("\"RUN-")
                         || line.contains("plan.submitted")
+                        || line.contains("plan.applied")
                 })
         })
     })
@@ -232,6 +375,19 @@ struct Facts {
     limited: BTreeSet<String>,
     /// Every journalled Batch step, in log order.
     steps: Vec<BatchStep>,
+    /// The last commit of each Task the records name.
+    commits: BTreeMap<String, LastCommit>,
+    /// The stored report of each Run that [`read_reports`] was asked for.
+    reports: BTreeMap<String, AgentReport>,
+}
+
+/// What the records say of the last commit the hub made for a Task.
+#[derive(Debug, Clone, Default)]
+struct LastCommit {
+    /// The commit its `committed` step or its `commit.done` names.
+    made: Option<ObjectId>,
+    /// The `commit.intent` after that one, whose commit may be there.
+    announced: Option<CommitIntent>,
 }
 
 /// How a Run ended with an exit class.
@@ -262,19 +418,54 @@ impl Facts {
             .map_or(RunExitClass::HubRestart, |ending| ending.class)
     }
 
-    /// The commit of the last `committed` step of `task`.
-    fn committed(&self, task: &TaskKey) -> Option<&ObjectId> {
-        self.steps.iter().rev().find_map(|step| match &step.step {
-            BatchStepDone::Committed(committed) if step.task.as_ref() == Some(task) => {
-                Some(&committed.sha)
-            }
-            BatchStepDone::Committed(_)
-            | BatchStepDone::Dispatched(_)
-            | BatchStepDone::Reported(_)
-            | BatchStepDone::Gated(_)
-            | BatchStepDone::Audited(_)
-            | BatchStepDone::Landed(_) => None,
-        })
+    /// What the records say of the last commit of `task`.
+    fn commit(&mut self, task: &TaskKey) -> &mut LastCommit {
+        self.commits.entry(task.to_string()).or_default()
+    }
+
+    /// Whether the worker of `run` is done: its report is stored or, for a Run
+    /// that works `in_batch`, its work is committed.
+    fn is_done(&self, run: &RunKey, in_batch: bool) -> bool {
+        let last = || {
+            let mut steps = self.steps.iter().rev();
+            steps.find(|step| step.run.as_ref() == Some(run))
+        };
+        self.reports.contains_key(run.as_str())
+            || in_batch
+                && last().is_some_and(|last| {
+                    matches!(
+                        last.step,
+                        BatchStepDone::Committed(_)
+                            | BatchStepDone::Gated(_)
+                            | BatchStepDone::Landed(_)
+                    )
+                })
+    }
+
+    /// Forgets the commit of the Task `run` worked for, whose branch starts
+    /// over from that of its Milestone as the commit did not apply there.
+    fn conflicted(&mut self, run: &RunKey) {
+        let of_run = |step: &&BatchStep| step.run.as_ref() == Some(run);
+        let task = self.steps.iter().rfind(of_run);
+        if let Some(task) = task.and_then(|step| step.task.as_ref()) {
+            self.commits.remove(task.as_str());
+        }
+    }
+
+    /// Whether the worker of `run` reported on `task`, but no stored report can
+    /// be read, and the hub made no commit of the work yet.
+    fn lacks_report(&self, task: &TaskKey, run: &RunKey) -> bool {
+        matches!(self.last_step(task, run), Some(BatchStepDone::Reported(_)))
+            && !self.reports.contains_key(run.as_str())
+    }
+
+    /// The last step of `task`, when it is one of `run`.
+    fn last_step(&self, task: &TaskKey, run: &RunKey) -> Option<&BatchStepDone> {
+        self.steps
+            .iter()
+            .rfind(|step| step.task.as_ref() == Some(task))
+            .filter(|step| step.run.as_ref() == Some(run))
+            .map(|step| &step.step)
     }
 }
 
@@ -321,12 +512,13 @@ pub async fn recover(hub: &Arc<Hub>, state: &Arc<RepoState>) -> Result<Recovered
 async fn recover_from(
     hub: &Arc<Hub>,
     state: &Arc<RepoState>,
-    facts: Facts,
+    mut facts: Facts,
 ) -> Result<Recovered, RecoveryError> {
     let mut recovered = Recovered::default();
     let (mut interrupted, queued, owed, reviewers) = {
         let alone = state.mutating().await;
         let runs = state.load_runs_locked(&alone).await?;
+        remove_ended_homes(hub, state, runs).await;
         let (running, mut interrupted, queued) = state.read(|index| {
             let mut running = Vec::new();
             let mut interrupted = Vec::new();
@@ -347,11 +539,22 @@ async fn recover_from(
             }
             (running, interrupted, queued)
         });
+        let wanted = state.read(|index| {
+            let left = running.iter().chain(&interrupted);
+            let ended = unfinished(index, runs).into_iter();
+            left.filter(|run| works_in_batch(index, run, runs))
+                .cloned()
+                .chain(ended.filter_map(|one| one.last.map(|(run, _)| run)))
+                .collect()
+        });
+        facts.reports = read_reports(state, wanted).await?;
         for run in running {
-            let mut set = RunStatusSet::moved(run.clone(), RunStatus::Interrupted, None);
-            set.cause = Some(RunStatusCause::HubRestart);
-            write(state, Body::RunStatus(set)).await?;
-            recovered.marked.push(run.clone());
+            // Only its end is missing for one that is done.
+            let in_batch = state.read(|index| works_in_batch(index, &run, runs));
+            if !facts.is_done(&run, in_batch) {
+                mark(state, &run).await?;
+                recovered.marked.push(run.clone());
+            }
             interrupted.push(run);
         }
         let reviewers: BTreeSet<String> = state.read(|index| {
@@ -382,6 +585,7 @@ async fn recover_from(
                     binding: row.map_or(RunBinding::Helper, |row| row.binding.clone()),
                     retry_of: row.and_then(|row| row.retry_of.clone()),
                     gone: false,
+                    in_batch: state.read(|index| works_in_batch(index, &run, runs)),
                     run,
                 }
             })
@@ -423,27 +627,33 @@ async fn recover_from(
         .into_iter()
         .partition(|one| is_reviewer(&one.run));
     for one in reviews {
-        if let Err(error) = end_kept(
-            hub,
-            state,
-            &one.run,
-            REVIEW_NOT_RESUMED,
-            not_resumed(&one.run),
-        )
-        .await
-        {
-            tracing::error!(run = one.run.as_str(), %error, "the interrupted reviewer Run was not ended");
-        }
+        end_review(hub, state, &one).await;
     }
     let (reviews, queued): (Vec<_>, Vec<_>) = queued
         .into_iter()
         .partition(|(row, _)| is_reviewer(&row.key));
     for (row, _) in reviews {
-        let message = not_resumed(&row.key);
+        // The gates of an audit run under its first auditor Run, which is
+        // QUEUED until they are done.
+        if state.read(|index| index.is_audit_run(row.key.as_str()))
+            && reap(&instance, &project, &row.key).await
+        {
+            remove_left_audit(state, &row.key).await;
+        }
+        let message = not_resumed(state, &row.key);
         let ended =
             queue::end_unstarted(hub, state, &row.key, REVIEW_NOT_RESUMED, message, None).await;
         if let Err(error) = ended {
             tracing::error!(run = row.key.as_str(), %error, "the queued reviewer Run was not ended");
+        }
+    }
+    let interrupted = leave_doubtful(state, &facts, interrupted, &mut recovered).await;
+    let (done, interrupted): (Vec<_>, Vec<_>) = interrupted
+        .into_iter()
+        .partition(|one| facts.is_done(&one.run, one.in_batch));
+    for one in done {
+        if let Err(error) = complete(hub, state, &one.run).await {
+            tracing::error!(run = one.run.as_str(), %error, "the Run whose worker is done was not ended");
         }
     }
     #[cfg(any(windows, test))]
@@ -497,6 +707,10 @@ async fn recover_from(
             let more = format!(", {} more resets go on (patches kept)", late.len());
             text.push_str(&more);
         }
+        if !recovered.planned.is_empty() {
+            let more = format!(", {} Tasks PLANNED again", recovered.planned.len());
+            text.push_str(&more);
+        }
         notice::file(state, Cause::HubRestarted, None, text)
             .await
             .map(drop)
@@ -517,10 +731,31 @@ async fn recover_from(
     for (run, task) in owed {
         starts.extend(dispatch_again(hub, state, &facts, &task, &run, false, &mut recovered).await);
     }
+    // Every Run of a Task that goes on is written by now.
+    for work in repair(state, &facts, &mut recovered).await {
+        let held = hub.workers.recovering.hold(state.project(), &work.task);
+        // Live, so that the hub does not exit as idle under it.
+        let channels = hub.workers.register(&work.run, state.project());
+        channels.status.send_replace(RunStatus::Completed);
+        recovered.finishing.push(work.task.clone());
+        let (hub, state) = (Arc::clone(hub), Arc::clone(state));
+        tokio::spawn(async move {
+            tokio::select! {
+                () = state.draining() => {}
+                () = work.finish(&hub, &state) => {}
+            }
+            drop((channels, held));
+        });
+    }
     admit(hub, state, starts).await;
     for late in late {
         recovered.late.push(late.interrupted.run.clone());
         tokio::spawn(late.finish(Arc::clone(hub), Arc::clone(state), Arc::clone(&facts)));
+    }
+    if let Some(notice) = standing(state, Cause::NotRecovered, None)
+        && let Err(error) = notice::clear(state, notice, "it is recovered".to_owned()).await
+    {
+        tracing::error!(%error, "the notice of the recovery was not cleared");
     }
     reported?;
     Ok(recovered)
@@ -529,7 +764,8 @@ async fn recover_from(
 /// The Runs of `created` that failed on infrastructure and never got their
 /// one retry, with their Tasks, as `facts` and `index` say: the last Run of
 /// a Task still in work, itself no retry. A Task with a later Run went on
-/// without the retry.
+/// without the retry, and one whose Run of a Batch was lost with the hub is
+/// PLANNED again instead.
 fn owed_a_retry(
     index: &Index,
     runs: RunsLoaded,
@@ -546,7 +782,9 @@ fn owed_a_retry(
     }
     let failed = |run: &RunKey| {
         facts.endings.get(run.as_str()).is_some_and(|ending| {
-            ending.class.policy() == ExitPolicy::InfrastructureRetry && !ending.refused
+            let is_lost =
+                ending.class == RunExitClass::HubRestart && index.run_batch(run.as_str()).is_some();
+            ending.class.policy() == ExitPolicy::InfrastructureRetry && !ending.refused && !is_lost
         })
     };
     last.into_values()
@@ -555,6 +793,982 @@ fn owed_a_retry(
         })
         .map(|(row, task)| (row.key.clone(), task.clone()))
         .collect()
+}
+
+/// Whether `run` does the work of a Task for a Batch.
+fn works_in_batch(index: &Index, run: &RunKey, runs: RunsLoaded) -> bool {
+    index.run_batch(run.as_str()).is_some() && !review::is_reviewer(index, run, runs)
+}
+
+/// Writes that the hub stopped under the RUNNING `run`.
+///
+/// # Errors
+///
+/// Returns the store's refusal of the record.
+async fn mark(state: &RepoState, run: &RunKey) -> Result<(), StoreError> {
+    let mut set = RunStatusSet::moved(run.clone(), RunStatus::Interrupted, None);
+    set.cause = Some(RunStatusCause::HubRestart);
+    write(state, Body::RunStatus(set)).await
+}
+
+/// Ends `run` COMPLETED, whose worker was done before an earlier hub
+/// stopped; its Run home goes. A Run that ended stays as it is.
+///
+/// # Errors
+///
+/// Returns the store's refusal of the `run` stream or of a record.
+async fn complete(hub: &Hub, state: &RepoState, run: &RunKey) -> Result<(), StoreError> {
+    hub.workers.remove_run_home(state.project(), run).await;
+    let alone = state.mutating().await;
+    let runs = state.load_runs_locked(&alone).await?;
+    let status = state.read(|index| run_status(index, run, runs));
+    if status.is_none_or(is_terminal) {
+        return Ok(());
+    }
+    if status == Some(RunStatus::Interrupted) {
+        // An INTERRUPTED Run completes through RUNNING only.
+        let mut set = RunStatusSet::moved(run.clone(), RunStatus::Running, None);
+        set.cause = Some(RunStatusCause::Resume);
+        set.worktree_disposition = Some(WorktreeDisposition::Keep);
+        write(state, Body::RunStatus(set)).await?;
+    }
+    let set = RunStatusSet::moved(run.clone(), RunStatus::Completed, None);
+    write(state, Body::RunStatus(set)).await
+}
+
+/// Removes the Run homes of the ended Runs of `state`: a gate that was
+/// dropped with its hub left the one it made for a Run that was over. One that
+/// cannot be removed is logged.
+async fn remove_ended_homes(hub: &Hub, state: &RepoState, runs: RunsLoaded) {
+    // Without the folder there is no home to remove.
+    let Ok(mut homes) = tokio::fs::read_dir(&hub.workers.runs).await else {
+        return;
+    };
+    let project = state.project();
+    let prefix = format!("{project}-");
+    while let Ok(Some(home)) = homes.next_entry().await {
+        let name = home.file_name();
+        let run = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix)?.parse::<RunKey>().ok());
+        let Some(run) = run else {
+            continue;
+        };
+        let has_ended = state
+            .read(|index| run_status(index, &run, runs))
+            .is_some_and(is_terminal);
+        if has_ended && !hub.workers.is_live(project, &run) {
+            hub.workers.remove_run_home(project, &run).await;
+        }
+    }
+}
+
+/// Ends the interrupted reviewer or auditor Run `one`. The worktree of its
+/// audit goes too, unless a process of it may still be there. A failure is
+/// logged.
+async fn end_review(hub: &Hub, state: &RepoState, one: &Interrupted) {
+    if one.gone {
+        remove_left_audit(state, &one.run).await;
+    }
+    let message = not_resumed(state, &one.run);
+    if let Err(error) = end_kept(hub, state, &one.run, REVIEW_NOT_RESUMED, message).await {
+        tracing::error!(run = one.run.as_str(), %error, "the interrupted reviewer Run was not ended");
+    }
+}
+
+/// Removes the worktree of the audit the auditor Run `run` of `state` was
+/// made for, when it is there and the hub's own: a gate that was stopped with
+/// its hub may have changed it, and the next audit refuses a changed one. A
+/// worktree that stays is logged, and the next audit says why it does not
+/// start.
+async fn remove_left_audit(state: &RepoState, run: &RunKey) {
+    let found = state.read(|index| {
+        if !index.is_audit_run(run.as_str()) {
+            return None;
+        }
+        let EntityRow::Run(row) = index.row(EntityKind::Run, run.as_str())? else {
+            return None;
+        };
+        let RunBinding::Task(task) = &row.binding else {
+            return None;
+        };
+        let EntityRow::Task(task) = index.row(EntityKind::Task, task.as_str())? else {
+            return None;
+        };
+        let batch = task.batch.clone()?;
+        let milestone = index.batch_milestone(batch.as_str())?;
+        let EntityRow::Milestone(row) = index.row(EntityKind::Milestone, milestone.as_str())?
+        else {
+            return None;
+        };
+        Some((batch, row.branch.clone()?))
+    });
+    let Some((batch, branch)) = found else {
+        return;
+    };
+    let name = format!("audit-{}", batch.as_str().to_lowercase());
+    let (main, path) = (state.repo().main_root.clone(), state.repo().worktree(&name));
+    let removed = tokio::task::spawn_blocking(move || {
+        eawf_git::worktree::remove_left_audit(&main, &path, &branch)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
+    if let Err(error) = removed {
+        tracing::error!(
+            batch = batch.as_str(),
+            error,
+            "the worktree of an audit was left"
+        );
+    }
+}
+
+/// Leaves each Run of `interrupted` that works for a Batch and may still have
+/// a process as it is, with every other Run of its Task there: a worker that
+/// resumed or started beside that process would write the same worktree. One
+/// whose report `facts` lack is left too, as its worker would do its turn
+/// again. A notice says how the operator has the Task go on; a later start
+/// that finds no process clears it.
+///
+/// Returns the others.
+async fn leave_doubtful(
+    state: &RepoState,
+    facts: &Facts,
+    interrupted: Vec<Interrupted>,
+    recovered: &mut Recovered,
+) -> Vec<Interrupted> {
+    let doubtful: BTreeSet<String> = interrupted
+        .iter()
+        .filter(|one| one.in_batch && !one.gone)
+        .filter_map(|one| match &one.binding {
+            RunBinding::Task(task) => Some(task.to_string()),
+            RunBinding::Job(_) | RunBinding::Helper => None,
+        })
+        .collect();
+    let mut kept = Vec::new();
+    for one in interrupted {
+        let task = match &one.binding {
+            RunBinding::Task(task)
+                if doubtful.contains(task.as_str())
+                    || one.in_batch && facts.lacks_report(task, &one.run) =>
+            {
+                task.clone()
+            }
+            RunBinding::Task(_) | RunBinding::Job(_) | RunBinding::Helper => {
+                if one.in_batch {
+                    clear_doubt(state, &one.run, "no process of it is left").await;
+                }
+                kept.push(one);
+                continue;
+            }
+        };
+        let run = &one.run;
+        // A Run whose report is stored is not marked yet.
+        if is_running(state, run)
+            && let Err(error) = mark(state, run).await
+        {
+            tracing::error!(run = run.as_str(), %error, "the Run was not marked as interrupted");
+        }
+        let tree = state.repo().worktree(&task.as_str().to_lowercase());
+        let tree = tree.display();
+        let text = if doubtful.contains(task.as_str()) {
+            format!(
+                "{run} of {task} waits: the hub restarted and could not make sure that no process of it is left. Look for a program that still works in {tree}, end it, then run eawf run cancel {run} and eawf run dispatch {task}"
+            )
+        } else {
+            format!(
+                "{run} of {task} waits: its worker reported, but the hub cannot read the report, so it commits nothing. The work is in {tree}. To have another worker go on from it, run eawf run cancel {run} and eawf run dispatch {task}"
+            )
+        };
+        let subject = queue::run_urn(state.project(), run).ok();
+        file_once(state, Cause::RunInDoubt, subject, text).await;
+        recovered.in_doubt.push(one.run);
+    }
+    kept
+}
+
+/// Whether `run` is RUNNING, as the loaded `run` stream of `state` says.
+fn is_running(state: &RepoState, run: &RunKey) -> bool {
+    state.read(|index| {
+        index
+            .runs_loaded()
+            .and_then(|runs| run_status(index, run, runs))
+            == Some(RunStatus::Running)
+    })
+}
+
+/// The notice of `cause` about `subject` that stands in `state`.
+fn standing(state: &RepoState, cause: Cause, subject: Option<&Urn>) -> Option<Notice> {
+    let key = notice::key(cause, subject);
+    state.read(|index| index.notices(index.runs_loaded()?).get(&key).cloned())
+}
+
+/// Files the notice of `cause` about `subject` with `text`, unless it stands
+/// with that text. One that is not filed is logged, as is a `subject` that did
+/// not form.
+async fn file_once(state: &RepoState, cause: Cause, subject: Option<Urn>, text: String) {
+    let Some(subject) = subject else {
+        tracing::error!(%cause, text, "the notice has no subject");
+        return;
+    };
+    if standing(state, cause, Some(&subject)).is_some_and(|notice| notice.text == text) {
+        return;
+    }
+    if let Err(error) = notice::file(state, cause, Some(subject), text).await {
+        tracing::error!(%cause, %error, "the notice was not filed");
+    }
+}
+
+/// Clears the notice of `cause` about `subject` with `text`, if one stands. One
+/// that stays is logged.
+async fn clear_notice(state: &RepoState, cause: Cause, subject: Option<Urn>, text: &str) {
+    if let Some(notice) = subject.and_then(|subject| standing(state, cause, Some(&subject)))
+        && let Err(error) = notice::clear(state, notice, text.to_owned()).await
+    {
+        tracing::error!(%cause, %error, "the notice was not cleared");
+    }
+}
+
+/// Clears the notice that a process of `run` may be left, if one stands, with
+/// `text` for why it is over. One that stays is logged.
+pub(crate) async fn clear_doubt(state: &RepoState, run: &RunKey, text: &str) {
+    let subject = queue::run_urn(state.project(), run).ok();
+    clear_notice(state, Cause::RunInDoubt, subject, text).await;
+}
+
+/// Clears that notice of every Run of `task`, as the new Run `run` works for
+/// it. One can stand after its Run was cancelled, when the hub stopped first.
+pub(crate) async fn clear_doubts(state: &RepoState, task: &TaskKey, run: &RunKey) {
+    let earlier = state.read(|index| Some(runs_of(index, index.runs_loaded()?, task)));
+    let text = format!("{run} was created for {task}");
+    for (earlier, _) in earlier.unwrap_or_default() {
+        clear_doubt(state, &earlier, &text).await;
+    }
+}
+
+/// A Task of a Batch at work that has a claim or a worker by its status.
+struct Unfinished {
+    batch: BatchKey,
+    task: TaskKey,
+    /// The last Run that does its work, with its status.
+    last: Option<(RunKey, RunStatus)>,
+}
+
+/// The CLAIMED and RUNNING Tasks of the Batches that are not over, of each
+/// ACTIVE Milestone of `index`.
+fn unfinished(index: &Index, runs: RunsLoaded) -> Vec<Unfinished> {
+    let is_over = |batch: &BatchKey| {
+        let status = index.moved_status(EntityKind::Batch, batch.as_str());
+        status == Some(BatchStatus::Completed.as_str())
+            || status == Some(BatchStatus::Cancelled.as_str())
+    };
+    index
+        .created_rows()
+        .filter_map(|row| match row {
+            EntityRow::Milestone(row) => Some(row.key.as_str()),
+            EntityRow::Track(_) | EntityRow::Batch(_) | EntityRow::Task(_) | EntityRow::Run(_) => {
+                None
+            }
+        })
+        .filter(|key| {
+            index.moved_status(EntityKind::Milestone, key) == Some(MilestoneStatus::Active.as_str())
+        })
+        .flat_map(|key| index.milestone_batches(key))
+        .filter(|batch| !is_over(batch))
+        .flat_map(|batch| {
+            let tasks = index.batch_tasks(batch.as_str()).iter();
+            tasks.map(move |task| (batch, task))
+        })
+        .filter(|(_, task)| {
+            matches!(
+                task_status::task_status(index, task, runs),
+                Some(TaskStatus::Claimed | TaskStatus::Running)
+            )
+        })
+        .map(|(batch, task)| Unfinished {
+            batch: batch.clone(),
+            task: task.clone(),
+            last: runs_of(index, runs, task).pop(),
+        })
+        .collect()
+}
+
+/// What a Task that no Run works for is missing.
+#[derive(Debug)]
+enum Missing {
+    /// A Run: its claim led to none.
+    Run,
+    /// The move that its last Run means for it.
+    Move(RunMove),
+    /// The report of its completed Run, which cannot be read.
+    Report,
+    /// The commit of the stored report, then its gates.
+    Commit(Box<AgentReport>),
+    /// The gates on this commit.
+    Gates(ObjectId),
+}
+
+/// Returns what the Task of `one` is missing, as `facts` say; `None` while a
+/// Run goes on for it or is owed to it. `is_retry` says whether its last Run
+/// was a retry.
+fn missing(facts: &Facts, one: &Unfinished, is_retry: bool) -> Option<Missing> {
+    let Some((run, status)) = &one.last else {
+        return Some(Missing::Run);
+    };
+    let moved = match status {
+        RunStatus::Queued | RunStatus::Running | RunStatus::Suspended | RunStatus::Interrupted => {
+            return None;
+        }
+        RunStatus::Cancelled => RunMove::Cancelled,
+        RunStatus::Failed => match facts.endings.get(run.as_str()) {
+            Some(ending)
+                if !is_retry
+                    && !ending.refused
+                    && ending.class.policy() == ExitPolicy::InfrastructureRetry =>
+            {
+                if ending.class != RunExitClass::HubRestart {
+                    return None;
+                }
+                RunMove::Lost
+            }
+            Some(_) | None => RunMove::Failed,
+        },
+        RunStatus::Completed => {
+            match (
+                facts.last_step(&one.task, run),
+                facts.reports.get(run.as_str()),
+            ) {
+                (Some(BatchStepDone::Gated(gated)), _) if !gated.passed => RunMove::Failed,
+                // A landed Task goes the last step with its Batch.
+                (Some(BatchStepDone::Gated(_) | BatchStepDone::Landed(_)), _) => RunMove::Proved,
+                (Some(BatchStepDone::Committed(committed)), _) => {
+                    return Some(Missing::Gates(committed.sha.clone()));
+                }
+                (_, Some(report)) => return Some(Missing::Commit(Box::new(report.clone()))),
+                (_, None) if facts.lacks_report(&one.task, run) => return Some(Missing::Report),
+                (_, None) => RunMove::Lost,
+            }
+        }
+    };
+    Some(Missing::Move(moved))
+}
+
+/// Writes what each Task of a Batch at work is missing once its Run is over:
+/// its move, or the steps before a commit. One Task that fails is logged and
+/// the next one is repaired all the same.
+///
+/// Returns the work that is left, which runs programs of the repository.
+async fn repair(state: &RepoState, facts: &Facts, recovered: &mut Recovered) -> Vec<Finish> {
+    let mut left = Vec::new();
+    let Some(all) = state.read(|index| Some(unfinished(index, index.runs_loaded()?))) else {
+        return left;
+    };
+    for one in all {
+        let is_retry = one.last.as_ref().is_some_and(|(run, _)| {
+            state.read(|index| {
+                matches!(
+                    index.row(EntityKind::Run, run.as_str()),
+                    Some(EntityRow::Run(row)) if row.retry_of.is_some()
+                )
+            })
+        });
+        let Some(missing) = missing(facts, &one, is_retry) else {
+            continue;
+        };
+        tracing::info!(task = one.task.as_str(), ?missing, "a Task is repaired");
+        match repaired(state, facts, &one, missing).await {
+            Ok(Some(work)) => left.push(work),
+            Ok(None) => {
+                let status = state
+                    .read(|index| task_status::task_status(index, &one.task, index.runs_loaded()?));
+                if status == Some(TaskStatus::Planned) {
+                    recovered.planned.push(one.task);
+                }
+            }
+            Err(error) => {
+                tracing::error!(task = one.task.as_str(), %error, "the Task was not repaired");
+            }
+        }
+    }
+    left
+}
+
+/// Writes the records `missing` names for the Task of `one`.
+///
+/// Returns what is left to run for it.
+///
+/// # Errors
+///
+/// Returns the store's refusal of a record.
+async fn repaired(
+    state: &RepoState,
+    facts: &Facts,
+    one: &Unfinished,
+    missing: Missing,
+) -> Result<Option<Finish>, StoreError> {
+    let Some((run, status)) = &one.last else {
+        let alone = state.mutating().await;
+        task_status::give_back(state, &alone, &one.task).await?;
+        return Ok(None);
+    };
+    let moved = match &missing {
+        Missing::Move(moved) => {
+            // First, as no later start looks at a Task that moved on.
+            if matches!(moved, RunMove::Proved) {
+                let subject = queue::task_urn(state.project(), &one.task).ok();
+                clear_notice(state, Cause::GatesNotRun, subject, "its work is finished").await;
+            }
+            Some(*moved)
+        }
+        Missing::Commit(report) => {
+            reported_steps(state, facts, one, run, report).await?;
+            (!delivers(report)).then_some(RunMove::Failed)
+        }
+        Missing::Report => {
+            let (task, subject) = (&one.task, queue::run_urn(state.project(), run).ok());
+            let tree = state.repo().worktree(&task.as_str().to_lowercase());
+            let text = format!(
+                "the hub cannot read the report of {run}, which is COMPLETED, so it commits nothing. The work is in {}",
+                tree.display()
+            );
+            write(
+                state,
+                Body::RunError(RunError {
+                    run: run.clone(),
+                    code: REPORT_UNREADABLE.to_owned(),
+                    class: ErrorSide::Hub,
+                    message: text,
+                    diagnostic_ref: None,
+                }),
+            )
+            .await?;
+            // An earlier hub may have filed it, and the fix loop asks now.
+            clear_notice(state, Cause::RunInDoubt, subject, "its Task is FAILED").await;
+            Some(RunMove::Failed)
+        }
+        Missing::Run | Missing::Gates(_) => None,
+    };
+    // A worker that ended its work was at it, whether or not its Task says so.
+    let started = (*status == RunStatus::Completed && moved != Some(RunMove::Lost))
+        .then_some(RunMove::Started);
+    {
+        let alone = state.mutating().await;
+        for moved in started.into_iter().chain(moved) {
+            task_status::follow(state, &alone, run, moved).await?;
+        }
+    }
+    let rest = match missing {
+        Missing::Commit(report) if delivers(&report) => Rest::Commit(report),
+        Missing::Gates(commit) => Rest::Gates(commit),
+        Missing::Commit(_) | Missing::Report | Missing::Run | Missing::Move(_) => {
+            return Ok(None);
+        }
+    };
+    Ok(Some(Finish {
+        batch: one.batch.clone(),
+        task: one.task.clone(),
+        run: run.clone(),
+        rest,
+    }))
+}
+
+/// Journals the `dispatched` and the `reported` step of the Run `run` of `one`
+/// that are missing beside its stored `report`.
+///
+/// # Errors
+///
+/// Returns the refusal of [`journal::append`].
+async fn reported_steps(
+    state: &RepoState,
+    facts: &Facts,
+    one: &Unfinished,
+    run: &RunKey,
+    report: &AgentReport,
+) -> Result<(), StoreError> {
+    let last = facts.last_step(&one.task, run);
+    let mut steps = Vec::new();
+    if last.is_none() {
+        let session = facts
+            .session(run)
+            .or_else(|| facts.opened.get(run.as_str()))
+            .cloned();
+        // Nobody can tell now what an earlier Run had left.
+        let is_first = state.read(|index| {
+            let mut all = runs_of(index, index.runs_loaded()?, &one.task).into_iter();
+            Some(!all.any(|(earlier, _)| earlier < *run))
+        });
+        steps.push(BatchStepDone::Dispatched(DispatchedRef {
+            provider_session: session.unwrap_or_default(),
+            head: None,
+            had_changes: is_first != Some(true),
+        }));
+    }
+    if !matches!(last, Some(BatchStepDone::Reported(_))) {
+        steps.push(BatchStepDone::Reported(ReportedRef {
+            verdict: stored_verdict(report.verdict),
+        }));
+    }
+    for step in steps {
+        let (task, run) = (Some(one.task.clone()), Some(run.clone()));
+        journal::append(state, one.batch.clone(), task, run, step).await?;
+    }
+    Ok(())
+}
+
+/// The work of a Task whose worker is done, which an earlier hub left.
+#[derive(Debug)]
+struct Finish {
+    batch: BatchKey,
+    task: TaskKey,
+    /// The Run whose work it is.
+    run: RunKey,
+    rest: Rest,
+}
+
+/// What is left to run.
+#[derive(Debug)]
+enum Rest {
+    /// The commit of what this report lists, then the gates.
+    Commit(Box<AgentReport>),
+    /// The gates on this commit.
+    Gates(ObjectId),
+}
+
+/// How the rest of the work ended.
+enum Finished {
+    /// Each gate passed.
+    Proved,
+    /// A gate did not pass, or the work was refused, which the Run's error
+    /// says.
+    Failed,
+    /// The gates gave no result or could not start, which a notice about the
+    /// Task says.
+    NotRun,
+}
+
+impl Finish {
+    /// Commits the work where that is left, runs the gates on the commit and
+    /// moves the Task as they say, once no gate an earlier hub started for the
+    /// Run is left. No worker starts. What may pass, such as
+    /// other gates in the worktree or a provider with no login, is tried again
+    /// until it does, with one notice that says what it waits for.
+    async fn finish(&self, hub: &Arc<Hub>, state: &Arc<RepoState>) {
+        let subject = || queue::task_urn(state.project(), &self.task).ok();
+        // No gate runs off Linux, so none can be left there.
+        let mut is_gone = !cfg!(target_os = "linux");
+        let finished = loop {
+            // Once only, as later a gate of this hub can run for the Run.
+            if !is_gone {
+                is_gone = reap(&hub.workers.instance, state.project(), &self.run).await;
+            }
+            let tried = if is_gone {
+                self.once(hub, state).await
+            } else {
+                Err(format!("a process of {} may be left", self.run))
+            };
+            let why = match tried {
+                Ok(finished) => break finished,
+                Err(why) => why,
+            };
+            let text = format!(
+                "{} waits: the hub restarted after {} did its work and cannot finish it yet: {why}; it tries again by itself",
+                self.task, self.run
+            );
+            file_once(state, Cause::GatesNotRun, subject(), text).await;
+            tokio::time::sleep(AGAIN).await;
+        };
+        let moved = if matches!(finished, Finished::Proved) {
+            RunMove::Proved
+        } else {
+            RunMove::Failed
+        };
+        if !matches!(finished, Finished::NotRun) {
+            clear_notice(state, Cause::GatesNotRun, subject(), "its work is finished").await;
+        }
+        let alone = state.mutating().await;
+        if let Err(error) = task_status::follow(state, &alone, &self.run, moved).await {
+            tracing::error!(task = self.task.as_str(), %error, "the Task was not moved");
+        }
+    }
+
+    /// [`Finish::finish`], tried once.
+    ///
+    /// # Errors
+    ///
+    /// Returns what it waits for when another try may end in another way.
+    async fn once(&self, hub: &Arc<Hub>, state: &Arc<RepoState>) -> Result<Finished, String> {
+        let (task, run) = (&self.task, &self.run);
+        let start = crate::ops::dispatch::start_for(hub, state, task, run.clone(), true)
+            .await
+            .map_err(reason)?;
+        let tree = {
+            let (main, key) = (state.repo().main_root.clone(), task.clone());
+            let path = state.repo().worktree(&task.as_str().to_lowercase());
+            tokio::task::spawn_blocking(move || eawf_git::worktree::ensure(&main, &path, &key))
+                .await
+                .map_err(|error| error.to_string())?
+        };
+        let tree = match tree {
+            Ok(tree) => tree,
+            Err(
+                error @ (WorktreeError::Held { .. }
+                | WorktreeError::Resetting { .. }
+                | WorktreeError::Git(_)),
+            ) => return Err(error.to_string()),
+            Err(error) => {
+                let why = format!(
+                    "{WORKTREE_REDIRECTED}: the work of {run} for {task} is not finished, as its worktree cannot be trusted: {error}. No command of this version moves the Task on"
+                );
+                self.refused(state, WORKTREE_REDIRECTED, &why).await?;
+                let subject = queue::task_urn(state.project(), task).ok();
+                file_once(state, Cause::GatesNotRun, subject, why).await;
+                return Ok(Finished::NotRun);
+            }
+        };
+        let commit = match &self.rest {
+            Rest::Gates(commit) => commit.clone(),
+            Rest::Commit(report) => {
+                let work = (&tree, &**report);
+                match commit_ended(&hub.workers, state, &start, &self.batch, work).await {
+                    Ok(commit) => commit,
+                    Err(
+                        error @ (CommitError::NotBegun(_)
+                        | CommitError::Store(_)
+                        | CommitError::Joined(_)),
+                    ) => return Err(error.to_string()),
+                    Err(error @ CommitError::Jail(_)) if JAIL_MAY_COME => {
+                        return Err(error.to_string());
+                    }
+                    Err(error) => {
+                        for body in hook_output(&hub.workers, run, &error) {
+                            write(state, body)
+                                .await
+                                .map_err(|error| error.to_string())?;
+                        }
+                        return self.refused(state, error.code(), &error).await;
+                    }
+                }
+            }
+        };
+        let proof = Proof {
+            task: task.clone(),
+            run: run.clone(),
+            commit,
+            tree,
+            settings: gate_settings(&start),
+            limit: GATE_LIMIT,
+        };
+        let never = std::future::pending();
+        match gates::prove(&hub.workers, state, self.batch.clone(), &proof, never).await {
+            Ok(gated) if gated.passed => Ok(Finished::Proved),
+            Ok(_) => Ok(Finished::Failed),
+            Err(
+                error @ (GateError::Busy(_)
+                | GateError::Unrecorded(_)
+                | GateError::Store(_)
+                | GateError::Joined(_)),
+            ) => Err(error.to_string()),
+            Err(error @ GateError::Jail(_)) if JAIL_MAY_COME => Err(error.to_string()),
+            Err(error) => {
+                let text = gates::file_not_run(state, &proof, &error).await;
+                let code = if matches!(error, GateError::HeadMoved { .. }) {
+                    HEAD_MOVED
+                } else {
+                    Cause::GatesNotRun.as_str()
+                };
+                self.refused(state, code, &text).await?;
+                Ok(Finished::NotRun)
+            }
+        }
+    }
+
+    /// Records on the Run that its work is refused, with `code` and `why`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's refusal of the record.
+    async fn refused(
+        &self,
+        state: &RepoState,
+        code: &str,
+        why: &impl ToString,
+    ) -> Result<Finished, String> {
+        let error = RunError {
+            run: self.run.clone(),
+            code: code.to_owned(),
+            class: ErrorSide::Hub,
+            message: why.to_string(),
+            diagnostic_ref: None,
+        };
+        write(state, Body::RunError(error))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Finished::Failed)
+    }
+}
+
+/// Whether a jail that does not start may do so later: no gate runs off Linux.
+const JAIL_MAY_COME: bool = cfg!(target_os = "linux");
+
+/// The `run.error` code of a commit that is not the head of its Task branch.
+const HEAD_MOVED: &str = "head_moved";
+
+/// Returns what the packet of the Run `start` of a Batch says of the work of
+/// the Run before it, when that one was lost with a hub; `None` otherwise. The
+/// worker gets the copy [`offer_patch`] makes of what [`last_saved`] finds.
+/// Without a copy a notice about that Run names its patches for the operator. A
+/// failure is logged.
+pub(crate) async fn lost_work(state: &RepoState, start: &Start) -> Option<Lost> {
+    start.batch.as_ref()?;
+    let folder = state.repo().runtime_path(RuntimeKind::Recovery);
+    let earlier = state.read(|index| {
+        let runs = index.runs_loaded()?;
+        let mut earlier = runs_of(index, runs, &start.task);
+        earlier.retain(|(run, _)| run.as_str() < start.run.as_str());
+        let launched = |run: &RunKey| index.launched_on(run.as_str(), runs).is_some();
+        Some(
+            earlier
+                .into_iter()
+                .map(|(run, _)| (launched(&run), run))
+                .collect::<Vec<_>>(),
+        )
+    });
+    let (main, task) = (state.repo().main_root.clone(), start.task.clone());
+    let path = state.repo().worktree(&task.as_str().to_lowercase());
+    let found = tokio::task::spawn_blocking(move || {
+        let (run, patches) = last_saved(&folder, &earlier.unwrap_or_default()).unzip();
+        let patches = patches.unwrap_or_default();
+        let lost = offer_patch(&main, &path, &task, &patches).unwrap_or_else(|error| {
+            tracing::error!(
+                task = task.as_str(),
+                error,
+                "the copy of the saved patch was not made or not removed"
+            );
+            (!patches.is_empty()).then_some(Lost::Unavailable)
+        });
+        (run, patches, lost)
+    })
+    .await;
+    let (run, patches, lost) = match found {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::error!(task = start.task.as_str(), %error, "the saved patch was not looked for");
+            return None;
+        }
+    };
+    let why = match &lost {
+        Some(Lost::TooLarge) => "it is too large",
+        Some(Lost::Unreadable) => "it is empty or cut off",
+        Some(Lost::Unavailable) => "no copy of it could be made",
+        Some(Lost::Saved(_)) | None => return lost,
+    };
+    if let Some(run) = run {
+        let text = format!(
+            "the next worker of {} is not given what was saved of the work of {run}, as {why}; it is in {}",
+            start.task,
+            files(&patches)
+        );
+        let subject = queue::run_urn(state.project(), &run).ok();
+        file_once(state, Cause::HubRestarted, subject, text).await;
+    }
+    lost
+}
+
+/// Returns the last of the Runs `earlier` whose patches in `folder` hold a
+/// change, with these patches: a Run lost before it did anything leaves one
+/// without, which is whole all the same.
+/// A launched Run, which the flag says, that left no patch was not lost with a
+/// hub, so those before it are not looked at: their work may be done over by
+/// now.
+fn last_saved(folder: &Path, earlier: &[(bool, RunKey)]) -> Option<(RunKey, Vec<PathBuf>)> {
+    for (launched, run) in earlier.iter().rev() {
+        let patches = patches_of(&folder.join(format!("{run}.patch")));
+        if patches.iter().any(|patch| holds_a_change(patch)) {
+            return Some((run.clone(), patches));
+        }
+        if *launched && patches.is_empty() {
+            break;
+        }
+    }
+    None
+}
+
+/// Whether a patch was saved of the worktree in which `run` of `state` worked.
+pub(crate) fn has_patch(state: &RepoState, run: &RunKey) -> bool {
+    let folder = state.repo().runtime_path(RuntimeKind::Recovery);
+    folder.join(format!("{run}.patch")).exists()
+}
+
+/// A patch that was saved of a worktree.
+pub(crate) struct SavedPatch {
+    /// Where it is.
+    pub(crate) file: PathBuf,
+    /// Whether it goes on to its end, so that it can be read.
+    pub(crate) is_whole: bool,
+}
+
+/// Returns the patches saved of the Runs of `task` in `state`, in order, that
+/// hold a change on a path the Task may write, or may, as they are not whole.
+pub(crate) async fn saved_work(
+    state: &RepoState,
+    runs: RunsLoaded,
+    task: &TaskKey,
+) -> Vec<SavedPatch> {
+    let folder = state.repo().runtime_path(RuntimeKind::Recovery);
+    let (all, claims) = state.read(|index| {
+        let claims = index.write_claims(task.as_str()).to_vec();
+        (runs_of(index, runs, task), claims)
+    });
+    let found = tokio::task::spawn_blocking(move || {
+        let is_work = |path: Option<&str>| path.is_none_or(|path| fix::is_claimed(&claims, path));
+        all.iter()
+            .flat_map(|(run, _)| patches_of(&folder.join(format!("{run}.patch"))))
+            .filter(|patch| changes(patch, is_work))
+            .map(|file| SavedPatch {
+                is_whole: is_whole(&file).unwrap_or(false),
+                file,
+            })
+            .collect()
+    });
+    found.await.unwrap_or_else(|error| {
+        tracing::error!(task = task.as_str(), %error, "the saved patches were not looked for");
+        Vec::new()
+    })
+}
+
+/// Whether the saved `patch` holds a change below its heading. One that is not
+/// whole may.
+fn holds_a_change(patch: &Path) -> bool {
+    changes(patch, |_| true)
+}
+
+/// Whether the saved `patch` holds a change on a path that `is_one`, which gets
+/// `None` for a path that git quoted. A patch that is not whole may.
+fn changes(patch: &Path, is_one: impl Fn(Option<&str>) -> bool) -> bool {
+    if !is_whole(patch).unwrap_or(false) {
+        return true;
+    }
+    fs::File::open(patch).map_or(true, |file| {
+        std::io::BufReader::new(file).split(b'\n').any(|line| {
+            line.map_or(true, |line| {
+                line.strip_prefix(b"diff --git ")
+                    .is_some_and(|names| is_one(named(names)))
+            })
+        })
+    })
+}
+
+/// Whether the saved `patch` goes on to its end: it has the line [`END`] when
+/// its heading says so. One of a version before that line is taken for whole
+/// once its heading is over. An empty file is not.
+///
+/// # Errors
+///
+/// Returns the system's error when it cannot be read.
+fn is_whole(patch: &Path) -> std::io::Result<bool> {
+    let mut file = std::io::BufReader::new(fs::File::open(patch)?);
+    let (mut line, mut has_end, mut is_over) = (Vec::new(), false, false);
+    while !is_over && file.read_until(b'\n', &mut line)? > 0 {
+        has_end |= line == ENDS.as_bytes();
+        is_over = line == NO_FILTERS.as_bytes() || line.starts_with(b"diff --git ");
+        line.clear();
+    }
+    if !(has_end && is_over) {
+        return Ok(is_over);
+    }
+    let length = file.seek(SeekFrom::End(0))?;
+    let at = length.saturating_sub(u64::try_from(END.len()).unwrap_or(u64::MAX));
+    file.seek(SeekFrom::Start(at))?;
+    file.read_to_end(&mut line)?;
+    Ok(line == END.as_bytes())
+}
+
+/// The path in `names`, which has it as `a/<path> b/<path>`; `None` for
+/// another form.
+fn named(names: &[u8]) -> Option<&str> {
+    let names = std::str::from_utf8(names).ok()?;
+    let (old, new) = names.split_at_checked(names.len() / 2)?;
+    let path = old.strip_prefix("a/")?;
+    (new.strip_prefix(" b/")? == path).then_some(path)
+}
+
+/// The file in the git folder of a Task worktree that a worker finds the
+/// patch of an interrupted Run in. No git has a file of that name.
+const SAVED_PATCH: &str = "eawf-saved.patch";
+
+/// Puts `patches`, one after the other, at [`SAVED_PATCH`] in the git folder
+/// of the worktree at `path` of `task`, in place of an earlier copy; with no
+/// patch that one is only removed. The jail hides the folder the patches are
+/// saved in and shows this one, where a copy counts as no file of the work. It
+/// goes with the worktree, and the hub never reads it, as the worker may
+/// change it.
+///
+/// Returns what the packet is to say; `None` without a patch.
+///
+/// # Errors
+///
+/// Returns what stopped it: no sound worktree, a folder at the name, which is
+/// left there, or a file that cannot be read, removed or made.
+pub(crate) fn offer_patch(
+    main: &Path,
+    path: &Path,
+    task: &TaskKey,
+    patches: &[PathBuf],
+) -> Result<Option<Lost>, String> {
+    // An earlier worker could write in that folder, but not change the folder
+    // itself. Its link or FIFO at the name goes before git refuses it.
+    let entries = main.join(".git").join("worktrees");
+    unlink(
+        &entries
+            .join(path.file_name().unwrap_or_default())
+            .join(SAVED_PATCH),
+    )?;
+    if patches.is_empty() {
+        return Ok(None);
+    }
+    if !patches.iter().all(|patch| is_whole(patch).unwrap_or(false)) {
+        return Ok(Some(Lost::Unreadable));
+    }
+    if !path.exists() {
+        return Err(format!("{} is not there", path.display()));
+    }
+    let failed = |error: std::io::Error| error.to_string();
+    let mut text = Vec::new();
+    for patch in patches {
+        // One byte more says that there is more.
+        let room = (PATCH_MAX + 1).saturating_sub(text.len());
+        let room = u64::try_from(room).unwrap_or(u64::MAX);
+        let saved = fs::File::open(patch).map_err(failed)?;
+        saved.take(room).read_to_end(&mut text).map_err(failed)?;
+    }
+    if text.len() > PATCH_MAX {
+        return Ok(Some(Lost::TooLarge));
+    }
+    let tree = eawf_git::worktree::ensure(main, path, task).map_err(|error| error.to_string())?;
+    let copy = tree.git_dir.join(SAVED_PATCH);
+    unlink(&copy)?;
+    // It opens nothing that stands at the name, a link included.
+    let mut made = fs::File::create_new(&copy).map_err(failed)?;
+    if let Err(error) = made.write_all(&text) {
+        unlink(&copy)?;
+        return Err(error.to_string());
+    }
+    Ok(Some(Lost::Saved(copy)))
+}
+
+/// Removes what stands at `file`, a link and not what it names. Nothing there
+/// is no error.
+///
+/// # Errors
+///
+/// Returns why it stays, as a folder does.
+fn unlink(file: &Path) -> Result<(), String> {
+    match fs::remove_file(file) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{} stays: {error}", file.display()))
+        }
+        Ok(()) | Err(_) => Ok(()),
+    }
 }
 
 /// The `run.error` code of a Run that did not go on as another Run of its
@@ -615,11 +1829,15 @@ async fn one_per_task(
 /// The `run.error` code of a reviewer Run a hub start found not ended.
 const REVIEW_NOT_RESUMED: &str = "review_not_resumed";
 
-/// The message of a [`REVIEW_NOT_RESUMED`] error for the reviewer Run `run`.
-fn not_resumed(run: &RunKey) -> String {
-    format!(
-        "{REVIEW_NOT_RESUMED}: the hub that waited for the verdict of {run} is gone; the Run it reviewed for asks again"
-    )
+/// The message of a [`REVIEW_NOT_RESUMED`] error for the reviewer or auditor
+/// Run `run` of `state`.
+fn not_resumed(state: &RepoState, run: &RunKey) -> String {
+    let next = if state.read(|index| index.is_audit_run(run.as_str())) {
+        "the next audit of its Batch starts another Run"
+    } else {
+        "the Run it reviewed for asks again"
+    };
+    format!("{REVIEW_NOT_RESUMED}: the hub that waited for the verdict of {run} is gone; {next}")
 }
 
 /// Ends the interrupted Run `run`, whose worktree another Run of its Task
@@ -832,15 +2050,28 @@ pub(crate) async fn reap(
     let stopped = tokio::time::timeout(STOP_LIMIT, stopped)
         .await
         .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
-    is_gone(run, stopped)
+    is_gone(run, stopped, Path::new(CGROUPS), &[&pattern, &unnamed])
 }
 
-/// Whether every process of `run` is gone, as the `systemctl stop` of its
-/// scopes that gave `stopped` says. A failure is logged.
+/// Where the kernel lists the control groups, a scope's among them.
 #[cfg(target_os = "linux")]
-fn is_gone(run: &RunKey, stopped: std::io::Result<std::process::Output>) -> bool {
+const CGROUPS: &str = "/sys/fs/cgroup";
+
+/// Whether every process of `run` is gone, as the `systemctl stop` of its
+/// scopes `patterns` that gave `stopped` says. One that failed may have found
+/// no user manager, or a scope that had just ended by itself, so then the Run
+/// is gone when no scope of it is below `cgroups`. A failure that leaves it in
+/// doubt is logged.
+#[cfg(target_os = "linux")]
+fn is_gone(
+    run: &RunKey,
+    stopped: std::io::Result<std::process::Output>,
+    cgroups: &Path,
+    patterns: &[&str],
+) -> bool {
     match stopped {
         Ok(output) if output.status.success() => return true,
+        Ok(_) if has_scope(cgroups, patterns).is_ok_and(|has| !has) => return true,
         Ok(output) => tracing::warn!(
             run = run.as_str(),
             stderr = %String::from_utf8_lossy(&output.stderr).trim(),
@@ -851,6 +2082,46 @@ fn is_gone(run: &RunKey, stopped: std::io::Result<std::process::Output>) -> bool
         }
     }
     false
+}
+
+/// Whether a control group below `root` is a scope one of `patterns` names:
+/// what stands before its first wildcard, then digits alone.
+///
+/// # Errors
+///
+/// Returns why a folder could not be listed; one that went meanwhile has no
+/// scope.
+#[cfg(target_os = "linux")]
+fn has_scope(root: &Path, patterns: &[&str]) -> std::io::Result<bool> {
+    let is_named = |name: &str| {
+        patterns.iter().any(|pattern| {
+            let start = pattern.split(['*', '[']).next().unwrap_or_default();
+            name.strip_prefix(start)
+                .and_then(|rest| rest.strip_suffix(".scope"))
+                .is_some_and(|launch| launch.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+    };
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && folder != root => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            if entry.file_name().to_str().is_some_and(is_named) {
+                return Ok(true);
+            }
+            folders.push(entry.path());
+        }
+    }
+    Ok(false)
 }
 
 /// Off Linux no record names a Run's process tree yet, so none is reaped or
@@ -873,6 +2144,22 @@ struct Interrupted {
     retry_of: Option<RunKey>,
     /// Whether every process of the Run is known to be gone.
     gone: bool,
+    /// Whether the Run was created for a Batch.
+    in_batch: bool,
+}
+
+impl Interrupted {
+    /// What the end of the Run means for its Task, when `keeps` says whether
+    /// its worktree waits for the operator; `None` when a retry follows.
+    const fn task_move(&self, keeps: bool) -> Option<RunMove> {
+        if self.retry_of.is_some() || keeps {
+            Some(RunMove::Failed)
+        } else if self.in_batch {
+            Some(RunMove::Lost)
+        } else {
+            None
+        }
+    }
 }
 
 /// What [`begin`] found for an interrupted Run.
@@ -1028,7 +2315,11 @@ async fn begin(
     }
     let folder = state.repo().runtime(RuntimeKind::Recovery);
     let main = state.repo().main_root.clone();
-    let target = facts.committed(task).cloned();
+    let LastCommit { made, announced } = facts
+        .commits
+        .get(task.as_str())
+        .cloned()
+        .unwrap_or_default();
     let (task, run, gone) = (task.clone(), run.clone(), interrupted.gone);
     Begun::Saves(tokio::task::spawn_blocking(move || {
         let folder = folder.map_err(|error| Unsaved::failed(&error))?;
@@ -1036,7 +2327,8 @@ async fn begin(
             main: &main,
             path: &tree,
             task: &task,
-            target: target.as_ref(),
+            target: made.as_ref(),
+            announced: announced.as_ref(),
             run: &run,
             patch: &folder.join(format!("{run}.patch")),
             gone,
@@ -1049,9 +2341,10 @@ async fn begin(
 /// Finishes the decision on `interrupted` that `ready` holds: a Run that
 /// resumes goes on; any other, once its worktree is saved, fails
 /// `hub_restart`, and a Task Run's Task that is still in work is dispatched
-/// once more, unless the Run was that retry itself, which leaves a notice
-/// instead. One whose worktree was not saved ends with an error that says
-/// why, and with no retry when [`Unsaved::keeps_the_worktree`].
+/// once more, or PLANNED again when the Run was created for a Batch, unless
+/// the Run was that retry itself, which leaves a notice instead. One whose
+/// worktree was not saved ends with an error that says why, and with no retry
+/// when [`Unsaved::keeps_the_worktree`].
 ///
 /// Returns the start of the Run that resumes or dispatches the Task once
 /// more, for the scheduler; `None` when no Run is to start.
@@ -1106,6 +2399,13 @@ async fn decide(
         }
     }
     match &interrupted.binding {
+        // The loop of its Batch dispatches the Task anew.
+        RunBinding::Task(task) if interrupted.in_batch => {
+            if interrupted.retry_of.is_none() && in_work(state, task).await.unwrap_or(false) {
+                recovered.planned.push(task.clone());
+            }
+            None
+        }
         RunBinding::Task(task) if interrupted.retry_of.is_none() => {
             match in_work(state, task).await {
                 Ok(true) => {
@@ -1203,6 +2503,7 @@ async fn claim(
     if refused.is_none() {
         task_status::follow(state, &alone, run, RunMove::Created).await?;
         queue::clear_missing_retry(state, task, run).await;
+        clear_doubts(state, task, run).await;
     }
     Ok(refused)
 }
@@ -1392,7 +2693,7 @@ pub(crate) async fn not_retried(state: &RepoState, task: &TaskKey, failed: &RunK
             )
         }
         Some((TaskStatus::Failed, _, _)) => {
-            format!("{task} is FAILED, and no command of this version moves a FAILED Task")
+            format!("{task} is FAILED, and the fix loop starts another Run of it or asks you")
         }
         Some((TaskStatus::Claimed | TaskStatus::Running, true, _)) => {
             "restart the hub to try again".to_owned()
@@ -1429,7 +2730,7 @@ pub(crate) async fn not_retried(state: &RepoState, task: &TaskKey, failed: &RunK
 /// Writes the end of the Run of `interrupted`: FAILED with exit class
 /// `hub_restart` and the worktree disposition `disposition`, after removing
 /// its Run home, which no other Run takes up. Its Task fails with a Run that
-/// was the retry.
+/// was the retry, and is PLANNED again with any other Run of a Batch.
 ///
 /// Returns whether it did; a Run that ended meanwhile stays as it is.
 ///
@@ -1452,8 +2753,8 @@ async fn fail(
         return Ok(false);
     }
     write(state, Body::RunStatus(set)).await?;
-    if interrupted.retry_of.is_some() {
-        task_status::follow(state, &alone, run, RunMove::Failed).await?;
+    if let Some(moved) = interrupted.task_move(false) {
+        task_status::follow(state, &alone, run, moved).await?;
     }
     Ok(true)
 }
@@ -1463,7 +2764,8 @@ async fn fail(
 /// exit class `hub_restart`, its Run home removed. One that
 /// [`Unsaved::keeps_the_worktree`] gets the disposition `keep`, which owes
 /// the Task no retry; any other gets none, so the Task keeps its retry. The
-/// Task fails with a Run that no retry follows.
+/// Task fails with the former and with a Run that was the retry, and is
+/// PLANNED again with any other Run of a Batch.
 ///
 /// Returns whether it did; a Run that ended meanwhile stays as it is.
 ///
@@ -1489,8 +2791,8 @@ async fn end_unsaved(
     }
     write_unsaved(state, interrupted, unsaved).await?;
     write(state, Body::RunStatus(set)).await?;
-    if interrupted.retry_of.is_some() || unsaved.keeps_the_worktree() {
-        task_status::follow(state, &alone, run, RunMove::Failed).await?;
+    if let Some(moved) = interrupted.task_move(unsaved.keeps_the_worktree()) {
+        task_status::follow(state, &alone, run, moved).await?;
     }
     Ok(true)
 }
@@ -1647,8 +2949,31 @@ async fn read_facts(state: &RepoState) -> Result<Facts, RecoveryError> {
                     if error.code == "known_limit" {
                         facts.limited.insert(error.run.to_string());
                     }
+                    if error.code == LAND_CONFLICT {
+                        facts.conflicted(&error.run);
+                    }
                 }
-                Body::BatchStep(step) => facts.steps.push(step),
+                Body::BatchStep(step) => {
+                    if let (Some(task), BatchStepDone::Committed(committed)) =
+                        (&step.task, &step.step)
+                    {
+                        *facts.commit(task) = LastCommit {
+                            made: Some(committed.sha.clone()),
+                            announced: None,
+                        };
+                    }
+                    facts.steps.push(step);
+                }
+                Body::CommitIntent(intent) => {
+                    let task = intent.task.clone();
+                    facts.commit(&task).announced = Some(intent);
+                }
+                Body::CommitDone(done) => {
+                    *facts.commit(&done.task) = LastCommit {
+                        made: Some(done.oid),
+                        announced: None,
+                    };
+                }
                 Body::LoginPaused(pause) => facts.pauses.push((at, pause)),
                 Body::RunStatus(set) => {
                     if let Some(class) = set.exit_class {
@@ -1674,13 +2999,12 @@ async fn read_facts(state: &RepoState) -> Result<Facts, RecoveryError> {
                 | Body::PlanApplied(_)
                 | Body::RecordAppended(_)
                 | Body::EvidenceRecorded(_)
+                | Body::FindingRecorded(_)
                 | Body::RunPhase(_)
                 | Body::Usage(_)
                 | Body::RateLimit(_)
                 | Body::RunStall(_)
                 | Body::BudgetCrossing(_)
-                | Body::CommitIntent(_)
-                | Body::CommitDone(_)
                 | Body::SandboxDecision(_)
                 | Body::Notice(_)
                 | Body::QuestionSet(_)
@@ -1689,6 +3013,60 @@ async fn read_facts(state: &RepoState) -> Result<Facts, RecoveryError> {
             }
         })
         .map(|()| facts)
+    })
+    .await
+    .map_err(|error| RecoveryError::Joined(error.to_string()))?
+    .map_err(RecoveryError::from)
+}
+
+/// Reads the stored report of each of `wanted` from the state stream of
+/// `state`, the last one of a Run that has several. A report whose blob cannot
+/// be read is logged and left out.
+///
+/// # Errors
+///
+/// Returns the store's refusal of the stream and [`RecoveryError::Joined`]
+/// when the read panicked.
+async fn read_reports(
+    state: &RepoState,
+    wanted: BTreeSet<RunKey>,
+) -> Result<BTreeMap<String, AgentReport>, RecoveryError> {
+    let mut reports = BTreeMap::new();
+    if wanted.is_empty() {
+        return Ok(reports);
+    }
+    let log = state.repo().runtime_path(RuntimeKind::Log);
+    let blobs = state.repo().runtime_path(RuntimeKind::Blobs);
+    tokio::task::spawn_blocking(move || {
+        eawf_store::log::replay_state(&log, |record| {
+            let stored = match record.payload {
+                Payload::Inline(Body::RunReport(stored)) => *stored,
+                // Only a report over the cap of a record is one.
+                Payload::Blob {
+                    kind: Kind::RunReport,
+                    blob,
+                } => {
+                    let read = eawf_store::blob::read(&blobs, &blob)
+                        .map_err(|error| error.to_string())
+                        .and_then(|body| {
+                            serde_json::from_slice::<RunReport>(&body)
+                                .map_err(|error| error.to_string())
+                        });
+                    match read {
+                        Ok(stored) => stored,
+                        Err(error) => {
+                            tracing::error!(%error, "a stored report was not read");
+                            return;
+                        }
+                    }
+                }
+                Payload::Inline(_) | Payload::Blob { .. } => return,
+            };
+            if wanted.contains(&stored.run) {
+                reports.insert(stored.run.to_string(), stored.report);
+            }
+        })
+        .map(|()| reports)
     })
     .await
     .map_err(|error| RecoveryError::Joined(error.to_string()))?
@@ -1733,6 +3111,9 @@ enum Work {
     Worktree,
     /// In a patch this recovery wrote.
     Saved(Saved),
+    /// In the worktree, which this recovery did not begin to reset. The patch
+    /// it wrote may lack what was changed since.
+    Found(Saved),
     /// In the patches an earlier recovery wrote, if any: its reset or its git
     /// changed the worktree, or still does.
     Unknown(Vec<PathBuf>),
@@ -1749,6 +3130,17 @@ struct Saved {
     on: String,
 }
 
+impl Saved {
+    /// Adds the patches of earlier recoveries, if any, to `text`.
+    fn name_earlier(&self, text: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.earlier.is_empty() {
+            return Ok(());
+        }
+        let earlier = files(&self.earlier);
+        write!(text, "; an earlier start saved what it found in {earlier}")
+    }
+}
+
 /// Says where the work is and how to have it back in the worktree.
 impl std::fmt::Display for Work {
     fn fmt(&self, text: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1761,11 +3153,15 @@ impl std::fmt::Display for Work {
                     saved.patch.display(),
                     saved.on
                 )?;
-                if !saved.earlier.is_empty() {
-                    let earlier = files(&saved.earlier);
-                    write!(text, "; an earlier start saved what it found in {earlier}")?;
-                }
-                Ok(())
+                saved.name_earlier(text)
+            }
+            Self::Found(saved) => {
+                write!(
+                    text,
+                    "nothing was reset, and the worktree holds the work with every later change, which may be nowhere else; {} has it as it was before",
+                    saved.patch.display()
+                )?;
+                saved.name_earlier(text)
             }
             Self::Unknown(earlier) if earlier.is_empty() => {
                 text.write_str("the state of the worktree is not known, and no patch was saved")
@@ -1865,8 +3261,10 @@ struct Save<'a> {
     path: &'a Path,
     /// The Task the worktree belongs to.
     task: &'a TaskKey,
-    /// The Task's last committed step.
+    /// The last commit of the Task the records name.
     target: Option<&'a ObjectId>,
+    /// The commit the hub announced after that one, if any.
+    announced: Option<&'a CommitIntent>,
     /// The interrupted Run.
     run: &'a RunKey,
     /// The patch file to write.
@@ -1882,21 +3280,22 @@ struct Save<'a> {
 
 /// Saves the uncommitted work of the worktree at `path` of `run`, a Run of
 /// `task`, its untracked files included, as one patch file `patch`, then
-/// resets the worktree and its Task branch to `target`, the Task's last
-/// committed step, or to the point where the Task branch left the branch it
-/// is named after when the Task has none. When that branch is gone, the
-/// commit the main checkout `main` has checked out stands for it. When git
-/// cannot read the commit of the step or of that branch, nothing is changed.
+/// resets the worktree and its Task branch to the last commit of the Task
+/// the records name, or to the point where the Task branch left the branch it
+/// is named after when they name none. That commit is the head of the Task
+/// branch when it is the one `announced`, as a hub may have stopped between
+/// the commit and its record, and `target` otherwise. When the branch it left
+/// is gone, the commit the main checkout `main` has checked out stands for it.
+/// When git cannot read the commit of the records or of that branch, nothing
+/// is changed.
 ///
 /// The worktree's pointer files are checked first, and its HEAD must name
 /// the Task branch. The reset rewrites the index and the files with
 /// `read-tree`, which moves no ref, and moves the Task branch by its full
 /// name, so no other branch can move whatever the worktree's HEAD says.
-/// The branch moves last. The patch applies to `target`, so it holds the
-/// commits of the branch after that one as well, which no `committed` step
-/// names, as when a hub stopped between a commit and that step: the journal
-/// then holds the `commit.intent` of the last one, and its `commit.done` when
-/// the hub came that far.
+/// The branch moves last. The patch applies to the commit of the reset, so it
+/// holds the commits of the branch after that one as well, which no record
+/// names.
 ///
 /// A lock file a git of the Run left in the worktree's own git directory
 /// goes first, once no process of the Run is left to hold it. A git call of
@@ -2004,6 +3403,7 @@ fn save_and_reset_branch(
         main,
         task,
         target,
+        announced,
         run,
         patch,
         late,
@@ -2023,7 +3423,20 @@ fn save_and_reset_branch(
     let tree = tree.path.as_path();
     // Before the index is made anew, as a commit git refuses to read is to
     // leave all of the worktree as the Run did.
+    let is_announced = match announced {
+        Some(intent) => {
+            crate::jail::commit::is_announced(main, intent, &current).map_err(|error| {
+                if let CommitError::Git(error) = error {
+                    unsaved("git cat-file", error)
+                } else {
+                    Unsaved::failed(&error)
+                }
+            })?
+        }
+        None => false,
+    };
     let target = match target {
+        _ if is_announced => current.clone(),
         Some(target) => {
             let commit = format!("{}^{{commit}}", target.as_str());
             text(&git(tree, &["rev-parse", "--verify", &commit])?)
@@ -2089,12 +3502,10 @@ fn save_and_reset_branch(
             saved.push_str(&format!("  {}\n", name.to_string_lossy()));
         }
     }
-    saved.push_str(
-        "No git filter was run: each file is below as it stood in the worktree. Apply this with the repository's filters turned off.\n",
-    );
+    saved.push_str(ENDS);
+    saved.push_str(NO_FILTERS);
     saved.push('\n');
-    let mut bytes = saved.into_bytes();
-    bytes.extend_from_slice(&diff);
+    let bytes = [saved.as_bytes(), &diff, END.as_bytes()].concat();
     let reset = Reset {
         saved: Saved {
             patch: write_beside(patch, &bytes)?,
@@ -2115,6 +3526,13 @@ fn save_and_reset_branch(
     );
     eawf_git::worktree::leave(&reset.tree, &why)
         .map_err(|error| Unsaved::failed(&format!("the reset was not begun: {error}")))?;
+    let found = || Work::Found(reset.saved.clone());
+    let now = git(&reset.tree, &[&PATCH[..], &[&reset.target]].concat())
+        .map_err(|error| error.whose_work_is(found()))?;
+    if now != diff {
+        let error = Unsaved::failed(&"the files changed after they were saved");
+        return Err(error.whose_work_is(found()));
+    }
     match reset.run(limit) {
         Ok(()) => Ok(None),
         Err(error @ Unsaved::TimedOut { .. }) if late => {
@@ -2171,25 +3589,58 @@ impl Reset {
     }
 }
 
-/// The `git diff` that makes the patch, before the commit it is taken
-/// against. It is pinned to the form `git apply` reads, whatever the
-/// operator's `diff.*` and `color.*` settings ask for; [`eawf_git::closed()`]
-/// pins the two settings that have no option.
-const PATCH: [&str; 12] = [
-    "diff",
-    "--binary",
-    "--no-color",
-    "--src-prefix=a/",
-    "--dst-prefix=b/",
-    "--unified=3",
-    "--inter-hunk-context=0",
-    "--no-renames",
-    "--no-relative",
-    "--ws-error-highlight=none",
-    "--output-indicator-context= ",
-    // It turns `diff.orderFile` off.
-    "-O/dev/null",
-];
+/// What a patch says of the repository's filters.
+const NO_FILTERS: &str = "No git filter was run: each file is below as it stood in the worktree. Apply this with the repository's filters turned off.\n";
+
+/// The last line of every patch. git passes over it.
+const END: &str = "End of the saved work.\n";
+
+/// What the heading of a patch says of [`END`], which tells a patch that was
+/// cut off from one of a version that did not write that line. It is above
+/// [`NO_FILTERS`], the last line of the heading.
+const ENDS: &str = "The last line of this file is \"End of the saved work.\".\n";
+
+/// Saves what `strays` holds of the files of `task`, which its worktree loses
+/// when it starts over after the Run `run`, among the patches of that Run in
+/// `folder`. One that an earlier call wrote is not written again.
+///
+/// Returns every patch there is of that Run.
+///
+/// # Errors
+///
+/// Returns why a patch cannot be read or written.
+pub(crate) fn save_strays(
+    folder: &Path,
+    (task, run): (&TaskKey, &RunKey),
+    strays: &Strays,
+) -> Result<Vec<PathBuf>, String> {
+    let first = folder.join(format!("{run}.patch"));
+    for (what, diff) in [
+        ("Changes to the files", &strays.changed),
+        ("Staged versions, unlike the files,", &strays.staged),
+    ] {
+        if diff.is_empty() {
+            continue;
+        }
+        let heading = format!(
+            "{what} in the worktree of {task} that no commit had, saved before it started over after {run}. This applies to the commit {}.\n{ENDS}{NO_FILTERS}\n",
+            strays.head
+        );
+        let bytes = [heading.as_bytes(), diff, END.as_bytes()].concat();
+        let known = patches_of(&first).into_iter().map(fs::read);
+        let known = known
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("a patch beside {} is not read: {error}", first.display()))?;
+        if known.contains(&bytes) {
+            // The call that wrote it may have been stopped before this.
+            sync_folders(&first)
+                .map_err(|error| format!("the folder of {}: {error}", first.display()))?;
+        } else {
+            write_beside(&first, &bytes).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(patches_of(&first))
+}
 
 /// How many paths one git call is given, well below every system's limit on
 /// the length of a command line.
@@ -2205,32 +3656,36 @@ fn names(listed: &[u8]) -> BTreeSet<OsString> {
 }
 
 /// Writes `bytes` to the new file `patch`, or when that exists to the first
-/// free one of `<name>.2.patch`, `<name>.3.patch` and so on beside it.
+/// free one of `<name>.2.patch`, `<name>.3.patch` and so on beside it. Only the
+/// hub makes these files, one at a time for each Run.
 ///
-/// Returns the file written.
+/// Returns the file written. It is whole, and on the disk with its name, as the
+/// worktree loses next what it holds.
 ///
 /// # Errors
 ///
-/// Returns [`Unsaved::Failed`] when the file cannot be made or written.
+/// Returns [`Unsaved::Failed`] when the file cannot be made, written or synced.
 fn write_beside(patch: &Path, bytes: &[u8]) -> Result<PathBuf, Unsaved> {
     let mut file = patch.to_path_buf();
     let mut number = 1_u32;
-    loop {
-        let written = fs::File::create_new(&file).and_then(|mut made| made.write_all(bytes));
-        match written {
-            Ok(()) => return Ok(file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                number += 1;
-                file = patch.with_extension(format!("{number}.patch"));
-            }
-            Err(error) => {
-                return Err(Unsaved::failed(&format!(
-                    "cannot write {}: {error}",
-                    file.display()
-                )));
-            }
-        }
+    while fs::symlink_metadata(&file).is_ok() {
+        number += 1;
+        file = patch.with_extension(format!("{number}.patch"));
     }
+    write_private(&file, bytes)
+        .and_then(|()| sync_folders(&file))
+        .map_err(|error| Unsaved::failed(&format!("cannot write {}: {error}", file.display())))?;
+    Ok(file)
+}
+
+/// Has the system write the name of `patch` to its disk, and those of its
+/// folder and of the one above, which are made for the first patch.
+///
+/// # Errors
+///
+/// Returns the system's error.
+fn sync_folders(patch: &Path) -> std::io::Result<()> {
+    patch.ancestors().skip(1).take(3).try_for_each(sync_names)
 }
 
 /// Runs `git -C <dir> <args>`, closed as [`eawf_git::closed()`] says, for
@@ -2339,7 +3794,7 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    use super::{RunMove, at_boot, recover, task_status};
+    use super::{Lost, RunMove, at_boot, recover, task_status};
     use crate::journal::{self, Continuation};
     use crate::ops::Call;
     use crate::repo_state::RepoState;
@@ -3157,6 +4612,7 @@ mod tests {
             BatchStepDone::Dispatched(DispatchedRef {
                 provider_session: SESSION.to_owned(),
                 head: None,
+                had_changes: false,
             }),
             BatchStepDone::Reported(ReportedRef {
                 verdict: Verdict::Pass,
@@ -3378,7 +4834,8 @@ mod tests {
         boots(&fixture).await?;
 
         not_taken_up(&fixture, &reviewer, "CANCELLED")?;
-        assert!(supervised::statuses(&fixture, TASK)?.is_empty());
+        // By the end of its author, which stored no report.
+        assert_eq!(supervised::statuses(&fixture, TASK)?, ["PLANNED"]);
         Ok(())
     }
 
@@ -3398,7 +4855,7 @@ mod tests {
         let text = one_notice(&fixture, "retry_not_written").await?;
         assert!(
             text.ends_with(
-                "; ABC-0001 is FAILED, and no command of this version moves a FAILED Task"
+                "; ABC-0001 is FAILED, and the fix loop starts another Run of it or asks you"
             ),
             "{text}"
         );
@@ -3592,17 +5049,1220 @@ mod tests {
                 "RUN-00000001"
             };
             assert_eq!(fixture.ended(last).await?["status"], "FAILED");
-            if is_retry {
-                supervised::moved_through(&fixture, TASK, &["FAILED"]).await?;
+            // The loop of its Batch is to dispatch a Task that is PLANNED.
+            let moved = if is_retry { "FAILED" } else { "PLANNED" };
+            assert_eq!(supervised::statuses(&fixture, TASK)?, [moved]);
+            assert!(retries(&fixture, &last.parse()?)?.is_empty());
+        }
+        Ok(())
+    }
+
+    /// A second worker beside a process that outlived the hub would write the
+    /// same worktree, whether the Run has a session to resume or not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_of_a_batch_that_may_have_a_process_waits_for_a_start_that_finds_none()
+    -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        session(&state, &run).await?;
+        let left = |gone| -> Result<Vec<super::Interrupted>, Box<dyn Error>> {
+            Ok(vec![super::Interrupted {
+                run: run.clone(),
+                binding: RunBinding::Task(TASK.parse()?),
+                retry_of: None,
+                gone,
+                in_batch: true,
+            }])
+        };
+
+        for _ in 0..2 {
+            let mut recovered = super::Recovered::default();
+            let others = super::leave_doubtful(
+                &state,
+                &super::Facts::default(),
+                left(false)?,
+                &mut recovered,
+            )
+            .await;
+
+            assert!(others.is_empty());
+            assert_eq!(recovered.in_doubt, std::slice::from_ref(&run));
+            let told = notices_of(&fixture, run.as_str())?;
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert_eq!(told[0]["code"], "run_in_doubt");
+            let text = told[0]["text"].as_str().unwrap_or_default();
+            assert!(
+                text.contains("could not make sure that no process"),
+                "{text}"
+            );
+        }
+        let moves = statuses(&fixture, run.as_str())?;
+        assert_eq!(moves.len(), 2, "{moves:?}");
+        assert_eq!(moves[1]["status"], "INTERRUPTED");
+
+        let mut recovered = super::Recovered::default();
+        let others = super::leave_doubtful(
+            &state,
+            &super::Facts::default(),
+            left(true)?,
+            &mut recovered,
+        )
+        .await;
+
+        assert_eq!(others.len(), 1, "it goes on");
+        assert!(recovered.in_doubt.is_empty());
+        let standing = state.read(|index| Some(index.notices(index.runs_loaded()?).len()));
+        assert_eq!(standing, Some(0), "the notice is cleared");
+        Ok(())
+    }
+
+    /// The commands are the ones the notice names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_in_doubt_is_cancelled_and_its_task_dispatched_by_the_operator() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        let doubtful = super::Interrupted {
+            run: run.clone(),
+            binding: RunBinding::Task(TASK.parse()?),
+            retry_of: None,
+            gone: false,
+            in_batch: true,
+        };
+        let mut recovered = super::Recovered::default();
+        super::leave_doubtful(
+            &state,
+            &super::Facts::default(),
+            vec![doubtful],
+            &mut recovered,
+        )
+        .await;
+        let told = notices_of(&fixture, run.as_str())?;
+        let text = told[0]["text"].as_str().unwrap_or_default();
+        let named = "then run eawf run cancel RUN-00000001 and eawf run dispatch ABC-0001";
+        assert!(text.ends_with(named), "{text}");
+
+        let cancelled = fixture
+            .control(run.as_str(), json!({"control": "cancel"}), "cancel")
+            .await?;
+        assert_eq!(cancelled["status"], "CANCELLED", "{cancelled}");
+        let told = notices_of(&fixture, run.as_str())?;
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(told[1]["key"], told[0]["key"]);
+        assert_eq!(told[1]["cleared"], true);
+        let next = fixture.run().await?;
+
+        assert_eq!(next, "RUN-00000002");
+        assert_eq!(fixture.ended(&next).await?["status"], "COMPLETED");
+        let moves = ["PLANNED", "CLAIMED", "RUNNING", "READY_TO_INTEGRATE"];
+        supervised::moved_through(&fixture, TASK, &moves).await
+    }
+
+    /// The hub can stop between a cancel and the end of the notice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_next_run_of_a_task_clears_the_doubt_about_an_earlier_one_only() -> TestResult {
+        for by_hand in [false, true] {
+            let fixture = fixture("report").await?;
+            plan_task(&fixture, "PLANNED").await?;
+            let state = state(&fixture).await?;
+            let run = launched(&state, "RUN-00000001", TASK).await?;
+            status(&state, &run, RunStatus::Cancelled, None).await?;
+            let subject = super::queue::run_urn(state.project(), &run)?;
+            for cause in [super::Cause::RunInDoubt, super::Cause::HubRestarted] {
+                let (about, text) = (Some(subject.clone()), cause.to_string());
+                super::notice::file(&state, cause, about, text).await?;
+            }
+
+            if by_hand {
+                queued(&state, "RUN-00000002", TASK, None).await?;
+                kill(&fixture, state).await?;
+                boots(&fixture).await?;
             } else {
-                fixture
-                    .wait_for("run.status", "RUN-00000002", |data| {
-                        data["status"] == "RUNNING"
-                    })
-                    .await?;
-                assert!(supervised::statuses(&fixture, TASK)?.is_empty());
+                assert_eq!(fixture.run().await?, "RUN-00000002");
+            }
+
+            assert_eq!(fixture.ended("RUN-00000002").await?["status"], "COMPLETED");
+            let told = notices_of(&fixture, run.as_str())?;
+            assert_eq!(told.len(), 3, "{by_hand}: {told:?}");
+            assert_eq!(told[2]["code"], "run_in_doubt", "{by_hand}");
+            assert_eq!(told[2]["cleared"], true, "{by_hand}");
+        }
+        Ok(())
+    }
+
+    /// Its worker would do its turn again, or another one would. Once the Run
+    /// is over its Task is FAILED instead, and the fix loop asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reported_run_whose_report_cannot_be_read_waits_with_one_notice() -> TestResult {
+        for left in [RunStatus::Interrupted, RunStatus::Completed] {
+            let fixture = fixture("report").await?;
+            plan_task(&fixture, "RUNNING").await?;
+            let state = state(&fixture).await?;
+            let run = launched(&state, "RUN-00000001", TASK).await?;
+            session(&state, &run).await?;
+            let dispatched = super::BatchStepDone::Dispatched(super::DispatchedRef {
+                provider_session: String::new(),
+                head: None,
+                had_changes: false,
+            });
+            let reported = super::BatchStepDone::Reported(super::ReportedRef {
+                verdict: super::stored_verdict(eawf_model::worker::Verdict::Pass),
+            });
+            for step in [dispatched, reported] {
+                let (task, of) = (Some(TASK.parse()?), Some(run.clone()));
+                journal::append(&state, "BAT-0001".parse()?, task, of, step).await?;
+            }
+            if left == RunStatus::Completed {
+                status(&state, &run, left, None).await?;
+            }
+            kill(&fixture, state).await?;
+
+            for _ in 0..2 {
+                boots(&fixture).await?;
+                let moves = statuses(&fixture, run.as_str())?;
+                let last = moves.last().ok_or("no status")?;
+                assert_eq!(last["status"], json!(left), "{moves:?}");
+                assert_eq!(moves.len(), 2, "{moves:?}");
+                let told = notices_of(&fixture, run.as_str())?;
+                let of_task = supervised::statuses(&fixture, TASK)?;
+                let errors = fixture.of("run.error", run.as_str())?;
+                if left == RunStatus::Completed {
+                    assert_eq!(of_task, ["FAILED"]);
+                    assert!(told.is_empty(), "{told:?}");
+                    assert_eq!(errors.len(), 1, "{errors:?}");
+                    assert_eq!(errors[0]["code"], "report_unreadable");
+                } else {
+                    assert!(of_task.is_empty() && errors.is_empty(), "{of_task:?}");
+                    assert_eq!(told.len(), 1, "{told:?}");
+                    assert_eq!(told[0]["code"], "run_in_doubt");
+                }
+                let state = self::state(&fixture).await?;
+                kill(&fixture, state).await?;
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gate_an_earlier_hub_left_ends_before_recovery_runs_the_gates() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        status(&state, &run, RunStatus::Completed, None).await?;
+        let path = state.repo().worktree("abc-0001");
+        let tree = eawf_git::worktree::ensure(&fixture.main, &path, &TASK.parse()?)?;
+        let sha = git(&tree.path, &["rev-parse", "HEAD"])?;
+        let files = git(&tree.path, &["rev-parse", "HEAD^{tree}"])?;
+        journal_commit(&state, &run, &sha, &files).await?;
+        let instance = &fixture.hub.workers.instance;
+        let scope = eawf_jail::scope_unit(instance, state.project(), &run, 1);
+        let mut survivor = survivor(&scope).await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        supervised::moved_through(&fixture, TASK, &["READY_TO_INTEGRATE"]).await?;
+        assert!(
+            survivor.child.try_wait()?.is_some(),
+            "the old gate still runs"
+        );
+        let project = "ABC".parse()?;
+        let held = || {
+            let all = &fixture.hub.workers.recovering;
+            Ok::<_, Box<dyn Error>>(all.holds(&project, &TASK.parse()?))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while held()? {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "recovery keeps the Task"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_of_a_repository_that_opens_late_waits_with_a_notice_until_a_restart()
+    -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        kill(&fixture, state).await?;
+        let (git_dir, away) = (fixture.main.join(".git"), fixture.main.join("git-away"));
+        fs::rename(&git_dir, &away)?;
+        boots(&fixture).await?;
+        fs::rename(&away, &git_dir)?;
+
+        let text = one_notice(&fixture, "not_recovered").await?;
+        assert!(text.ends_with("run eawf hub restart"), "{text}");
+        assert_eq!(statuses(&fixture, run.as_str())?.len(), 1);
+
+        let state = self::state(&fixture).await?;
+        kill(&fixture, state).await?;
+        boots(&fixture).await?;
+        let mut told = of_kind(&fixture, "notice")?;
+        told.retain(|notice| notice["data"]["code"] == "not_recovered");
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(told[1]["data"]["cleared"], true);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_between_the_end_of_a_lost_run_and_the_move_of_its_task_is_repaired()
+    -> TestResult {
+        for is_retry in [false, true] {
+            let fixture = fixture("sleep").await?;
+            plan_task(&fixture, "RUNNING").await?;
+            let state = state(&fixture).await?;
+            let mut last = launched(&state, "RUN-00000001", TASK).await?;
+            if is_retry {
+                failed(&state, &last, super::RunExitClass::Crash).await?;
+                let retry = queued(&state, "RUN-00000002", TASK, Some(&last)).await?;
+                open(&state, &retry, TASK).await?;
+                status(&state, &retry, RunStatus::Running, None).await?;
+                last = retry;
+            }
+            failed(&state, &last, super::RunExitClass::HubRestart).await?;
+            kill(&fixture, state).await?;
+
+            boots(&fixture).await?;
+
+            let moved = if is_retry { "FAILED" } else { "PLANNED" };
+            assert_eq!(supervised::statuses(&fixture, TASK)?, [moved]);
+            assert!(retries(&fixture, &last)?.is_empty());
+        }
+        Ok(())
+    }
+
+    /// Writes the report of `run` with `verdict` and no changed path.
+    async fn reports(state: &RepoState, run: &RunKey, verdict: &str) -> TestResult {
+        let report = json!({
+            "verdict": verdict, "criteria": [], "changed_paths": [], "artifacts": [],
+            "followups": [], "summary": "s", "question_set": null,
+        });
+        let stored = super::RunReport {
+            run: run.clone(),
+            report: serde_json::from_value(report)?,
+        };
+        write(state, Body::RunReport(Box::new(stored))).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stored_report_that_says_fail_makes_the_task_failed() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        session(&state, &run).await?;
+        reports(&state, &run, "fail").await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        assert_eq!(fixture.ended(run.as_str()).await?["status"], "COMPLETED");
+        assert_eq!(supervised::statuses(&fixture, TASK)?, ["FAILED"]);
+        assert!(fixture.of("run.launch", run.as_str())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_step_of_a_task_counts_for_its_own_run_only() -> TestResult {
+        let (task, run): (TaskKey, RunKey) = (TASK.parse()?, "RUN-00000001".parse()?);
+        let reported = BatchStepDone::Reported(ReportedRef {
+            verdict: Verdict::Pass,
+        });
+        let facts = super::Facts {
+            steps: vec![super::BatchStep {
+                batch: "BAT-0001".parse()?,
+                task: Some(task.clone()),
+                run: Some(run.clone()),
+                step: reported.clone(),
+                at: serde_json::from_value(json!("2026-12-31T00:00:00.000Z"))?,
+            }],
+            ..super::Facts::default()
+        };
+        assert_eq!(facts.last_step(&task, &run), Some(&reported));
+        assert_eq!(facts.last_step(&task, &"RUN-00000002".parse()?), None);
+        assert_eq!(facts.last_step(&OTHER_TASK.parse()?, &run), None);
+        Ok(())
+    }
+
+    /// The Task landed before its second Run, whose steps the journal refuses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_that_cannot_be_repaired_keeps_no_other_from_it() -> TestResult {
+        let fixture = fixture("report").await?;
+        let tasks = [(TASK, "src"), (OTHER_TASK, "docs")].map(|(key, claim)| {
+            let mut task = supervised::planned(key, &[claim]);
+            task["status"] = json!("RUNNING");
+            task
+        });
+        supervised::plan(&fixture, &tasks).await?;
+        let state = state(&fixture).await?;
+        let first = launched(&state, "RUN-00000001", TASK).await?;
+        status(&state, &first, RunStatus::Completed, None).await?;
+        let sha = git(&fixture.main, &["rev-parse", "HEAD"])?;
+        let tree = git(&fixture.main, &["rev-parse", "HEAD^{tree}"])?;
+        journal_commit(&state, &first, &sha, &tree).await?;
+        let gated = json!({"commit": sha, "passed": true});
+        let landed = json!({"sha": sha, "source": sha, "onto": sha});
+        for step in [
+            BatchStepDone::Gated(serde_json::from_value(gated)?),
+            BatchStepDone::Landed(serde_json::from_value(landed)?),
+        ] {
+            let (task, of) = (Some(TASK.parse()?), Some(first.clone()));
+            journal::append(&state, "BAT-0001".parse()?, task, of, step).await?;
+        }
+        let second = launched(&state, "RUN-00000002", TASK).await?;
+        reports(&state, &second, "pass").await?;
+        status(&state, &second, RunStatus::Completed, None).await?;
+        let other = launched(&state, "RUN-00000003", OTHER_TASK).await?;
+        status(&state, &other, RunStatus::Cancelled, None).await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        assert!(supervised::statuses(&fixture, TASK)?.is_empty());
+        assert_eq!(supervised::statuses(&fixture, OTHER_TASK)?, ["PLANNED"]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_of_a_batch_that_is_over_is_not_repaired() -> TestResult {
+        use eawf_model::status::{BatchStatus, MilestoneStatus};
+        use eawf_store::record::{EntityStatusSet, Moved, StatusMove};
+        let batch = |to| {
+            let (key, from) = ("BAT-0001".parse()?, BatchStatus::Active);
+            Ok::<_, Box<dyn Error>>(StatusMove::Batch(Moved { key, from, to }))
+        };
+        let milestone = StatusMove::Milestone(Moved {
+            key: "MLS-0001".parse()?,
+            from: MilestoneStatus::Active.try_into()?,
+            to: MilestoneStatus::Cancelled.try_into()?,
+        });
+        let ends = [
+            batch(BatchStatus::Completed)?,
+            batch(BatchStatus::Cancelled)?,
+            milestone,
+        ];
+        for (at, entity) in ends.into_iter().enumerate() {
+            let fixture = fixture("report").await?;
+            plan_task(&fixture, "RUNNING").await?;
+            let state = state(&fixture).await?;
+            let run = launched(&state, "RUN-00000001", TASK).await?;
+            status(&state, &run, RunStatus::Cancelled, None).await?;
+            let request = RequestStamp::new("step", "over", &json!({}))?;
+            let over = EntityStatusSet { request, entity };
+            write(&state, Body::EntityStatus(over)).await?;
+            kill(&fixture, state).await?;
+
+            boots(&fixture).await?;
+
+            assert!(supervised::statuses(&fixture, TASK)?.is_empty(), "{at}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_changed_worktree_of_a_running_audit_goes_with_its_hub() -> TestResult {
+        for is_gone in [true, false] {
+            let fixture = fixture("report").await?;
+            plan_task(&fixture, "READY_TO_INTEGRATE").await?;
+            let state = state(&fixture).await?;
+            let run: RunKey = "RUN-00000001".parse()?;
+            let audit = crate::scheduler::audit::AUDIT;
+            write(
+                &state,
+                Body::EntityCreated(EntityCreated {
+                    request: RequestStamp::new(audit, "audit", &json!({}))?,
+                    entity: EntityRow::Run(RunRecord {
+                        key: run.clone(),
+                        binding: RunBinding::Task(TASK.parse()?),
+                        status: RunStatus::Queued,
+                        exit_class: None,
+                        salvaged: false,
+                        retry_of: None,
+                        interrupted_cause: None,
+                        worktree_disposition: None,
+                    }),
+                }),
+            )
+            .await?;
+            status(&state, &run, RunStatus::Running, None).await?;
+            let branch = git(&fixture.main, &["symbolic-ref", "--short", "HEAD"])?;
+            let head = git(&fixture.main, &["rev-parse", "HEAD"])?;
+            let milestone = "feature/abc-v0.1";
+            if branch != milestone {
+                git(&fixture.main, &["branch", "--force", milestone, &head])?;
+            }
+            let path = state.repo().worktree("audit-bat-0001");
+            eawf_git::worktree::make_audit(&fixture.main, &path, milestone, &head)?;
+            fs::write(path.join("left"), "by a gate\n")?;
+            if !is_gone {
+                let one = super::Interrupted {
+                    run,
+                    binding: RunBinding::Task(TASK.parse()?),
+                    retry_of: None,
+                    gone: false,
+                    in_batch: false,
+                };
+                super::end_review(&fixture.hub, &state, &one).await;
+                assert!(path.join("left").exists());
+                continue;
+            }
+            kill(&fixture, state).await?;
+
+            boots(&fixture).await?;
+
+            assert!(!path.exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proved_work_in_a_redirected_worktree_is_refused_once() -> TestResult {
+        type Change = dyn Fn(&Path, &Path) -> TestResult;
+        let changes: [&Change; 4] = [
+            &|_, git_dir| Ok(fs::write(git_dir.join("commondir"), "/elsewhere\n")?),
+            &|tree, _| Ok(fs::write(tree.join(".git"), "gitdir: /elsewhere\n")?),
+            &|_, git_dir| fifo(&git_dir.join("HEAD")),
+            &|_, git_dir| fifo(&git_dir.join("index")),
+        ];
+        for (at, change) in changes.iter().enumerate() {
+            let fixture = fixture("report").await?;
+            let run = committed(&fixture, RunStatus::Completed, |tree| {
+                change(&tree.path, &tree.git_dir)
+            })
+            .await?;
+
+            boots(&fixture).await?;
+
+            supervised::moved_through(&fixture, TASK, &["FAILED"]).await?;
+            let errors = fixture.of("run.error", run.as_str())?;
+            assert_eq!(errors.len(), 1, "{at}: {errors:?}");
+            assert_eq!(errors[0]["code"], "worktree_redirected", "{at}");
+            let notices = of_kind(&fixture, "notice")?;
+            assert_eq!(notices.len(), 1, "{at}: {notices:?}");
+            let text = notices[0]["data"]["text"].as_str().unwrap_or_default();
+            assert!(text.starts_with("worktree_redirected: "), "{at}: {text}");
+            assert!(!text.contains("tries again"), "{at}: {text}");
+        }
+        Ok(())
+    }
+
+    /// Has a hub stop after the commit of the fixture's Task, with its Run in
+    /// `status`, and then `change` the worktree.
+    async fn committed(
+        fixture: &Fixture,
+        found: RunStatus,
+        change: impl FnOnce(&eawf_git::worktree::TaskWorktree) -> TestResult,
+    ) -> Result<RunKey, Box<dyn Error>> {
+        plan_task(fixture, "RUNNING").await?;
+        let state = state(fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        session(&state, &run).await?;
+        if found != RunStatus::Running {
+            status(&state, &run, found, None).await?;
+        }
+        let path = state.repo().worktree("abc-0001");
+        let tree = eawf_git::worktree::ensure(&fixture.main, &path, &TASK.parse()?)?;
+        let sha = git(&tree.path, &["rev-parse", "HEAD"])?;
+        let files = git(&tree.path, &["rev-parse", "HEAD^{tree}"])?;
+        journal_commit(&state, &run, &sha, &files).await?;
+        change(&tree)?;
+        kill(fixture, state).await?;
+        Ok(run)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_committed_run_without_a_readable_report_starts_no_worker() -> TestResult {
+        for found in [RunStatus::Running, RunStatus::Interrupted] {
+            let fixture = fixture("report").await?;
+            let run = committed(&fixture, found, |_| Ok(())).await?;
+
+            boots(&fixture).await?;
+
+            supervised::moved_through(&fixture, TASK, &["READY_TO_INTEGRATE"]).await?;
+            assert!(fixture.of("run.launch", run.as_str())?.is_empty());
+            let moves: Vec<Value> = statuses(&fixture, run.as_str())?
+                .into_iter()
+                .map(|moved| moved["status"].clone())
+                .collect();
+            // An INTERRUPTED Run completes through RUNNING only.
+            let expected: &[&str] = if found == RunStatus::Running {
+                &["RUNNING", "COMPLETED"]
+            } else {
+                &["RUNNING", "INTERRUPTED", "RUNNING", "COMPLETED"]
+            };
+            assert_eq!(moves, expected);
+            assert!(notices_of(&fixture, run.as_str())?.is_empty());
+        }
+        Ok(())
+    }
+
+    /// Has a hub stop right after the last of `steps` of the fixture's Task,
+    /// which is in `status`, with the notice that its gates gave no result.
+    async fn stopped_with_a_notice(
+        fixture: &Fixture,
+        status: &str,
+        steps: &[(&str, Value)],
+    ) -> TestResult {
+        plan_task(fixture, status).await?;
+        let state = state(fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        self::status(&state, &run, RunStatus::Completed, None).await?;
+        let sha = git(&fixture.main, &["rev-parse", "HEAD"])?;
+        let tree = git(&fixture.main, &["rev-parse", "HEAD^{tree}"])?;
+        journal_commit(&state, &run, &sha, &tree).await?;
+        let subject = crate::scheduler::queue::task_urn(state.project(), &TASK.parse()?)?;
+        let (cause, text) = (super::Cause::GatesNotRun, "it waits".to_owned());
+        super::file_once(&state, cause, Some(subject), text).await;
+        for (name, of) in steps {
+            let (task, run) = (Some(TASK.parse()?), Some(run.clone()));
+            let (step, task, run) = match *name {
+                "gated" => (
+                    BatchStepDone::Gated(serde_json::from_value(of.clone())?),
+                    task,
+                    run,
+                ),
+                "landed" => (
+                    BatchStepDone::Landed(serde_json::from_value(of.clone())?),
+                    task,
+                    run,
+                ),
+                _ => (
+                    BatchStepDone::Audited(serde_json::from_value(of.clone())?),
+                    None,
+                    None,
+                ),
+            };
+            journal::append(&state, "BAT-0001".parse()?, task, run, step).await?;
+        }
+        kill(fixture, state).await
+    }
+
+    /// Whether the last of the fixture's notices says that it is over.
+    fn is_cleared(fixture: &Fixture) -> Result<bool, Box<dyn Error>> {
+        let notices = of_kind(fixture, "notice")?;
+        Ok(notices.last().ok_or("no notice")?["data"]["cleared"] == true)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_notice_of_gates_that_passed_before_a_stop_is_cleared() -> TestResult {
+        let fixture = fixture("report").await?;
+        let sha = git(&fixture.main, &["rev-parse", "HEAD"])?;
+        let gated = json!({"commit": sha, "passed": true});
+        stopped_with_a_notice(&fixture, "RUNNING", &[("gated", gated)]).await?;
+
+        boots(&fixture).await?;
+
+        supervised::moved_through(&fixture, TASK, &["READY_TO_INTEGRATE"]).await?;
+        assert!(is_cleared(&fixture)?);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_notice_of_gates_an_audit_ran_before_a_stop_is_cleared() -> TestResult {
+        let fixture = fixture("report").await?;
+        let sha = git(&fixture.main, &["rev-parse", "HEAD"])?;
+        let audited = json!({
+            "audit_run": "RUN-00000002", "verdict": "pass", "round": 1, "commit": sha, "failed": [],
+        });
+        let steps = [
+            ("gated", json!({"commit": sha, "passed": true})),
+            ("landed", json!({"sha": sha, "source": sha, "onto": sha})),
+            ("audited", audited),
+        ];
+        stopped_with_a_notice(&fixture, "COMPLETED", &steps).await?;
+
+        boots(&fixture).await?;
+        crate::scheduler::batch::at_boot(&fixture.hub).await;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let is_over = || {
+            let all = eawf_store::committed::read(&supervised::repo_at(&fixture.main))?.state;
+            Ok::<_, Box<dyn Error>>(all.iter().any(|record| {
+                matches!(
+                    &record.payload,
+                    eawf_store::record::Payload::Inline(Body::EntityStatus(set))
+                        if matches!(&set.entity, eawf_store::record::StatusMove::Batch(moved)
+                            if moved.to == eawf_model::status::BatchStatus::Completed)
+                )
+            }))
+        };
+        while !is_over()? {
+            assert!(std::time::Instant::now() < deadline, "the Batch stays");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(is_cleared(&fixture)?);
+        Ok(())
+    }
+
+    /// The worktree is kept by this hub, then by a git of an earlier one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn work_in_a_held_worktree_is_finished_once_it_is_free() -> TestResult {
+        for is_own in [true, false] {
+            let fixture = fixture("report").await?;
+            let run = committed(&fixture, RunStatus::Completed, |_| Ok(())).await?;
+            let path = supervised::repo_at(&fixture.main).worktree("abc-0001");
+            let own = is_own.then(|| eawf_git::hold(&path)).transpose()?;
+            let other = if is_own {
+                None
+            } else {
+                let lock = fs::File::options()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(path.with_file_name("abc-0001.git-lock"))?;
+                lock.lock_shared()?;
+                Some(lock)
+            };
+
+            boots(&fixture).await?;
+
+            let text = one_notice(&fixture, "gates_not_run").await?;
+            assert!(text.ends_with("it tries again by itself"), "{text}");
+            let project = "ABC".parse()?;
+            // So the hub does not end as idle meanwhile.
+            assert!(fixture.hub.workers.is_live(&project, &run));
+            assert!(supervised::statuses(&fixture, TASK)?.is_empty());
+            drop((own, other));
+            supervised::moved_through(&fixture, TASK, &["READY_TO_INTEGRATE"]).await?;
+            let notices = of_kind(&fixture, "notice")?;
+            let last = &notices.last().ok_or("no notice")?["data"];
+            assert_eq!(last["cleared"], true, "{notices:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_that_cannot_have_its_folder_yet_is_made_later() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        reports(&state, &run, "pass").await?;
+        status(&state, &run, RunStatus::Completed, None).await?;
+        kill(&fixture, state).await?;
+        let homes = &fixture.hub.workers.runs;
+        let _ = fs::remove_dir_all(homes);
+        fs::write(homes, "in the way")?;
+
+        boots(&fixture).await?;
+
+        let text = one_notice(&fixture, "gates_not_run").await?;
+        assert!(text.ends_with("it tries again by itself"), "{text}");
+        fs::remove_file(homes)?;
+        supervised::moved_through(&fixture, TASK, &["READY_TO_INTEGRATE"]).await
+    }
+
+    /// The end of a Run moves its Task only when no other Run goes on, and a
+    /// Task is given back only without a Run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_with_another_run_at_work_is_not_planned_again() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        let first = launched(&state, "RUN-00000001", TASK).await?;
+        launched(&state, "RUN-00000002", TASK).await?;
+        let alone = state.mutating().await;
+        task_status::follow(&state, &alone, &first, RunMove::Lost).await?;
+        task_status::give_back(&state, &alone, &TASK.parse()?).await?;
+        assert!(supervised::statuses(&fixture, TASK)?.is_empty());
+        Ok(())
+    }
+
+    /// Only a Run that never started may leave no patch and still have been lost.
+    #[test]
+    fn the_patch_before_a_run_that_was_not_lost_is_not_looked_for() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let (first, second): (RunKey, RunKey) = ("RUN-00000001".parse()?, "RUN-00000002".parse()?);
+        let patch = folder.path().join("RUN-00000001.patch");
+        fs::write(&patch, "diff --git of a file\n")?;
+        let found = |has_started| {
+            let earlier = [(true, first.clone()), (has_started, second.clone())];
+            super::last_saved(folder.path(), &earlier)
+        };
+        assert_eq!(found(true), None);
+        assert_eq!(found(false), Some((first.clone(), vec![patch])));
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_patch_has_the_work_of_each_path_it_names() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let patch = folder.path().join("RUN-00000001.patch");
+        let is_src = |path: Option<&str>| path.is_none_or(|path| path.starts_with("src/"));
+        for (text, expected) in [
+            (super::NO_FILTERS, false),
+            (
+                "diff --git a/stray b/stray\n+diff --git a/src/a b/src/a\n",
+                false,
+            ),
+            (
+                "diff --git a/stray b/stray\ndiff --git a/src/a b/src/a\n",
+                true,
+            ),
+            ("diff --git a/src/a b b/src/a b\n", true),
+            // A path that git quoted or renamed may be one.
+            ("diff --git \"a/\\303\\244\" \"b/\\303\\244\"\n", true),
+            ("diff --git a/stray b/other\n", true),
+        ] {
+            fs::write(&patch, text)?;
+            assert_eq!(super::changes(&patch, is_src), expected, "{text}");
+        }
+        assert!(super::changes(&folder.path().join("none"), is_src));
+        Ok(())
+    }
+
+    /// A loss of power can leave a file empty or short of its end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_saved_patch_that_is_cut_off_is_never_taken_for_no_change() -> TestResult {
+        let fixture = fixture("report").await?;
+        let state = state(&fixture).await?;
+        let stepped = Stepped::new(&fixture, &state)?;
+        let patch = fixture.main.with_file_name("saved.patch");
+        stepped
+            .save(&fixture.main, &patch)
+            .map_err(|error| error.to_string())?;
+        let whole = fs::read(&patch)?;
+        assert!(super::is_whole(&patch)?);
+        assert!(super::changes(&patch, |_| true));
+
+        for length in 0..whole.len() - 1 {
+            fs::write(&patch, &whole[..length])?;
+
+            assert!(!super::is_whole(&patch)?, "the first {length} bytes");
+            assert!(super::changes(&patch, |_| false), "{length}");
+        }
+        Ok(())
+    }
+
+    /// The patch is there some git calls before the reset.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edit_made_after_the_patch_stays_and_no_text_says_to_reset_it() -> TestResult {
+        let fixture = fixture("report").await?;
+        let state = state(&fixture).await?;
+        let stepped = Stepped::new(&fixture, &state)?;
+        let patch = fixture.main.with_file_name("saved.patch");
+        // To write this one to the patch and compare it takes longer than the
+        // thread below needs, and git comes to `dirty.txt` only after it.
+        let long = "a line of a long file\n".repeat(1_000_000);
+        fs::write(stepped.tree.path.join("big.txt"), long)?;
+        let (saved, file) = (patch.clone(), stepped.tree.path.join("dirty.txt"));
+        let edits = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !saved.exists() && std::time::Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+            fs::write(file, "a late edit\n")
+        });
+
+        let refused = stepped.save(&fixture.main, &patch);
+
+        edits.join().map_err(|_| "no edit")??;
+        let root = &stepped.tree.path;
+        assert_eq!(fs::read_to_string(root.join("dirty.txt"))?, "a late edit\n");
+        assert_eq!(git(root, &["rev-parse", "HEAD"])?, stepped.step);
+        let error = refused.err().ok_or("it was reset")?;
+        assert!(error.keeps_the_worktree());
+        let mark = fs::read_to_string(root.with_file_name("abc-0001.left"))?;
+        assert!(mark.contains("abc-0001.left and dispatch"), "{mark}");
+        for text in [error.to_string(), mark] {
+            assert!(text.contains("changed after they were saved"), "{text}");
+            assert!(text.contains("nothing was reset"), "{text}");
+            assert!(text.contains(&*patch.to_string_lossy()), "{text}");
+            assert!(!text.contains("git reset"), "{text}");
+            assert!(!text.contains("in part"), "{text}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_saved_patch_that_is_cut_off_is_told_to_the_worker_and_the_operator() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "PLANNED").await?;
+        let state = state(&fixture).await?;
+        lost_with_a_patch(&state, "RUN-00000001", TASK).await?;
+        let patch = state_patch(&fixture.main, "RUN-00000001");
+        fs::write(&patch, "")?;
+
+        let told = prompt(&fixture, &state).await?;
+
+        assert!(told.contains("cannot be read"), "{told}");
+        assert!(!told.contains("eawf-saved.patch"), "{told}");
+        let notices = notices_of(&fixture, "RUN-00000001")?;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        let text = notices[0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("it is empty or cut off"), "{text}");
+        assert!(text.ends_with(&*patch.to_string_lossy()), "{text}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_of_a_repository_that_opens_late_goes_on() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "PLANNED").await?;
+        let state = state(&fixture).await?;
+        kill(&fixture, state).await?;
+        let (git_dir, away) = (fixture.main.join(".git"), fixture.main.join("git-away"));
+        fs::rename(&git_dir, &away)?;
+        boots(&fixture).await?;
+        crate::scheduler::batch::at_boot(&fixture.hub).await;
+
+        fs::rename(&away, &git_dir)?;
+
+        supervised::moved_through(&fixture, TASK, &["CLAIMED", "RUNNING"]).await?;
+        assert!(of_kind(&fixture, "notice")?.is_empty());
+        Ok(())
+    }
+
+    /// A Task worktree and the patches of two Runs that were lost.
+    struct Patched {
+        fixture: Fixture,
+        path: std::path::PathBuf,
+        patches: Vec<std::path::PathBuf>,
+        /// Where the worker is to find them.
+        copy: std::path::PathBuf,
+    }
+
+    impl Patched {
+        async fn new() -> Result<Self, Box<dyn Error>> {
+            let fixture = fixture("report").await?;
+            let path = state(&fixture).await?.repo().worktree("abc-0001");
+            let tree = eawf_git::worktree::ensure(&fixture.main, &path, &TASK.parse()?)?;
+            let patches = ["first", "second"].map(|name| fixture.main.with_file_name(name));
+            for patch in &patches {
+                fs::write(patch, format!("diff --git {}\n", patch.display()))?;
+            }
+            Ok(Self {
+                copy: tree.git_dir.join("eawf-saved.patch"),
+                patches: patches.to_vec(),
+                fixture,
+                path,
+            })
+        }
+
+        fn offer(&self, patches: &[std::path::PathBuf]) -> Result<Option<Lost>, Box<dyn Error>> {
+            let task = TASK.parse()?;
+            Ok(super::offer_patch(
+                &self.fixture.main,
+                &self.path,
+                &task,
+                patches,
+            )?)
+        }
+
+        /// Checks that the worker is given both patches in a file of its own.
+        fn is_offered(&self) -> TestResult {
+            let offered = self.offer(&self.patches)?;
+            assert_eq!(offered, Some(Lost::Saved(self.copy.clone())));
+            let [first, second] = [0, 1].map(|at| self.patches[at].display().to_string());
+            assert!(fs::symlink_metadata(&self.copy)?.is_file());
+            assert_eq!(
+                fs::read_to_string(&self.copy)?,
+                format!("diff --git {first}\ndiff --git {second}\n")
+            );
+            Ok(())
+        }
+    }
+
+    /// Writes that `run` of `task` was lost with its hub and its work saved.
+    async fn lost_with_a_patch(state: &RepoState, run: &str, task: &str) -> TestResult {
+        let key = launched(state, run, task).await?;
+        failed(state, &key, super::RunExitClass::HubRestart).await?;
+        state.repo().runtime(eawf_layout::RuntimeKind::Recovery)?;
+        let patch = state_patch(&state.repo().main_root, run);
+        Ok(fs::write(patch, format!("diff --git of {run}\n"))?)
+    }
+
+    /// The packet of the next Run of the fixture's Task.
+    async fn prompt(fixture: &Fixture, state: &RepoState) -> Result<String, Box<dyn Error>> {
+        let (task, run) = (TASK.parse()?, "RUN-00000009".parse()?);
+        let start = crate::ops::dispatch::start_for(&fixture.hub, state, &task, run, true).await;
+        Ok(start.map_err(|_| "the Run cannot start")?.prompt)
+    }
+
+    /// An earlier worker can write in the folder of the copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_saved_patch_is_written_through_nothing_a_worker_left_at_its_name() -> TestResult {
+        let made = Patched::new().await?;
+        let own = made.fixture.main.with_file_name("own");
+        fs::write(&own, "mine\n")?;
+        let plants: [&dyn Fn() -> TestResult; 4] = [
+            &|| Ok(std::os::unix::fs::symlink(&own, &made.copy)?),
+            &|| Ok(std::os::unix::fs::symlink("no-such-file", &made.copy)?),
+            &|| Ok(fs::hard_link(&own, &made.copy)?),
+            &|| fifo(&made.copy),
+        ];
+        for plant in plants {
+            plant()?;
+
+            made.is_offered()?;
+
+            assert_eq!(fs::read_to_string(&own)?, "mine\n");
+            assert!(!made.copy.with_file_name("no-such-file").exists());
+            fs::remove_file(&made.copy)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folder_at_the_name_of_a_saved_patch_stays_and_the_dispatch_goes_on() -> TestResult {
+        let made = Patched::new().await?;
+        let kept = made.copy.join("kept");
+        fs::create_dir(&made.copy)?;
+        fs::write(&kept, "")?;
+        assert!(made.offer(&made.patches).is_err());
+
+        plan_task(&made.fixture, "PLANNED").await?;
+        let state = state(&made.fixture).await?;
+        lost_with_a_patch(&state, "RUN-00000001", TASK).await?;
+        let told = prompt(&made.fixture, &state).await?;
+        assert!(told.contains("No patch of its uncommitted changes is available."));
+        let notices = notices_of(&made.fixture, "RUN-00000001")?;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        let text = notices[0]["text"].as_str().unwrap_or_default();
+        let patch = state_patch(&made.fixture.main, "RUN-00000001");
+        assert!(text.ends_with(&*patch.to_string_lossy()), "{text}");
+        assert!(kept.exists());
+
+        let next = made.fixture.run().await?;
+
+        assert_eq!(made.fixture.ended(&next).await?["status"], "COMPLETED");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_copy_of_a_saved_patch_is_replaced_and_goes_when_there_is_none() -> TestResult {
+        let made = Patched::new().await?;
+        made.is_offered()?;
+        made.is_offered()?;
+        assert_eq!(git(&made.path, &["status", "--porcelain"])?, "");
+
+        // Both together are one byte over the limit.
+        let first = fs::read(&made.patches[0])?.len();
+        let filled = |length| format!("diff --git {}", "x".repeat(length - 11));
+        fs::write(&made.patches[1], filled(super::PATCH_MAX + 1 - first))?;
+        assert_eq!(made.offer(&made.patches)?, Some(Lost::TooLarge));
+        assert!(!made.copy.exists(), "no older copy is taken for it");
+        fs::write(&made.patches[1], filled(super::PATCH_MAX - first))?;
+        assert!(matches!(made.offer(&made.patches)?, Some(Lost::Saved(_))));
+
+        assert_eq!(made.offer(&[])?, None);
+        assert!(!made.copy.exists());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_packet_offers_the_saved_patch_of_its_own_task_only() -> TestResult {
+        let fixture = fixture("report").await?;
+        let other = supervised::planned(OTHER_TASK, &["docs"]);
+        supervised::plan(&fixture, &[supervised::planned(TASK, &["src"]), other]).await?;
+        let state = state(&fixture).await?;
+        let task: TaskKey = TASK.parse()?;
+        let path = state.repo().worktree("abc-0001");
+        let tree = eawf_git::worktree::ensure(&fixture.main, &path, &task)?;
+        let copy = tree.git_dir.join("eawf-saved.patch");
+
+        lost_with_a_patch(&state, "RUN-00000001", OTHER_TASK).await?;
+        // git would refuse the worktree with this link in it.
+        std::os::unix::fs::symlink("no-such-file", &copy)?;
+        let told = prompt(&fixture, &state).await?;
+        assert!(!told.contains("interrupted"), "{told}");
+        assert!(fs::symlink_metadata(&copy).is_err());
+
+        lost_with_a_patch(&state, "RUN-00000002", TASK).await?;
+        let told = prompt(&fixture, &state).await?;
+        assert!(told.contains(&*copy.to_string_lossy()), "{told}");
+        assert_eq!(fs::read_to_string(&copy)?, "diff --git of RUN-00000002\n");
+        Ok(())
+    }
+
+    /// The commit stands on the Task branch, and only the worktree is reset.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_the_records_name_stays_when_its_run_cannot_resume() -> TestResult {
+        for (is_announced, is_done) in [(false, false), (true, false), (true, true)] {
+            let fixture = fixture("report").await?;
+            let state = state(&fixture).await?;
+            let stepped = Stepped::new(&fixture, &state)?;
+            launched(&state, "RUN-00000001", TASK).await?;
+            let id = |name: &str| -> Result<ObjectId, Box<dyn Error>> {
+                Ok(ObjectId::try_from(git(
+                    &fixture.main,
+                    &["rev-parse", name],
+                )?)?)
+            };
+            if is_announced {
+                let digest = eawf_store::log::sha256_hex(b"step\n");
+                let intent = super::CommitIntent {
+                    task: TASK.parse()?,
+                    worktree: serde_json::from_value(json!("trees/abc-0001"))?,
+                    base_head: id(&stepped.base)?,
+                    tree: id(&format!("{}^{{tree}}", stepped.step))?,
+                    message_sha256: format!("sha256:{digest}").try_into()?,
+                };
+                write(&state, Body::CommitIntent(intent)).await?;
+            }
+            if is_done {
+                let done = eawf_store::record::CommitDone {
+                    task: TASK.parse()?,
+                    oid: id(&stepped.step)?,
+                };
+                write(&state, Body::CommitDone(done)).await?;
+            }
+            kill(&fixture, state).await?;
+
+            boots(&fixture).await?;
+
+            let case = format!("announced {is_announced}, done {is_done}");
+            let kept = if is_announced {
+                &stepped.step
+            } else {
+                &stepped.base
+            };
+            let root = &stepped.tree.path;
+            assert_eq!(&git(root, &["rev-parse", "HEAD"])?, kept, "{case}");
+            assert_eq!(git(root, &["status", "--porcelain"])?, "", "{case}");
+        }
+        Ok(())
+    }
+
+    /// Nothing else would look at the plan before an operator does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repository_that_opens_after_the_boot_gets_what_its_plan_is_owed() -> TestResult {
+        let fixture = fixture("report").await?;
+        let track = ["eawf", "://ABC/track/TRK-CORE"].concat();
+        fixture
+            .call(
+                "domain.track.create",
+                json!({
+                    "urn": track,
+                    "expected_revision": 0,
+                    "idempotency_key": "track",
+                    "actor": "operator:OP-0001",
+                    "spec": {"key": "TRK-CORE", "name": "Core"},
+                }),
+            )
+            .await?;
+        let state = state(&fixture).await?;
+        let proposal = supervised::dispatch_guards::proposal("PRV-0001", None, &[]);
+        write(
+            &state,
+            Body::PlanSubmitted(eawf_store::record::PlanSubmitted {
+                request: RequestStamp::new("submit", "first", &json!({}))?,
+                status: eawf_model::status::PlanRevisionStatus::Validated,
+                proposal: Box::new(serde_json::from_value(proposal)?),
+            }),
+        )
+        .await?;
+        kill(&fixture, state).await?;
+        let (git_dir, away) = (fixture.main.join(".git"), fixture.main.join("git-away"));
+        fs::rename(&git_dir, &away)?;
+
+        boots(&fixture).await?;
+
+        assert!(of_kind(&fixture, "notice")?.is_empty());
+        fs::rename(&away, &git_dir)?;
+        // It adds no Batch, so it gets a notice in place of its question.
+        let text = one_notice(&fixture, "plan_not_asked").await?;
+        assert!(text.starts_with("PRV-0001 is submitted"), "{text}");
+        Ok(())
+    }
+
+    /// A report over the cap of a record is in a blob, and of several the last
+    /// one counts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_last_stored_report_of_a_run_is_read_whatever_its_size() -> TestResult {
+        let fixture = fixture("report").await?;
+        let state = state(&fixture).await?;
+        let run: RunKey = "RUN-00000001".parse()?;
+        let long = "the work ".repeat(1 << 14);
+        for summary in ["first", &long] {
+            let report = json!({
+                "verdict": "pass", "criteria": [], "changed_paths": [], "artifacts": [],
+                "followups": [], "summary": summary, "question_set": null,
+            });
+            let stored = super::RunReport {
+                run: run.clone(),
+                report: serde_json::from_value(report)?,
+            };
+            write(&state, Body::RunReport(Box::new(stored))).await?;
+        }
+
+        let read = super::read_reports(&state, [run.clone()].into_iter().collect()).await?;
+
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[run.as_str()].summary, long);
+        Ok(())
+    }
+
+    /// A dispatch makes an unfinished worktree anew while it holds the
+    /// repository, so the boot is to leave it none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worktree_whose_making_was_stopped_is_whole_once_the_hub_serves() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        launched(&state, "RUN-00000001", TASK).await?;
+        let path = state.repo().worktree("abc-0001");
+        let tree = eawf_git::worktree::ensure(&fixture.main, &path, &TASK.parse()?)?;
+        let head = git(&fixture.main, &["rev-parse", "HEAD"])?;
+        let started = "eawf-worktree.abc-0001.started";
+        git(&fixture.main, &["config", started, &head])?;
+        let lock = tree.git_dir.join("locked");
+        fs::write(&lock, "eawf is making the worktree of abc-0001\n")?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        assert_eq!(supervised::statuses(&fixture, TASK)?, ["PLANNED"]);
+        assert!(path.join(".git").is_file(), "it is made anew");
+        assert!(!lock.exists(), "and is whole");
+        let config = fs::read_to_string(fixture.main.join(".git/config"))?;
+        assert!(!config.contains("started"), "{config}");
+        Ok(())
+    }
+
+    /// The gates of an earlier call may still run in the worktree.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gates_wait_for_the_others_in_their_worktree_with_one_notice() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        status(&state, &run, RunStatus::Completed, None).await?;
+        let path = state.repo().worktree("abc-0001");
+        let tree = eawf_git::worktree::ensure(&fixture.main, &path, &TASK.parse()?)?;
+        let sha = git(&tree.path, &["rev-parse", "HEAD"])?;
+        let files = git(&tree.path, &["rev-parse", "HEAD^{tree}"])?;
+        journal_commit(&state, &run, &sha, &files).await?;
+        kill(&fixture, state).await?;
+        let others = fixture.hub.workers.gated.take(&tree.path);
+        assert!(others.is_some());
+
+        boots(&fixture).await?;
+
+        let text = one_notice(&fixture, "gates_not_run").await?;
+        assert!(text.contains("it tries again by itself"), "{text}");
+        tokio::time::sleep(super::AGAIN * 3).await;
+        assert!(supervised::statuses(&fixture, TASK)?.is_empty());
+        drop(others);
+        supervised::moved_through(&fixture, TASK, &["READY_TO_INTEGRATE"]).await?;
+        let gated: Vec<Value> = of_kind(&fixture, "batch.step")?
+            .into_iter()
+            .filter(|step| step["data"]["step"] == "gated")
+            .collect();
+        assert_eq!(gated.len(), 1, "{gated:?}");
+        let told = of_kind(&fixture, "notice")?;
+        let texts: Vec<_> = told.iter().map(|one| &one["data"]["text"]).collect();
+        assert_eq!(texts.len(), 2, "it is filed once and cleared: {texts:?}");
+        assert!(fixture.of("run.launch", run.as_str())?.is_empty());
         Ok(())
     }
 
@@ -3793,16 +6453,57 @@ mod tests {
         Ok(())
     }
 
-    /// A stop that failed says nothing about the scopes.
+    /// Without an answer of systemctl, a scope may still be about to start.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_failed_stop_leaves_the_run_in_doubt() -> TestResult {
+    fn a_stop_that_did_not_run_leaves_the_run_in_doubt() -> TestResult {
         let run = "RUN-00000001".parse()?;
-        for (program, gone) in [("true", true), ("false", false), ("no-such-program", false)] {
+        let none = tempfile::tempdir()?;
+        for (program, gone) in [("true", true), ("no-such-program", false)] {
             let stopped = eawf_layout::process::command(program)
                 .stdin(std::process::Stdio::null())
                 .output();
-            assert_eq!(super::is_gone(&run, stopped), gone, "{program}");
+            let is_gone = super::is_gone(&run, stopped, none.path(), &[]);
+            assert_eq!(is_gone, gone, "{program}");
+        }
+        Ok(())
+    }
+
+    /// The bus address of the hub may be wrong while the manager and the old
+    /// worker live, and a scope may end by itself just before it is stopped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_stop_leaves_only_a_run_with_a_scope_in_doubt() -> TestResult {
+        let run: RunKey = "RUN-00000001".parse()?;
+        let instance = Instance::parse("one")?;
+        let pattern = eawf_jail::scope_pattern(&instance, &"ABC".parse()?, &run);
+        let scope = |run: &RunKey| -> Result<String, Box<dyn Error>> {
+            let unit = eawf_jail::scope_unit(&instance, &"ABC".parse()?, run, 17);
+            Ok(format!("{unit}.scope"))
+        };
+        let unit = scope(&run)?;
+        // What systemctl prints with no bus at the address, and for a scope
+        // that was unloaded after the pattern had matched it.
+        for (told, status) in [
+            ("Failed to connect to bus".to_owned(), 1),
+            (format!("Failed to stop {unit}: Unit {unit} not loaded."), 5),
+        ] {
+            let cgroups = tempfile::tempdir()?;
+            let slice = cgroups.path().join("user.slice/app.slice");
+            fs::create_dir_all(slice.join(scope(&"RUN-00000002".parse()?)?))?;
+            let is_gone = |root: &Path| -> std::io::Result<bool> {
+                let stopped = eawf_layout::process::command("sh")
+                    .args(["-c", &format!("echo '{told}' >&2; exit {status}")])
+                    .stdin(std::process::Stdio::null())
+                    .output()?;
+                Ok(super::is_gone(&run, Ok(stopped), root, &[&pattern]))
+            };
+
+            assert!(is_gone(cgroups.path())?, "no scope, so no process: {told}");
+            let none = cgroups.path().join("none");
+            assert!(!is_gone(&none)?, "nothing is known: {told}");
+            fs::create_dir(slice.join(&unit))?;
+            assert!(!is_gone(cgroups.path())?, "its scope is there: {told}");
         }
         Ok(())
     }
@@ -4560,6 +7261,7 @@ mod tests {
                     &ObjectId::try_from(self.base.clone())
                         .map_err(|error| failed(&error.to_string()))?,
                 ),
+                announced: None,
                 run: &"RUN-00000001".parse().map_err(|error| failed(&error))?,
                 patch,
                 gone,
@@ -5009,6 +7711,7 @@ mod tests {
                 run,
                 binding: RunBinding::Task(TASK.parse()?),
                 retry_of: None,
+                in_batch: false,
                 gone,
             };
 
@@ -5062,6 +7765,7 @@ mod tests {
                         run: run.clone(),
                         binding: RunBinding::Task(TASK.parse()?),
                         retry_of: None,
+                        in_batch: false,
                         gone: false,
                     };
                     let facts = super::read_facts(&state).await?;
@@ -5472,6 +8176,7 @@ mod tests {
             path: root,
             task: &task,
             target: None,
+            announced: None,
             run: &"RUN-00000001".parse()?,
             patch: &patch,
             gone: true,
@@ -5723,6 +8428,44 @@ mod tests {
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0]["code"], "review_not_resumed");
         assert!(fixture.of("run.launch", run.as_str())?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_ends_an_auditor_run_and_says_that_the_next_audit_starts_another()
+    -> TestResult {
+        let fixture = fixture("report").await?;
+        let state = state(&fixture).await?;
+        let run: RunKey = "RUN-00000001".parse()?;
+        let audit = crate::scheduler::audit::AUDIT;
+        write(
+            &state,
+            Body::EntityCreated(EntityCreated {
+                request: RequestStamp::new(audit, "audit", &json!({}))?,
+                entity: EntityRow::Run(RunRecord {
+                    key: run.clone(),
+                    binding: RunBinding::Task(TASK.parse()?),
+                    status: RunStatus::Queued,
+                    exit_class: None,
+                    salvaged: false,
+                    retry_of: None,
+                    interrupted_cause: None,
+                    worktree_disposition: None,
+                }),
+            }),
+        )
+        .await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        not_taken_up(&fixture, &run, "CANCELLED")?;
+        let errors = fixture.of("run.error", run.as_str())?;
+        let message = errors[0]["message"].as_str().ok_or("no message")?;
+        assert!(
+            message.ends_with("; the next audit of its Batch starts another Run"),
+            "{message}"
+        );
         Ok(())
     }
 

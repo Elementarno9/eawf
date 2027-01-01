@@ -7,27 +7,38 @@
 //! order and does no input or output, so recovery and the writer feed it
 //! the same way and a replay rebuilds the same index.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eawf_model::decision::DecisionRow;
 use eawf_model::domain::Receipt;
-use eawf_model::keys::{BatchKey, Digest, MilestoneKey, TaskKey};
-use eawf_model::plan::PlanRevisionProposal;
+use eawf_model::keys::{BatchKey, Digest, MilestoneKey, RunKey, TaskKey};
+use eawf_model::plan::{MilestoneCreateSpec, PlanRevisionProposal, PlannedTask};
 use eawf_model::question::{OnSeal, OptionEffect, Question, QuestionStatus};
-use eawf_model::rows::BatchRow;
-use eawf_model::run::{RunBinding, RunRecord};
-use eawf_model::seal::Seal;
+use eawf_model::rows::{BatchRow, RepoPath};
+use eawf_model::run::{RunBinding, RunExitClass, RunRecord};
+use eawf_model::seal::{Outcome, Seal};
 use eawf_model::status::{
     BatchStatus, EntityRef, EntityStatus, Lifecycle, MilestoneStatus, PlanRevisionStatus,
     RunStatus, TaskStatus,
 };
+use eawf_model::urn::Urn;
 use eawf_store::record::{
-    AliasKind, BatchStep, Body, CriterionEvidence, EntityEdit, EntityRow, Kind,
-    LegacyDecisionRecord, LegacyRef, MilestoneSealed, Notice, Payload, PlanApplied,
-    QuestionSetOpened, Record, RequestStamp, StatusMove, StreamName,
+    AliasKind, AuditedRef, BatchStep, BatchStepDone, Body, CriterionEvidence, EntityEdit,
+    EntityRow, ErrorSide, FailedGate, FindingRecorded, GatedRef, Kind, LegacyDecisionRecord,
+    LegacyRef, LoginAuth, MilestoneSealed, Notice, ObjectId, Payload, PlanApplied, Provider,
+    QuestionSetOpened, Record, RequestStamp, RunReport, StatusMove, StreamName, Verdict,
 };
 
 use serde_json::Value;
+
+use crate::jail::review::REVIEW;
+use crate::scheduler::audit::AUDIT;
+use crate::scheduler::fix::FIX;
+use crate::worker::supervise::delivers;
+
+/// The code of the `run.error` that names a limit the jail could not put on a
+/// worker.
+const KNOWN_LIMIT: &str = "known_limit";
 
 /// The legacy collection whose rows are Tasks.
 const TASK_COLLECTION: &str = "task";
@@ -176,11 +187,47 @@ pub struct Index {
     run_batches: BTreeMap<String, BatchKey>,
     /// The last journalled step of each Task under its Batch, then its key.
     steps: BTreeMap<String, BTreeMap<String, BatchStep>>,
+    /// The Runs created to audit a Batch.
+    audit_runs: BTreeSet<String>,
+    /// The provider and the login each Run was last launched on, under the
+    /// Run's key.
+    providers: BTreeMap<String, (Provider, LoginAuth)>,
+    /// The last `audited` step of each Batch.
+    audits: BTreeMap<String, AuditedRef>,
+    /// The Tasks of each Batch that landed after its last audit, and whether
+    /// that was on a commit which that audit did not see.
+    unaudited: BTreeMap<String, BTreeMap<String, bool>>,
+    /// The Tasks that landed last on the commit the audit before had seen.
+    idle: BTreeSet<String>,
+    /// The commit each Task of a Batch started at, under both keys: where its
+    /// worktree was before the first worker.
+    starts: BTreeMap<(String, String), ObjectId>,
+    /// The Tasks that had work of an earlier Run which no commit had when a
+    /// worker started.
+    worked: BTreeSet<String>,
+    /// The PLANNED Tasks that a Run claimed and the hub gave back.
+    put_back: BTreeSet<String>,
+    /// The Runs whose provider did not take their login.
+    login_refused: BTreeSet<String>,
+    /// The Runs launched since their provider last refused their login.
+    launched_since: BTreeSet<String>,
+    /// The logins on which one of those completed.
+    login_proved: Vec<(Provider, LoginAuth)>,
+    /// The findings of each scope under its URN, as they stand now, in the
+    /// order they were first recorded.
+    findings: BTreeMap<String, Vec<FindingRecorded>>,
     /// The proposal of each submitted PlanRevision.
     plans: BTreeMap<String, PlanRevisionProposal>,
     /// The status a submit or an apply gave each PlanRevision, first over
     /// the legacy row's.
     plan_status: BTreeMap<String, PlanRevisionStatus>,
+    /// The key of the applied PlanRevision that filed each Milestone and Task,
+    /// which stays the same once a child plan supersedes it. A child leaves
+    /// its Milestone as it is.
+    filed_by: BTreeMap<(EntityKind, String), String>,
+    /// The imported row of each Milestone that a plan put a row of its own in
+    /// place of.
+    adopted: BTreeMap<String, Value>,
     /// How many `evidence.recorded` records were applied.
     evidence_rows: u64,
     /// The digest of each committed request and its receipt, under its
@@ -190,6 +237,87 @@ pub struct Index {
     question_sets: BTreeMap<String, QuestionSetOpened>,
     /// Each notice not cleared under its key, the last filed.
     notices: BTreeMap<String, Notice>,
+    /// The last Run created to do the work of each Task of a Batch.
+    workers: BTreeMap<String, RunKey>,
+    /// The Runs after which each Task became FAILED, in log order.
+    failures: BTreeMap<String, Vec<RunKey>>,
+    /// What each Run that did not deliver said of it.
+    undelivered: BTreeMap<String, Undelivered>,
+    /// The Tasks the hub made to fix the findings of an audit.
+    fix_tasks: BTreeSet<String>,
+    /// The FAILED Batches whose Milestone got no plan since.
+    stopped: BTreeSet<String>,
+    /// When the last plan of each Milestone was applied.
+    planned_at: BTreeMap<String, String>,
+    /// How each Run went.
+    ways: BTreeMap<String, RunWay>,
+    /// Each audit that came to a verdict, in log order.
+    audit_log: Vec<AuditLogged>,
+}
+
+/// What a Run reported that did not deliver the work of its Task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Undelivered {
+    /// The summary of its report.
+    pub summary: String,
+    /// The criteria it did not meet.
+    pub unmet: Vec<String>,
+    /// The title and the intro of the questions it asks.
+    pub asks: Option<(String, Option<String>)>,
+}
+
+/// How a Run went, as the `run` stream has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RunWay {
+    /// How its worker ended.
+    pub class: Option<RunExitClass>,
+    /// The last error the hub recorded about it: its code and its text.
+    pub error: Option<(String, String)>,
+    /// What its worker, or the pre-commit hook, printed last.
+    pub printed: Vec<String>,
+    /// How the gates ended on its commit.
+    pub gated: Option<GatedRef>,
+    /// The verdict of its report.
+    pub verdict: Option<Verdict>,
+    /// The times its worker was at work, from and to.
+    pub worked: Vec<(String, String)>,
+    /// When its worker began to work, while it does.
+    since: Option<String>,
+    /// The last time it was heard of.
+    seen: Option<String>,
+}
+
+impl RunWay {
+    /// Takes in the move to `status` at the time `at`.
+    fn moved(&mut self, status: RunStatus, class: Option<RunExitClass>, at: &str) {
+        self.class = class.or(self.class);
+        if status == RunStatus::Running {
+            self.since = Some(at.to_owned());
+            self.seen = Some(at.to_owned());
+        } else if let Some(since) = self.since.take() {
+            // The hub that finds a Run interrupted may have been down for
+            // long, and the worker with it.
+            let seen = self.seen.take();
+            let seen = seen.filter(|_| status == RunStatus::Interrupted);
+            self.worked
+                .push((since, seen.unwrap_or_else(|| at.to_owned())));
+        }
+    }
+}
+
+/// One audit of a Batch that came to a verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuditLogged {
+    /// When.
+    pub at: String,
+    /// The Batch.
+    pub batch: BatchKey,
+    /// Its round.
+    pub round: u32,
+    /// Whether it passed.
+    pub passed: bool,
+    /// The gates that failed.
+    pub failed: Vec<FailedGate>,
 }
 
 impl Index {
@@ -239,11 +367,47 @@ impl Index {
             }
             Body::TaskStatus(set) => {
                 let key = set.task.to_string();
+                let is_put_back = set.status == TaskStatus::Planned
+                    && set.request.is_none()
+                    && self.task_status.get(&key) == Some(&TaskStatus::Claimed);
+                if is_put_back {
+                    self.put_back.insert(key.clone());
+                } else {
+                    self.put_back.remove(&key);
+                }
+                if set.status == TaskStatus::Failed
+                    && let Some(run) = self.workers.get(&key)
+                {
+                    let failures = self.failures.entry(key.clone()).or_default();
+                    if failures.last() != Some(run) {
+                        failures.push(run.clone());
+                    }
+                }
                 let status = EntityStatus::Task(set.status);
                 self.status_set(seq, at, set.request.as_ref(), EntityKind::Task, key, status);
             }
             Body::RunStatus(set) => {
                 let key = set.run.to_string();
+                self.way(&key).moved(set.status, set.exit_class, at);
+                if matches!(
+                    set.exit_class,
+                    Some(RunExitClass::LoginExpired | RunExitClass::AuthMismatch)
+                ) {
+                    self.login_refused.insert(key.clone());
+                    if let Some(login) = self.providers.get(&key) {
+                        let providers = &self.providers;
+                        self.launched_since
+                            .retain(|run| providers.get(run) != Some(login));
+                        self.login_proved.retain(|proved| proved != login);
+                    }
+                }
+                if set.status == RunStatus::Completed
+                    && self.launched_since.contains(&key)
+                    && let Some(login) = self.providers.get(&key)
+                    && !self.login_proved.contains(login)
+                {
+                    self.login_proved.push(*login);
+                }
                 let status = EntityStatus::Run(set.status);
                 self.status_set(seq, at, set.request.as_ref(), EntityKind::Run, key, status);
             }
@@ -312,29 +476,103 @@ impl Index {
                     self.notices.insert(notice.key.clone(), notice);
                 }
             }
+            Body::FindingRecorded(recorded) => {
+                let scope = recorded.scope_ref.to_string();
+                let standing = self.findings.entry(scope).or_default();
+                let same = |one: &&mut FindingRecorded| {
+                    one.finding.lens == recorded.finding.lens
+                        && one.finding.id == recorded.finding.id
+                };
+                match standing.iter_mut().find(same) {
+                    Some(earlier) => *earlier = *recorded,
+                    None => standing.push(*recorded),
+                }
+            }
             // An audit is a step of its Batch and moves no Task's place.
             Body::BatchStep(step) => {
                 if let Some(task) = &step.task {
+                    let batch = step.batch.to_string();
+                    match &step.step {
+                        BatchStepDone::Dispatched(dispatched) => {
+                            if dispatched.had_changes {
+                                self.worked.insert(task.to_string());
+                            }
+                            if let Some(head) = &dispatched.head {
+                                self.starts
+                                    .entry((batch, task.to_string()))
+                                    .or_insert_with(|| head.clone());
+                            }
+                        }
+                        BatchStepDone::Landed(landed) => {
+                            let audit = self.audits.get(&batch);
+                            let is_new = audit.is_none_or(|audit| audit.commit != landed.sha);
+                            if is_new {
+                                self.idle.remove(task.as_str());
+                            } else {
+                                self.idle.insert(task.to_string());
+                            }
+                            let of_batch = self.unaudited.entry(batch).or_default();
+                            of_batch.insert(task.to_string(), is_new);
+                        }
+                        BatchStepDone::Reported(reported) => {
+                            if let Some(run) = &step.run {
+                                let way = self.way(run.as_str());
+                                way.verdict = Some(reported.verdict);
+                                // What ended a turn before the report is over.
+                                way.error = None;
+                            }
+                        }
+                        BatchStepDone::Gated(gated) => {
+                            if let Some(run) = &step.run {
+                                self.way(run.as_str()).gated = Some(gated.clone());
+                            }
+                        }
+                        BatchStepDone::Committed(_) | BatchStepDone::Audited(_) => {}
+                    }
                     self.steps
                         .entry(step.batch.to_string())
                         .or_default()
                         .insert(task.to_string(), step);
+                } else if let BatchStepDone::Audited(audited) = step.step {
+                    self.unaudited.remove(step.batch.as_str());
+                    self.audit_log.push(AuditLogged {
+                        at: at.to_owned(),
+                        batch: step.batch.clone(),
+                        round: audited.round,
+                        passed: audited.verdict == Verdict::Pass,
+                        failed: audited.failed.clone(),
+                    });
+                    self.audits.insert(step.batch.to_string(), audited);
                 }
             }
-            // Runtime and jail records project into no entity this index
+            Body::RunLaunch(launch) => {
+                let run = launch.run.to_string();
+                self.launched_since.insert(run.clone());
+                self.providers.insert(run, (launch.provider, launch.auth));
+            }
+            Body::RunReport(stored) => self.reported(*stored),
+            Body::RunError(error) => {
+                let way = self.way(error.run.as_str());
+                match error.class {
+                    ErrorSide::Worker => way.printed.push(error.message),
+                    // The Run goes on under such a limit.
+                    _ if error.code == KNOWN_LIMIT => {}
+                    ErrorSide::Hub | ErrorSide::Provider | ErrorSide::Host => {
+                        way.error = Some((error.code, error.message));
+                    }
+                }
+            }
+            Body::RunPhase(phase) => self.heard(phase.run.as_str(), at),
+            Body::RunSession(session) => self.heard(session.run.as_str(), at),
+            Body::RunCheckpoint(checkpoint) => self.heard(checkpoint.run.as_str(), at),
+            Body::Usage(usage) => self.heard(usage.run.as_str(), at),
+            // Other runtime and jail records project into no entity this index
             // serves; they are counted above.
             Body::RunOpen(_)
-            | Body::RunLaunch(_)
-            | Body::RunPhase(_)
-            | Body::RunSession(_)
-            | Body::RunCheckpoint(_)
-            | Body::RunReport(_)
             | Body::LoginPaused(_)
-            | Body::Usage(_)
             | Body::RateLimit(_)
             | Body::RunStall(_)
             | Body::BudgetCrossing(_)
-            | Body::RunError(_)
             | Body::CommitIntent(_)
             | Body::CommitDone(_)
             | Body::SandboxDecision(_)
@@ -394,11 +632,57 @@ impl Index {
         );
     }
 
+    /// How the Run `run` went so far.
+    fn way(&mut self, run: &str) -> &mut RunWay {
+        self.ways.entry(run.to_owned()).or_default()
+    }
+
+    /// Takes in that the worker of `run` was there at the time `at`.
+    fn heard(&mut self, run: &str, at: &str) {
+        self.way(run).seen = Some(at.to_owned());
+    }
+
+    /// Keeps what a report says that does not deliver the work of its Task.
+    fn reported(&mut self, stored: RunReport) {
+        let report = stored.report;
+        if delivers(&report) {
+            return;
+        }
+        let unmet = report
+            .criteria
+            .iter()
+            .filter(|criterion| criterion.outcome != Outcome::Met)
+            .map(|criterion| criterion.id.to_string())
+            .collect();
+        let said = Undelivered {
+            summary: report.summary,
+            unmet,
+            asks: report.question_set.map(|set| (set.title, set.intro)),
+        };
+        self.undelivered.insert(stored.run.to_string(), said);
+    }
+
     fn created(&mut self, seq: u64, at: &str, request: &RequestStamp, row: EntityRow) {
         if let EntityRow::Run(run) = &row
             && let Some(batch) = self.batch_at_creation(run)
         {
             self.run_batches.insert(run.key.to_string(), batch);
+            if let RunBinding::Task(task) = &run.binding
+                && request.operation != AUDIT
+                && request.operation != REVIEW
+            {
+                self.workers.insert(task.to_string(), run.key.clone());
+            }
+        }
+        if let EntityRow::Task(task) = &row
+            && request.operation == FIX
+        {
+            self.fix_tasks.insert(task.key.to_string());
+        }
+        if let EntityRow::Run(run) = &row
+            && request.operation == AUDIT
+        {
+            self.audit_runs.insert(run.key.to_string());
         }
         let (key, before, after) = self.admit(row);
         self.answer(seq, at, request, key, before, Some(after));
@@ -427,13 +711,23 @@ impl Index {
         if let Some(parent) = &applied.supersedes {
             self.plan_moved(parent.as_str(), PlanRevisionStatus::Superseded);
         }
+        let milestone = applied.milestone.key.to_string();
+        for batch in self.batches_of.get(&milestone).into_iter().flatten() {
+            self.stopped.remove(batch.as_str());
+        }
+        self.planned_at.insert(milestone, at.to_owned());
         self.supersede_open(&applied.milestone.key);
-        self.admit(EntityRow::Milestone(applied.milestone));
+        let (milestone, _, _) = self.admit(EntityRow::Milestone(applied.milestone));
+        if applied.supersedes.is_none() {
+            self.filed_by
+                .insert((EntityKind::Milestone, milestone), key.clone());
+        }
         for batch in applied.batches {
             self.admit(EntityRow::Batch(batch));
         }
         for task in applied.tasks {
-            self.admit(EntityRow::Task(Box::new(task)));
+            let (task, _, _) = self.admit(EntityRow::Task(Box::new(task)));
+            self.filed_by.insert((EntityKind::Task, task), key.clone());
         }
         self.cancel(&applied.cancelled);
         if let Some(request) = &applied.request {
@@ -657,7 +951,10 @@ impl Index {
             .collection()
             .and_then(|collection| self.entities.get_mut(collection))
         {
-            rows.remove(&key);
+            let imported = rows.remove(&key);
+            if let Some(imported) = imported.filter(|_| kind == EntityKind::Milestone) {
+                self.adopted.insert(key.clone(), imported);
+            }
         }
         self.rows.insert((kind, key.clone()), row);
         (key, before, after)
@@ -726,6 +1023,9 @@ impl Index {
                 EntityStatus::Batch(moved.to),
             ),
         };
+        if status == EntityStatus::Batch(BatchStatus::Failed) {
+            self.stopped.insert(key.clone());
+        }
         self.status_set(seq, at, Some(request), kind, key, status);
     }
 
@@ -858,6 +1158,35 @@ impl Index {
             .filter_map(|(key, proposal)| Some((proposal, *self.plan_status.get(key)?)))
     }
 
+    /// The proposal of the applied plan that filed `key` of `kind`.
+    fn filing_plan(&self, kind: EntityKind, key: &str) -> Option<&PlanRevisionProposal> {
+        self.plans.get(self.filed_by.get(&(kind, key.to_owned()))?)
+    }
+
+    /// Returns the imported row of the Milestone `key` that a plan put a row of
+    /// its own in place of; `None` for any other Milestone.
+    #[must_use]
+    pub fn adopted_milestone(&self, key: &str) -> Option<&Value> {
+        self.adopted.get(key)
+    }
+
+    /// Returns the Milestone `key` as the first plan applied to it states it;
+    /// `None` for one that no plan submitted through the hub filed.
+    #[must_use]
+    pub fn planned_milestone(&self, key: &str) -> Option<&MilestoneCreateSpec> {
+        let plan = self.filing_plan(EntityKind::Milestone, key)?;
+        Some(&plan.body.milestone)
+    }
+
+    /// Returns the Task `key` as the applied plan that filed it states it;
+    /// `None` for one that no plan submitted through the hub filed.
+    #[must_use]
+    pub fn planned_task(&self, key: &str) -> Option<&PlannedTask> {
+        let plan = self.filing_plan(EntityKind::Task, key)?;
+        let mut tasks = plan.body.tasks.iter();
+        tasks.find(|task| task.urn.key().as_str() == key)
+    }
+
     /// Returns the row a create or an applied plan admitted for `key` of
     /// `kind`, its edits applied and its status the admitted one; `None`
     /// for an imported entity.
@@ -916,6 +1245,142 @@ impl Index {
         _runs: RunsLoaded,
     ) -> Option<&BTreeMap<String, BatchStep>> {
         self.steps.get(batch)
+    }
+
+    /// Whether the Run `run` was created to audit a Batch: it is bound to a
+    /// Task and does none of its work.
+    #[must_use]
+    pub fn is_audit_run(&self, run: &str) -> bool {
+        self.audit_runs.contains(run)
+    }
+
+    /// Returns the provider the Run `run` was last launched on; `None` for
+    /// one that never was. `_runs` proves the `run` stream that holds it is
+    /// applied.
+    #[must_use]
+    pub fn launched_on(&self, run: &str, _runs: RunsLoaded) -> Option<Provider> {
+        self.providers.get(run).map(|(provider, _)| *provider)
+    }
+
+    /// Returns the last audit of the Batch `batch` that came to a verdict.
+    /// `_runs` proves the `run` stream that holds it is applied.
+    #[must_use]
+    pub fn last_audit(&self, batch: &str, _runs: RunsLoaded) -> Option<&AuditedRef> {
+        self.audits.get(batch)
+    }
+
+    /// Whether a Task of the Batch `batch` landed after its last audit, or
+    /// landed and no audit followed. A Task that was to fix findings is none
+    /// when the branch is where that audit saw it, as the next one would be of
+    /// the same commit.
+    /// `_runs` proves the `run` stream that holds both is applied.
+    #[must_use]
+    pub fn has_landed_since_audit(&self, batch: &str, _runs: RunsLoaded) -> bool {
+        let mut landed = self.unaudited.get(batch).into_iter().flatten();
+        landed.any(|(task, is_new)| *is_new || !self.is_fix_task(task))
+    }
+
+    /// Whether the Task `task` landed with the branch of its Batch where the
+    /// last audit before had seen it. `_runs` proves the `run` stream that
+    /// holds both is applied.
+    pub(crate) fn is_idle(&self, task: &str, _runs: RunsLoaded) -> bool {
+        self.idle.contains(task)
+    }
+
+    /// Returns the paths the Task `task` may write; none for one that is only
+    /// imported.
+    pub(crate) fn write_claims(&self, task: &str) -> &[RepoPath] {
+        match self.row(EntityKind::Task, task) {
+            Some(EntityRow::Task(row)) => &row.write_claims,
+            _ => &[],
+        }
+    }
+
+    /// Returns the commit the worktree of the Task `task` was at before the
+    /// first worker it had in the Batch `batch`; `None` when no step names it.
+    /// `_runs` proves the `run` stream that holds the steps is applied.
+    #[must_use]
+    pub fn task_start(&self, batch: &str, task: &str, _runs: RunsLoaded) -> Option<&ObjectId> {
+        self.starts.get(&(batch.to_owned(), task.to_owned()))
+    }
+
+    /// Whether a Run of the Task `task` left work that no commit had when the
+    /// next one started. `_runs` proves the `run` stream that says so is
+    /// applied.
+    pub(crate) fn has_worked(&self, task: &str, _runs: RunsLoaded) -> bool {
+        self.worked.contains(task)
+    }
+
+    /// Whether the Task `task` is PLANNED because the hub gave it back after a
+    /// Run had claimed it and was never at work.
+    #[must_use]
+    pub fn is_put_back(&self, task: &str) -> bool {
+        self.put_back.contains(task)
+    }
+
+    /// Returns the Runs that ended because their provider did not take their
+    /// login. `_runs` proves the `run` stream that says so is applied.
+    #[must_use]
+    pub const fn login_refused(&self, _runs: RunsLoaded) -> &BTreeSet<String> {
+        &self.login_refused
+    }
+
+    /// Returns the logins that a completed Run was launched on since their
+    /// provider last refused them, if it ever did. `_runs` proves the `run`
+    /// stream that says so is applied.
+    #[must_use]
+    pub fn login_proved(&self, _runs: RunsLoaded) -> &[(Provider, LoginAuth)] {
+        &self.login_proved
+    }
+
+    /// Returns the Runs after which the Task `task` became FAILED, in log
+    /// order.
+    pub(crate) fn failures(&self, task: &str) -> &[RunKey] {
+        self.failures.get(task).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns what the Run `run` reported in place of work that is done;
+    /// `None` for one that delivered or whose report the log keeps elsewhere
+    /// for its size.
+    pub(crate) fn undelivered(&self, run: &str) -> Option<&Undelivered> {
+        self.undelivered.get(run)
+    }
+
+    /// Returns how the Run `run` went; `None` when it did not begin. `_runs`
+    /// proves the `run` stream that says so is applied.
+    pub(crate) fn run_way(&self, run: &str, _runs: RunsLoaded) -> Option<&RunWay> {
+        self.ways.get(run)
+    }
+
+    /// Whether the hub made the Task `task` to fix the findings of an audit.
+    pub(crate) fn is_fix_task(&self, task: &str) -> bool {
+        self.fix_tasks.contains(task)
+    }
+
+    /// Whether the Batch `batch` is FAILED and no plan of its Milestone was
+    /// applied since.
+    pub(crate) fn is_stopped(&self, batch: &str) -> bool {
+        self.stopped.contains(batch)
+    }
+
+    /// Returns when the last plan of the Milestone `milestone` was applied.
+    pub(crate) fn planned_at(&self, milestone: &str) -> Option<&str> {
+        self.planned_at.get(milestone).map(String::as_str)
+    }
+
+    /// Returns each audit that came to a verdict, in log order. `_runs` proves
+    /// the `run` stream that holds them is applied.
+    pub(crate) fn audit_log(&self, _runs: RunsLoaded) -> &[AuditLogged] {
+        &self.audit_log
+    }
+
+    /// Returns the findings of `scope`, such as the URN of a Batch, as they
+    /// stand now, in the order they were first recorded.
+    #[must_use]
+    pub fn findings(&self, scope: &Urn) -> &[FindingRecorded] {
+        self.findings
+            .get(&scope.to_string())
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Returns the Milestone of the Batch `batch`; `None` for an imported
@@ -1215,10 +1680,12 @@ pub fn is_terminal<S: Lifecycle>(status: S) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use eawf_model::finding::{FindingDisposition, FindingLens};
     use eawf_model::rows::TaskRow;
     use eawf_model::status::{
         EntityRef, EntityStatus, MilestoneStatus, PlanRevisionStatus, TaskStatus,
     };
+    use eawf_model::urn::{EntityKey, Urn, UrnTarget};
     use eawf_store::record::{
         Body, EntityCreated, EntityRow, EntityStatusSet, LegacyEntity, Moved, Payload, Record,
         RequestStamp, StatusMove, TaskStatusSet, UtcMillis,
@@ -1360,6 +1827,60 @@ mod tests {
                 .any(|(key, status)| key == "ABC-0004" && status == "DRAFT")
         );
         assert!(index.answered("other", RUNS).is_none());
+    }
+
+    fn finding(scope: &str, lens: &str, id: &str, disposition: &str) -> Body {
+        let recorded = json!({
+            "scope_ref": Urn::new(UrnTarget::Entity {
+                workspace: "ABC".parse().unwrap(),
+                project: "ABC".parse().unwrap(),
+                repository: "ABC".parse().unwrap(),
+                key: EntityKey::Batch(scope.parse().unwrap()),
+            })
+            .unwrap(),
+            "finding": {
+                "id": id, "lens": lens, "criterion_id": null, "rule_id": null,
+                "kind": "defect", "severity": "major", "paths": [], "evidence": "e",
+                "disposition": disposition, "fix_commit_tree": null,
+            },
+        });
+        Body::FindingRecorded(Box::new(serde_json::from_value(recorded).unwrap()))
+    }
+
+    #[test]
+    fn index_keeps_the_last_record_of_each_scope_lens_and_finding_id() {
+        let mut index = Index::default();
+        for (seq, body) in [
+            finding("BAT-0001", "audit", "R1-01", "open"),
+            finding("BAT-0001", "audit", "R1-02", "open"),
+            finding("BAT-0001", "review", "R1-01", "escalated"),
+            finding("BAT-0002", "audit", "R1-01", "rebutted"),
+            finding("BAT-0001", "audit", "R1-01", "fixed"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            index.apply(record(u64::try_from(seq).unwrap(), body));
+        }
+        let Body::FindingRecorded(asked) = finding("BAT-0001", "audit", "R9-01", "open") else {
+            unreachable!("finding makes a finding.recorded body");
+        };
+        let standing: Vec<_> = index
+            .findings(&asked.scope_ref)
+            .iter()
+            .map(|one| {
+                let finding = &one.finding;
+                (finding.lens, finding.id.as_str(), finding.disposition)
+            })
+            .collect();
+        assert_eq!(
+            standing,
+            [
+                (FindingLens::Audit, "R1-01", FindingDisposition::Fixed),
+                (FindingLens::Audit, "R1-02", FindingDisposition::Open),
+                (FindingLens::Review, "R1-01", FindingDisposition::Escalated),
+            ]
+        );
     }
 
     #[test]

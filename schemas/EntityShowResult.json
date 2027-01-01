@@ -313,7 +313,7 @@
           "type": "string"
         },
         "waiver_reason": {
-          "description": "Why the criterion's gate is skipped, when it is.",
+          "description": "Why the criterion's gate should be skipped. No gate is: a plan that\nstates a reason is refused, and only one an earlier pre-release\nstored holds it.",
           "type": [
             "string",
             "null"

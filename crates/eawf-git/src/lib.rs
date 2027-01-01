@@ -7,6 +7,7 @@
 mod closed;
 pub mod commit;
 mod hold;
+pub mod land;
 pub mod repo;
 mod run;
 pub mod worktree;

@@ -152,13 +152,14 @@ pub fn changed_paths(root: &Path) -> Result<Vec<Vec<u8>>, GitError> {
 
 /// Makes the index of the worktree `root` anew from its HEAD, and changes no
 /// file. The Run can write the old one, where a mark tells git to take a
-/// changed file for unchanged.
+/// changed file for unchanged. git puts the new one in its place at once, so
+/// it is never empty, also when the hub stops in between.
 ///
 /// # Errors
 ///
 /// As [`changed_paths`].
 pub fn renew_index(root: &Path) -> Result<(), GitError> {
-    git(root, &["read-tree", "--empty"])?;
+    git(root, &["read-tree", "HEAD"])?;
     git(root, &["reset", "--quiet"])?;
     Ok(())
 }
@@ -170,7 +171,7 @@ pub fn renew_index(root: &Path) -> Result<(), GitError> {
 ///
 /// As [`changed_paths`].
 pub fn changed_since(root: &Path, tree: &str) -> Result<Vec<Vec<u8>>, GitError> {
-    git(root, &["read-tree", "--empty"])?;
+    git(root, &["read-tree", tree])?;
     git(root, &["reset", "--quiet", tree, "--", "."])?;
     differing(root)
 }
@@ -195,7 +196,7 @@ fn differing(root: &Path) -> Result<Vec<Vec<u8>>, GitError> {
 /// # Errors
 ///
 /// As [`changed_paths`].
-fn printed(root: &Path, args: &[&str]) -> Result<BTreeSet<Vec<u8>>, GitError> {
+pub(crate) fn printed(root: &Path, args: &[&str]) -> Result<BTreeSet<Vec<u8>>, GitError> {
     let output = closed::closed(root, args, CALL_LIMIT)?;
     if !output.status.success() {
         return Err(run::failed(args, &run::decoded(&output)));
@@ -232,13 +233,16 @@ fn differs<S: AsRef<OsStr>>(root: &Path, args: &[S]) -> Result<bool, GitError> {
 fn refuse_operation(root: &Path) -> Result<(), StageError> {
     let printed = git(root, &["rev-parse", "--absolute-git-dir"])?;
     let git_dir = Path::new(printed.trim_end_matches(['\r', '\n']));
-    for entry in IN_PROGRESS {
-        // A link that leads nowhere counts too.
-        if std::fs::symlink_metadata(git_dir.join(entry)).is_ok() {
-            return Err(StageError::InProgress { entry });
-        }
-    }
-    Ok(())
+    operation(git_dir).map_or(Ok(()), |entry| Err(StageError::InProgress { entry }))
+}
+
+/// Returns the entry of the git directory `git_dir` that says an operation is
+/// under way in its worktree; `None` when none does.
+pub(crate) fn operation(git_dir: &Path) -> Option<&'static str> {
+    // A link that leads nowhere counts too.
+    IN_PROGRESS
+        .into_iter()
+        .find(|entry| std::fs::symlink_metadata(git_dir.join(entry)).is_ok())
 }
 
 /// Returns the absolute folder of the object store the worktree `root`
@@ -581,6 +585,103 @@ mod tests {
 
         assert_eq!(named(changed_since(&dir, &tree)?)?, ["new", "newer"]);
         assert_eq!(git(&dir, &["write-tree"])?.trim(), tree);
+        Ok(())
+    }
+
+    /// A hub can be stopped between the git calls that make the index anew, and
+    /// with an empty one the next commit would delete every file.
+    #[cfg(unix)]
+    #[test]
+    fn an_index_that_is_made_anew_is_never_empty() -> TestResult {
+        for since in [None, Some("HEAD")] {
+            let (_root, dir) = repository()?;
+            git(&dir, &["rm", "--quiet", "--cached", "gone"])?;
+            // The reset opens it once the first call is done, and waits.
+            let attributes = dir.join(".gitattributes");
+            let made = Command::new("mkfifo").arg(&attributes).status()?;
+            assert!(made.success(), "{made}");
+            let call = std::thread::spawn({
+                let dir = dir.clone();
+                move || since.map_or_else(|| changed_paths(&dir), |tree| changed_since(&dir, tree))
+            });
+            let opened = fs::OpenOptions::new().write(true).open(&attributes)?;
+
+            let held = git(&dir, &["ls-files"])?;
+
+            fs::remove_file(&attributes)?;
+            drop(opened);
+            let changed = call.join().map_err(|_| "the call panicked")??;
+            assert!(changed.is_empty(), "{changed:?}");
+            assert_eq!(held, "gone\nkept\n", "{since:?}");
+        }
+        Ok(())
+    }
+
+    /// Each of them can keep git from looking at a changed file.
+    #[test]
+    fn nothing_of_the_old_index_stays_in_one_made_anew() -> TestResult {
+        let monitor = "core.fsmonitor=printf 'token\\0'; :";
+        let spoils: [&[&[&str]]; 4] = [
+            &[&["update-index", "--assume-unchanged", "kept"]],
+            &[&["update-index", "--skip-worktree", "kept"]],
+            &[
+                &["update-index", "--split-index"],
+                &["update-index", "--assume-unchanged", "kept"],
+            ],
+            &[
+                &["-c", monitor, "update-index", "--fsmonitor"],
+                &["-c", monitor, "update-index", "--fsmonitor-valid", "kept"],
+            ],
+        ];
+        for (spoil, since) in spoils
+            .iter()
+            .flat_map(|spoil| [(spoil, None), (spoil, Some("HEAD"))])
+        {
+            let (_root, dir) = repository()?;
+            for args in *spoil {
+                git(&dir, args)?;
+            }
+            let marks = ["-c", monitor, "ls-files", "-v", "-f"];
+            let plain = "H gone\nH kept\n";
+            assert_ne!(git(&dir, &marks)?, plain, "{spoil:?}");
+            fs::write(dir.join("kept"), "two\n")?;
+
+            let changed =
+                since.map_or_else(|| changed_paths(&dir), |tree| changed_since(&dir, tree))?;
+
+            assert_eq!(named(changed)?, ["kept"], "{spoil:?} {since:?}");
+            assert_eq!(git(&dir, &["ls-files", "-v", "-f"])?, plain, "{spoil:?}");
+            let shared = git(&dir, &["rev-parse", "--shared-index-path"])?;
+            assert_eq!(shared, "", "{spoil:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_index_is_made_anew_and_one_without_a_commit_is_kept() -> TestResult {
+        for since in [None, Some("HEAD")] {
+            let (_root, dir) = repository()?;
+            let call =
+                || since.map_or_else(|| changed_paths(&dir), |tree| changed_since(&dir, tree));
+            let index = dir.join(".git").join("index");
+            let mut cut = fs::read(&index)?;
+            cut.truncate(60);
+            for broken in [&b"no index"[..], &cut, b""] {
+                fs::write(&index, broken)?;
+                assert!(call()?.is_empty(), "{since:?}");
+                assert_eq!(git(&dir, &["ls-files"])?, "gone\nkept\n", "{since:?}");
+            }
+            fs::remove_file(&index)?;
+            assert!(call()?.is_empty(), "{since:?}");
+
+            fs::write(dir.join(".git").join("HEAD"), "ref: refs/heads/none\n")?;
+            let refused = call();
+            assert!(
+                matches!(refused, Err(GitError::Failed { .. })),
+                "{refused:?}"
+            );
+            assert_eq!(git(&dir, &["ls-files"])?, "gone\nkept\n", "{since:?}");
+        }
         Ok(())
     }
 

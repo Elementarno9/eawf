@@ -320,9 +320,11 @@ fn gates(
                 }
             }
             Payload::Inline(Body::CriterionEvidence(row)) if row.task == *task => {
-                // The file stands in the folder of its Run.
+                // The file stands in the folder of its Task in that of its Run.
                 let mut steps = row.path.as_str().rsplit('/');
-                if let (Some(name), Some(folder)) = (steps.next(), steps.next())
+                if let (Some(name), Some(of), Some(folder)) =
+                    (steps.next(), steps.next(), steps.next())
+                    && of == task.as_str()
                     && folder == run
                 {
                     let evidence = Evidence {

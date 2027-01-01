@@ -1,5 +1,89 @@
 {
   "$defs": {
+    "BatchKey": {
+      "description": "A Batch key, `BAT-<NNNN>`.",
+      "type": "string"
+    },
+    "BatchProgress": {
+      "additionalProperties": false,
+      "description": "Where a Batch stands.",
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/BatchKey",
+          "description": "The Batch."
+        },
+        "status": {
+          "$ref": "#/$defs/BatchStatus",
+          "description": "The Batch's status."
+        },
+        "tasks": {
+          "description": "Its Tasks, in plan order.",
+          "items": {
+            "$ref": "#/$defs/TaskProgress"
+          },
+          "type": "array"
+        },
+        "waits_for": {
+          "description": "What it waits for, one line each.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "key",
+        "status",
+        "tasks",
+        "waits_for"
+      ],
+      "type": "object"
+    },
+    "BatchStatus": {
+      "description": "The status of a Batch.",
+      "oneOf": [
+        {
+          "const": "PLANNED",
+          "description": "Appended, not started.",
+          "type": "string"
+        },
+        {
+          "const": "ACTIVE",
+          "description": "Its Tasks are being delivered.",
+          "type": "string"
+        },
+        {
+          "const": "READY_TO_MERGE",
+          "description": "Delivered and audited, waiting to land.",
+          "type": "string"
+        },
+        {
+          "const": "MERGING",
+          "description": "Landing on the Milestone branch.",
+          "type": "string"
+        },
+        {
+          "const": "MERGED_PENDING_RECONCILIATION",
+          "description": "Landed; its records are not reconciled yet.",
+          "type": "string"
+        },
+        {
+          "const": "COMPLETED",
+          "description": "Landed and reconciled.",
+          "type": "string"
+        },
+        {
+          "const": "CANCELLED",
+          "description": "Cancelled with its Milestone.",
+          "type": "string"
+        },
+        {
+          "const": "FAILED",
+          "description": "Failed.",
+          "type": "string"
+        }
+      ]
+    },
     "NativeStatus": {
       "additionalProperties": false,
       "description": "Where a repository stands: its active Milestone and its open Tasks.",
@@ -10,6 +94,17 @@
             "string",
             "null"
           ]
+        },
+        "batch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BatchProgress"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Batch the active Milestone is at; absent when the hub runs none\nof its Batches, as once the last one is COMPLETED."
         },
         "open_task_count": {
           "description": "How many Tasks are open: in no terminal status and not dropped.",
@@ -30,6 +125,84 @@
         "open_tasks"
       ],
       "type": "object"
+    },
+    "TaskKey": {
+      "description": "A Task key, `<PROJECT>-<NNNN>`, prefixed by its project's code.",
+      "type": "string"
+    },
+    "TaskProgress": {
+      "additionalProperties": false,
+      "description": "One Task of a [`BatchProgress`].",
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/TaskKey",
+          "description": "The Task."
+        },
+        "status": {
+          "$ref": "#/$defs/TaskStatus",
+          "description": "The Task's status."
+        }
+      },
+      "required": [
+        "key",
+        "status"
+      ],
+      "type": "object"
+    },
+    "TaskStatus": {
+      "description": "The status of a Task.",
+      "oneOf": [
+        {
+          "const": "DRAFT",
+          "description": "A backlog row, not in a plan.",
+          "type": "string"
+        },
+        {
+          "const": "DEFERRED",
+          "description": "A backlog row set aside.",
+          "type": "string"
+        },
+        {
+          "const": "DROPPED",
+          "description": "Removed; final.",
+          "type": "string"
+        },
+        {
+          "const": "PLANNED",
+          "description": "In the approved plan, unclaimed.",
+          "type": "string"
+        },
+        {
+          "const": "CLAIMED",
+          "description": "Claimed by a session.",
+          "type": "string"
+        },
+        {
+          "const": "RUNNING",
+          "description": "Being worked.",
+          "type": "string"
+        },
+        {
+          "const": "READY_TO_INTEGRATE",
+          "description": "Reported done, waiting for the Batch to land it.",
+          "type": "string"
+        },
+        {
+          "const": "COMPLETED",
+          "description": "Landed; final.",
+          "type": "string"
+        },
+        {
+          "const": "CANCELLED",
+          "description": "Cancelled with its Milestone; final.",
+          "type": "string"
+        },
+        {
+          "const": "FAILED",
+          "description": "Failed; the fix loop retries it or an operator drops it.",
+          "type": "string"
+        }
+      ]
     },
     "UtcTimestamp": {
       "description": "A committed time, RFC 3339 in UTC to the second:\n`2027-01-14T09:12:40Z`.",

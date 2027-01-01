@@ -9,7 +9,9 @@ use std::time::UNIX_EPOCH;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::keys::{BatchKey, TaskKey};
 use crate::seal::UtcTimestamp;
+use crate::status::{BatchStatus, TaskStatus};
 
 /// The wire protocol version, `<major>.<minor>`, that `daemon.ping`
 /// reports. It moves independently of the package version: a client
@@ -117,6 +119,34 @@ pub struct NativeStatus {
     pub open_task_count: u64,
     /// Every open Task, by key.
     pub open_tasks: Vec<String>,
+    /// The Batch the active Milestone is at; absent when the hub runs none
+    /// of its Batches, as once the last one is COMPLETED.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<BatchProgress>,
+}
+
+/// Where a Batch stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchProgress {
+    /// The Batch.
+    pub key: BatchKey,
+    /// The Batch's status.
+    pub status: BatchStatus,
+    /// Its Tasks, in plan order.
+    pub tasks: Vec<TaskProgress>,
+    /// What it waits for, one line each.
+    pub waits_for: Vec<String>,
+}
+
+/// One Task of a [`BatchProgress`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskProgress {
+    /// The Task.
+    pub key: TaskKey,
+    /// The Task's status.
+    pub status: TaskStatus,
 }
 
 #[cfg(test)]

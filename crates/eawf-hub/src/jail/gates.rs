@@ -170,7 +170,7 @@ pub(crate) struct Occupied(Arc<Mutex<BTreeSet<PathBuf>>>);
 impl Occupied {
     /// Takes the worktree at `path` for one call, until the last clone of
     /// what this returns is dropped; `None` when another call has it.
-    fn take(&self, path: &Path) -> Option<Arc<Occupant>> {
+    pub(crate) fn take(&self, path: &Path) -> Option<Arc<Occupant>> {
         let mut paths = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         paths.insert(path.to_path_buf()).then(|| {
             Arc::new(Occupant {
@@ -185,7 +185,7 @@ impl Occupied {
 /// worktree holds it, as one off the async threads goes on when the call is
 /// dropped.
 #[derive(Debug)]
-struct Occupant {
+pub(crate) struct Occupant {
     all: Occupied,
     path: PathBuf,
 }
@@ -274,14 +274,16 @@ pub async fn prove(
 /// that always exits 0 does not in it, which is tried before the first gate
 /// and after each one that failed,
 /// [`GateError::Busy`] when another call runs gates in the worktree,
-/// [`GateError::HeadMoved`] when the Task branch is not at the commit,
+/// [`GateError::HeadMoved`] when the Task branch is not at the commit, or moved
+/// once more while it was set back,
 /// [`GateError::Worktree`], [`GateError::Git`], [`GateError::Files`] and
 /// [`GateError::Differs`] when the worktree cannot be set back,
 /// [`GateError::Unread`] when a gate's output cannot be read,
 /// [`GateError::Unrecorded`] when a refusal of a proxy was not recorded,
 /// [`GateError::Cancelled`] for a cancel, [`GateError::UnknownTask`] for a
 /// Task the hub has no row of, [`GateError::Joined`] when a blocking step
-/// panicked and [`GateError::Store`] when an evidence row is not written.
+/// panicked and [`GateError::Store`] when an evidence row or the notice of a kept
+/// commit is not written.
 pub async fn run_gates(
     workers: &Workers,
     state: &Arc<RepoState>,
@@ -358,7 +360,7 @@ mod jailed {
     use eawf_jail::policy::JailPolicy;
     use eawf_jail::{Backend, Confinement, LaunchError};
     use eawf_layout::{LocalKind, Repo, evidence_file_name};
-    use eawf_model::keys::{Digest, RunKey};
+    use eawf_model::keys::Digest;
     use eawf_model::rows::{TaskGate, TaskRow};
     use eawf_model::run::RunBinding;
     use eawf_store::error::StoreError;
@@ -371,7 +373,9 @@ mod jailed {
     use super::{GateError, Occupant, Proof};
     use crate::jail::commit::{EXIT_POLL, Hook};
     use crate::jail::record::{Decisions, REFUSAL_FILE};
+    use crate::notice::{self, Cause};
     use crate::repo_state::RepoState;
+    use crate::scheduler::queue;
     use crate::worker::error_output::{self, Secrets};
     use crate::worker::supervise::{self, Workers};
 
@@ -534,8 +538,11 @@ mod jailed {
             let argv: Vec<&str> = gate.argv.as_slice().iter().map(AsRef::as_ref).collect();
             let ran = run_one(workers, state, proof, &argv, &decisions, cancelled.as_mut()).await;
             // Also after a cancel, so the next Run finds no file of the gate.
-            let after = Arc::clone(&site);
-            let set_back = blocking(move || after.set_back()).await;
+            let after = set_back(Arc::clone(state), proof.clone(), Arc::clone(&site));
+            // A task of its own goes on to its end when this call is dropped.
+            let set_back = tokio::spawn(after)
+                .await
+                .unwrap_or_else(|error| Err(GateError::Joined(error.to_string())));
             let ended = match ran {
                 Ok(ended) => ended,
                 Err(error) => {
@@ -573,6 +580,35 @@ mod jailed {
         }
         decisions.seal()?;
         Ok(all)
+    }
+
+    /// Sets the worktree of `proof` back as [`Site::set_back`] does. A commit
+    /// that the branch moved to is kept first, and the operator is told where.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::Worktree`] when the commit cannot be kept and
+    /// [`GateError::Store`] when the notice is not filed, both with nothing set
+    /// back, and as [`Site::set_back`].
+    async fn set_back(
+        state: Arc<RepoState>,
+        proof: Proof,
+        site: Arc<Site>,
+    ) -> Result<(), GateError> {
+        let looks = Arc::clone(&site);
+        let (moved, kept) = blocking(move || looks.keep_moved()).await?;
+        if !kept.is_empty() {
+            let text = format!(
+                "the branch {} was moved while the gates of {} ran on {}, and is set back to it: what it was at is kept at {}; a next worker of the Task is told of it, and nothing of it lands by itself",
+                proof.tree.branch,
+                proof.task,
+                proof.commit.as_str(),
+                kept.join(" and ")
+            );
+            let subject = queue::run_urn(state.project(), &proof.run).ok();
+            notice::file(&state, Cause::WorkKept, subject, text).await?;
+        }
+        blocking(move || site.set_back(moved.as_deref())).await
     }
 
     /// Runs `probe`, the command line of [`probe`], in the jail of a gate: what
@@ -851,7 +887,7 @@ mod jailed {
         row: &TaskRow,
         ran: &Ran<'_>,
     ) -> Result<(), GateError> {
-        let path = evidence_file(state.repo(), &proof.run, &ran.gate.id, &ran.evidence)
+        let path = evidence_file(state.repo(), proof, &ran.gate.id, &ran.evidence)
             .map_err(|error| files("cannot write the evidence of a gate", &error))?;
         let not_encoded = |reason: String| {
             GateError::Store(StoreError::Encode {
@@ -881,16 +917,20 @@ mod jailed {
         Ok(())
     }
 
-    /// Writes `text` as the evidence of the gate `id` of the Run `run`, in
-    /// the place of an earlier one.
+    /// Writes `text` as the evidence of the gate `id` of `proof`, in the place
+    /// of an earlier one. Each Task has its own folder in that of the Run, as
+    /// one Run can run the gates of several Tasks.
     ///
     /// Returns the file, relative to the main checkout of `repo`.
     ///
     /// # Errors
     ///
     /// Returns the file system's error.
-    fn evidence_file(repo: &Repo, run: &RunKey, id: &str, text: &str) -> std::io::Result<String> {
-        let folder = repo.local(LocalKind::Evidence)?.join(run.as_str());
+    fn evidence_file(repo: &Repo, proof: &Proof, id: &str, text: &str) -> std::io::Result<String> {
+        let folder = repo
+            .local(LocalKind::Evidence)?
+            .join(proof.run.as_str())
+            .join(proof.task.as_str());
         std::fs::create_dir_all(&folder)?;
         let file = folder.join(evidence_file_name(id, sha256_hex));
         let partial = file.with_extension("partial");
@@ -1009,7 +1049,9 @@ mod worktree {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use eawf_git::GitError;
-    use eawf_git::worktree::{ADD_LIMIT, TaskWorktree, clear_own_locks, verify_pointers};
+    use eawf_git::worktree::{
+        ADD_LIMIT, TaskWorktree, clear_own_locks, keep_stray, stray_refs, verify_pointers,
+    };
     use eawf_model::keys::TaskKey;
     use eawf_platform::folder::Folder;
     use eawf_store::record::ObjectId;
@@ -1090,27 +1132,49 @@ mod worktree {
             clear_own_locks(&site.tree);
             let found = site.branch_commit()?;
             if found.as_deref() != Some(site.commit.as_str()) {
-                return Err(GateError::HeadMoved {
-                    task: site.task,
-                    commit: site.commit,
-                    found: found.unwrap_or_else(|| "no commit".to_owned()),
-                });
+                return Err(site.head_moved(found));
             }
             site.clear_git_dir()?;
             site.restore()?;
             Ok(site)
         }
 
-        /// Sets the worktree, its git directory and the Task branch back after
-        /// a gate, which nothing of runs any more.
+        /// Clears the worktree's git directory of what a gate left, before any
+        /// git runs, and keeps the commit the Task branch is at when it is
+        /// another one than the gates prove. Only git run outside a jail
+        /// moves the branch, so it is somebody's work.
+        ///
+        /// Returns that commit and every reference that keeps one of the Task;
+        /// none when the branch did not move.
         ///
         /// # Errors
         ///
-        /// Returns [`GateError::Worktree`] when a pointer file does not hold,
-        /// and as [`Site::restore`].
-        pub(super) fn set_back(&self) -> Result<(), GateError> {
-            let git_dir = &self.tree.git_dir;
+        /// Returns [`GateError::Files`] when an entry there cannot be removed,
+        /// [`GateError::Worktree`] when the commit cannot be kept and
+        /// [`GateError::Git`] when another git call fails.
+        pub(super) fn keep_moved(&self) -> Result<(Option<String>, Vec<String>), GateError> {
             self.clear_git_dir()?;
+            let found = self.branch_commit()?;
+            let Some(moved) = found.filter(|found| found != self.commit.as_str()) else {
+                return Ok((None, Vec::new()));
+            };
+            keep_stray(&self.main, &self.task, &moved, self.commit.as_str())?;
+            let kept = stray_refs(&self.main, &self.task)?;
+            Ok((Some(moved), kept))
+        }
+
+        /// Sets the worktree, its `HEAD` and the Task branch back after a gate,
+        /// which nothing of runs any more, once [`Site::keep_moved`] kept
+        /// `moved`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`GateError::HeadMoved`] when the branch is at another
+        /// commit than `moved` by now, which stays there,
+        /// [`GateError::Worktree`] when a pointer file does not hold, and as
+        /// [`Site::restore`].
+        pub(super) fn set_back(&self, moved: Option<&str>) -> Result<(), GateError> {
+            let git_dir = &self.tree.git_dir;
             let head = git_dir.join("HEAD");
             let named = format!("ref: refs/heads/{}\n", self.tree.branch);
             let is_named = fs::symlink_metadata(&head).is_ok_and(|found| found.is_file())
@@ -1121,10 +1185,11 @@ mod worktree {
                 }
                 fs::write(&head, named).map_err(|error| failed("write", &head, &error))?;
             }
-            // Only git run outside a jail moves the branch. The reflog of the
-            // branch keeps what it was at.
             let found = self.branch_commit()?;
             if found.as_deref() != Some(self.commit.as_str()) {
+                if found.is_some() && found.as_deref() != moved {
+                    return Err(self.head_moved(found));
+                }
                 let none = "0".repeat(self.commit.as_str().len());
                 let branch = self.branch();
                 let args = [
@@ -1157,6 +1222,15 @@ mod worktree {
                 }
             }
             Ok(())
+        }
+
+        /// The refusal of a branch that is at `found`.
+        fn head_moved(&self, found: Option<String>) -> GateError {
+            GateError::HeadMoved {
+                task: self.task.clone(),
+                commit: self.commit.clone(),
+                found: found.unwrap_or_else(|| "no commit".to_owned()),
+            }
         }
 
         fn branch(&self) -> String {
@@ -1485,6 +1559,67 @@ mod worktree {
         GateError::Files {
             what: format!("cannot {what} {}", shown.unwrap_or_default()),
             error: error.to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::fs;
+
+        use super::super::{GateError, Occupied};
+        use super::Site;
+
+        /// Git of the operator can move it at any time.
+        #[test]
+        fn gate_worktree_is_not_set_back_from_a_commit_that_was_not_kept()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let root = tempfile::tempdir()?;
+            let main = fs::canonicalize(root.path())?.join("main");
+            fs::create_dir(&main)?;
+            let git = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+                let output = eawf_layout::process::command("git")
+                    .arg("-C")
+                    .arg(&main)
+                    .args(args)
+                    .output()?;
+                if !output.status.success() {
+                    return Err(format!("git {args:?}: {output:?}").into());
+                }
+                Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+            };
+            git(&["init", "--quiet", "--initial-branch=feature/abc"])?;
+            git(&["config", "user.name", "n"])?;
+            git(&["config", "user.email", ""])?;
+            let commit = |what: &str| -> Result<String, Box<dyn std::error::Error>> {
+                git(&["commit", "--quiet", "--allow-empty", "-m", what])?;
+                git(&["rev-parse", "HEAD"])
+            };
+            let proved = commit("proved")?;
+            let task = "ABC-0001".parse()?;
+            let path = root.path().join("abc-0001");
+            let tree = eawf_git::worktree::ensure(&main, &path, &task)?;
+            let (kept, later) = (commit("kept")?, commit("later")?);
+            let occupant = Occupied::default().take(&path).ok_or("occupied")?;
+            let site = Site {
+                task,
+                main: main.clone(),
+                tree,
+                commit: proved.try_into()?,
+                _occupant: occupant,
+            };
+            git(&["update-ref", &site.branch(), &kept])?;
+            let (moved, _) = site.keep_moved()?;
+            assert_eq!(moved.as_ref(), Some(&kept));
+            git(&["update-ref", &site.branch(), &later])?;
+
+            let refused = site.set_back(moved.as_deref());
+
+            assert!(
+                matches!(&refused, Err(GateError::HeadMoved { found, .. }) if *found == later),
+                "{refused:?}"
+            );
+            assert_eq!(site.branch_commit()?, Some(later));
+            Ok(())
         }
     }
 }

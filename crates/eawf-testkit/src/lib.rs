@@ -9,6 +9,6 @@ pub mod shipped;
 #[cfg(unix)]
 pub mod supervisor;
 
-pub use hub::TestHome;
 #[cfg(unix)]
 pub use hub::{Client, Hub};
+pub use hub::{TestHome, without_logins};

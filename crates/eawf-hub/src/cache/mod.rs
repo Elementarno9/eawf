@@ -436,6 +436,7 @@ fn apply(tx: &Transaction<'_>, record: &Record) -> Result<(), CacheError> {
         | Body::PlanApplied(_)
         | Body::RecordAppended(_)
         | Body::EvidenceRecorded(_)
+        | Body::FindingRecorded(_)
         | Body::RunPhase(_)
         | Body::RunCheckpoint(_)
         | Body::RunReport(_)

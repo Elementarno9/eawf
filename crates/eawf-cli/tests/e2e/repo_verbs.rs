@@ -187,7 +187,8 @@ impl TestHub {
     /// Starts `eawfd hub run --foreground` with `EAWF_HOME` at `home` and
     /// waits until ping answers ready.
     fn start(home: &Path) -> TestResult<Self> {
-        let child = eawf_layout::process::command(eawf_testkit::binary::eawfd()?)
+        let mut eawfd = eawf_layout::process::command(eawf_testkit::binary::eawfd()?);
+        let child = eawf_testkit::without_logins(&mut eawfd, &home.join("operator"))
             .args(["hub", "run", "--foreground"])
             .current_dir(home)
             .env("EAWF_HOME", home)

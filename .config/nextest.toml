@@ -57,9 +57,10 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 
 # The hub's own tests that start the fake worker, directly or through a
 # shared fixture, build it on first use, as the end-to-end tests build
-# eawfd, so a clean target needs the same limit.
+# eawfd, so a clean target needs the same limit. So do its test binaries
+# that start it.
 [[profile.default.overrides]]
-filter = "package(eawf-hub) & test(/^(budget|jail::commit|ops::scheduler|ops::stalls|recovery|route|scheduler::admission|scheduler::login|scheduler::queue|server|worker::cli::adapter|worker::cli::certify|worker::exit|worker::packet|worker::supervise)::/)"
+filter = "package(eawf-hub) & test(/^(budget|jail::commit|ops::scheduler|ops::stalls|recovery|route|scheduler::admission|scheduler::batch|scheduler::fix|scheduler::login|scheduler::queue|server|worker::cli::adapter|worker::cli::certify|worker::exit|worker::packet|worker::supervise)::/) | package(eawf-hub) & binary(/^(batch|fix|recovery)_/)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 [profile.ci]

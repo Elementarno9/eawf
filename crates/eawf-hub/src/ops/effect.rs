@@ -94,6 +94,7 @@ pub(crate) async fn prepare(
                 .await
                 .map_err(|error| store_refusal(state, &error))?;
             state.read(|index| as_shown(index, state.project(), question, plan, runs))?;
+            hub.workers.loops.follow(state);
             Ok(match plan_apply::record(hub, state, alone, plan).await? {
                 Applying::Applied(_) => Prepared::Done,
                 Applying::Write(applied) => Prepared::Apply(applied),
@@ -172,6 +173,7 @@ pub(crate) async fn apply_plan(
         .map_err(|error| store_refusal(state, &error))?;
     clear_settled(state, runs).await;
     state.read(|index| approved(index, state.project(), key, runs))?;
+    hub.workers.loops.follow(state);
     match plan_apply::record(hub, state, alone, key).await? {
         Applying::Applied(receipt) => Ok((receipt, true)),
         Applying::Write(applied) => write_applied(state, alone, applied)

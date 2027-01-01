@@ -883,10 +883,10 @@ async fn lifecycle_mutations_apply_every_edge_of_each_entity() -> TestResult {
     )
     .await?;
     // Track 1; Milestone 6, less SEALED to ACCEPTED (refused, derived) and
-    // ACCEPTED to RELEASED (unreachable); Batch 12; Task 20; Run 13.
+    // ACCEPTED to RELEASED (unreachable); Batch 13; Task 21; Run 13.
     assert_eq!(
         (tracks, milestones, batches, tasks, runs),
-        (1, 4, 12, 20, 13)
+        (1, 4, 13, 21, 13)
     );
     Ok(())
 }

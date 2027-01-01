@@ -501,7 +501,7 @@ pub(crate) async fn give_up(
                 match dispatch::guarded(index, runs, project, task) {
                     Ok(()) => Some(", then dispatch the Task again".to_owned()),
                     Err(_) => (task_status(index, task, runs) == Some(TaskStatus::Failed)).then(|| {
-                        format!("; {task} is FAILED, and no command of this version moves a FAILED Task")
+                        format!("; {task} is FAILED, and a question of the fix loop has it run again")
                     }),
                 }
             });
@@ -1681,7 +1681,7 @@ mod tests {
         async fn an_expired_token_advises_only_a_dispatch_that_is_taken() -> TestResult {
             const DISPATCH: &str = ", then dispatch the Task again";
             const FAILED: &str =
-                "; ABC-0001 is FAILED, and no command of this version moves a FAILED Task";
+                "; ABC-0001 is FAILED, and a question of the fix loop has it run again";
             let expired = (RunExitClass::LoginExpired, RunExitClass::LoginExpired);
             for (status, next) in [
                 (None, DISPATCH),

@@ -178,6 +178,7 @@ impl Fixture {
             BatchStepDone::Dispatched(DispatchedRef {
                 provider_session: "session".to_owned(),
                 head: Some(self.head()?),
+                had_changes: false,
             }),
             BatchStepDone::Reported(ReportedRef {
                 verdict: Verdict::Pass,
@@ -256,6 +257,8 @@ impl Fixture {
                 .collect::<Result<_, _>>()?,
             claims: vec![CLAIM.parse()?],
             message: "feat: do the work\n\nThe work.".to_owned(),
+            merged: None,
+            worked_since: None,
         };
         let cancelled = std::future::pending();
         Ok(commit_reported(&self.state, reported, self.gate()?, cancelled, || Ok(())).await)
@@ -480,6 +483,8 @@ impl Fixture {
         git(&nested, &["init", "--quiet"])?;
         git(&nested, &["config", "user.name", "eawf fixture"])?;
         git(&nested, &["config", "user.email", ""])?;
+        // Else git works on in the folder after the commit returned.
+        git(&nested, &["config", "maintenance.auto", "false"])?;
         git(&nested, &["add", "file"])?;
         git(&nested, &["commit", "--quiet", "-m", "one"])?;
         Ok(())

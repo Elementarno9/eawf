@@ -1004,7 +1004,7 @@ fn utc_millis(time: SystemTime) -> Option<UtcMillis> {
 }
 
 /// The time a record's `at` names; `None` before 1970.
-fn system_time(at: &UtcMillis) -> Option<SystemTime> {
+pub(super) fn system_time(at: &UtcMillis) -> Option<SystemTime> {
     let text = at.as_str();
     let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<u32>().ok();
     let days = eawf_layout::civil::days_from_civil(
