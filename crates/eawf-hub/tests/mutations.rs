@@ -495,31 +495,41 @@ async fn idempotency_replay_requires_the_key_on_every_served_mutator() -> TestRe
 
 // ------------------------------------------------------------ CR-2
 
-/// The plan fixture with gate `G-01` declared on both Tasks and no parent,
-/// so it passes every plan rule in an empty repository.
+/// The plan fixture with gate `G-01` declared on both Tasks, their criteria
+/// numbered `c1` and `c2` and no parent, so it passes every plan rule in a
+/// repository `ABC`, whose code it gets, once that has its Track, which
+/// [`plan_track`] creates.
 fn passing_plan() -> Result<Value, Box<dyn Error>> {
-    let mut plan: Value = serde_json::from_str(PLAN)?;
+    let mut plan: Value = serde_json::from_str(&PLAN.replace("EAWF", "ABC"))?;
     plan["proposal"]["parent_key"] = Value::Null;
     for index in 0..2 {
         plan["proposal"]["body"]["tasks"][index]["gates"] =
             json!([{"id": "G-01", "argv": ["just", "test"]}]);
+        for (criterion, id) in ["c1", "c2"].into_iter().enumerate() {
+            plan["proposal"]["body"]["tasks"][index]["criteria"][criterion]["id"] = json!(id);
+        }
     }
     Ok(plan)
+}
+
+/// Creates the Track the plan fixture names in the repository `ABC`.
+async fn plan_track(fixture: &Fixture) -> TestResult {
+    let track = track("TRK-ABC-CORE", "Core", "plan-track", "ABC");
+    ok(&fixture.call("ABC", "domain.track.create", track).await?)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_submit_dry_run_reports_every_broken_rule_and_writes_nothing() -> TestResult {
     let fixture = Fixture::new(&["ABC"])?;
     let dir = fixture.dir("ABC")?;
-    // Load the repository, so its log exists before the first count.
-    fixture.state("ABC").await?;
+    plan_track(&fixture).await?;
     let lines = log_lines(&dir)?;
 
     let mut broken = passing_plan()?;
     broken["dry_run"] = json!(true);
     let tasks = &mut broken["proposal"]["body"]["tasks"];
     // A criterion of the first Batch's Task naming the second Batch's Task.
-    tasks[0]["criteria"][0]["text"] = json!("EAWF-0769 rebinds the commits first");
+    tasks[0]["criteria"][0]["text"] = json!("ABC-0769 rebinds the commits first");
     // A criterion that binds no gate.
     tasks[1]["criteria"][1]["gate_ids"] = json!([]);
     let refused = fixture
@@ -533,7 +543,7 @@ async fn plan_submit_dry_run_reports_every_broken_rule_and_writes_nothing() -> T
         .filter_map(|error| error["guard"].as_str())
         .collect();
     assert_eq!(guards, ["scope_mismatch", "ungated_criterion"]);
-    assert_eq!(refused["errors"][0]["entity_ref"], "EAWF-0767/CR-1018");
+    assert_eq!(refused["errors"][0]["entity_ref"], "ABC-0767/c1");
 
     let mut valid = passing_plan()?;
     valid["dry_run"] = json!(true);
@@ -873,10 +883,10 @@ async fn lifecycle_mutations_apply_every_edge_of_each_entity() -> TestResult {
     )
     .await?;
     // Track 1; Milestone 6, less SEALED to ACCEPTED (refused, derived) and
-    // ACCEPTED to RELEASED (unreachable); Batch 12; Task 20; Run 13.
+    // ACCEPTED to RELEASED (unreachable); Batch 13; Task 21; Run 13.
     assert_eq!(
         (tracks, milestones, batches, tasks, runs),
-        (1, 4, 12, 20, 13)
+        (1, 4, 13, 21, 13)
     );
     Ok(())
 }
@@ -1174,7 +1184,7 @@ async fn mutation_routing_and_errors_answer_each_store_failure_of_plan_submit_ty
 
     // Sync: the group of the record fails and is rolled back.
     let dir = fixture.dir("ABC")?;
-    fixture.state("ABC").await?;
+    plan_track(&fixture).await?;
     fixture.fail_sync.store(true, Ordering::SeqCst);
     let answer = fixture
         .call("ABC", "planning.plan_revision.submit", passing_plan()?)
@@ -1190,18 +1200,41 @@ async fn mutation_routing_and_errors_answer_each_store_failure_of_plan_submit_ty
         "{answer}"
     );
 
-    // Blob: a body over the record cap whose blob cannot be written.
-    let blobs = repo_at(&dir).runtime(RuntimeKind::Blobs)?;
-    fs::remove_dir_all(&blobs)?;
-    fs::write(&blobs, "not a folder")?;
+    // Size: a plan over the record cap is refused before it is written.
     let mut large = passing_plan()?;
     large["idempotency_key"] = json!("large");
-    large["proposal"]["body"]["milestone"]["description"] = json!("x".repeat(300 * 1024));
+    large["proposal"]["body"]["milestone"]["outcome"] = json!("x".repeat(300 * 1024));
     let answer = fixture
         .call("ABC", "planning.plan_revision.submit", large)
         .await?;
+    assert_eq!(refusal_codes(&answer), ["transition_guard_failed"]);
+    assert_eq!(answer["errors"][0]["entity_ref"], "PRV-0358");
+
+    // Blob: a body over the record cap whose blob cannot be written, from a
+    // mutation that takes a body of any size.
+    let blobs = repo_at(&dir).runtime(RuntimeKind::Blobs)?;
+    fs::remove_dir_all(&blobs)?;
+    fs::write(&blobs, "not a folder")?;
+    let append = |text: String| json!({"kind": "audit", "record": {"text": text}, "idempotency_key": "append"});
+    let seq = fixture.state("ABC").await?.read(|index| index.last_seq());
+    let answer = fixture
+        .call(
+            "ABC",
+            "domain.record.append",
+            append("x".repeat(300 * 1024)),
+        )
+        .await?;
     assert_eq!(answer["status"], "refused", "{answer}");
     serde_json::from_value::<ErrorCode>(answer["errors"][0]["code"].clone())?;
+    assert_eq!(answer["errors"][0]["entity_ref"], "ABC");
+    assert_eq!(
+        fixture.state("ABC").await?.read(|index| index.last_seq()),
+        seq
+    );
+    // The same append with a body under the cap needs no blob.
+    ok(&fixture
+        .call("ABC", "domain.record.append", append("x".to_owned()))
+        .await?)?;
     fs::remove_file(&blobs)?;
 
     // After every failure nothing is filed, and a retry goes through.

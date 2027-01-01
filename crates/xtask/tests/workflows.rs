@@ -3398,6 +3398,20 @@ case "$1" in
 esac
 "#;
 
+    /// A clock that stands still but for the sleeps of the scripts, so the
+    /// limit of a wait passes after the same answers however slow the host
+    /// is. `$FAKE_REGISTRY/clock` holds its seconds.
+    const FAKE_DATE: &str = r#"#!/bin/sh
+[ "$*" = +%s ] || { echo "fake date: unexpected call: $*" >&2; exit 2; }
+cat "$FAKE_REGISTRY/clock"
+"#;
+
+    /// Moves the clock of [`FAKE_DATE`] by its argument and returns at once.
+    const FAKE_SLEEP: &str = r#"#!/bin/sh
+echo $(($(cat "$FAKE_REGISTRY/clock") + $1)) > "$FAKE_REGISTRY/clock.next"
+mv "$FAKE_REGISTRY/clock.next" "$FAKE_REGISTRY/clock"
+"#;
+
     /// Runs `program` in `cwd` and returns its standard output.
     fn output_of(program: &str, args: &[&str], cwd: &Path) -> Result<String> {
         let output = Command::new(program).args(args).current_dir(cwd).output()?;
@@ -3421,6 +3435,8 @@ esac
             }
             for (tool, script) in [
                 ("npm", FAKE_NPM),
+                ("date", FAKE_DATE),
+                ("sleep", FAKE_SLEEP),
                 (
                     "gh",
                     "#!/bin/sh\nmkdir release && cp assets/release-manifest.json release/\n",
@@ -3430,6 +3446,7 @@ esac
                 fs::write(&path, script)?;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
             }
+            fs::write(fixture.path("registry/clock"), "1000\n")?;
             fs::copy(
                 workspace_root()?.join("scripts/npm-wait.sh"),
                 fixture.path("work/scripts/npm-wait.sh"),
@@ -3491,7 +3508,8 @@ esac
         }
 
         /// Runs the step `name` of the release job `job_name`, which polls
-        /// each second and gives up after `limit` seconds.
+        /// each second and gives up after `limit` seconds, both of the
+        /// stand-in clock.
         fn run(&self, job_name: &str, name: &str, limit: &str) -> Result<Output> {
             let release = workflow("release.yaml")?;
             let script =
@@ -3591,7 +3609,7 @@ esac
     #[test]
     fn release_publish_fails_at_once_on_a_different_integrity() -> Result<()> {
         let fixture = Fixture::new()?;
-        // This package would hold the wait far beyond the test's time.
+        // This package would hold the wait to its limit.
         fixture.set(PLATFORMS[0], "pending", "100000")?;
         fixture.set(PLATFORMS[1], "uploaded", "sha512-other")?;
         // Not found before the publish, so only the wait can see it.

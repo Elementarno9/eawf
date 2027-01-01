@@ -1,5 +1,9 @@
 {
   "$defs": {
+    "QuestionSetKey": {
+      "description": "A question set key, `QSET-<NNNN>`.",
+      "type": "string"
+    },
     "Receipt": {
       "additionalProperties": false,
       "description": "What a committed mutation left behind; a replay of its request answers\nthe same receipt.",
@@ -63,6 +67,17 @@
       "description": "Whether the request was a dry run.",
       "type": "boolean"
     },
+    "question": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/QuestionSetKey"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The question set the hub opened for the operator about what was\nwritten, such as the plan question of a submitted plan, or the one\nwhose answer approves a plan; absent when there is none."
+    },
     "receipt": {
       "anyOf": [
         {
@@ -72,7 +87,7 @@
           "type": "null"
         }
       ],
-      "description": "What the mutation wrote; `None` for a dry run, which writes nothing."
+      "description": "What the mutation wrote; `None` for a dry run, which writes nothing.\nThe approval of a plan writes nothing either and answers the receipt\nof the operator's sealed answer."
     },
     "replayed": {
       "description": "Whether this answer repeats the first answer to the same key.",

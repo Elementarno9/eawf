@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::keys::{BatchKey, JobKey, MilestoneKey, RunKey, TaskKey, TrackKey};
+use crate::keys::{BatchKey, JobKey, MilestoneKey, QuestionSetKey, RunKey, TaskKey, TrackKey};
 use crate::plan::{EffortBucket, EvidenceKind};
 use crate::rows::{RepoPath, TaskCriterion};
 use crate::urn::Urn;
@@ -69,8 +69,11 @@ pub struct MilestoneCreateDoc {
 pub struct BatchCreateDoc {
     /// The Batch's key.
     pub key: BatchKey,
-    /// The Milestone it belongs to; it must exist.
+    /// The Milestone it belongs to; it must exist and be PLANNED or ACTIVE.
     pub milestone: MilestoneKey,
+    /// What the Batch delivers, at most 72 characters; none when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// The create document of a Task.
@@ -257,9 +260,29 @@ pub struct Receipt {
 #[serde(deny_unknown_fields)]
 pub struct MutationResult {
     /// What the mutation wrote; `None` for a dry run, which writes nothing.
+    /// The approval of a plan writes nothing either and answers the receipt
+    /// of the operator's sealed answer.
     pub receipt: Option<Receipt>,
     /// Whether this answer repeats the first answer to the same key.
     pub replayed: bool,
     /// Whether the request was a dry run.
     pub dry_run: bool,
+    /// The question set the hub opened for the operator about what was
+    /// written, such as the plan question of a submitted plan, or the one
+    /// whose answer approves a plan; absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<QuestionSetKey>,
+}
+
+/// Whether a terminal shows nothing for `c`, or moves, colours or reorders
+/// text for it: the control characters, the line and paragraph separators,
+/// the bidirectional controls and the characters without a width.
+#[must_use]
+pub fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
 }

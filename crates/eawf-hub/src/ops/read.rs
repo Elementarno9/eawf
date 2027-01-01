@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use eawf_config::model::DispatchDriver;
 use eawf_layout::{Class, Repo, RuntimeKind};
 use eawf_model::entity_read::{
     ActionDetail, BatchDetail, CriterionText, EntityDetail, EntityGroup, EntityListParams,
@@ -34,6 +35,7 @@ use crate::registry::{Refusal, Refused};
 use crate::repo_state::{Phase, RepoState};
 use crate::resolve::repo_for;
 use crate::routes::{self, Owner};
+use crate::scheduler::batch;
 use crate::server::Hub;
 use crate::worker::error_output;
 use eawf_store::log::replay_runs;
@@ -163,7 +165,7 @@ pub fn records(
         Record::new(project, group, key, row, status, detail)
     };
     let stored = |detail: fn(&Value) -> EntityDetail| stored_records(index, project, group, detail);
-    let created = created_rows(index, group);
+    let created = created_rows(index, project, group);
     let mut found: Vec<Record> = match group {
         EntityGroup::Task => index
             .tasks()
@@ -173,7 +175,7 @@ pub fn records(
                     .or_else(|| created.get(key))
                     .cloned()
                     .unwrap_or_else(|| json!({ "key": key }));
-                let detail = task_detail(&row);
+                let detail = task_detail(index, key, &row);
                 build(key, row, Some(status.to_owned()), detail)
             })
             .collect(),
@@ -187,7 +189,8 @@ pub fn records(
                     .map(|status| status.as_str().to_owned())
                     .or_else(|| moved_status(index, group, key))
                     .or_else(|| stored_status(row));
-                build(key, row.clone(), status, milestone_detail(row, seal))
+                let detail = milestone_detail(index, key, row, seal);
+                build(key, row.clone(), status, detail)
             })
             .collect(),
         EntityGroup::Run => index
@@ -271,13 +274,31 @@ pub fn records(
                 })
                 .collect()
         }
-        EntityGroup::Plan => stored(|row| {
-            EntityDetail::Plan(PlanDetail {
-                body: row
-                    .get("body")
-                    .and_then(|body| serde_json::from_value(body.clone()).ok()),
-            })
-        }),
+        EntityGroup::Plan => {
+            let mut plans = stored(|row| {
+                EntityDetail::Plan(PlanDetail {
+                    body: row
+                        .get("body")
+                        .and_then(|body| serde_json::from_value(body.clone()).ok()),
+                    proposal: None,
+                })
+            });
+            plans.extend(index.plans().map(|(proposal, status)| {
+                let key = proposal.key.as_str();
+                let milestone = &proposal.body.milestone;
+                let row = json!({
+                    "key": key,
+                    "title": milestone.title,
+                    "converted": {"milestone": milestone.key},
+                });
+                let detail = EntityDetail::Plan(PlanDetail {
+                    body: None,
+                    proposal: Some(Box::new(proposal.clone())),
+                });
+                build(key, row, Some(status.as_str().to_owned()), detail)
+            }));
+            plans
+        }
         EntityGroup::Batch => stored(|row| {
             EntityDetail::Batch(BatchDetail {
                 tasks: texts(row.get("converted").and_then(|c| c.get("tasks"))),
@@ -322,10 +343,15 @@ fn moved_status(index: &Index, group: EntityGroup, key: &str) -> Option<String> 
     index.moved_status(kind_of(group)?, key).map(str::to_owned)
 }
 
-/// Returns the rows of `group` created through the hub, by key, spelled
+/// Returns the rows of `group` created through the hub of `project`, whose
+/// repository is the only one a Batch can name, by key, spelled
 /// as the reads take a stored row: a Track's name as its title, and the
 /// record it is filed under as a converted reference.
-fn created_rows(index: &Index, group: EntityGroup) -> BTreeMap<String, Value> {
+fn created_rows(
+    index: &Index,
+    project: &ProjectCode,
+    group: EntityGroup,
+) -> BTreeMap<String, Value> {
     index
         .created_rows()
         .filter_map(|row| {
@@ -334,25 +360,39 @@ fn created_rows(index: &Index, group: EntityGroup) -> BTreeMap<String, Value> {
                     row.key.to_string(),
                     json!({"key": row.key, "title": row.name, "status": row.status.as_str()}),
                 ),
-                (EntityGroup::Milestone, EntityRow::Milestone(row)) => (
-                    row.key.to_string(),
-                    json!({
-                        "key": row.key,
-                        "title": row.title,
-                        "description": row.description,
-                        "converted": {"track": row.track},
-                    }),
-                ),
+                (EntityGroup::Milestone, EntityRow::Milestone(row)) => {
+                    let imported = index.adopted_milestone(row.key.as_str());
+                    (
+                        row.key.to_string(),
+                        json!({
+                            "key": row.key,
+                            "title": row.title,
+                            "description": row.description,
+                            "target_date": imported.and_then(|row| fields(row).get("target_date")),
+                            "converted": {
+                                "track": row.track,
+                                "batches": imported.and_then(|row| row.get("converted")?.get("batches")),
+                            },
+                        }),
+                    )
+                }
                 (EntityGroup::Batch, EntityRow::Batch(row)) => (
                     row.key.to_string(),
                     json!({
                         "key": row.key,
+                        "title": row.title,
                         "status": row.status.as_str(),
-                        "converted": {"milestone": row.milestone},
+                        "repository_ref": project,
+                        "converted": {
+                            "milestone": row.milestone,
+                            "tasks": index.batch_tasks(row.key.as_str()),
+                        },
                     }),
                 ),
                 (EntityGroup::Task, EntityRow::Task(row)) => {
-                    (row.key.to_string(), serde_json::to_value(row).ok()?)
+                    let mut value = serde_json::to_value(row).ok()?;
+                    value["converted"] = json!({"batch": row.batch});
+                    (row.key.to_string(), value)
                 }
                 _ => return None,
             };
@@ -384,7 +424,7 @@ fn stored_records(
     group: EntityGroup,
     detail: fn(&Value) -> EntityDetail,
 ) -> Vec<Record> {
-    let created = created_rows(index, group);
+    let created = created_rows(index, project, group);
     index
         .entities(collection(group))
         .chain(created.iter().map(|(key, row)| (key.as_str(), row)))
@@ -427,12 +467,15 @@ pub fn display_status(seal: &Seal) -> Option<MilestoneStatus> {
     })
 }
 
-/// Returns the fields of the Milestone `row`, sealed by `seal` if any.
-fn milestone_detail(row: &Value, seal: Option<&Seal>) -> EntityDetail {
+/// Returns the fields of the Milestone `key` with the row `row`, sealed by
+/// `seal` if any: its imported Batches come first, then those the hub filed.
+fn milestone_detail(index: &Index, key: &str, row: &Value, seal: Option<&Seal>) -> EntityDetail {
     let fields = fields(row);
+    let mut batches = texts(row.get("converted").and_then(|c| c.get("batches")));
+    batches.extend(index.milestone_batches(key).iter().map(ToString::to_string));
     EntityDetail::Milestone(MilestoneDetail {
         description: text(fields.get("description")),
-        batches: texts(row.get("converted").and_then(|c| c.get("batches"))),
+        batches,
         sealed: seal.is_some(),
         imported_version: seal
             .and_then(|seal| seal.imported.as_ref())
@@ -440,9 +483,9 @@ fn milestone_detail(row: &Value, seal: Option<&Seal>) -> EntityDetail {
     })
 }
 
-/// Returns the fields of the Task `row`. An imported legacy Task keeps its
-/// criteria beside its record, a native one inside it.
-fn task_detail(row: &Value) -> EntityDetail {
+/// Returns the fields of the Task `key` with the row `row`. An imported legacy
+/// Task keeps its criteria beside its record, a native one inside it.
+fn task_detail(index: &Index, key: &str, row: &Value) -> EntityDetail {
     let fields = fields(row);
     let criteria = fields
         .get("criteria")
@@ -461,12 +504,23 @@ fn task_detail(row: &Value) -> EntityDetail {
         });
     EntityDetail::Task(TaskDetail {
         intent: text(fields.get("intent")),
-        priority: text(fields.get("priority")),
+        priority: priority_of(index, key, fields),
         criteria,
         write_claims: texts(fields.get("write_claims")),
+        // An imported Task calls it `effort`.
         effort_bucket: fields
             .get("effort_bucket")
+            .or_else(|| fields.get("effort"))
             .and_then(|bucket| EffortBucket::deserialize(bucket).ok()),
+    })
+}
+
+/// Returns the priority of the Task `key`: the one its `fields` state, as an
+/// imported Task's do, else the one of the applied plan that filed it.
+pub(crate) fn priority_of(index: &Index, key: &str, fields: &Value) -> Option<String> {
+    text(fields.get("priority")).or_else(|| {
+        let planned = serde_json::to_value(index.planned_task(key)?.priority).ok()?;
+        text(Some(&planned))
     })
 }
 
@@ -665,8 +719,14 @@ fn revision_of(row: &Value, fields: &Value) -> u64 {
         })
 }
 
-/// Returns the active Milestone and the open Tasks of `index`.
-fn native_status(index: &Index, project: &ProjectCode, runs: RunsLoaded) -> NativeStatus {
+/// Returns the active Milestone, where its Batch stands and the open Tasks of
+/// `index`. `driver` is the repository's `dispatch.driver`.
+fn native_status(
+    index: &Index,
+    project: &ProjectCode,
+    runs: RunsLoaded,
+    driver: DispatchDriver,
+) -> NativeStatus {
     let active = MilestoneStatus::Active.as_str();
     let active_milestone = records(index, project, EntityGroup::Milestone, runs)
         .into_iter()
@@ -685,6 +745,7 @@ fn native_status(index: &Index, project: &ProjectCode, runs: RunsLoaded) -> Nati
         active_milestone,
         open_task_count: open_tasks.len() as u64,
         open_tasks,
+        batch: batch::progress(index, runs, project, driver),
     }
 }
 
@@ -847,8 +908,10 @@ fn status(call: Call) -> Reply {
                     Ok(state) => state,
                     Err(refusal) => return answer("daemon.status", Outcome::<()>::Err(refusal)),
                 };
-                read_index(state, |index, project, runs| {
-                    (cursor(index), Some(native_status(index, project, runs)))
+                let driver = batch::driver(&call.hub, &state).await;
+                read_index(state, move |index, project, runs| {
+                    let native = native_status(index, project, runs, driver);
+                    (cursor(index), Some(native))
                 })
                 .await?
             }
@@ -987,7 +1050,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        EffortBucket, EntityDetail, derived_title, fields, revision_of, task_detail, timestamp,
+        EffortBucket, EntityDetail, Index, derived_title, fields, revision_of, task_detail,
+        timestamp,
     };
 
     #[test]
@@ -1006,7 +1070,7 @@ mod tests {
     #[test]
     fn task_detail_shows_the_stored_effort_bucket_and_none_without_a_known_one() {
         let shown = |row: &serde_json::Value| {
-            let EntityDetail::Task(task) = task_detail(row) else {
+            let EntityDetail::Task(task) = task_detail(&Index::default(), "ABC-0001", row) else {
                 unreachable!("a Task's fields are of the Task group")
             };
             task.effort_bucket

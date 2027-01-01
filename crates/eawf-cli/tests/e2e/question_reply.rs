@@ -102,8 +102,10 @@ mod hub {
     use std::fs;
     use std::path::PathBuf;
 
-    use eawf_layout::{Class, GITIGNORE_BLOCK, Repo};
+    use eawf_layout::{Class, GITIGNORE_BLOCK, Instance, Repo};
     use eawf_model::question::login_question;
+    use eawf_store::log::{Log, NewRecord};
+    use eawf_store::record::{Body, QuestionSetOpened, RequestStamp, WriterInfo};
     use eawf_store::registry::{Registry, RepoEntry, repo_id};
     use eawf_testkit::Hub;
     use serde_json::json;
@@ -163,15 +165,25 @@ mod hub {
             .write(&home.roots().hub_home.join("registry.json"))?;
             fs::create_dir_all(&home.roots().config)?;
             fs::write(home.roots().config.join("config.toml"), USER)?;
-            let hub = home.spawn()?;
+            // Only the hub opens the login question, so its record is there
+            // before the hub starts.
             let (set, question) = login_question("claude.ai").map_err(|error| error.message)?;
-            let opened = hub.client()?.call(
-                "question.open",
-                &json!({"cwd": main, "idempotency_key": "open-1", "set": set, "questions": [question]}),
-            )?;
-            assert_eq!(opened["result"]["set_key"], "QSET-0001", "{opened}");
+            let writer = WriterInfo {
+                version: env!("CARGO_PKG_VERSION").parse()?,
+                instance: Instance::parse("test-reply")?,
+            };
+            let mut log = Log::open(&repo, "ABC".parse()?, writer, |_| {})?;
+            log.append(NewRecord {
+                actor: "hub".to_owned(),
+                body: Body::QuestionSet(Box::new(QuestionSetOpened {
+                    request: RequestStamp::new("question.open", "open-1", &json!({}))?,
+                    set,
+                    questions: vec![question],
+                })),
+            })?;
+            drop(log);
             Ok(Self {
-                hub,
+                hub: home.spawn()?,
                 repo: main,
                 _folder: folder,
             })

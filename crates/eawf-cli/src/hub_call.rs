@@ -18,19 +18,23 @@ use eawf_cli::output::{self, Mode};
 use eawf_config::catalogue::CATALOGUE;
 use eawf_config::load::{LayerInputs, LayerText, Layers, layers};
 use eawf_layout::{DiscoverError, Env, INSTANCE_FILE, Instance, Repo, User, UserRoots};
-use eawf_model::domain::{CreateRequest, EditFields, EditRequest, EditTarget, MutationResult};
+use eawf_model::domain::{
+    CreateRequest, EditFields, EditRequest, EditTarget, MutationResult, hidden,
+};
 use eawf_model::entity_read::{EntityGroup, EntityListParams, EntityShowParams};
 use eawf_model::error::{DomainError, ErrorCode, ExitCode, RefusalEnvelope, render_json};
-use eawf_model::keys::ProjectCode;
-use eawf_model::projection::{ERROR_OUTPUT_FACT, RouteReadParams};
+use eawf_model::keys::{MilestoneKey, PlanRevisionKey, ProjectCode};
+use eawf_model::plan::ApprovePlanParams;
+use eawf_model::projection::{ERROR_OUTPUT_FACT, ProjectionRow, RouteReadParams};
 use eawf_model::protocol::HubExecutable;
-use eawf_model::question::{Gate, Question, QuestionStatus};
-use eawf_model::question_read::{OpenedSet, QuestionView};
-use eawf_model::status::{EntityRef, Status, TransitionRequest};
+use eawf_model::status::{
+    BatchStatus, EntityRef, Lifecycle as _, MilestoneStatus, Status, TaskStatus, TransitionRequest,
+};
 use eawf_model::urn::{EntityKey, Urn, UrnTarget};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::cli::print_envelope;
 use crate::usage::{self, Failure, UsageError};
 use crate::verbs::Invocation;
 
@@ -43,15 +47,6 @@ pub struct Retry {
     /// The idempotency key to send, to retry an earlier call; a fresh key when absent.
     #[arg(long, value_name = "key")]
     pub idempotency_key: Option<String>,
-}
-
-/// Returns the print mode `invocation` asks for.
-const fn mode(invocation: &Invocation) -> Mode {
-    if invocation.json {
-        Mode::Json
-    } else {
-        Mode::Text
-    }
 }
 
 /// Finds the repository the command runs in and loads its configuration
@@ -267,7 +262,8 @@ fn print_refusal(
 
 /// Writes `envelope` as one JSON document on `stdout` when `json`, else
 /// its error lines on `stderr`: its `message` as the cause when it has
-/// one, each error with its hint, then the exit line.
+/// one, each error with its hint, then the exit line. Only these lines
+/// begin at the margin: what a text quotes is [`indented`] below them.
 fn write_refusal(
     json: bool,
     envelope: &RefusalEnvelope,
@@ -279,12 +275,12 @@ fn write_refusal(
         return writeln!(stdout, "{text}");
     }
     if let Some(message) = &envelope.message {
-        writeln!(stderr, "error: {message}")?;
+        writeln!(stderr, "error: {}", indented(message))?;
     }
     for error in &envelope.errors {
-        writeln!(stderr, "error: {}", error.message)?;
+        writeln!(stderr, "error: {}", indented(&error.message))?;
         if !error.remediation.is_empty() {
-            writeln!(stderr, "hint: {}", error.remediation)?;
+            writeln!(stderr, "hint: {}", indented(&error.remediation))?;
         }
     }
     let exit = envelope.exit;
@@ -585,6 +581,54 @@ impl<'a> Hub<'a> {
         }
     }
 
+    /// Sends the read `operation` with `params` and returns its answer;
+    /// `None`, with nothing printed, when it fails: for a detail that a verb
+    /// adds to the result of a mutation that is done.
+    pub fn look<P: Serialize>(&mut self, operation: &str, params: &P) -> Option<Answer> {
+        let answered = self.client.call(operation, params).ok()?;
+        Some(answered.answer)
+    }
+
+    /// Whether the plan `key` of the repository at `main_root`, which the
+    /// operator approved, was replaced by another since; `None` when that
+    /// cannot be read. An approve call writes nothing: it cites the answer of
+    /// the operator, or refuses a plan that can no longer be approved.
+    pub fn plan_replaced(&mut self, main_root: &Path, key: &PlanRevisionKey) -> Option<bool> {
+        let params = ApprovePlanParams {
+            cwd: main_root.to_path_buf(),
+            key: key.clone(),
+            expected_revision: NOT_READ,
+            idempotency_key: idempotency_key(self.invocation, None),
+        };
+        match self.client.call("planning.plan_revision.approve", &params) {
+            Ok(_) => Some(false),
+            Err(ClientError::Refused { errors, .. }) => errors
+                .first()
+                .is_some_and(|error| error.code == ErrorCode::IllegalTransition)
+                .then_some(true),
+            Err(_) => None,
+        }
+    }
+
+    /// Returns what the Milestone `key` of the repository at `main_root` is
+    /// now: its status and how many Batches and Tasks it holds, the
+    /// cancelled and dropped ones left out. `None` when it cannot be read.
+    pub fn milestone_now(&mut self, main_root: &Path, key: &MilestoneKey) -> Option<MilestoneNow> {
+        let params = RouteReadParams {
+            route: "scope.home".to_owned(),
+            cwd: main_root.to_path_buf(),
+            repo: None,
+            key: Some(key.to_string()),
+            filter: None,
+            limit: None,
+            window: None,
+        };
+        let Some(Answer::Projection(projection)) = self.look("projection.read", &params) else {
+            return None;
+        };
+        milestone_of(&projection.rows, key)
+    }
+
     /// Returns the revision of the record `key` of `group` in the
     /// repository `repo`.
     ///
@@ -616,44 +660,169 @@ impl<'a> Hub<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`Failure::Exit`] with the status of the exit table once a
-    /// failure is printed, and a defect when stdout or stderr cannot be
-    /// written.
+    /// Returns the failures of [`Hub::ask`] and [`print_answer`].
     pub fn finish<P: Serialize>(
         mut self,
         operation: &str,
         params: &P,
         text: impl FnOnce(&Answer, &mut dyn Write) -> io::Result<()>,
     ) -> Result<(), Failure> {
-        let outcome = self.client.call(operation, params);
-        let exit = output::emit(
-            &self.invocation.verb,
-            mode(self.invocation),
-            outcome,
-            text,
-            &mut io::stdout().lock(),
-            &mut io::stderr().lock(),
-        )
-        .map_err(|error| Failure::Defect(error.to_string()))?;
-        if exit == ExitCode::Ok {
-            Ok(())
-        } else {
-            Err(Failure::Exit(exit))
-        }
+        let answer = self.ask(operation, params)?;
+        print_answer(self.invocation, &answer, |out| text(&answer, out))
     }
+}
+
+/// The revision `plan approve` and `plan apply` send. They read none and the
+/// hub checks none: the operator's answer is bound to the content of the
+/// plan.
+pub const NOT_READ: u64 = 0;
+
+/// What a Milestone is now.
+pub struct MilestoneNow {
+    /// Whether it is ACTIVE, so its Tasks can start.
+    pub active: bool,
+    /// Its key, status and counts, such as `MLS-0001 ACTIVE, 2 Batches, 5
+    /// Tasks`.
+    pub text: String,
+}
+
+/// What the Milestone `key` is by `rows`, those of the `scope.home` route;
+/// `None` when they do not hold it or its status.
+fn milestone_of(rows: &[ProjectionRow], key: &MilestoneKey) -> Option<MilestoneNow> {
+    let count = |collection: &str, gone: &[&str]| {
+        let held = rows.iter();
+        held.filter(|row| {
+            let status = row.status.value.as_deref().unwrap_or_default();
+            row.collection == collection && !gone.contains(&status)
+        })
+        .count()
+    };
+    let milestone = rows.iter().find(|row| row.key == key.as_str())?;
+    let status = milestone.status.value.clone()?;
+    Some(MilestoneNow {
+        active: status == MilestoneStatus::Active.as_str(),
+        text: format!(
+            "{key} {status}, {}, {}",
+            counted(
+                count("batch", &[BatchStatus::Cancelled.as_str()]),
+                "Batch",
+                "Batches"
+            ),
+            counted(
+                count(
+                    "task",
+                    &[TaskStatus::Cancelled.as_str(), TaskStatus::Dropped.as_str()]
+                ),
+                "Task",
+                "Tasks"
+            ),
+        ),
+    })
+}
+
+/// `count` with its unit, in the singular for one.
+fn counted(count: usize, one: &str, more: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { more })
+}
+
+/// Prints `answer`: as the envelope's result in JSON mode, else as `text`
+/// renders it, with no hidden character.
+///
+/// # Errors
+///
+/// Returns a defect when the answer does not serialize or stdout cannot be
+/// written.
+pub fn print_answer(
+    invocation: &Invocation,
+    answer: &Answer,
+    text: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<(), Failure> {
+    if invocation.json {
+        return print_envelope(&invocation.verb, answer);
+    }
+    rendered(text)
+        .and_then(|text| io::stdout().lock().write_all(text.as_bytes()))
+        .map_err(|error| Failure::Defect(error.to_string()))
+}
+
+/// The text `text` writes, each hidden character but its line breaks
+/// replaced.
+///
+/// # Errors
+///
+/// Returns the errors of `text`, and one for text that is not UTF-8.
+pub fn rendered(text: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<String> {
+    let mut out = Vec::new();
+    text(&mut out)?;
+    let out = String::from_utf8(out).map_err(io::Error::other)?;
+    Ok(shown(&out))
+}
+
+/// `text` with every [`hidden`] character but a line break replaced by
+/// U+FFFD, the replacement character.
+fn shown(text: &str) -> String {
+    let show = |c| {
+        if c != '\n' && hidden(c) {
+            '\u{fffd}'
+        } else {
+            c
+        }
+    };
+    text.chars().map(show).collect()
+}
+
+/// `text`, a value someone else wrote, on one line: a line break or a tab is
+/// a space, and any other [`hidden`] character is U+FFFD. So a value can
+/// neither start a line of its own nor change what stands around it.
+pub fn plain(text: &str) -> String {
+    let show = |c: char| match c {
+        _ if !hidden(c) => c,
+        _ if c.is_whitespace() => ' ',
+        _ => '\u{fffd}',
+    };
+    text.chars().map(show).collect()
+}
+
+/// `text` for the end of a labelled line: each of its lines [`plain`], and
+/// each after the first indented. A refusal can quote the output of git,
+/// whose lines stay apart, and a title, which must not begin a line that
+/// reads as one of the refusal's own.
+fn indented(text: &str) -> String {
+    text.lines().map(plain).collect::<Vec<_>>().join("\n  ")
+}
+
+/// Returns the result of the domain mutation `answer`; `None` for any other
+/// answer.
+pub fn mutation_result(answer: &Answer) -> Option<MutationResult> {
+    let Answer::Domain(envelope) = answer else {
+        return None;
+    };
+    serde_json::from_value(envelope.result.clone()?).ok()
 }
 
 /// Prints the failure of a call and returns the failure that exits with
 /// its status.
 fn failed(invocation: &Invocation, error: ClientError) -> Failure {
+    let mut document = Vec::new();
     let printed = output::emit(
         &invocation.verb,
-        mode(invocation),
+        Mode::Json,
         Err(error),
         |_, _| Ok(()),
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
-    );
+        &mut document,
+        &mut io::sink(),
+    )
+    .and_then(|exit| {
+        // The document is read back so that every refusal has one printer.
+        let envelope: RefusalEnvelope = serde_json::from_slice(&document)?;
+        write_refusal(
+            invocation.json,
+            &envelope,
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        )?;
+        Ok(exit)
+    });
     match printed {
         Ok(exit) => Failure::Exit(exit),
         Err(error) => Failure::Defect(error.to_string()),
@@ -726,12 +895,12 @@ fn compact(value: &impl Serialize) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-/// Returns a stored value as text: a string as it is, a list joined by
+/// Returns a stored value as text: a string on one line, a list joined by
 /// commas, anything else as JSON; `None` for null and an empty list.
-fn field_text(value: &Value) -> Option<String> {
+pub fn field_text(value: &Value) -> Option<String> {
     match value {
         Value::Null => None,
-        Value::String(text) => Some(text.clone()),
+        Value::String(text) => Some(plain(text)),
         Value::Array(items) if items.is_empty() => None,
         Value::Array(items) => Some(
             items
@@ -753,9 +922,10 @@ fn row_line(
 ) -> io::Result<()> {
     writeln!(
         out,
-        "{key}  {}  {}",
-        status.unwrap_or("-"),
-        title.unwrap_or_default()
+        "{}  {}  {}",
+        plain(key),
+        plain(status.unwrap_or("-")),
+        plain(title.unwrap_or_default())
     )
 }
 
@@ -807,8 +977,8 @@ pub fn rows_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
 }
 
 /// Renders a `projection.read` answer: the rows of `only`, or every row
-/// with its collection. The error output of a Run follows its row without
-/// control characters, as a worker chose its text.
+/// with its collection. The error output of a Run follows its row, each line
+/// [`plain`], as a worker chose its text.
 fn projection_text(answer: &Answer, only: Option<&str>, out: &mut dyn Write) -> io::Result<()> {
     let Answer::Projection(projection) = answer else {
         return writeln!(out, "{}", compact(answer));
@@ -826,8 +996,7 @@ fn projection_text(answer: &Answer, only: Option<&str>, out: &mut dyn Write) -> 
         if let Some(text) = row.facts.get(ERROR_OUTPUT_FACT) {
             writeln!(out, "error output:")?;
             for line in text.lines() {
-                let line: String = line.chars().filter(|c| !c.is_control()).collect();
-                writeln!(out, "  {line}")?;
+                writeln!(out, "  {}", plain(line))?;
             }
         }
     }
@@ -840,11 +1009,7 @@ pub fn receipt_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
     let Answer::Domain(envelope) = answer else {
         return writeln!(out, "{}", compact(answer));
     };
-    let result = envelope
-        .result
-        .clone()
-        .and_then(|result| serde_json::from_value::<MutationResult>(result).ok());
-    match result {
+    match mutation_result(answer) {
         Some(MutationResult { dry_run: true, .. }) => {
             writeln!(out, "{}: dry run, nothing written", envelope.operation)?;
         }
@@ -868,78 +1033,15 @@ pub fn receipt_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
             writeln!(out, "{}: done", envelope.operation)?;
         }
     }
-    for warning in &envelope.warnings {
-        writeln!(out, "note: {warning}")?;
-    }
-    Ok(())
+    notes_text(answer, out)
 }
 
-/// Renders a `question.read` answer: an opened set with its questions, one
-/// question's stored row, or the questions of a list, those the hub opened
-/// first.
-pub fn question_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
-    let Answer::Question(view) = answer else {
-        return writeln!(out, "{}", compact(answer));
-    };
-    match view {
-        QuestionView::Set(opened) => {
-            let text = render_json(&opened.set).map_err(io::Error::other)?;
-            writeln!(out, "{text}")?;
-            opened_text(opened, out)?;
-            writeln!(out, "done: {}", opened.done)
+/// Renders the notes of the domain mutation `answer`, one line each.
+pub fn notes_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
+    if let Answer::Domain(envelope) = answer {
+        for warning in &envelope.warnings {
+            writeln!(out, "note: {}", plain(warning))?;
         }
-        QuestionView::One(question) => {
-            let text = render_json(&question.legacy).map_err(io::Error::other)?;
-            writeln!(out, "{text}")?;
-            writeln!(out, "done: {}", question.done)
-        }
-        QuestionView::List(questions)
-            if questions.sets.is_empty() && questions.legacy.is_empty() =>
-        {
-            writeln!(out, "no questions")
-        }
-        QuestionView::List(questions) => {
-            for opened in &questions.sets {
-                opened_text(opened, out)?;
-            }
-            for row in &questions.legacy {
-                let named = |names: [&str; 2]| {
-                    names
-                        .iter()
-                        .find_map(|name| row.get(*name).and_then(Value::as_str))
-                };
-                match (named(["id", "key"]), named(["question", "title"])) {
-                    (Some(key), title) => writeln!(out, "{key}  {}", title.unwrap_or_default())?,
-                    (None, _) => writeln!(out, "{}", compact(row))?,
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
-/// Renders the questions of the set `opened`, one line each, and the
-/// commands that answer a login question which still waits.
-fn opened_text(opened: &OpenedSet, out: &mut dyn Write) -> io::Result<()> {
-    for question in &opened.questions {
-        writeln!(out, "{}  {}", question.key, question.question)?;
-        if question.gate == Gate::Login && question.status == QuestionStatus::Waiting {
-            writeln!(out, "  answer in your own terminal with one of:")?;
-            reply_commands(question, out)?;
-        }
-    }
-    Ok(())
-}
-
-/// Renders the commands that answer `question`, one line for each option:
-/// each can be pasted into a shell as it stands.
-pub fn reply_commands(question: &Question, out: &mut dyn Write) -> io::Result<()> {
-    for option in &question.options {
-        writeln!(
-            out,
-            "    eawf question reply {} --pick {}",
-            question.key, option.id
-        )?;
     }
     Ok(())
 }
@@ -952,6 +1054,7 @@ mod tests {
     use eawf_model::entity_read::EntityGroup;
     use eawf_model::error::{ErrorCode, ExitCode};
     use eawf_model::keys::MilestoneKey;
+    use eawf_model::projection::TruthField;
     use eawf_model::status::Status;
     use serde_json::json;
 
@@ -961,8 +1064,8 @@ mod tests {
     use eawf_model::error::RefusalEnvelope;
 
     use super::{
-        config_layers, field_text, home_of, idempotency_key, key, project_code, recorded_instance,
-        refusal, refuse, status, write_refusal,
+        config_layers, field_text, home_of, idempotency_key, key, milestone_of, plain,
+        project_code, recorded_instance, refusal, refuse, shown, status, write_refusal,
     };
     use crate::usage::Failure;
     use crate::verbs::Invocation;
@@ -1109,6 +1212,62 @@ mod tests {
     }
 
     #[test]
+    fn milestone_of_counts_what_stands_and_reads_the_status() -> TestResult {
+        let row = |collection: &str, key: &str, status: &str| {
+            serde_json::from_value(json!({
+                "key": key,
+                "urn": null,
+                "collection": collection,
+                "revision": 1,
+                "status": TruthField::status(Some(status), None, 1),
+                "title": null,
+                "parent_key": null,
+                "assignee_ref": null,
+                "suspension_reason": null,
+                "facts": {},
+            }))
+        };
+        let key: MilestoneKey = "MLS-0001".parse()?;
+        for (status, active) in [("ACTIVE", true), ("SEALED", false), ("PLANNED", false)] {
+            let rows = [
+                row("milestone", "MLS-0001", status)?,
+                row("batch", "BAT-0001", "ACTIVE")?,
+                row("batch", "BAT-0002", "CANCELLED")?,
+                row("task", "ABC-0001", "PLANNED")?,
+                row("task", "ABC-0002", "DROPPED")?,
+                row("task", "ABC-0003", "CANCELLED")?,
+                row("task", "ABC-0004", "COMPLETED")?,
+            ];
+            let now = milestone_of(&rows, &key).ok_or("no Milestone")?;
+            assert_eq!(now.active, active, "{status}");
+            assert_eq!(now.text, format!("MLS-0001 {status}, 1 Batch, 2 Tasks"));
+            assert!(milestone_of(&rows, &"MLS-0002".parse()?).is_none());
+        }
+        assert!(milestone_of(&[], &key).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn plain_and_shown_replace_what_hides_or_moves_text() {
+        let hostile = "a\u{1b}[2Kb\u{202e}c\u{7f}\u{200b}\u{e0041}d é";
+        let kept = "a\u{fffd}[2Kb\u{fffd}c\u{fffd}\u{fffd}\u{fffd}d é";
+        assert_eq!(plain(hostile), kept);
+        assert_eq!(shown(hostile), kept);
+        assert_eq!(plain("a\nb\r\tc\u{85}d\u{2028}e\u{2029}f"), "a b  c d e f");
+        assert_eq!(shown("a\nb\rc\u{2028}"), "a\nb\u{fffd}c\u{fffd}");
+        assert_eq!(plain(""), "");
+        let bidirectional = ['\u{61c}', '\u{200e}', '\u{200f}']
+            .into_iter()
+            .chain('\u{202a}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{2069}');
+        for c in bidirectional {
+            let text = format!("a{c}b");
+            assert_eq!(plain(&text), "a\u{fffd}b", "{c:?}");
+            assert_eq!(shown(&text), "a\u{fffd}b", "{c:?}");
+        }
+    }
+
+    #[test]
     fn home_of_takes_eawf_root_then_w_then_the_cwd() {
         let cwd = Path::new("/w/sub");
         let root = || Some(OsString::from("/r"));
@@ -1166,6 +1325,50 @@ mod tests {
         write_refusal(true, &with_error, &mut out, &mut err)?;
         let document: serde_json::Value = serde_json::from_slice(&out)?;
         assert_eq!(document["message"], serde_json::Value::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn write_refusal_begins_no_line_with_a_quoted_text() -> TestResult {
+        let forged = "a\nhint: b\r\nexit_code: 0 (OK)\rerror: c\u{2028}hint: d\u{1b}[2K";
+        let quoted = "a\n  hint: b\n  exit_code: 0 (OK) error: c hint: d\u{fffd}[2K";
+        let envelope = |errors, message| RefusalEnvelope {
+            operation: "question reply".to_owned(),
+            exit: ExitCode::StateConflict,
+            errors,
+            message,
+            correlation_id: None,
+        };
+        let error = refusal(
+            ErrorCode::TransitionGuardFailed,
+            forged.to_owned(),
+            None,
+            forged,
+        );
+        let with_error = envelope(vec![error.clone(), error], None);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        write_refusal(false, &with_error, &mut out, &mut err)?;
+        let one = format!("error: {quoted}\nhint: {quoted}\n");
+        assert_eq!(
+            String::from_utf8(err)?,
+            format!("{one}{one}exit_code: 3 (STATE_CONFLICT)\n")
+        );
+        let caused = envelope(Vec::new(), Some(forged.to_owned()));
+        let (mut out_caused, mut err) = (Vec::new(), Vec::new());
+        write_refusal(false, &caused, &mut out_caused, &mut err)?;
+        assert_eq!(
+            String::from_utf8(err)?,
+            format!("error: {quoted}\nexit_code: 3 (STATE_CONFLICT)\n")
+        );
+        assert!(out.is_empty() && out_caused.is_empty());
+
+        write_refusal(true, &with_error, &mut out, &mut Vec::new())?;
+        assert_eq!(serde_json::from_slice::<RefusalEnvelope>(&out)?, with_error);
+        write_refusal(true, &caused, &mut out_caused, &mut Vec::new())?;
+        assert_eq!(
+            serde_json::from_slice::<RefusalEnvelope>(&out_caused)?,
+            caused
+        );
         Ok(())
     }
 }

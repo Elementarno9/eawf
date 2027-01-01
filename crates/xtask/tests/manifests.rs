@@ -227,7 +227,7 @@ const PLANNED: [(&str, &[&str], &[&str]); 18] = [
 
 /// Each member whose cargo-shear ignore list is not empty, with every name
 /// the list holds and why cargo-shear flags that dependency without it.
-const SHEAR_IGNORED: [(&str, &[(&str, &str)]); 8] = [
+const SHEAR_IGNORED: [(&str, &[(&str, &str)]); 7] = [
     (
         "eawf-cli",
         &[
@@ -269,10 +269,6 @@ const SHEAR_IGNORED: [(&str, &[(&str, &str)]); 8] = [
             ("eawf-platform", "planned; no code uses it yet"),
             ("serde-saphyr", "planned; no code uses it yet"),
         ],
-    ),
-    (
-        "eawf-testkit",
-        &[("eawf-hub", "planned dev-dependency; no test uses it yet")],
     ),
     (
         "eawf-ui",

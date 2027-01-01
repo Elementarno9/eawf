@@ -346,20 +346,28 @@ pub(crate) fn rows(run: &RunKey, model: &str, payload: &Value) -> Vec<Body> {
     }
 }
 
-/// The cumulative `usage` row of the totals `total`.
+/// The cumulative `usage` row of the totals `total`. Codex counts the cached
+/// and the cache-written tokens within its input and the reasoning tokens
+/// within its output; the row holds each token once, so its kinds add up to
+/// the provider's total.
 fn usage(run: &RunKey, model: &str, total: &TokenUsageBreakdown) -> Usage {
     let tokens = |count: i64| u64::try_from(count).unwrap_or(0);
+    let cache_read = tokens(total.cached_input_tokens);
+    let cache_write = tokens(total.cache_write_input_tokens.unwrap_or(0));
+    let reasoning = tokens(total.reasoning_output_tokens);
     Usage {
         run: run.clone(),
         lane: MAIN_LANE.to_owned(),
         model: model.to_owned(),
-        input_tokens: tokens(total.input_tokens),
-        output_tokens: tokens(total.output_tokens),
-        cache_read_tokens: tokens(total.cached_input_tokens),
+        input_tokens: tokens(total.input_tokens)
+            .saturating_sub(cache_read)
+            .saturating_sub(cache_write),
+        output_tokens: tokens(total.output_tokens).saturating_sub(reasoning),
+        cache_read_tokens: cache_read,
         cache_write_5m_tokens: 0,
         cache_write_1h_tokens: 0,
-        cache_write_unclassed_tokens: tokens(total.cache_write_input_tokens.unwrap_or(0)),
-        reasoning_tokens: tokens(total.reasoning_output_tokens),
+        cache_write_unclassed_tokens: cache_write,
+        reasoning_tokens: reasoning,
         usage_source: UsageSource::ProviderReceipt,
         is_cumulative: true,
         quality: UsageQuality::Measured,
@@ -1127,8 +1135,8 @@ mod tests {
                 "run": RUN,
                 "lane": "0",
                 "model": "gpt-5.5",
-                "input_tokens": 12034,
-                "output_tokens": 812,
+                "input_tokens": 2754,
+                "output_tokens": 556,
                 "cache_read_tokens": 9216,
                 "cache_write_5m_tokens": 0,
                 "cache_write_1h_tokens": 0,
@@ -1139,6 +1147,25 @@ mod tests {
                 "quality": "measured",
             })
         );
+        let total = usage.input_tokens
+            + usage.output_tokens
+            + usage.cache_read_tokens
+            + usage.cache_write_unclassed_tokens
+            + usage.reasoning_tokens;
+        assert_eq!(total, 12846, "the provider's own total");
+    }
+
+    #[test]
+    fn token_usage_with_parts_over_their_whole_counts_no_negative_rest() {
+        let mut payload = token_usage();
+        let total = &mut payload["params"]["tokenUsage"]["total"];
+        total["cachedInputTokens"] = json!(12035);
+        total["reasoningOutputTokens"] = json!(813);
+        let rows = rows_of(&payload);
+        let [Body::Usage(usage)] = rows.as_slice() else {
+            unreachable!("not one usage row: {rows:?}")
+        };
+        assert_eq!((usage.input_tokens, usage.output_tokens), (0, 0));
     }
 
     #[test]
@@ -1225,10 +1252,19 @@ mod tests {
         }
     }
 
+    /// A hub whose Codex worker plays `lines`, with `inflight_tokens` as the
+    /// budget, and the file the worker reads them from.
     #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn usage_and_rate_limit_rows_are_recorded_under_the_supervisor()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn supervised(
+        lines: &[Value],
+        inflight_tokens: u64,
+    ) -> Result<
+        (
+            crate::worker::supervise::tests::Fixture,
+            tempfile::NamedTempFile,
+        ),
+        Box<dyn std::error::Error>,
+    > {
         use std::fs;
 
         use crate::worker::codex::session::tests::FAKE_APP_SERVER;
@@ -1236,11 +1272,6 @@ mod tests {
         use crate::worker::supervise::{Launcher, WorkerProgram};
 
         let transcript = tempfile::NamedTempFile::new()?;
-        let lines = before_completion(vec![rate_limits(
-            json!({"usedPercent": 42, "resetsAt": 1797980000_i64}),
-            json!({"usedPercent": 7}),
-            Value::Null,
-        )]);
         let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
         fs::write(transcript.path(), text)?;
         let launcher = Launcher::Program(WorkerProgram {
@@ -1254,22 +1285,57 @@ mod tests {
             folders: Vec::new(),
             contract: None,
         });
-        let user_layer = "schema_version = \"2.0\"\n[accounts.codex]\nauth = \"subscription\"\n";
-        let fixture = Fixture::with(launcher, user_layer, |workers| {
+        let user_layer = format!(
+            "schema_version = \"2.0\"\n[accounts.codex]\nauth = \"subscription\"\n[budget]\ninflight_tokens = {inflight_tokens}\n"
+        );
+        let fixture = Fixture::with(launcher, &user_layer, |workers| {
             workers.certified = vec![eawf_config::model::Provider::Codex];
             let store = workers.operator_home.join(".codex");
             fs::create_dir_all(&store).unwrap();
             fs::write(store.join("auth.json"), "{}").unwrap();
         })
         .await?;
+        Ok((fixture, transcript))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn budget_counts_the_total_the_provider_reports() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // The turn never completes, so only the budget ends the Run.
+        let lines: Vec<Value> = fixture()
+            .into_iter()
+            .filter(|line| line["method"] != "turn/completed")
+            .collect();
+        let (hub, _transcript) = supervised(&lines, 12845).await?;
+        let run = hub.run().await?;
+        let ended = hub.ended(&run).await?;
+        assert_eq!(ended["status"], "CANCELLED", "{ended}");
+        let crossings = hub.of("budget.crossing", &run)?;
+        assert_eq!(crossings[0]["spent"], 12846, "{crossings:?}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usage_and_rate_limit_rows_are_recorded_under_the_supervisor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lines = before_completion(vec![rate_limits(
+            json!({"usedPercent": 42, "resetsAt": 1797980000_i64}),
+            json!({"usedPercent": 7}),
+            Value::Null,
+        )]);
+        // The budget is the turn's own total, which does not pass it.
+        let (fixture, _transcript) = supervised(&lines, 12846).await?;
         let run = fixture.run().await?;
 
         let ended = fixture.ended(&run).await?;
         assert_eq!(ended["status"], "COMPLETED", "{ended}");
+        assert!(fixture.of("budget.crossing", &run)?.is_empty());
         let usage = fixture.of("usage", &run)?;
         assert_eq!(usage.len(), 1, "{usage:?}");
         assert_eq!(usage[0]["model"], "gpt-5.5");
-        assert_eq!(usage[0]["input_tokens"], 12034);
+        assert_eq!(usage[0]["input_tokens"], 2818);
         assert_eq!(usage[0]["cache_read_tokens"], 9216);
         assert_eq!(usage[0]["is_cumulative"], true);
         let limits = fixture.of("rate_limit", &run)?;

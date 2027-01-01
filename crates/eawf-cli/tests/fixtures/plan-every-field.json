@@ -1,0 +1,144 @@
+{
+  "key": "PRV-0002",
+  "author": {
+    "principal_kind": "service",
+    "principal_id": "ABC-PLANNER"
+  },
+  "parent_key": "PRV-0001",
+  "body": {
+    "milestone_urn": "eawf://ABC/ABC/ABC/milestone/MLS-0001",
+    "milestone": {
+      "key": "MLS-0001",
+      "primary_track_ref": "eawf://ABC/ABC/ABC/track/TRK-CORE",
+      "contributing_track_refs": [
+        "eawf://ABC/ABC/ABC/track/TRK-DOCS"
+      ],
+      "title": "Ship the parser",
+      "description": "It reads:\n- the new form\n- the old form",
+      "outcome": "Both forms parse.\n\nNo file is lost.",
+      "appetite": "S",
+      "target_date": "2027-01-31",
+      "exclusions": [
+        "The writer"
+      ],
+      "acceptance_journey": [
+        {
+          "step_id": "AS-01",
+          "actor": "operator",
+          "action": "Open an old file",
+          "expected_observation": "It is shown",
+          "evidence_kinds": [
+            "audit",
+            "artifact"
+          ],
+          "required": false
+        }
+      ],
+      "required_batch_refs": [
+        "eawf://ABC/ABC/ABC/batch/BAT-0003"
+      ]
+    },
+    "batches": [
+      {
+        "urn": "eawf://ABC/ABC/ABC/batch/BAT-0003",
+        "repository_ref": "eawf://ABC/repository/ABC",
+        "title": "Repair the parser"
+      }
+    ],
+    "tasks": [
+      {
+        "urn": "eawf://ABC/ABC/ABC/task/ABC-0004",
+        "batch_ref": "eawf://ABC/ABC/ABC/batch/BAT-0003",
+        "priority": "P1",
+        "intent": "Read it:\n1. open\n2. parse\nhint: forged",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "it parses",
+            "kind": "behavioral",
+            "acceptance_style": "graded",
+            "evidence_kind": "attested",
+            "gate_ids": [
+              "G-01"
+            ],
+            "required": false,
+            "waiver_reason": "the gate needs a device",
+            "quality_dimension": "reliability",
+            "measurable_signal": "the gate exits zero",
+            "response": {
+              "observe": "exits",
+              "object": "the gate",
+              "locus": "cli_exit",
+              "expected": "0",
+              "quantifier": "single",
+              "gate_ref": "G-01",
+              "jury_reason": null
+            },
+            "oracle_tier": 4,
+            "grounding": "accepted-risk",
+            "contract_refs": [
+              "CON-01"
+            ],
+            "accepted_risk_decision_ref": "DEC-0001"
+          }
+        ],
+        "depends_on": [
+          "eawf://ABC/ABC/ABC/task/ABC-0002"
+        ],
+        "write_claims": [
+          "src/parser/"
+        ],
+        "run_purpose": "repair",
+        "exclusive": true,
+        "title": "Repair it",
+        "description": "First line\nSecond line",
+        "role": "executor",
+        "effort": "M",
+        "kind": "code",
+        "gates": [
+          {
+            "id": "G-01",
+            "argv": [
+              "just",
+              "test"
+            ]
+          }
+        ]
+      }
+    ],
+    "citations": [
+      {
+        "finding_ref": "eawf://ABC/finding/F-1",
+        "note": "the cause"
+      }
+    ],
+    "source_atoms": [
+      {
+        "atom_id": "A-1",
+        "text": "read both",
+        "mapped_criterion_ids": [
+          "c1"
+        ]
+      }
+    ],
+    "dropped_atoms": [
+      {
+        "atom_ref": "A-2",
+        "reason": "later"
+      }
+    ],
+    "new_surfaces": [
+      {
+        "surface_id": "S-1",
+        "kind": "model",
+        "producer_ref": "eawf://ABC/ABC/ABC/task/ABC-0004"
+      }
+    ],
+    "dropped_tasks": [
+      {
+        "task_ref": "eawf://ABC/ABC/ABC/task/ABC-0003",
+        "reason": "not needed"
+      }
+    ]
+  }
+}

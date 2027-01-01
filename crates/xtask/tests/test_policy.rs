@@ -213,7 +213,7 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
              | test(=worker_claude_hello_relays_a_recorded_session_as_hello_events_and_report) \
              | test(=worker_claude_isolation_passes_no_settings_source_memory_or_sandbox) \
              | test(=worker_claude_judge_sends_guard_judge_and_obeys_the_hub_or_its_timeout) \
-             | test(=worker_claude_steer_queues_steering_interrupts_and_forwards_eawf_tools)"
+             | test(=worker_claude_steer_queues_steering_interrupts_and_calls_no_hub_tool)"
         )
     );
     assert_eq!(
@@ -298,13 +298,21 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
         .get("filter")
         .and_then(toml::Value::as_str)
         .context("the fake worker override has a filter")?;
-    let named: Vec<&str> = filter
+    let (modules, binaries) = filter
         .strip_prefix("package(eawf-hub) & test(/^(")
-        .and_then(|rest| rest.strip_suffix(")::/)"))
-        .context("the filter names modules of eawf-hub")?
-        .split('|')
-        .collect();
+        .and_then(|rest| rest.strip_suffix(")_/)"))
+        .and_then(|rest| rest.split_once(")::/) | package(eawf-hub) & binary(/^("))
+        .context("the filter names modules and prefixes of test binaries of eawf-hub")?;
+    let named: Vec<&str> = modules.split('|').collect();
     assert_eq!(named, fake_worker_modules()?);
+    let prefixes: Vec<&str> = binaries.split('|').collect();
+    for binary in fake_worker_binaries()? {
+        let prefix = binary.split_once('_').map(|(prefix, _)| prefix);
+        assert!(
+            prefix.is_some_and(|prefix| prefixes.contains(&prefix)),
+            "{binary} starts the fake worker and has the short limit"
+        );
+    }
     assert_eq!(
         worker.get("slow-timeout").and_then(toml::Value::as_table),
         Some(e2e_timeout)
@@ -397,6 +405,27 @@ fn fake_worker_modules() -> Result<Vec<String>> {
     Ok(modules)
 }
 
+/// The test binaries of eawf-hub that start the fake worker: each that names
+/// it or uses the shared hub of `common/batch_hub.rs`, which does.
+fn fake_worker_binaries() -> Result<Vec<String>> {
+    let mut binaries = Vec::new();
+    for entry in fs::read_dir(workspace_root()?.join("crates/eawf-hub/tests"))? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != "rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        if ["\"fake-worker\"", "\"common/batch_hub.rs\""]
+            .iter()
+            .any(|mark| text.contains(mark))
+        {
+            let name = path.file_stem().context("a source file has a name")?;
+            binaries.push(name.to_string_lossy().into_owned());
+        }
+    }
+    Ok(binaries)
+}
+
 #[test]
 fn nextest_slow_timeout_reports_slow_and_terminates_hung_tests() -> Result<()> {
     let root = workspace_root()?;
@@ -412,10 +441,13 @@ fn nextest_slow_timeout_reports_slow_and_terminates_hung_tests() -> Result<()> {
     let e2e = fixture.path().join("tests/e2e");
     fs::create_dir_all(&e2e)?;
     fs::write(e2e.join("main.rs"), "//! No end-to-end test.\n")?;
-    // Likewise for a package() filter: an empty member stands for the hub.
+    // Likewise for a package() filter: an empty member with one of
+    // the test binaries named there stands for the hub.
     let hub = fixture.path().join("eawf-hub");
     fs::create_dir_all(hub.join("src"))?;
     fs::write(hub.join("src/lib.rs"), "//! No test.\n")?;
+    fs::create_dir_all(hub.join("tests"))?;
+    fs::write(hub.join("tests/batch_loop.rs"), "//! No test.\n")?;
     fs::write(
         hub.join("Cargo.toml"),
         "[package]\nname = \"eawf-hub\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",

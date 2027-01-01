@@ -13,8 +13,10 @@ use std::str::FromStr;
 use eawf_model::error::{DomainError, ErrorCode, render_json};
 use eawf_model::keys::{MilestoneKey, ProjectCode};
 use eawf_model::plan::{
-    Appetite, EffortBucket, MilestoneCreateSpec, OwnerPrincipal, PlanBody, PlanRevisionProposal,
-    PrincipalKind, SubmitPlanParams,
+    AcceptanceStyle, Appetite, CriterionEvidenceKind, CriterionGrounding, CriterionSpec,
+    EffortBucket, MilestoneCreateSpec, OwnerPrincipal, PlanBody, PlanRevisionProposal,
+    PlannedBatch, PlannedGate, PlannedTask, PrincipalKind, QualityDimension, RunPurpose,
+    SubmitPlanParams, TaskPriority,
 };
 use eawf_model::question::{AskedBy, Bulk, QuestionSet};
 use eawf_model::schema;
@@ -100,9 +102,11 @@ fn entity(key: EntityKey) -> Result<Urn, Failure> {
     .map_err(defect)
 }
 
-/// A proposal that creates one Milestone and nothing else.
+/// A proposal that creates one Milestone with one Batch of one Task, whose
+/// criterion a gate proves.
 fn submit_plan_params() -> Result<SubmitPlanParams, Failure> {
     let milestone: MilestoneKey = parse("MLS-0001")?;
+    let batch = entity(EntityKey::Batch(parse("BAT-0001")?))?;
     let planner = "ABC-PLANNER".to_owned();
     Ok(SubmitPlanParams {
         // The command line puts its own working directory here when it
@@ -129,8 +133,14 @@ fn submit_plan_params() -> Result<SubmitPlanParams, Failure> {
                     acceptance_journey: Vec::new(),
                     required_batch_refs: Vec::new(),
                 },
-                batches: Vec::new(),
-                tasks: Vec::new(),
+                batches: vec![PlannedBatch {
+                    urn: batch.clone(),
+                    repository_ref: Urn::new(UrnTarget::Repository(parse("ABC")?))
+                        .map_err(defect)?
+                        .to_string(),
+                    title: Some("Publish the release".to_owned()),
+                }],
+                tasks: vec![planned_task(batch)?],
                 citations: Vec::new(),
                 source_atoms: Vec::new(),
                 dropped_atoms: Vec::new(),
@@ -142,6 +152,48 @@ fn submit_plan_params() -> Result<SubmitPlanParams, Failure> {
         actor: planner,
         idempotency_key: "plan-submit-PRV-0001".to_owned(),
         dry_run: false,
+    })
+}
+
+/// The Task of the example plan, in the Batch `batch`.
+fn planned_task(batch: Urn) -> Result<PlannedTask, Failure> {
+    let gate = "G-01".to_owned();
+    let task = entity(EntityKey::Task(parse("ABC-0001")?))?;
+    Ok(PlannedTask {
+        urn: task.to_string().try_into().map_err(defect)?,
+        batch_ref: batch,
+        priority: TaskPriority::P1,
+        intent: "Write the release notes, so that a reader sees what changed.".to_owned(),
+        criteria: vec![CriterionSpec {
+            id: "c1".to_owned(),
+            text: "The release notes name every change.".to_owned(),
+            kind: "behavioral".to_owned(),
+            acceptance_style: AcceptanceStyle::Binary,
+            evidence_kind: CriterionEvidenceKind::Deterministic,
+            gate_ids: vec![gate.clone()],
+            required: true,
+            waiver_reason: None,
+            quality_dimension: QualityDimension::FunctionalSuitability,
+            measurable_signal: "just test exits 0".to_owned(),
+            response: None,
+            oracle_tier: None,
+            grounding: CriterionGrounding::default(),
+            contract_refs: Vec::new(),
+            accepted_risk_decision_ref: None,
+        }],
+        depends_on: Vec::new(),
+        write_claims: vec!["docs/release-notes.md".to_owned()],
+        run_purpose: Some(RunPurpose::Implement),
+        exclusive: false,
+        title: Some("Write the release notes".to_owned()),
+        description: None,
+        role: None,
+        effort: Some(EffortBucket::S),
+        kind: None,
+        gates: vec![PlannedGate {
+            id: gate,
+            argv: vec!["just".to_owned(), "test".to_owned()],
+        }],
     })
 }
 

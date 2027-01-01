@@ -577,7 +577,7 @@ fn worker_claude_judge_sends_guard_judge_and_obeys_the_hub_or_its_timeout() -> R
 }
 
 #[test]
-fn worker_claude_steer_queues_steering_interrupts_and_forwards_eawf_tools() -> Result<()> {
+fn worker_claude_steer_queues_steering_interrupts_and_calls_no_hub_tool() -> Result<()> {
     let stage = staged()?;
     let lines = stage.path().join("worker-stdout.jsonl");
     let tap = node_tests(
@@ -586,24 +586,14 @@ fn worker_claude_steer_queues_steering_interrupts_and_forwards_eawf_tools() -> R
         "steer",
         &[("WORKER_CLAUDE_LINES", &lines)],
     )?;
-    assert_tap(&tap, 17);
+    assert_tap(&tap, 16);
 
     let messages = worker_lines(&lines)?;
-    let calls: Vec<_> = messages
-        .iter()
-        .filter_map(|message| {
-            if let WorkerToHub::ToolCall(call) = message {
-                Some(call)
-            } else {
-                None
-            }
-        })
-        .collect();
-    assert_eq!(calls.len(), 1, "one eawf tool call, one tool.call line");
-    assert_eq!(calls[0].operation, "egress.request");
-    assert_eq!(
-        Value::Object(calls[0].params.clone()),
-        json!({ "host": "docs.rs", "port": 443, "purpose": "read the docs" })
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, WorkerToHub::ToolCall(_))),
+        "{messages:?}"
     );
     assert!(
         matches!(messages.last(), Some(WorkerToHub::Report(_))),

@@ -90,7 +90,7 @@ const UNAVAILABLE: &str = "a reviewer Run gets no reviewer Run of its own";
 const PROXY_TOOL: &str = "CONNECT";
 
 /// The operation that creates a reviewer Run.
-const REVIEW: &str = "runtime.run.review";
+pub(crate) const REVIEW: &str = "runtime.run.review";
 
 /// The operation that cancels a reviewer Run nobody waits for any more.
 const REVIEW_END: &str = "runtime.run.review.end";
@@ -332,6 +332,9 @@ impl Reviewer for RunReviewer {
             let review = Review {
                 of: run.requesting.clone(),
                 greeted: Arc::clone(&run.greeted),
+                tree: None,
+                waits: false,
+                lost: Arc::default(),
                 summary,
             };
             // On a task of its own, so a review dropped midway leaves no Run
@@ -357,12 +360,15 @@ impl Reviewer for RunReviewer {
     }
 }
 
-/// A reviewer Run that was created. Dropping it cancels the Run unless it
-/// ended.
-struct Opened {
-    hub: Arc<Hub>,
-    state: Arc<RepoState>,
-    run: RunKey,
+/// A reviewer or auditor Run that was created. Dropping it cancels the Run
+/// unless it ended.
+pub(crate) struct Opened {
+    /// The hub the Run is live on.
+    pub hub: Arc<Hub>,
+    /// Its repository.
+    pub state: Arc<RepoState>,
+    /// The Run.
+    pub run: RunKey,
 }
 
 impl Drop for Opened {
@@ -475,14 +481,16 @@ fn review_key(run: &RunKey) -> String {
     format!("review:{run}")
 }
 
-/// Whether the Run `run` of `index` is a reviewer Run: one created by a
-/// review, which only reads beside the Run it was asked for. It says so from
-/// the Run's first record on, before its `run.open` names its activity and
-/// parent. `runs` proves the Runs are held.
+/// Whether the Run `run` of `index` only reads and does none of the work of
+/// the Task it is bound to: a reviewer Run, created by a review beside the Run
+/// that asked, or the auditor Run of a Batch. It says so from the Run's first
+/// record on, before its `run.open` names its activity and parent. `runs`
+/// proves the Runs are held.
 pub(crate) fn is_reviewer(index: &Index, run: &RunKey, runs: RunsLoaded) -> bool {
-    index
-        .answered(&review_key(run), runs)
-        .is_some_and(|(_, receipt)| receipt.operation == REVIEW)
+    index.is_audit_run(run.as_str())
+        || index
+            .answered(&review_key(run), runs)
+            .is_some_and(|(_, receipt)| receipt.operation == REVIEW)
 }
 
 /// The answer to one reviewed request.
@@ -1247,8 +1255,9 @@ mod tests {
         use serde_json::{Value, json};
 
         use super::super::{
-            Answered, DENIALS_IN_A_ROW, DENIALS_PER_RUN, Decision, REVIEW_LIMIT, REVIEWER_TURNS,
-            ReviewFailed, Reviewed, Reviewer, ReviewerRun, Reviewing, Reviews, Scope, Verdict,
+            Answered, DENIALS_IN_A_ROW, DENIALS_PER_RUN, Decision, IDLE_WAIT, REVIEW_LIMIT,
+            REVIEWER_TURNS, ReviewFailed, Reviewed, Reviewer, ReviewerRun, Reviewing, Reviews,
+            Scope, Verdict,
         };
         use crate::index::Index;
         use crate::jail::record::{Decisions, REFUSAL_FILE};
@@ -1953,7 +1962,7 @@ mod tests {
             use std::io::{Read as _, Write as _};
             use std::net::{Ipv4Addr, TcpListener};
             use std::sync::atomic::{AtomicUsize, Ordering};
-            use std::time::Duration;
+            use std::time::{Duration, Instant};
 
             use eawf_jail::policy::JailPolicy;
             use eawf_jail::provider::Provider;
@@ -1965,9 +1974,9 @@ mod tests {
             use tokio::task::JoinHandle;
 
             use super::{
-                Activity, Arc, DENIALS_IN_A_ROW, Decision, Fixture, Judgement, Profile, Requesting,
-                Reviewer, ReviewerRun, Reviewing, Reviews, RuleId, SUBSCRIPTION, Stub, TASK,
-                TestResult, Value, forks, json, requesting_under, rows, state,
+                Activity, Arc, DENIALS_IN_A_ROW, Decision, Fixture, IDLE_WAIT, Judgement, Profile,
+                Requesting, Reviewer, ReviewerRun, Reviewing, Reviews, RuleId, SUBSCRIPTION, Stub,
+                TASK, TestResult, Value, forks, json, requesting_under, rows, state,
             };
             use crate::repo_state::RepoState;
             use crate::server::Hub;
@@ -2032,7 +2041,6 @@ mod tests {
             /// `host` with.
             fn head(endpoint: &Endpoint, host: &str) -> std::io::Result<String> {
                 let mut client = endpoint.connect()?;
-                client.set_read_timeout(Some(Duration::from_secs(15)))?;
                 write!(client, "CONNECT {host}:443 HTTP/1.1\r\n\r\n")?;
                 let mut head = Vec::new();
                 let mut byte = [0_u8; 1];
@@ -2453,19 +2461,24 @@ mod tests {
                 let under_review = run.connect("one.example.org");
                 held.started(1).await?;
                 let waiting = run.connect("two.example.net");
+                let reviews = &run.run.reviews;
+                let mut open = reviews.open.subscribe();
+                open.wait_for(|open| *open == 2).await?;
 
-                run.run.reviews.end();
-                tokio::time::timeout(Duration::from_secs(5), run.run.reviews.idle())
-                    .await
-                    .map_err(|_| "a review outlives the Run")?;
+                reviews.end();
+                // Each refusal waits for the disk, which can take any time, so
+                // only the test runner's limit ends the wait for them.
+                let began = Instant::now();
+                reviews.idle().await;
+                if *open.borrow() > 0 {
+                    assert!(began.elapsed() >= IDLE_WAIT, "idle with a review open");
+                    open.wait_for(|open| *open == 0).await?;
+                }
                 assert_eq!(held.live.load(Ordering::SeqCst), 0, "a reviewer goes on");
                 assert_eq!(reviewed(&fixture)?.len(), 2, "both refusals are recorded");
 
                 for connection in [under_review, waiting] {
-                    let head = tokio::time::timeout(Duration::from_secs(5), connection)
-                        .await
-                        .map_err(|_| "a connection outlives the Run")???;
-                    assert!(!opened(&head)?);
+                    assert!(!opened(&connection.await??)?);
                 }
                 assert!(!run.opens("late.example").await?, "nothing is asked later");
                 assert_eq!(held.stub.runs().len(), 1);

@@ -34,6 +34,7 @@ pub mod repository;
 pub mod research;
 pub mod rules;
 pub mod run;
+pub mod run_records;
 pub mod runtime;
 pub mod schema;
 pub mod session;

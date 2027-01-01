@@ -15,9 +15,11 @@ use serde::{Deserialize, Serialize};
 use crate::decision::DecisionBy;
 use crate::error::{DomainError, ErrorCode};
 use crate::keys::{
-    DecisionKey, Digest, JobKey, MilestoneKey, OperatorKey, PlanRevisionKey, QuestionKey,
-    QuestionSetKey, RunKey, SettingLeaf,
+    BatchKey, DecisionKey, Digest, JobKey, MilestoneKey, OperatorKey, PlanRevisionKey, QuestionKey,
+    QuestionSetKey, RunKey, SettingLeaf, TaskKey,
 };
+use crate::plan::{EffortBucket, PlanRevisionProposal};
+use crate::rows::{BatchRow, MilestoneRow, RepoPath, TaskRow};
 use crate::seal::{ApprovalBy, ApprovalKind, SettingAnswer, UtcTimestamp, Version, schema_refusal};
 use crate::urn::Urn;
 
@@ -289,7 +291,8 @@ pub enum QuestionStatus {
     Waiting,
     /// Answered.
     Sealed,
-    /// Withdrawn after a `revise` answer.
+    /// Withdrawn after a `revise` answer, or without an answer when what it
+    /// asks about was replaced.
     Withdrawn,
 }
 
@@ -986,6 +989,23 @@ impl Question {
         }
     }
 
+    /// Returns the effect of the options the answer picked: `Revise` when one
+    /// of them asks for a revision, else that of the first; `None` for a
+    /// question without an answer and an answer without an option.
+    #[must_use]
+    pub fn outcome(&self) -> Option<OptionEffect> {
+        let picked = &self.resolution.as_ref()?.option_ids;
+        let effects = || {
+            picked
+                .iter()
+                .filter_map(|id| self.options.iter().find(|option| option.id == *id))
+                .map(|option| option.effect)
+        };
+        effects()
+            .find(|effect| *effect == OptionEffect::Revise)
+            .or_else(|| effects().next())
+    }
+
     /// Checks the bounds the serde model cannot express.
     ///
     /// # Errors
@@ -1387,6 +1407,332 @@ pub fn login_question(auth_method: &str) -> Result<(QuestionSet, Question), Doma
     };
     set.validate(std::slice::from_ref(&question))?;
     Ok((set, question))
+}
+
+/// Everything the approval of a plan changes, as the rows its apply writes.
+#[derive(Debug, Clone, Copy)]
+pub struct PlanChange<'a> {
+    /// The applied plan it takes the place of; `None` for a first plan.
+    pub supersedes: Option<&'a PlanRevisionKey>,
+    /// The Milestone as the apply leaves it.
+    pub milestone: &'a MilestoneRow,
+    /// Whether a first plan takes over a Milestone that is there already.
+    pub adopted: bool,
+    /// The Batches it files, in plan order.
+    pub batches: &'a [BatchRow],
+    /// The Tasks it files, in the order of the apply.
+    pub tasks: &'a [TaskRow],
+    /// Those of `tasks` that are DRAFT Tasks already.
+    pub promoted: &'a [TaskKey],
+    /// The Tasks it moves to CANCELLED.
+    pub cancelled: &'a [TaskKey],
+    /// The Batches that `cancelled` leaves without a Task, which move to
+    /// CANCELLED too.
+    pub emptied: &'a [BatchKey],
+    /// Those of `batches` that the Milestone has already, without a Task.
+    pub adopted_batches: &'a [BatchKey],
+    /// The other Batches the Milestone has and keeps.
+    pub kept: &'a [BatchRow],
+    /// Whether other plans are open for the Milestone, which it supersedes.
+    pub rivals: bool,
+}
+
+/// Returns the plan question of `proposal` as a set of one question, for the
+/// hub to open with fresh keys: approve, revise or cancel, none recommended,
+/// answered by no setting and no bulk answer. It shows `change`, what the
+/// approval does, as a tree: the Milestone, the Batches, each with its
+/// Tasks, what is cancelled, and the Batches the Milestone has already. It
+/// is bound to `digest`, the digest of `proposal`. `next_parent` is the
+/// revision a child submitted after a `revise` answer names as its parent.
+///
+/// # Errors
+///
+/// Returns `schema_validation_failed` for a Task of `change` that is in
+/// none of its Batches, as the tree could not show it, and the refusals of
+/// [`QuestionSet::validate`].
+pub fn plan_question(
+    proposal: &PlanRevisionProposal,
+    digest: Digest,
+    next_parent: &PlanRevisionKey,
+    change: &PlanChange<'_>,
+) -> Result<(QuestionSet, Question), DomainError> {
+    let nodes = plan_tree(proposal, change)?;
+    let refuse = |error: crate::keys::KeyError| schema_refusal("the plan question", error);
+    let key: QuestionKey = "ACT-0001".parse().map_err(refuse)?;
+    let plan = &proposal.key;
+    let body = &proposal.body;
+    let milestone = &body.milestone.key;
+    let mut gets = format!(
+        "{} and {}",
+        counted(change.batches.len(), "Batch", "Batches"),
+        counted(change.tasks.len(), "Task", "Tasks")
+    );
+    if !change.cancelled.is_empty() {
+        let dropped = counted(change.cancelled.len(), "Task", "Tasks");
+        gets = format!("{gets}, and drops {dropped}");
+    }
+    if !change.kept.is_empty() {
+        let kept = counted(change.kept.len(), "Batch", "Batches");
+        gets = format!("{gets}; it has {kept} already");
+    }
+    // Said in the options and not in the tree: the hub refuses an approval
+    // whose tree changed, and a plan submitted later must not cause that.
+    let (approve_rivals, cancel_rivals) = if change.rivals {
+        (
+            format!("; every other open plan of {milestone} is SUPERSEDED"),
+            ", which supersedes every other open plan of it",
+        )
+    } else {
+        (String::new(), "")
+    };
+    let option = |id: &str, label: &str, effect, consequence: String, cost: &str| QuestionOption {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        effect,
+        consequence,
+        cost: cost.to_owned(),
+        gives_up: None,
+        recommended: false,
+        recommended_reason: None,
+        overrides: Vec::new(),
+        display: Vec::new(),
+        origin: OptionOrigin::Asker,
+    };
+    let question = Question {
+        key: key.clone(),
+        revision: NonZeroU32::MIN,
+        kind: QuestionKind::Approval,
+        gate: Gate::Plan,
+        protected: true,
+        subject_ref: body.milestone_urn.clone(),
+        bound_digest: Some(digest),
+        header: "Plan".to_owned(),
+        question: format!("Approve {plan} and apply it to {milestone}?"),
+        explanation: Explanation {
+            summary: format!(
+                "Once approved, {milestone} is ACTIVE and gets {gets}. eawf plan show {plan} prints the intents, criteria and gate commands."
+            ),
+            body: Some(outcome_shown(&body.milestone.outcome, plan)),
+            terms: Vec::new(),
+        },
+        select: Select::Single,
+        min_select: None,
+        max_select: None,
+        options: vec![
+            option(
+                "approve",
+                "Approve and apply",
+                OptionEffect::Approve,
+                format!(
+                    "the hub applies {plan} at once: {milestone} is ACTIVE and gets {gets}{approve_rivals}"
+                ),
+                "the work of the Tasks shown",
+            ),
+            option(
+                "revise",
+                "Ask for changes",
+                OptionEffect::Revise,
+                format!(
+                    "the question is withdrawn with your note, and nothing is applied; the planner submits a new plan that names {next_parent} as its parent"
+                ),
+                "one more plan and one more question; needs a note",
+            ),
+            option(
+                "cancel",
+                "Cancel the plan",
+                OptionEffect::Reject,
+                format!(
+                    "{plan} is SUPERSEDED and never applied, and {milestone}, with its PLANNED Batches, is CANCELLED if it is PLANNED{cancel_rivals}"
+                ),
+                "the plan is lost",
+            ),
+        ],
+        allow_custom: false,
+        allow_note: true,
+        depends_on: Vec::new(),
+        bulk_eligible: false,
+        display: vec![DisplayBlock::Tree {
+            id: "plan".to_owned(),
+            title: Some(format!("{plan} for {milestone}")),
+            ascii: None,
+            nodes,
+        }],
+        on_seal: OnSeal::ApplyPlan { plan: plan.clone() },
+        status: QuestionStatus::Waiting,
+        resolution: None,
+    };
+    let set = QuestionSet {
+        key: "QSET-0001".parse().map_err(refuse)?,
+        revision: NonZeroU32::MIN,
+        title: format!("Approve {plan} for {milestone}"),
+        intro: None,
+        scope_ref: body.milestone_urn.clone(),
+        asked_by: AskedBy {
+            principal: proposal.author.principal_id.clone(),
+            run: None,
+        },
+        questions: vec![key],
+        bulk: Bulk {
+            all_recommended: false,
+        },
+    };
+    set.validate(std::slice::from_ref(&question))?;
+    Ok((set, question))
+}
+
+/// `outcome`, that of the Milestone `plan` is for, as the body of the plan
+/// question: one over the length a body takes is cut and says so.
+fn outcome_shown(outcome: &str, plan: &PlanRevisionKey) -> String {
+    if outcome.chars().count() <= BODY_MAX {
+        return outcome.to_owned();
+    }
+    let note = format!("\n[cut here: eawf plan show {plan} prints the whole outcome]");
+    let kept = BODY_MAX - note.chars().count();
+    outcome.chars().take(kept).chain(note.chars()).collect()
+}
+
+/// The nodes of the tree that shows `change`, the apply of `proposal`: the
+/// Milestone, each Batch with its Tasks below it, the Tasks and the Batches
+/// it cancels, then the other Batches of the Milestone.
+///
+/// # Errors
+///
+/// Returns `schema_validation_failed` for a Task in none of the Batches.
+fn plan_tree(
+    proposal: &PlanRevisionProposal,
+    change: &PlanChange<'_>,
+) -> Result<Vec<TreeNode>, DomainError> {
+    let titled = |key: &str, title: &str| {
+        if title == key {
+            key.to_owned()
+        } else {
+            format!("{key} {title}")
+        }
+    };
+    let batch_label = |batch: &BatchRow| {
+        let key = batch.key.as_str();
+        titled(key, batch.title.as_deref().unwrap_or(key))
+    };
+    let node = |depth: u32, label: String, note: Option<String>| TreeNode { depth, label, note };
+    let in_batch = |task: &TaskRow, batch: &BatchRow| task.batch.as_ref() == Some(&batch.key);
+    if let Some(lost) = change
+        .tasks
+        .iter()
+        .find(|task| !change.batches.iter().any(|batch| in_batch(task, batch)))
+    {
+        return Err(schema_refusal(
+            proposal.key.as_str(),
+            format!(
+                "{} is in no Batch of the plan, so the plan question cannot show it",
+                lost.key
+            ),
+        ));
+    }
+    let milestone = change.milestone;
+    let becomes = match change.supersedes {
+        Some(parent) => format!("its own fields stay as they are; {parent} is SUPERSEDED"),
+        None if change.adopted => format!(
+            "is there already; becomes ACTIVE under {} on the branch then checked out, with the title and description of the plan",
+            milestone.track
+        ),
+        None => format!(
+            "new; becomes ACTIVE under {} on the branch then checked out",
+            milestone.track
+        ),
+    };
+    let mut nodes = vec![node(
+        0,
+        titled(milestone.key.as_str(), &milestone.title),
+        Some(becomes),
+    )];
+    for batch in change.batches {
+        let replaces = change
+            .adopted_batches
+            .contains(&batch.key)
+            .then(|| "replaces the Batch of this key".to_owned());
+        nodes.push(node(0, batch_label(batch), replaces));
+        let tasks = change.tasks.iter().filter(|task| in_batch(task, batch));
+        nodes.extend(tasks.map(|task| {
+            let promoted = change.promoted.contains(&task.key);
+            node(
+                1,
+                titled(task.key.as_str(), &task.title),
+                Some(task_note(task, promoted)),
+            )
+        }));
+    }
+    if !change.cancelled.is_empty() {
+        nodes.push(node(0, "Dropped Tasks".to_owned(), None));
+        nodes.extend(change.cancelled.iter().map(|key| {
+            let mut drops = proposal.body.dropped_tasks.iter();
+            let reason = drops.find(|dropped| dropped.task_ref.key() == key);
+            node(
+                1,
+                key.to_string(),
+                reason.map(|dropped| dropped.reason.clone()),
+            )
+        }));
+    }
+    if !change.emptied.is_empty() {
+        nodes.push(node(0, "Batches cancelled with them".to_owned(), None));
+        nodes.extend(
+            change
+                .emptied
+                .iter()
+                .map(|key| node(1, key.to_string(), None)),
+        );
+    }
+    if !change.kept.is_empty() {
+        nodes.push(node(0, "Batches it has already".to_owned(), None));
+        let kept = change.kept.iter();
+        nodes.extend(kept.map(|batch| node(1, batch_label(batch), None)));
+    }
+    Ok(nodes)
+}
+
+/// The note beside `task` in the tree: its effort, the Tasks it needs, the
+/// paths it claims, how many criteria and gates it gets, whether it runs
+/// alone, and whether it is `promoted` from a DRAFT.
+fn task_note(task: &TaskRow, promoted: bool) -> String {
+    let effort = match task.effort_bucket {
+        Some(EffortBucket::Xs) => "effort XS",
+        Some(EffortBucket::S) => "effort S",
+        Some(EffortBucket::M) => "effort M",
+        Some(EffortBucket::L) => "effort L",
+        Some(EffortBucket::Xl) => "effort XL",
+        None => "no effort",
+    };
+    let needed: Vec<&str> = task.depends_on.iter().map(TaskKey::as_str).collect();
+    let needs = if needed.is_empty() {
+        "needs no Task".to_owned()
+    } else {
+        format!("needs {}", needed.join(", "))
+    };
+    let claimed: Vec<&str> = task.write_claims.iter().map(RepoPath::as_str).collect();
+    let claims = if claimed.is_empty() {
+        "claims no path".to_owned()
+    } else {
+        format!("claims {}", claimed.join(", "))
+    };
+    let mut parts = vec![
+        effort.to_owned(),
+        needs,
+        claims,
+        counted(task.criteria.len(), "criterion", "criteria"),
+        counted(task.gates.len(), "gate", "gates"),
+    ];
+    if task.exclusive {
+        parts.push("runs alone in its Milestone".to_owned());
+    }
+    if promoted {
+        parts.push("replaces the DRAFT of this key".to_owned());
+    }
+    parts.join("; ")
+}
+
+/// `count` with its unit, in the singular for one.
+fn counted(count: usize, one: &str, more: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { more })
 }
 
 /// Returns one cycle of the graph as node indices, first node repeated at

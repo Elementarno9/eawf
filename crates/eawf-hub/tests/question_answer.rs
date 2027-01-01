@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use eawf_hub::registry::{Identity, REGISTRY_FILE, RegistryTask};
 use eawf_hub::repo_state::{Repos, Settings};
+use eawf_hub::resolve::repo_for;
 use eawf_hub::server::{Hub, HubParts, answer};
 use eawf_hub::transport::PeerIdentity;
 use eawf_layout::{Class, Instance, Repo, RuntimeKind};
@@ -17,7 +18,7 @@ use eawf_model::keys::TaskKey;
 use eawf_model::question::login_question;
 use eawf_model::status::TaskStatus;
 use eawf_store::log::{Log, NewRecord};
-use eawf_store::record::{Body, TaskStatusSet, WriterInfo};
+use eawf_store::record::{Body, QuestionSetOpened, RequestStamp, TaskStatusSet, WriterInfo};
 use eawf_store::registry::{Registry, RepoEntry, repo_id};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -150,16 +151,23 @@ impl Fixture {
         }
     }
 
-    /// Opens the login question; `change` edits it first.
-    async fn open(&self, key: &str, change: impl FnOnce(&mut Value)) -> TestResult {
+    /// Opens the login question as the hub does; no client can.
+    async fn open(&self) -> TestResult {
         let (set, question) = login_question("claude.ai").map_err(|error| error.message)?;
-        let mut question = json!(question);
-        change(&mut question);
-        self.result(
-            "question.open",
-            json!({"idempotency_key": key, "set": set, "questions": [question]}),
-        )
-        .await?;
+        let state = repo_for(&self.hub, &self.repo)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let opened = QuestionSetOpened {
+            request: RequestStamp::new("question.open", "open-1", &Value::Null)?,
+            set,
+            questions: vec![question],
+        };
+        state
+            .submit(NewRecord {
+                actor: "hub".to_owned(),
+                body: Body::QuestionSet(Box::new(opened)),
+            })?
+            .await?;
         Ok(())
     }
 
@@ -246,7 +254,7 @@ fn with(mut params: Value, name: &str, value: Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn question_answer_writes_the_login_seals_the_question_and_replays() -> TestResult {
     let fixture = Fixture::new(Some(USER))?;
-    fixture.open("open-1", |_| {}).await?;
+    fixture.open().await?;
     let request = with(
         pick("reply-1", "subscription"),
         "note",
@@ -295,7 +303,7 @@ async fn question_answer_writes_the_login_seals_the_question_and_replays() -> Te
 async fn question_answer_replaces_the_login_the_user_file_names() -> TestResult {
     let user = format!("{USER}\n[accounts.claude]\nauth = \"subscription\" # the plan\n");
     let fixture = Fixture::new(Some(&user))?;
-    fixture.open("open-1", |_| {}).await?;
+    fixture.open().await?;
     fixture.result(ANSWER, pick("reply-1", "none")).await?;
     assert_eq!(
         fixture.settings(),
@@ -307,7 +315,7 @@ async fn question_answer_replaces_the_login_the_user_file_names() -> TestResult 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn question_answer_refuses_what_it_cannot_seal_and_writes_nothing() -> TestResult {
     let fixture = Fixture::new(Some(USER))?;
-    fixture.open("open-1", |_| {}).await?;
+    fixture.open().await?;
     let base = || pick("reply-1", "api_key");
     let cases = [
         (
@@ -389,7 +397,7 @@ async fn question_answer_refuses_what_it_cannot_seal_and_writes_nothing() -> Tes
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn question_answer_refuses_a_request_of_an_agent_session() -> TestResult {
     let fixture = Fixture::new(Some(USER))?;
-    fixture.open("open-1", |_| {}).await?;
+    fixture.open().await?;
     let request = with(pick("reply-1", "none"), "agent_session", json!(true));
     let reply = fixture.call(ANSWER, request).await?;
     assert_eq!(reply["error"]["code"], -32602, "{reply}");
@@ -399,32 +407,17 @@ async fn question_answer_refuses_a_request_of_an_agent_session() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn question_answer_refuses_a_question_of_another_gate() -> TestResult {
-    let fixture = Fixture::new(Some(USER))?;
-    fixture
-        .open("open-1", |question| {
-            question["gate"] = json!("fork");
-            question["on_seal"] = json!({"variant": "None"});
-        })
-        .await?;
-    let (code, text) = fixture.refused(pick("reply-1", "none")).await?;
-    assert_eq!(code, "usage_error");
-    assert!(text.contains("login question"), "{text}");
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn question_answer_needs_the_user_file_and_its_operator() -> TestResult {
     let nobody = "schema_version = \"2.0\"\n";
     for text in [None, Some(nobody)] {
         let fixture = Fixture::new(text)?;
-        fixture.open("open-1", |_| {}).await?;
+        fixture.open().await?;
         let (code, said) = fixture.refused(pick("reply-1", "none")).await?;
         assert_eq!(code, "acceptance_resolver_not_operator", "{said}");
         assert!(said.contains("eawf setup --answer config=create"), "{said}");
     }
     let fixture = Fixture::new(Some("schema_version = \"2.0\"\nbogus = 1\n"))?;
-    fixture.open("open-1", |_| {}).await?;
+    fixture.open().await?;
     let (_, said) = fixture.refused(pick("reply-1", "none")).await?;
     assert!(said.contains("eawf config check"), "{said}");
     Ok(())
@@ -433,7 +426,7 @@ async fn question_answer_needs_the_user_file_and_its_operator() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn question_answer_seals_nothing_while_the_user_file_cannot_be_written() -> TestResult {
     let fixture = Fixture::new(Some(USER))?;
-    fixture.open("open-1", |_| {}).await?;
+    fixture.open().await?;
     // A folder in the place of the new text stops the write on every system.
     let staged = fixture.user.with_file_name("config.toml.eawf-new");
     fs::create_dir(&staged)?;
@@ -457,7 +450,7 @@ async fn question_answer_finishes_a_reply_that_stopped_before_the_seal() -> Test
     // What a hub that died between the two steps leaves behind.
     let written = format!("{USER}\n[accounts.claude]\nauth = \"none\"\n");
     let fixture = Fixture::new(Some(&written))?;
-    fixture.open("open-1", |_| {}).await?;
+    fixture.open().await?;
     let sealed = fixture.result(ANSWER, pick("reply-1", "none")).await?;
     assert_eq!(sealed["resolutions"][0]["option_ids"], json!(["none"]));
     assert_eq!(fixture.settings(), Some(written));
@@ -468,7 +461,7 @@ async fn question_answer_finishes_a_reply_that_stopped_before_the_seal() -> Test
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn question_answer_with_all_recommended_leaves_the_login_question_open() -> TestResult {
     let fixture = Fixture::new(Some(USER))?;
-    fixture.open("open-1", |_| {}).await?;
+    fixture.open().await?;
     let bulk = with(
         with(pick("reply-1", "none"), "option_ids", json!({})),
         "all_recommended",
@@ -487,7 +480,7 @@ async fn question_answer_with_all_recommended_leaves_the_login_question_open() -
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn question_answer_moves_its_set_from_the_waiting_list_to_the_sealed_one() -> TestResult {
     let fixture = Fixture::new(Some(USER))?;
-    fixture.open("open-1", |_| {}).await?;
+    fixture.open().await?;
     assert_eq!(
         fixture.read("ACT-0001").await?,
         fixture.read("QSET-0001").await?

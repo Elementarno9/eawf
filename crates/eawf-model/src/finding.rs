@@ -4,7 +4,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::keys::{CriterionKey, FindingKey};
+use crate::keys::{CriterionKey, FindingKey, TaskKey};
+use crate::rows::RepoPath;
+use crate::seal::Outcome;
 
 /// The verify lens that raised a finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -96,4 +98,48 @@ pub struct Finding {
     pub disposition: FindingDisposition,
     /// The tree hash of the fix commit, set when it is `fixed`.
     pub fix_commit_tree: Option<String>,
+}
+
+/// What an auditor says of one Batch: the JSON object its report carries as
+/// the summary. The hub decides the verdict from it, so it names none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditVerdict {
+    /// One entry for each criterion of each Task.
+    pub criteria: Vec<AuditedCriterion>,
+    /// What else is wrong with the work.
+    pub findings: Vec<AuditFinding>,
+}
+
+/// What an auditor found about one criterion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditedCriterion {
+    /// The Task that declares the criterion.
+    pub task: TaskKey,
+    /// The criterion's id in that Task.
+    pub criterion: CriterionKey,
+    /// Whether it is met.
+    pub outcome: Outcome,
+    /// A command and its exit status, or a file and line; `None` when there
+    /// is nothing to show.
+    pub evidence: Option<String>,
+}
+
+/// One thing an auditor found wrong, before the hub numbers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditFinding {
+    /// The Task it is about; `None` when it is about the Batch as a whole.
+    pub task: Option<TaskKey>,
+    /// The criterion of that Task it is about, where it is about one.
+    pub criterion: Option<CriterionKey>,
+    /// What it is about.
+    pub kind: FindingKind,
+    /// How much it weighs.
+    pub severity: FindingSeverity,
+    /// The paths where it is.
+    pub paths: Vec<RepoPath>,
+    /// A command and its exit status, or a file and line.
+    pub evidence: String,
 }

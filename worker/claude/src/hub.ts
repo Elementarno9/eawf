@@ -2,10 +2,9 @@ import type { HubAnswer } from "./generated/HubToWorker.js";
 import type { WorkerToHub } from "./generated/WorkerToHub.js";
 
 type GuardJudge = Extract<WorkerToHub, { kind: "guard.judge" }>;
-type ToolCall = Extract<WorkerToHub, { kind: "tool.call" }>;
 
 /** A worker request without its id, which the link assigns. */
-export type HubRequest = Omit<GuardJudge, "id"> | Omit<ToolCall, "id">;
+export type HubRequest = Omit<GuardJudge, "id">;
 
 /** The body of one hub answer. */
 export type Reply = HubAnswer["reply"];

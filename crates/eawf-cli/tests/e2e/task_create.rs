@@ -139,6 +139,15 @@ impl World {
         ])
     }
 
+    /// What the hub says its Runs wait for, and the memory it decides on, for
+    /// the text of a failure.
+    fn admission(&self) -> String {
+        match self.home.queue(&self.repo.main_root) {
+            Ok(told) => format!("admission: {told}"),
+            Err(error) => format!("admission: {error}"),
+        }
+    }
+
     /// The data of every `run.launch` in the repository's log.
     fn launches(&self) -> TestResult<Vec<Value>> {
         let mut launches = Vec::new();
@@ -272,14 +281,20 @@ fn effort_bucket_reaches_the_run_launch_selector() -> TestResult {
         assert_eq!(world.launches()?, Vec::<Value>::new(), "{answer}");
         return Ok(());
     }
-    assert_eq!(dispatched.status.code(), Some(0), "{answer}");
+    assert_eq!(
+        dispatched.status.code(),
+        Some(0),
+        "{answer}\n{}",
+        world.admission()
+    );
     let run = answer["result"]["run"].as_str().ok_or("no Run")?;
     let launch = until("the Run records its launch", || {
         Ok(world
             .launches()?
             .into_iter()
             .find(|launch| launch["run"] == run))
-    })?;
+    })
+    .map_err(|error| format!("{error}\n{}", world.admission()))?;
     assert_eq!(launch["selector"], "implement@XS", "{launch}");
     assert_eq!(launch["provider"], "codex", "{launch}");
     Ok(())

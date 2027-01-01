@@ -2,39 +2,49 @@
 //!
 //! The hub first checks that the Task worktree's pointer files still name
 //! its own git directories, so its git reads no configuration the Run
-//! wrote. It then stages exactly the reported paths, takes their tree,
-//! runs the repository's pre-commit hook in a gate jail, checks the
-//! pointer files again and commits that tree onto the Task branch with git
-//! plumbing, so no repository code runs in the hub's process. Every git call of the
-//! commit itself goes through `eawf_git::commit`; the hook's own git runs
-//! inside the jail.
+//! wrote, and that the Task branch is still where the Run started. It
+//! compares what the worktree holds with the report and the write claims,
+//! stages exactly the reported paths, takes their tree, runs the
+//! repository's pre-commit hook in a gate jail, checks the pointer files, the
+//! files and the branch again and commits that tree onto the Task branch with
+//! git plumbing, so no repository code runs in the hub's process. Every git
+//! call of the commit itself goes through `eawf_git::commit`; the hook's own
+//! git runs inside the jail.
 //!
 //! The commit is a step of the Batch loop, so it is journalled as
 //! `committed` with its commit and tree once it is made; recovery reads
 //! that step to tell a committed Task from one whose work is still
-//! uncommitted.
+//! uncommitted. `commit.intent` goes before the move of the branch and
+//! `commit.done` after it, so a hub that stopped between them finds its own
+//! commit when it repeats the step, and makes no second one.
 
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
-use std::ffi::OsStr;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::Arc;
 use std::time::Duration;
 
 use eawf_git::GitError;
-use eawf_git::commit::{StageError, Trailers};
+use eawf_git::commit::{Snapshot, StageError, Trailers};
 use eawf_git::worktree::{TaskWorktree, WorktreeError};
 use eawf_jail::LaunchError;
 #[cfg(target_os = "linux")]
 use eawf_jail::{Confinement, env::HubEnv};
-use eawf_model::keys::{BatchKey, RunKey, TaskKey};
+use eawf_layout::RuntimeKind;
+use eawf_model::keys::{BatchKey, Digest, RunKey, TaskKey};
 use eawf_model::rows::RepoPath;
 use eawf_store::error::StoreError;
-use eawf_store::record::{BatchStepDone, CommittedRef, ObjectId, RequestStamp};
+use eawf_store::log::{NewRecord, replay_runs, sha256_hex};
+use eawf_store::record::{
+    BatchStepDone, Body, CommitDone, CommitIntent, CommittedRef, Kind, ObjectId, Payload,
+    RequestStamp,
+};
+use eawf_store::relpath::RelPath;
 use tokio::io::AsyncReadExt as _;
 
+use crate::jail::claims::{self, ClaimsError};
 use crate::jail::record::Unrecorded;
 use crate::journal;
 use crate::repo_state::RepoState;
@@ -52,6 +62,17 @@ const PRE_COMMIT: &str = "mkdir -p \"$HOME/objects\" && \
     GIT_OBJECT_DIRECTORY=\"$HOME/objects\" GIT_ALTERNATE_OBJECT_DIRECTORIES=\"$1\" \
     exec git hook run $2 pre-commit 2>&1";
 
+/// The `run.error` code of a commit refused for the conflict markers it would
+/// hold.
+pub(crate) const CONFLICT_MARKERS: &str = "conflict_markers";
+
+/// The `run.error` code of a Task with no change and no commit, whose earlier
+/// Run did work.
+pub(crate) const WORK_MISSING: &str = "work_missing";
+
+/// The actor of the records of a commit.
+const HUB_ACTOR: &str = "hub";
+
 /// The option of `git hook run` that lets a missing hook pass.
 const IGNORE_MISSING: &str = "--ignore-missing";
 
@@ -62,8 +83,9 @@ pub const HOOK_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// again from its end.
 const OUTPUT_KEPT: usize = 32 * 1024;
 
-/// How often the hub looks whether a hook whose output ended has exited.
-const EXIT_POLL: Duration = Duration::from_millis(20);
+/// How often the hub looks whether a hook or a gate whose output ended has
+/// exited.
+pub(super) const EXIT_POLL: Duration = Duration::from_millis(20);
 
 /// The settings the hook's git takes from the hub's own git, each as the
 /// type option of `git config` and its name: the jail shows no
@@ -90,12 +112,68 @@ pub enum CommitError {
     /// would read a configuration the Run wrote.
     #[error(transparent)]
     Worktree(#[from] WorktreeError),
+    /// The changed paths are not those the report lists, or one lies outside
+    /// the write claims.
+    #[error(transparent)]
+    Claims(#[from] ClaimsError),
+    /// The Task branch is not at the commit the Run started from, and not at
+    /// the one the hub meant to make there: something else moved it, as a
+    /// commit of the worker does.
+    #[error("head_moved: {task} HEAD {} is neither the recorded base {} nor {}", head.as_str(), base.as_str(), if *.announced { "its recorded commit" } else { "a commit the hub made on it" })]
+    HeadMoved {
+        /// The Task.
+        task: TaskKey,
+        /// The commit the branch is at.
+        head: ObjectId,
+        /// The commit it was at before the Run's work.
+        base: ObjectId,
+        /// Whether the hub had recorded the commit it was about to make.
+        announced: bool,
+    },
+    /// The commit of the Run stands, and the worktree holds changes made
+    /// after it, as by a session resumed once its report was in. They get no
+    /// commit.
+    #[error("changes_after_commit: {task} commit {} stands, and these paths changed after it are not committed: {paths}", commit.as_str())]
+    ChangedAfter {
+        /// The Task.
+        task: TaskKey,
+        /// The commit.
+        commit: ObjectId,
+        /// The changed and the new files.
+        paths: String,
+    },
     /// The reported paths hold no change against HEAD, so there is
     /// nothing to commit.
     #[error("nothing_to_commit: {task} reported no changed path")]
     Unchanged {
         /// The Task whose report it is.
         task: TaskKey,
+    },
+    /// Files still hold conflict markers of the merge the Task started over
+    /// with.
+    #[error("conflict_markers: {task} still has the conflict markers of its merge in {paths}")]
+    Markers {
+        /// The Task.
+        task: TaskKey,
+        /// The files.
+        paths: String,
+    },
+    /// The Task has no change and no commit, and an earlier Run of it did
+    /// work.
+    #[error(
+        "work_missing: {task} reported no change, and neither its worktree nor a commit of it has the work an earlier Run did"
+    )]
+    WorkMissing {
+        /// The Task.
+        task: TaskKey,
+    },
+    /// A changed file could not be searched for conflict markers.
+    #[error("the changed files of {task} were not searched for conflict markers: {reason}")]
+    NotSearched {
+        /// The Task.
+        task: TaskKey,
+        /// Why not.
+        reason: String,
     },
     /// The gate jail the pre-commit hook runs in did not start.
     #[error(transparent)]
@@ -110,6 +188,15 @@ pub enum CommitError {
         /// What the hook printed, standard error included; the middle of a
         /// long output is left out.
         output: String,
+    },
+    /// The pre-commit hook passed and changed the worktree, so the commit
+    /// would not hold what the hook left.
+    #[error("pre_commit_failed: {task} hook changed files, which stay in the worktree: {paths}")]
+    HookChanged {
+        /// The Task whose report it is.
+        task: TaskKey,
+        /// The changed and the new files.
+        paths: String,
     },
     /// The hook's output could not be read to its end.
     #[error("cannot read the pre-commit hook: {0}")]
@@ -126,12 +213,6 @@ pub enum CommitError {
     /// hook its HEAD has, so git would skip it.
     #[error("pre_commit_failed: the worktree's hook {} is missing, empty or not executable, and HEAD has it", hook.display())]
     HookDisabled {
-        /// The hook, relative to the worktree.
-        hook: PathBuf,
-    },
-    /// The worktree's hook was changed and the report does not list it.
-    #[error("pre_commit_failed: the worktree's hook {} was changed and the report does not list it", hook.display())]
-    HookUnreported {
         /// The hook, relative to the worktree.
         hook: PathBuf,
     },
@@ -176,6 +257,10 @@ pub enum CommitError {
     /// The blocking commit did not finish.
     #[error("the commit did not finish: {0}")]
     Joined(String),
+    /// The journal could not be read or the intent not written, so the
+    /// commit was not begun.
+    #[error("the commit was not begun: {0}")]
+    NotBegun(StoreError),
     /// The commit was made but its step was not journalled.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -195,16 +280,22 @@ impl CommitError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::Claims(ClaimsError::Unclaimed { .. }) => "write_claim_violation",
+            Self::Claims(ClaimsError::Mismatch { .. }) => "changed_paths_mismatch",
+            Self::HeadMoved { .. } => "head_moved",
+            Self::ChangedAfter { .. } => "changes_after_commit",
             Self::Unchanged { .. } => "nothing_to_commit",
+            Self::Markers { .. } => CONFLICT_MARKERS,
+            Self::WorkMissing { .. } => WORK_MISSING,
             Self::Jail(_) => "jail_unavailable",
             Self::PreCommit { .. }
+            | Self::HookChanged { .. }
             | Self::Hook(_)
             | Self::HookTimedOut { .. }
             | Self::HookDisabled { .. }
             | Self::HookOnlyInMain { .. }
             | Self::HookElsewhere { .. }
-            | Self::HookNotConfigured { .. }
-            | Self::HookUnreported { .. } => "pre_commit_failed",
+            | Self::HookNotConfigured { .. } => "pre_commit_failed",
             Self::Unrecorded(_) => "denial_unrecorded",
             Self::Cancelled { .. } => "commit_cancelled",
             Self::Store(_) => "commit_unjournalled",
@@ -213,6 +304,8 @@ impl CommitError {
             | Self::Stage(_)
             | Self::Worktree(_)
             | Self::ObjectId(_)
+            | Self::NotSearched { .. }
+            | Self::NotBegun(_)
             | Self::Joined(_) => "commit_refused",
         }
     }
@@ -253,14 +346,305 @@ pub struct Reported {
     pub tree: TaskWorktree,
     /// The report's `changed_paths`, relative to the worktree.
     pub paths: Vec<RepoPath>,
+    /// The Task's write claims.
+    pub claims: Vec<RepoPath>,
     /// The commit message before its trailers.
     pub message: String,
+    /// The last commit of the Task in the merge it started over with last;
+    /// `None` when its work met no conflict.
+    pub merged: Option<ObjectId>,
+    /// The commit the Task started at, when an earlier Run of it did work and
+    /// nobody said that the branch has it already: a report of no change is
+    /// then refused unless a commit of the Task is there since.
+    pub worked_since: Option<ObjectId>,
+}
+
+/// What the journal says of the commit a Run's report asks for.
+#[derive(Debug, Default)]
+struct Journalled {
+    /// The Run of the Task's last `dispatched` step.
+    run: Option<RunKey>,
+    /// The commit that step found the Task branch at; `None` on a line
+    /// written before the step held one.
+    head: Option<ObjectId>,
+    /// The commit that Run's hub meant to make last.
+    intent: Option<CommitIntent>,
+    /// Whether that commit has its `commit.done`.
+    done: bool,
+    /// The commit of that Run's `committed` step; `None` while it has none and
+    /// when the step names the commit the Run started from, as for a Run that
+    /// changed nothing.
+    stands: Option<CommittedRef>,
+    /// Whether a `committed` step follows the last report.
+    stepped: bool,
+}
+
+impl Journalled {
+    /// Reads what the run stream in `log` holds of `task` in `batch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of [`replay_runs`].
+    fn read(log: &Path, batch: &BatchKey, task: &TaskKey) -> Result<Self, StoreError> {
+        let mut found = Self::default();
+        replay_runs(log, |record| {
+            let Payload::Inline(body) = record.payload else {
+                return;
+            };
+            if let Body::BatchStep(step) = body {
+                if step.batch != *batch || step.task.as_ref() != Some(task) {
+                    return;
+                }
+                if let BatchStepDone::Dispatched(dispatched) = step.step {
+                    // Another Run starts from the commit it finds, whoever
+                    // made it.
+                    if found.run != step.run {
+                        found.intent = None;
+                        found.stands = None;
+                    }
+                    found.run = step.run;
+                    found.head = dispatched.head;
+                } else if let BatchStepDone::Reported(_) = step.step {
+                    found.stepped = false;
+                } else if let BatchStepDone::Committed(committed) = step.step {
+                    if found.intent.is_some() || found.head.as_ref() != Some(&committed.sha) {
+                        found.stands = Some(committed);
+                    }
+                    found.stepped = true;
+                }
+            } else if let Body::CommitIntent(intent) = body {
+                if intent.task == *task {
+                    found.intent = Some(intent);
+                    found.done = false;
+                }
+            } else if let Body::CommitDone(done) = body {
+                found.done |= done.task == *task;
+            }
+        })?;
+        Ok(found)
+    }
+}
+
+/// How far the commit of a report is before any program of the repository
+/// runs.
+enum Begun {
+    /// The reported paths are staged and the hook may run.
+    Staged {
+        /// The jail the hook runs in.
+        gate: Box<GateJail>,
+        /// The arguments of `sh` for [`pre_commit`].
+        args: [OsString; 5],
+        /// The tree to commit and its parent.
+        snapshot: Snapshot,
+    },
+    /// The Run changed nothing, so the present head is its commit.
+    Nothing(CommittedRef),
+    /// The commit of the Run stands already: an earlier hub made it and
+    /// stopped before its records, or the Run reported once more after them.
+    Made(CommittedRef),
+}
+
+/// Reads the commit the branch of the Task worktree `tree` of the main
+/// checkout `main` is at.
+///
+/// # Errors
+///
+/// Returns [`CommitError::Git`] when git cannot read it or there is no such
+/// branch.
+fn head_of(main: &Path, tree: &TaskWorktree) -> Result<ObjectId, CommitError> {
+    let branch = format!("refs/heads/{}", tree.branch);
+    let head = eawf_git::repo::branch_commit(main, &branch, eawf_git::CALL_LIMIT)?;
+    let head = head.ok_or_else(|| GitError::Failed {
+        command: format!("rev-parse {branch}"),
+        status: "0".to_owned(),
+        stderr: format!("{branch} names no commit"),
+    })?;
+    object_id(head)
+}
+
+/// Returns `name`, which git printed, as an object id.
+///
+/// # Errors
+///
+/// Returns [`CommitError::ObjectId`] when it is none.
+fn object_id(name: String) -> Result<ObjectId, CommitError> {
+    ObjectId::try_from(name).map_err(|error| CommitError::ObjectId(error.value))
+}
+
+/// The digest of the commit text `text`.
+///
+/// # Errors
+///
+/// Returns [`CommitError::NotBegun`] when the digest does not form, which a
+/// SHA-256 written as hex never causes.
+fn text_digest(text: &[u8]) -> Result<Digest, CommitError> {
+    Digest::try_from(format!("sha256:{}", sha256_hex(text))).map_err(|error| not_encoded(&error))
+}
+
+/// Whether the commit `head` of the repository of `main` is the one the hub
+/// announced with `intent` before it made it.
+///
+/// # Errors
+///
+/// Returns [`CommitError::Git`] when git cannot read the commit.
+pub(crate) fn is_announced(
+    main: &Path,
+    intent: &CommitIntent,
+    head: &str,
+) -> Result<bool, CommitError> {
+    let found = eawf_git::commit::read_commit(main, head)?;
+    Ok(found.parents == [intent.base_head.as_str()]
+        && found.tree == intent.tree.as_str()
+        && text_digest(&found.text)? == intent.message_sha256)
+}
+
+/// The error of a `commit.intent` with a field that does not form.
+fn not_encoded(reason: &impl ToString) -> CommitError {
+    CommitError::NotBegun(StoreError::Encode {
+        kind: Kind::CommitIntent.as_str(),
+        reason: reason.to_string(),
+    })
+}
+
+/// Checks the worktree of `reported` against the journal, the report and the
+/// write claims, and stages the reported paths when all of them agree. The
+/// index is made anew before the comparison; nothing is staged when it fails.
+///
+/// # Errors
+///
+/// As [`commit_reported`] for everything before the hook runs.
+fn begin(
+    reported: &Reported,
+    journalled: &Journalled,
+    gate: GateJail,
+) -> Result<Begun, CommitError> {
+    let Reported {
+        task, main, tree, ..
+    } = reported;
+    eawf_git::worktree::verify_pointers(tree, main)?;
+    // The worker is gone, and a git killed with it or before it may have
+    // left a lock.
+    eawf_git::worktree::clear_own_locks(tree);
+    let root = &tree.path;
+    let head = head_of(main, tree)?;
+    if let Some(stands) = &journalled.stands {
+        if stands.sha == head {
+            return Ok(Begun::Made(stands.clone()));
+        }
+        return Err(CommitError::HeadMoved {
+            task: task.clone(),
+            head,
+            base: stands.sha.clone(),
+            announced: false,
+        });
+    }
+    let intent = journalled.intent.as_ref();
+    // On a repeat the Run may have been dispatched again since, and that step
+    // holds the head it found, the hub's own commit included.
+    let base = intent.map_or(journalled.head.as_ref(), |intent| Some(&intent.base_head));
+    if let Some(base) = base
+        && *base != head
+    {
+        if let Some(intent) = intent
+            && is_announced(main, intent, head.as_str())?
+        {
+            return Ok(Begun::Made(CommittedRef {
+                sha: head,
+                tree: intent.tree.clone(),
+            }));
+        }
+        return Err(CommitError::HeadMoved {
+            task: task.clone(),
+            head,
+            base: base.clone(),
+            announced: intent.is_some(),
+        });
+    }
+    let changed = eawf_git::commit::changed_paths(root)?;
+    claims::check(task, &changed, &reported.paths, &reported.claims)?;
+    if let Some(tip) = &reported.merged {
+        // Until a commit holds the merge, the branch is where it was made.
+        let sides = (head.as_str(), tip.as_str());
+        let marked = eawf_git::worktree::marked(root, &changed, sides);
+        let marked = marked.map_err(|error| CommitError::NotSearched {
+            task: task.clone(),
+            reason: error.to_string(),
+        })?;
+        if let Some(paths) = claims::named(marked.iter().map(Vec::as_slice)) {
+            return Err(CommitError::Markers {
+                task: task.clone(),
+                paths,
+            });
+        }
+    }
+    if changed.is_empty() {
+        if let Some(start) = &reported.worked_since
+            && !eawf_git::worktree::has_own_commit(main, task, (start.as_str(), head.as_str()))?
+        {
+            return Err(CommitError::WorkMissing { task: task.clone() });
+        }
+        let tree = eawf_git::commit::read_commit(main, head.as_str())?.tree;
+        return Ok(Begun::Nothing(CommittedRef {
+            sha: head,
+            tree: object_id(tree)?,
+        }));
+    }
+    if !eawf_git::commit::stage_exactly(root, &reported.paths)? {
+        return Err(CommitError::Unchanged { task: task.clone() });
+    }
+    // The hook runs with the worktree's index and HEAD writable, so the
+    // commit takes its tree and parent from before it, and the pointers
+    // are checked again after it.
+    let snapshot = eawf_git::commit::snapshot(root, &tree.branch)?;
+    let objects = eawf_git::commit::object_dir(root)?;
+    let args = prepare(&gate, root, &objects)?;
+    Ok(Begun::Staged {
+        gate: Box::new(gate),
+        args,
+        snapshot,
+    })
+}
+
+/// Checks that the hook left the worktree of `reported` as `snapshot` holds
+/// it and the Task branch at its parent.
+///
+/// # Errors
+///
+/// As [`commit_reported`] for everything after the hook passed and before the
+/// branch moves.
+fn check_after_hook(reported: &Reported, snapshot: &Snapshot) -> Result<(), CommitError> {
+    let Reported {
+        task, main, tree, ..
+    } = reported;
+    eawf_git::worktree::verify_pointers(tree, main)?;
+    // The hook's git is gone with its jail.
+    eawf_git::worktree::clear_own_locks(tree);
+    let changed = eawf_git::commit::changed_since(&tree.path, &snapshot.tree)?;
+    if let Some(paths) = claims::named(changed.iter().map(Vec::as_slice)) {
+        return Err(CommitError::HookChanged {
+            task: task.clone(),
+            paths,
+        });
+    }
+    let head = head_of(main, tree)?;
+    if head.as_str() != snapshot.parent {
+        return Err(CommitError::HeadMoved {
+            task: task.clone(),
+            head,
+            base: object_id(snapshot.parent.clone())?,
+            announced: false,
+        });
+    }
+    Ok(())
 }
 
 /// Commits exactly the paths of `reported` in its Task worktree, after
 /// the repository's pre-commit hook passed in `gate`, then journals the
-/// `committed` step of its Batch in `state`. Every change the report does
-/// not list stays unstaged in the worktree. When `cancelled` gives a
+/// `committed` step of its Batch in `state`. A Run that changed nothing and
+/// lists nothing gets no commit: its step names the present head. A repeat
+/// that finds the commit of the Run writes the missing records and makes none;
+/// that commit is the result, whatever the report lists, unless the worktree
+/// was changed after it. When `cancelled` gives a
 /// request before the hook passed, the hook is stopped with everything it
 /// started and nothing is committed. Once the hook passed, `sealed` stops
 /// the gate's proxy and tells whether every refusal was recorded; it is
@@ -272,18 +656,28 @@ pub struct Reported {
 ///
 /// Returns [`CommitError::Worktree`] when a pointer file of the Task
 /// worktree was changed, before anything is staged or after the hook ran;
+/// [`CommitError::HeadMoved`] when something else moved the Task branch, also
+/// while the hook ran; [`CommitError::Claims`] when the changed paths are not
+/// those the report lists or one lies outside the write claims, with nothing
+/// staged; [`CommitError::ChangedAfter`] when the commit of the Run stands
+/// with its records and the worktree holds later changes;
+/// [`CommitError::HookChanged`] when the hook passed and changed the worktree; [`CommitError::NotBegun`] when the journal cannot be read or the
+/// intent not written;
 /// [`CommitError::Stage`] when a reported path has a git filter that runs a
 /// program or an operation such as a rebase is under way in the worktree;
 /// [`CommitError::Git`] when git refuses to stage or commit, as for a
 /// branch that moved after its head was read,
 /// [`CommitError::Unchanged`] when the paths hold no change,
+/// [`CommitError::Markers`] when a changed file holds a conflict marker of the
+/// merge the Task started over with, [`CommitError::NotSearched`] when one
+/// cannot be read for it, [`CommitError::WorkMissing`] when nothing is left of
+/// the work an earlier Run did and nobody said that this is right,
 /// [`CommitError::Jail`] when the gate jail does not start,
 /// [`CommitError::PreCommit`] when the hook exits other than 0,
 /// [`CommitError::Hook`] when its output cannot be read,
 /// [`CommitError::HookTimedOut`] when it runs past the gate's limit,
-/// [`CommitError::HookDisabled`] and [`CommitError::HookUnreported`] when
-/// the worktree's own hook was put out of use or changed without a report,
-/// [`CommitError::HookOnlyInMain`] when the main checkout has a hook the
+/// [`CommitError::HookDisabled`] when the worktree's own hook was put out of
+/// use, [`CommitError::HookOnlyInMain`] when the main checkout has a hook the
 /// worktree does not have, [`CommitError::HookElsewhere`] when it takes its
 /// hook from another folder, [`CommitError::HookNotConfigured`] when its git
 /// configuration defines one the worktree's does not,
@@ -291,9 +685,9 @@ pub struct Reported {
 /// [`CommitError::Cancelled`] for a cancel,
 /// [`CommitError::ObjectId`] for an id git prints out of form and
 /// [`CommitError::Joined`] when the blocking call panicked; nothing is
-/// committed then, and the reported paths stay staged. It returns
-/// [`CommitError::Store`] when the step cannot be written; the commit
-/// then stands without its step.
+/// committed then, and paths that were staged stay staged. It returns
+/// [`CommitError::Store`] when a record after the commit cannot be written;
+/// the commit then stands without its step.
 pub async fn commit_reported(
     state: &RepoState,
     reported: Reported,
@@ -301,72 +695,139 @@ pub async fn commit_reported(
     cancelled: impl Future<Output = RequestStamp>,
     sealed: impl FnOnce() -> Result<(), Unrecorded>,
 ) -> Result<CommittedRef, CommitError> {
-    let Reported {
-        batch,
-        task,
-        run,
-        main,
-        tree,
-        paths,
-        message,
-    } = reported;
-    let (step_batch, step_task) = (batch.clone(), task.clone());
     let joined = |error: tokio::task::JoinError| CommitError::Joined(error.to_string());
-    let (stage_main, stage_tree, stage_task) = (main.clone(), tree.clone(), task.clone());
-    let (gate, args, snapshot) = tokio::task::spawn_blocking(move || {
-        eawf_git::worktree::verify_pointers(&stage_tree, &stage_main)?;
-        // The worker is gone, and a git killed with it or before it may have
-        // left a lock.
-        eawf_git::worktree::clear_own_locks(&stage_tree);
-        let root = &stage_tree.path;
-        if !eawf_git::commit::stage_exactly(root, &paths)? {
-            return Err(CommitError::Unchanged { task: stage_task });
+    let reported = Arc::new(reported);
+    let (of_begin, log) = (
+        Arc::clone(&reported),
+        state.repo().runtime_path(RuntimeKind::Log),
+    );
+    let (begun, journalled) = tokio::task::spawn_blocking(move || {
+        let journalled = Journalled::read(&log, &of_begin.batch, &of_begin.task)
+            .map_err(CommitError::NotBegun)?;
+        let begun = begin(&of_begin, &journalled, gate)?;
+        Ok::<_, CommitError>((begun, journalled))
+    })
+    .await
+    .map_err(joined)??;
+    let stands = matches!(begun, Begun::Made(_));
+    let (committed, stepped) = match begun {
+        Begun::Nothing(head) => (head, journalled.stepped),
+        Begun::Made(committed) => {
+            if journalled.intent.is_some() && !journalled.done {
+                write(state, commit_done(&reported.task, &committed)).await?;
+            }
+            (committed, journalled.stepped)
         }
-        // The hook runs with the worktree's index and HEAD writable, so the
-        // commit takes its tree and parent from before it, and the pointers
-        // are checked again after it.
-        let snapshot = eawf_git::commit::snapshot(root, &stage_tree.branch)?;
-        let objects = eawf_git::commit::object_dir(root)?;
-        let args = prepare(&gate, root, &objects)?;
-        Ok((gate, args, snapshot))
-    })
-    .await
-    .map_err(joined)??;
-    pre_commit(&gate, &tree.path, &task, &args, cancelled).await?;
-    sealed()?;
-    let committed = tokio::task::spawn_blocking(move || {
-        eawf_git::worktree::verify_pointers(&tree, &main)?;
-        // The hook's git is gone with its jail.
-        eawf_git::worktree::clear_own_locks(&tree);
-        let trailers = Trailers {
-            batch: &batch,
-            task: &task,
-        };
-        Ok::<_, CommitError>(eawf_git::commit::commit_snapshot(
-            &tree.path,
-            &tree.branch,
-            &snapshot,
-            &message,
-            trailers,
-        )?)
-    })
-    .await
-    .map_err(joined)??;
-    let committed = CommittedRef {
-        sha: ObjectId::try_from(committed.sha)
-            .map_err(|error| CommitError::ObjectId(error.value))?,
-        tree: ObjectId::try_from(committed.tree)
-            .map_err(|error| CommitError::ObjectId(error.value))?,
+        Begun::Staged {
+            gate,
+            args,
+            snapshot,
+        } => {
+            pre_commit(&gate, &reported.tree.path, &reported.task, &args, cancelled).await?;
+            sealed()?;
+            let of_check = Arc::clone(&reported);
+            let snapshot = tokio::task::spawn_blocking(move || {
+                check_after_hook(&of_check, &snapshot).map(|()| snapshot)
+            })
+            .await
+            .map_err(joined)??;
+            let text = Trailers {
+                batch: &reported.batch,
+                task: &reported.task,
+            }
+            .on(&reported.message);
+            let intent = intent(state, &reported.task, &snapshot, &text)?;
+            write(state, Body::CommitIntent(intent))
+                .await
+                .map_err(CommitError::NotBegun)?;
+            let of_commit = Arc::clone(&reported);
+            let committed = tokio::task::spawn_blocking(move || {
+                let TaskWorktree { path, branch, .. } = &of_commit.tree;
+                eawf_git::commit::commit_snapshot(path, branch, &snapshot, &text)
+            })
+            .await
+            .map_err(joined)??;
+            let committed = CommittedRef {
+                sha: object_id(committed.sha)?,
+                tree: object_id(committed.tree)?,
+            };
+            write(state, commit_done(&reported.task, &committed)).await?;
+            (committed, false)
+        }
     };
-    journal::append(
-        state,
-        step_batch,
-        Some(step_task),
-        Some(run),
-        BatchStepDone::Committed(committed.clone()),
-    )
-    .await?;
+    if !stepped {
+        journal::append(
+            state,
+            reported.batch.clone(),
+            Some(reported.task.clone()),
+            Some(reported.run.clone()),
+            BatchStepDone::Committed(committed.clone()),
+        )
+        .await?;
+    }
+    if stands {
+        let root = reported.tree.path.clone();
+        let changed = tokio::task::spawn_blocking(move || eawf_git::commit::changed_paths(&root))
+            .await
+            .map_err(joined)??;
+        if let Some(paths) = claims::named(changed.iter().map(Vec::as_slice)) {
+            return Err(CommitError::ChangedAfter {
+                task: reported.task.clone(),
+                commit: committed.sha,
+                paths,
+            });
+        }
+    }
     Ok(committed)
+}
+
+/// The record that says the hub is about to commit `snapshot` with the text
+/// `text` for `task`.
+///
+/// # Errors
+///
+/// Returns [`CommitError::ObjectId`] for an id git printed out of form and
+/// [`CommitError::NotBegun`] for a worktree that has no path in the
+/// repository of `state`.
+fn intent(
+    state: &RepoState,
+    task: &TaskKey,
+    snapshot: &Snapshot,
+    text: &str,
+) -> Result<CommitIntent, CommitError> {
+    let repo = state.repo();
+    let worktree = repo.worktree(&task.as_str().to_lowercase());
+    let worktree: Vec<_> = worktree
+        .strip_prefix(&repo.main_root)
+        .map_err(|error| not_encoded(&error))?
+        .iter()
+        .map(OsStr::to_string_lossy)
+        .collect();
+    Ok(CommitIntent {
+        task: task.clone(),
+        worktree: RelPath::try_from(worktree.join("/")).map_err(|error| not_encoded(&error))?,
+        base_head: object_id(snapshot.parent.clone())?,
+        tree: object_id(snapshot.tree.clone())?,
+        message_sha256: text_digest(text.as_bytes())?,
+    })
+}
+
+/// The record that says `committed`, the commit of `task`, was made.
+fn commit_done(task: &TaskKey, committed: &CommittedRef) -> Body {
+    Body::CommitDone(CommitDone {
+        task: task.clone(),
+        oid: committed.sha.clone(),
+    })
+}
+
+/// Writes the record `body` and waits until it is synced.
+///
+/// # Errors
+///
+/// Returns the writer's refusal.
+async fn write(state: &RepoState, body: Body) -> Result<(), StoreError> {
+    let actor = HUB_ACTOR.to_owned();
+    state.submit(NewRecord { actor, body })?.await.map(drop)
 }
 
 /// The arguments of `sh` that run [`PRE_COMMIT`] with the shared object
@@ -580,13 +1041,13 @@ fn git(root: &Path, args: &[&OsStr], passes: &[i32]) -> Result<Option<Vec<u8>>, 
 /// Checks the pre-commit hook of the worktree `root` when git takes its
 /// hooks from a folder of the worktree, which the Run writes: git skips a
 /// hook that is gone or not executable without a word, so one HEAD has must
-/// still be there, executable and not empty, and be what the commit holds.
-/// A hook whose changed text the report lists runs as changed.
+/// still be there, executable and not empty. A changed one runs as changed:
+/// the report lists it, or the commit was refused before.
 ///
 /// # Errors
 ///
-/// Returns [`CommitError::HookDisabled`] or [`CommitError::HookUnreported`]
-/// for a hook that fails the check, [`CommitError::HookNotConfigured`] when
+/// Returns [`CommitError::HookDisabled`] for a hook that fails the check,
+/// [`CommitError::HookNotConfigured`] when
 /// the git configuration of the main checkout `main` defines one that the
 /// worktree's does not, as [`check_hook_of_main`], and [`CommitError::Git`]
 /// when git fails.
@@ -603,27 +1064,13 @@ fn check_worktree_hook(main: &Path, root: &Path) -> Result<(), CommitError> {
     let Some(folder) = of_worktree else {
         return Ok(());
     };
-    let hook = below(root, &folder.join("pre-commit"));
-    let entry = match &hook {
-        Some(hook) => committed_program(root, hook)?,
-        None => None,
-    };
-    let (Some(hook), Some(entry)) = (hook, entry) else {
-        return Ok(());
-    };
-    let file = root.join(&hook);
-    if !is_program(&file) || !std::fs::metadata(&file).is_ok_and(|found| found.len() > 0) {
-        return Err(CommitError::HookDisabled { hook });
-    }
-    // Through a link, the file it leads to is part of the hook as well.
-    let mut parts = vec![entry];
-    if let (Ok(root), Ok(target)) = (root.canonicalize(), file.canonicalize())
-        && let Ok(target) = target.strip_prefix(root)
+    if let Some(hook) = below(root, &folder.join("pre-commit"))
+        && is_committed_program(root, &hook)?
     {
-        parts.push(target.to_path_buf());
-    }
-    if eawf_git::commit::differs_from_index(root, &parts)? {
-        return Err(CommitError::HookUnreported { hook });
+        let file = root.join(&hook);
+        if !is_program(&file) || !std::fs::metadata(&file).is_ok_and(|found| found.len() > 0) {
+            return Err(CommitError::HookDisabled { hook });
+        }
     }
     Ok(())
 }
@@ -676,7 +1123,7 @@ fn check_hook_of_main(
         }
     };
     let hook = folder.join("pre-commit");
-    if committed_program(root, &hook)?.is_none() && !has_same_hook(main, root, &folder)? {
+    if !is_committed_program(root, &hook)? && !has_same_hook(main, root, &folder)? {
         return Err(CommitError::HookOnlyInMain { hook });
     }
     Ok(())
@@ -796,15 +1243,14 @@ fn below(root: &Path, path: &Path) -> Option<PathBuf> {
     Some(clean)
 }
 
-/// Returns the entry by which the HEAD of the worktree `root` has `path` as
-/// a program: `path` itself as an executable file, or the first link on the
-/// way to it. `None` when HEAD has neither.
+/// Whether the HEAD of the worktree `root` has `path` as a program: `path`
+/// itself as an executable file, or a link on the way to it.
 ///
 /// # Errors
 ///
 /// Returns [`CommitError::Git`] when git fails.
 #[cfg(target_os = "linux")]
-fn committed_program(root: &Path, path: &Path) -> Result<Option<PathBuf>, CommitError> {
+fn is_committed_program(root: &Path, path: &Path) -> Result<bool, CommitError> {
     let mut steps: Vec<&Path> = path
         .ancestors()
         .filter(|step| !step.as_os_str().is_empty())
@@ -815,10 +1261,10 @@ fn committed_program(root: &Path, path: &Path) -> Result<Option<PathBuf>, Commit
         let args = [&args[..], &[step.as_os_str()]].concat();
         let printed = git(root, &args, &[0])?.unwrap_or_default();
         if printed.starts_with(b"120000 ") || (step == path && printed.starts_with(b"100755 ")) {
-            return Ok(Some(step.to_path_buf()));
+            return Ok(true);
         }
     }
-    Ok(None)
+    Ok(false)
 }
 
 /// Prepares `gate` for the pre-commit hook of the worktree `root`, with
@@ -894,10 +1340,10 @@ async fn pre_commit(
     settle(child, task, gate.limit, cancelled).await
 }
 
-/// A running hook, which its drop kills and reaps, so a hook nobody waits
-/// for any more does not run on. The jail ends every process inside it with
-/// its first one, and the scope goes with the last.
-struct Hook(Child);
+/// A running hook or gate, which its drop kills and reaps, so one nobody
+/// waits for any more does not run on. The jail ends every process inside it
+/// with its first one, and the scope goes with the last.
+pub(super) struct Hook(pub(super) Child);
 
 impl Drop for Hook {
     fn drop(&mut self) {
@@ -1009,7 +1455,9 @@ mod tests {
     use eawf_jail::{Confinement, Limits, RunJail, Workspace};
     use eawf_model::keys::TaskKey;
     use eawf_model::rows::RepoPath;
-    use eawf_store::record::{CommittedRef, RequestStamp};
+    use eawf_store::record::{
+        BatchStepDone, CommittedRef, DispatchedRef, ReportedRef, RequestStamp, Verdict,
+    };
     use tempfile::TempDir;
 
     use super::{CommitError, GateJail, HOOK_LIMIT, Reported, hook_installed};
@@ -1018,12 +1466,35 @@ mod tests {
 
     const RUN: &str = "RUN-00000001";
 
-    /// [`super::commit_reported`] with no cancel and every refusal recorded.
+    /// The session of the `dispatched` step [`commit_reported`] journals.
+    const SEEDED: &str = "seeded";
+
+    /// [`super::commit_reported`] with no cancel and every refusal recorded,
+    /// after the `dispatched` and `reported` a commit follows.
     async fn commit_reported(
         state: &RepoState,
         reported: Reported,
         gate: GateJail,
     ) -> Result<CommittedRef, CommitError> {
+        for step in [
+            BatchStepDone::Dispatched(DispatchedRef {
+                provider_session: SEEDED.to_owned(),
+                head: Some(super::head_of(&reported.main, &reported.tree)?),
+                had_changes: false,
+            }),
+            BatchStepDone::Reported(ReportedRef {
+                verdict: Verdict::Pass,
+            }),
+        ] {
+            crate::journal::append(
+                state,
+                reported.batch.clone(),
+                Some(reported.task.clone()),
+                Some(reported.run.clone()),
+                step,
+            )
+            .await?;
+        }
         super::commit_reported(state, reported, gate, std::future::pending(), || Ok(())).await
     }
 
@@ -1128,18 +1599,23 @@ mod tests {
             })
         }
 
+        /// A report that lists `paths`, which the Task claims too.
         fn reported(&self, paths: &[&str]) -> Result<Reported, Box<dyn Error>> {
+            let paths = paths
+                .iter()
+                .map(|path| RepoPath::try_from((*path).to_owned()))
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(Reported {
                 batch: "BAT-0001".parse()?,
                 task: TASK.parse()?,
                 run: RUN.parse()?,
                 main: self.fixture.main.clone(),
                 tree: self.tree.clone(),
-                paths: paths
-                    .iter()
-                    .map(|path| RepoPath::try_from((*path).to_owned()))
-                    .collect::<Result<_, _>>()?,
+                claims: paths.clone(),
+                paths,
                 message: "feat: do the work\n\nThe work.".to_owned(),
+                merged: None,
+                worked_since: None,
             })
         }
 
@@ -1169,14 +1645,24 @@ mod tests {
             Ok(())
         }
 
+        /// Every journalled step but the pairs [`commit_reported`] seeded.
         fn batch_steps(&self) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
-            Ok(self
+            let mut steps: Vec<serde_json::Value> = self
                 .fixture
                 .records()?
                 .into_iter()
                 .filter(|record| record["kind"] == "batch.step")
                 .map(|record| record["data"].clone())
-                .collect())
+                .collect();
+            while let Some(at) = steps
+                .iter()
+                .position(|step| step["ref"]["provider_session"] == SEEDED)
+            {
+                let seeded: Vec<_> = steps.drain(at..steps.len().min(at + 2)).collect();
+                assert_eq!(seeded.len(), 2, "{seeded:?}");
+                assert_eq!(seeded[1]["step"], "reported", "{seeded:?}");
+            }
+            Ok(steps)
         }
     }
 
@@ -1224,15 +1710,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hub_commits_reported_paths_only_with_one_batch_and_one_task_trailer() -> TestResult {
+    async fn hub_commits_reported_paths_with_one_batch_and_one_task_trailer() -> TestResult {
         let committing = Committing::new().await?;
         let base = committing.git(&["rev-parse", "HEAD"])?;
         let root = &committing.tree.path;
         fs::write(root.join("listed.txt"), "listed\n")?;
-        let mut ignore = fs::read_to_string(root.join(".gitignore"))?;
-        ignore.push_str("# unreported\n");
-        fs::write(root.join(".gitignore"), ignore)?;
-        committing.git(&["add", ".gitignore"])?;
 
         let committed = commit_reported(
             &committing.state,
@@ -1252,8 +1734,7 @@ mod tests {
         );
         assert_eq!(
             committing.git(&["status", "--porcelain=v1", "--untracked-files=all"])?,
-            " M .gitignore\n",
-            "the unreported change stays unstaged"
+            ""
         );
         let steps = committing.batch_steps()?;
         assert_eq!(steps.len(), 1, "{steps:?}");
@@ -1797,33 +2278,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn commit_reported_refuses_a_missing_path_and_no_change_and_journals_nothing()
-    -> TestResult {
-        let committing = Committing::new().await?;
-
-        let missing = commit_reported(
-            &committing.state,
-            committing.reported(&["absent.txt"])?,
-            committing.gate()?,
-        )
-        .await;
-        assert!(matches!(missing, Err(CommitError::Git(_))), "{missing:?}");
-
-        let none = commit_reported(
-            &committing.state,
-            committing.reported(&[])?,
-            committing.gate()?,
-        )
-        .await;
-        assert!(
-            matches!(none, Err(CommitError::Unchanged { .. })),
-            "{none:?}"
-        );
-        assert!(committing.batch_steps()?.is_empty());
-        Ok(())
-    }
-
     /// A hook that says in `marker` that it runs, then waits until `marker`
     /// is gone.
     fn waiting_hook(marker: &Path) -> String {
@@ -1891,7 +2345,7 @@ mod tests {
 
         let refused = commit_reported(
             &committing.state,
-            committing.reported(&["new.held"])?,
+            committing.reported(&[".gitattributes", "filter.sh", "new.held"])?,
             committing.gate()?,
         )
         .await;
@@ -1928,7 +2382,7 @@ mod tests {
 
         let refused = commit_reported(
             &committing.state,
-            committing.reported(&["a.key"])?,
+            committing.reported(&[".gitattributes", "a.key"])?,
             committing.gate()?,
         )
         .await;
@@ -2073,10 +2527,11 @@ mod tests {
             }
             fs::write(root.join("listed.txt"), "listed\n")?;
             let base = committing.git(&["rev-parse", "HEAD"])?;
+            let changed = ["listed.txt", "hk/pre-commit"];
 
             let refused = commit_reported(
                 &committing.state,
-                committing.reported(&["listed.txt"])?,
+                committing.reported(if tracked { &changed[..1] } else { &changed })?,
                 committing.gate()?,
             )
             .await;
@@ -2290,22 +2745,20 @@ mod tests {
             ("emptied", |hook| fs::write(hook, "")),
         ];
         for (way, disable) in ways {
-            for listed in [&["listed.txt"][..], &["listed.txt", "hooks/pre-commit"]] {
-                let committing = with_worktree_hook().await?;
-                disable(&committing.tree.path.join("hooks/pre-commit"))?;
+            let committing = with_worktree_hook().await?;
+            disable(&committing.tree.path.join("hooks/pre-commit"))?;
 
-                let refused = commit_reported(
-                    &committing.state,
-                    committing.reported(listed)?,
-                    committing.gate()?,
-                )
-                .await;
+            let refused = commit_reported(
+                &committing.state,
+                committing.reported(&["listed.txt", "hooks/pre-commit"])?,
+                committing.gate()?,
+            )
+            .await;
 
-                assert!(
-                    matches!(&refused, Err(CommitError::HookDisabled { hook }) if hook == Path::new("hooks/pre-commit")),
-                    "{way}, {listed:?}: {refused:?}"
-                );
-            }
+            assert!(
+                matches!(&refused, Err(CommitError::HookDisabled { hook }) if hook == Path::new("hooks/pre-commit")),
+                "{way}: {refused:?}"
+            );
         }
         Ok(())
     }
@@ -2331,7 +2784,7 @@ mod tests {
 
         let unreported = commit(&["listed.txt"])?.await;
         assert!(
-            matches!(unreported, Err(CommitError::HookUnreported { .. })),
+            matches!(unreported, Err(CommitError::Claims(_))),
             "{unreported:?}"
         );
 
@@ -2355,27 +2808,26 @@ mod tests {
             &committing.fixture.main,
             &["config", "core.hooksPath", &folder],
         )?;
-        let commit = || -> Result<_, Box<dyn Error>> {
-            Ok(commit_reported(
+        let refused = async |changed: &str| -> TestResult {
+            let refused = commit_reported(
                 &committing.state,
                 committing.reported(&["listed.txt"])?,
                 committing.gate()?,
-            ))
+            )
+            .await;
+            assert!(
+                matches!(&refused, Err(CommitError::Claims(error)) if error.to_string().contains(changed)),
+                "{refused:?}"
+            );
+            Ok(())
         };
         fs::write(root.join("hooks/pre-commit"), "#!/bin/sh\nexit 0\n")?;
-        let target = commit()?.await;
-        assert!(
-            matches!(target, Err(CommitError::HookUnreported { .. })),
-            "{target:?}"
-        );
+        refused("hooks/pre-commit").await?;
+        committing.git(&["checkout", "--quiet", "--", "hooks"])?;
         Committing::program(&root.join("other/pre-commit"), "#!/bin/sh\nexit 0\n")?;
         fs::remove_file(root.join("linked"))?;
         std::os::unix::fs::symlink("other", root.join("linked"))?;
-        let link = commit()?.await;
-        assert!(
-            matches!(link, Err(CommitError::HookUnreported { .. })),
-            "{link:?}"
-        );
+        refused("linked").await?;
         Ok(())
     }
 

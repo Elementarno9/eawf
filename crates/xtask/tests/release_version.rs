@@ -1,10 +1,10 @@
 //! The exact pre-release version this tree ships as: the workspace version
-//! every member inherits, the version `eawf --version` prints, and the
-//! release text the gate and release jobs read for it.
+//! every member inherits, which the tests of `eawf-cli` find in the output
+//! of `eawf --version`, and the release text the gate and release jobs read
+//! for it.
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 use eawf_release::ReleaseVersion;
@@ -107,33 +107,6 @@ fn workspace_version_is_dev4_in_the_root_and_every_member() -> Result<()> {
     assert_eq!(
         version_violations(&read(&root.join("Cargo.toml"))?, &members)?,
         Vec::<String>::new()
-    );
-    Ok(())
-}
-
-#[test]
-fn workspace_version_is_dev4_in_eawf_version_output() -> Result<()> {
-    // The workspace test build already linked `eawf` with the features it
-    // resolves; a `cargo run -p eawf-cli` would resolve them per package
-    // and recompile much of the tree inside this test.
-    let folder = Path::new(env!("CARGO_BIN_EXE_xtask"))
-        .parent()
-        .context("the xtask binary sits in a profile folder")?;
-    let eawf = eawf_testkit::binary::sibling("eawf", folder).context("build eawf")?;
-    let output = Command::new(&eawf)
-        .arg("--version")
-        .output()
-        .with_context(|| format!("start {}", eawf.display()))?;
-    ensure!(
-        output.status.success(),
-        "eawf --version exited with {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout)?;
-    assert!(
-        stdout.lines().any(|line| line.contains(VERSION)),
-        "eawf --version printed {stdout:?}"
     );
     Ok(())
 }

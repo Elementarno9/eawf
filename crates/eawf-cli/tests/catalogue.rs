@@ -28,7 +28,8 @@ const RECORD_KEYS: [&str; 9] = [
 ];
 
 /// Runs `eawf` with `args` in an empty folder, so no repository, hub or
-/// file is near.
+/// file is near. It runs as the operator's terminal does, also when an
+/// agent session runs the tests.
 #[expect(
     clippy::unwrap_used,
     reason = "a binary that cannot start fails the test"
@@ -37,6 +38,8 @@ fn eawf_in(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_eawf"))
         .args(args)
         .current_dir(dir)
+        .env_remove("CLAUDECODE")
+        .env_remove("CODEX_THREAD_ID")
         .output()
         .unwrap()
 }
@@ -534,9 +537,8 @@ const DEV8: &str = "0.1.0-dev.8";
 
 /// A command line reaching the refusal of every verb, flag and argument
 /// this build parses but does not run, with the release it names.
-const UNBUILT: [(&[&str], &str); 79] = [
+const UNBUILT: [(&[&str], &str); 82] = [
     (&["milestone", "purge", "MLS-0001"], DEV7),
-    (&["batch", "create"], DEV7),
     (&["batch", "squash"], DEV7),
     (&["batch", "rebind"], DEV7),
     (&["batch", "rebind-rewritten"], DEV7),
@@ -596,6 +598,16 @@ const UNBUILT: [(&[&str], &str); 79] = [
     (&["config", "check", "--composed"], DEV7),
     (&["lint", "--accept-new"], DEV7),
     (&["track", "edit", "TRK-0001", "--policy", "p"], DEV7),
+    (&["question", "show", "QSET-0001", "--render", "md"], DEV8),
+    (&["question", "show", "QSET-0001", "--render", "html"], DEV7),
+    (
+        &["question", "show", "QSET-0001", "--render", "claude-ask"],
+        DEV7,
+    ),
+    (
+        &["question", "show", "QSET-0001", "--render", "mcp-form"],
+        DEV7,
+    ),
     (&["question", "reply", "QSET-0001", "--add", "x"], DEV8),
     (&["question", "reply", "QSET-0001", "--except", "x"], DEV8),
     (&["run", "show", "RUN-00000001", "--transcript"], DEV8),
@@ -618,9 +630,10 @@ const UNBUILT: [(&[&str], &str); 79] = [
 
 /// The verbs this build runs, wholly or but for a flag or argument that
 /// [`UNBUILT`] lists.
-const BUILT: [&str; 82] = [
+const BUILT: [&str; 83] = [
     "action list",
     "action show",
+    "batch create",
     "batch edit",
     "batch list",
     "batch show",

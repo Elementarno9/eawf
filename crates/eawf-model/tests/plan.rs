@@ -5,8 +5,8 @@
 use eawf_model::error::{DomainError, ErrorCode, ExitCode};
 use eawf_model::kind::{DeclaredKind, TaskKind};
 use eawf_model::plan::{
-    self, COMPLEXITY_CEILING, GateCoverage, MAX_CRITERIA_PER_TASK, OracleTier, PlannedGate,
-    SCOPE_MISMATCH, SubmitPlanParams, TaskUrn, UNGATED_CRITERION, UNRESOLVED_GATE,
+    self, COMPLEXITY_CEILING, EffortBucket, GateCoverage, MAX_CRITERIA_PER_TASK, OracleTier,
+    PlannedGate, SCOPE_MISMATCH, SubmitPlanParams, TaskUrn, UNGATED_CRITERION, UNRESOLVED_GATE,
 };
 use serde_json::{Value, json};
 
@@ -308,6 +308,41 @@ fn plan_check_ungated_criterion_spares_an_attested_criterion() {
 }
 
 #[test]
+fn plan_check_refuses_a_criterion_whose_gate_is_waived() {
+    let mut value = passing();
+    let criteria = &mut task_at(&mut value, 0)["criteria"];
+    criteria[0]["waiver_reason"] = json!("the gate needs a device");
+    // Nor does one that binds no gate because a principal attests it.
+    criteria[1]["waiver_reason"] = json!("nobody can attest it");
+    criteria[1]["gate_ids"] = json!([]);
+    criteria[1]["evidence_kind"] = json!("attested");
+
+    let refusals = check(&value);
+
+    let refs: Vec<_> = refusals.iter().map(|one| one.entity_ref.clone()).collect();
+    let named = |place: usize| {
+        let criterion = &parse(&value).proposal.body.tasks[0].criteria[place];
+        Some(format!("EAWF-0767/{}", criterion.id))
+    };
+    assert_eq!(refs, [named(0), named(1)], "{refusals:?}");
+    assert_eq!(guards(&refusals), [Some("waived_criterion"); 2]);
+    for refusal in &refusals {
+        assert_eq!(refusal.code, ErrorCode::SchemaValidationFailed);
+        let named = refusal.entity_ref.as_deref().unwrap_or_default();
+        assert!(refusal.message.contains(named), "{}", refusal.message);
+        assert!(
+            refusal.message.contains("a gate can't be waived"),
+            "{}",
+            refusal.message
+        );
+        // A plan that is stored already cannot be edited.
+        let remedy = &refusal.remediation;
+        assert!(remedy.contains("a new revision"), "{remedy}");
+        assert!(remedy.contains("parent_key"), "{remedy}");
+    }
+}
+
+#[test]
 fn plan_check_gate_refs_refuses_an_undeclared_gate_id() {
     let mut value = passing();
     task_at(&mut value, 1)["criteria"][1]["gate_ids"] = json!(["G-01", "G-09"]);
@@ -492,6 +527,21 @@ fn plan_check_scope_mismatch_refuses_a_scope_another_batch_owns() {
             }
             None => assert_eq!(refusals, [], "{text}"),
         }
+    }
+}
+
+#[test]
+fn effort_units_grow_with_the_size_and_a_task_without_one_counts_as_medium() {
+    for (bucket, units) in [
+        (Some(EffortBucket::Xs), 0.5),
+        (Some(EffortBucket::S), 2.0),
+        (Some(EffortBucket::M), 6.0),
+        (None, 6.0),
+        (Some(EffortBucket::L), 16.0),
+        (Some(EffortBucket::Xl), 32.0),
+    ] {
+        let off = (EffortBucket::units(bucket) - units).abs();
+        assert!(off < 1e-9, "{bucket:?}");
     }
 }
 

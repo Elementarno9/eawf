@@ -396,6 +396,32 @@ async fn entity_show_answers_the_stored_urn_byte_for_byte_and_an_actions_questio
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entity_show_answers_the_effort_of_an_imported_task() -> TestResult {
+    let fixture = Fixture::imported("F5").await?;
+    let listed = fixture
+        .call("entity.list", json!({"group": Group::Task}))
+        .await?;
+    let mut sized = 0;
+    for row in listed["rows"].as_array().ok_or("a list of rows")? {
+        let key = row["key"].as_str().ok_or("a key")?;
+        let effort = fixture
+            .index(|index| stored(index, Group::Task, key, "effort").map(str::to_owned))
+            .await?;
+        let shown = fixture
+            .call("entity.show", json!({"group": Group::Task, "key": key}))
+            .await?;
+        assert_eq!(
+            shown["record"]["detail"]["task"]["effort_bucket"],
+            json!(effort),
+            "{key}"
+        );
+        sized += usize::from(effort.is_some());
+    }
+    assert!(sized > 0, "no Task of the fixture states an effort");
+    Ok(())
+}
+
 /// The open Tasks of `index` by key, and the first ACTIVE Milestone.
 fn expected_status(index: &Index) -> (Vec<String>, Option<String>) {
     let closed = ["COMPLETED", "CANCELLED", "FAILED", "DROPPED"];

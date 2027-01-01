@@ -835,11 +835,91 @@ fn run_record_kinds_refuse_a_batch_step_whose_ref_is_another_steps() {
     let mut value: Value = serde_json::from_str(&fixture(Kind::BatchStep)).unwrap();
     value["data"]["step"] = json!("landed");
     assert_refused(parse(&value), Some(7), Some("data"));
-    value["data"]["ref"] = json!({"sha": "4a1f0c3e9b2d7a6c5e8f1b0a3d2c4e6f8a9b0c1d"});
+    let sha = "4a1f0c3e9b2d7a6c5e8f1b0a3d2c4e6f8a9b0c1d";
+    value["data"]["ref"] = json!({"sha": sha, "source": sha, "onto": sha});
     let record = parse(&value).unwrap();
     assert_eq!(
         Record::parse_line(&record.to_line().unwrap()).unwrap(),
         record
+    );
+}
+
+/// The `ref` of an `audited` step.
+fn audited_ref() -> Value {
+    json!({
+        "audit_run": "RUN-00000042",
+        "verdict": "fail",
+        "round": 2,
+        "commit": "4a1f0c3e9b2d7a6c5e8f1b0a3d2c4e6f8a9b0c1d",
+        "failed": [{"task": "ABC-0141", "gate": "test"}],
+    })
+}
+
+#[test]
+fn run_record_kinds_keep_an_audited_step_with_its_round_commit_and_failed_gates() {
+    let mut value: Value = serde_json::from_str(&fixture(Kind::BatchStep)).unwrap();
+    value["data"]["task"] = Value::Null;
+    value["data"]["step"] = json!("audited");
+    value["data"]["ref"] = audited_ref();
+    let record = parse(&value).unwrap();
+    let line: Value = serde_json::from_str(&record.to_line().unwrap()).unwrap();
+    assert_eq!(line, value);
+    for field in ["audit_run", "verdict", "round", "commit", "failed"] {
+        let mut value = value.clone();
+        value["data"]["ref"].as_object_mut().unwrap().remove(field);
+        assert!(parse(&value).is_err(), "{field}");
+    }
+}
+
+/// The `data` of a `finding.recorded` record.
+fn finding_data() -> Value {
+    json!({
+        "scope_ref": "eawf://ABC/batch/BAT-0001",
+        "task": "ABC-0141",
+        "finding": {
+            "id": "R1-01",
+            "lens": "audit",
+            "criterion_id": "c1",
+            "rule_id": null,
+            "kind": "unmet_criterion",
+            "severity": "blocking",
+            "paths": ["src/a.rs"],
+            "evidence": "src/a.rs:12",
+            "disposition": "open",
+            "fix_commit_tree": null,
+        },
+    })
+}
+
+#[test]
+fn finding_recorded_round_trips_with_and_without_its_task() {
+    let mut without = finding_data();
+    without.as_object_mut().unwrap().remove("task");
+    for data in [finding_data(), without] {
+        let value = envelope("finding.recorded", data);
+        let record = parse(&value).unwrap();
+        assert_eq!(record.payload.kind(), Kind::FindingRecorded);
+        let line: Value = serde_json::from_str(&record.to_line().unwrap()).unwrap();
+        assert_eq!(line, value);
+    }
+    assert_eq!(Kind::FindingRecorded.stream(), Some(StreamName::State));
+}
+
+#[test]
+fn finding_recorded_refuses_an_unknown_field_and_a_scope_that_is_no_urn() {
+    let mut data = finding_data();
+    data["round"] = json!(1);
+    assert_refused(
+        parse(&envelope("finding.recorded", data)),
+        Some(7),
+        Some("data.round"),
+    );
+    let mut data = finding_data();
+    data["scope_ref"] = json!("BAT-0001");
+    assert_refused(
+        parse(&envelope("finding.recorded", data)),
+        Some(7),
+        Some("data.scope_ref"),
     );
 }
 
@@ -875,4 +955,75 @@ fn run_record_kinds_drop_unset_run_status_fields_on_write() {
         text.ends_with(r#""data":{"run":"RUN-00000042","status":"COMPLETED"}}"#),
         "{text}"
     );
+}
+
+/// The `data` of a `plan.applied` record with every optional field set.
+fn plan_applied_data() -> Value {
+    json!({
+        "plan": "PRV-0002",
+        "supersedes": "PRV-0001",
+        "milestone": {
+            "key": "MLS-0001",
+            "track": "TRK-CORE",
+            "title": "t",
+            "description": "",
+            "status": "ACTIVE",
+            "branch": "feature/parser",
+            "base": "a".repeat(40),
+        },
+        "batches": [
+            {"key": "BAT-0001", "milestone": "MLS-0001", "status": "PLANNED", "title": "Parse"},
+        ],
+        "tasks": [{
+            "key": "ABC-0002",
+            "title": "t",
+            "kind": "feature",
+            "origin": null,
+            "intent": "i",
+            "criteria": [{"id": "c1", "text": "x", "gate_ids": ["G-01"]}],
+            "write_claims": ["src/"],
+            "batch": "BAT-0001",
+            "gates": [{"id": "G-01", "argv": ["just", "test"]}],
+            "status": "PLANNED",
+        }],
+        "cancelled": ["ABC-0001"],
+        "request": {"operation": "op", "idempotency_key": "k", "digest": digest()},
+    })
+}
+
+#[test]
+fn plan_applied_record_round_trips_on_the_state_stream() {
+    assert_eq!(Kind::PlanApplied.stream(), Some(StreamName::State));
+    let mut bare = plan_applied_data();
+    for field in ["supersedes", "request"] {
+        bare.as_object_mut().unwrap().remove(field);
+    }
+    for data in [plan_applied_data(), bare] {
+        let record = parse(&envelope("plan.applied", data.clone())).unwrap();
+        assert_eq!(record.payload.kind(), Kind::PlanApplied);
+        let line = record.to_line().unwrap();
+        let written: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(written["data"], data);
+        let again = Record::parse_line(&line).unwrap();
+        assert_eq!(again, record);
+        assert_eq!(again.to_line().unwrap(), line);
+    }
+}
+
+#[test]
+fn plan_applied_record_refuses_an_unknown_or_missing_field() {
+    let mut extra = plan_applied_data();
+    extra["note"] = json!(1);
+    assert_refused(
+        parse(&envelope("plan.applied", extra)),
+        Some(7),
+        Some("data.note"),
+    );
+    for field in ["plan", "milestone", "batches", "tasks", "cancelled"] {
+        let mut data = plan_applied_data();
+        data.as_object_mut().unwrap().remove(field);
+        let refused = parse(&envelope("plan.applied", data));
+        let name = format!("data.{field}");
+        assert_refused(refused, Some(7), Some(&name));
+    }
 }

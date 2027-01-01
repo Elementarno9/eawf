@@ -788,8 +788,10 @@ fn verify_stream(stream: StreamName, files: &[SegmentFile]) -> Result<u64, Store
     Ok(expected)
 }
 
-/// Returns the lowercase hex sha256 of `bytes`.
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+/// Returns the lowercase hex SHA-256 of `bytes`, as they are: 64 digits with
+/// no `sha256:` before them.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))

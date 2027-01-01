@@ -211,7 +211,9 @@ impl RuleId {
                 "egress.default_deny",
                 Rule,
                 WORKER_AND_GATE,
-                Some("call egress_request with host and purpose, or use a host in an open class"),
+                Some(
+                    "use a host in an open class, or name the host and its purpose in your report",
+                ),
             ),
             Self::EgressGitRemote => row(
                 "egress.git_remote",

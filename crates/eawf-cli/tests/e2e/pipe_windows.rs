@@ -87,7 +87,7 @@ impl Fixture {
     /// Puts the fixture's roots into `command` and takes out every
     /// variable that would select another home, instance or repository.
     fn isolate(&self, command: &mut Command) {
-        command
+        eawf_testkit::without_logins(command, &self.dir.path().join("operator"))
             .env("LOCALAPPDATA", self.dir.path().join("local"))
             .env("APPDATA", self.dir.path().join("roaming"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")

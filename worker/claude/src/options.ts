@@ -43,7 +43,7 @@ export interface RunContract {
   /**
    * Every tool the session has, by built-in name, for a Run whose tools are
    * limited: a reviewer's reading tools, or none. `null` leaves Claude
-   * Code's own list and the Run's eawf tools.
+   * Code's own list.
    */
   tools: string[] | null;
   /**

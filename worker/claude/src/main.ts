@@ -31,7 +31,6 @@ import {
 import { NoReportError, cacheTtl, event, hello, report, type CacheTtl } from "./report.js";
 import { loadSdk, type Sdk } from "./sdk.js";
 import { Steering, openStream, parseHubLine, userMessage } from "./steer.js";
-import { SERVER, eawfServer } from "./tools.js";
 
 const USAGE = "usage: worker-claude --sdk-dir <folder>";
 
@@ -106,9 +105,6 @@ async function runSession(
       ...sessionOptions(contract, named),
       canUseTool: checks.canUseTool,
       hooks: { PreToolUse: [checks.preToolUse] },
-      // The `tools` option limits built-in tools only, and a Run with a list
-      // has no other tool.
-      mcpServers: contract.tools === null ? { [SERVER]: eawfServer(sdk, link) } : {},
     },
   });
   const steering = new Steering(session);

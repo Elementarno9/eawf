@@ -1,9 +1,11 @@
 //! The hub's side of the jail boundary: judging requests to cross it,
-//! serving each Run's egress proxy, recording each decision, the reviewer
-//! and committing a Run's changes.
+//! serving each Run's egress proxy, recording each decision, the reviewer,
+//! checking and committing a Run's changes, and running a Task's gates.
 
+pub mod claims;
 pub mod commit;
 pub mod egress;
+pub mod gates;
 pub mod judge;
 pub mod record;
 pub mod review;

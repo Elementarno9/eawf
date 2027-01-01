@@ -60,6 +60,19 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
+/// Has the system write the names in the folder `path` to its disk, which
+/// Windows does by itself.
+///
+/// # Errors
+///
+/// Returns the system's error.
+pub fn sync_names(path: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    fs::File::open(path)?.sync_all()
+}
+
 /// Creates the file `path`, which must not exist, a link included, for its
 /// owner alone.
 #[cfg(unix)]

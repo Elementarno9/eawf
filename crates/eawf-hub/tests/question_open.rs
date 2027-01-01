@@ -400,6 +400,24 @@ async fn question_open_refuses_a_reused_key_a_question_not_waiting_and_a_bad_set
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn question_open_refuses_a_set_its_record_could_not_hold() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut long = question("ACT-0099", &[]);
+    long["options"][0]["consequence"] = json!("c".repeat(262_144));
+    let refused = fixture
+        .call(
+            "question.open",
+            open_params(&fixture.cwd(), "open-1", &[long]),
+        )
+        .await?;
+    let error = &refused["result"]["errors"][0];
+    assert_eq!(error["code"], json!("schema_validation_failed"));
+    assert_eq!(error["entity_ref"], json!("QSET-0001"));
+    assert_eq!(fixture.question_set_lines()?, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn notice_filed_twice_for_one_subject_shows_once_with_the_second_text() -> TestResult {
     let fixture = Fixture::new()?;
     assert_eq!(fixture.notice_rows().await?, Vec::<Value>::new());

@@ -11,8 +11,9 @@
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use eawf_config::catalogue::CATALOGUE;
 use eawf_config::load::{self, LayerInputs, LayerText};
@@ -20,20 +21,27 @@ use eawf_config::merge::{self, Effective};
 use eawf_config::model::{
     AtLeastOne, ClaudeAuth, ClaudeDriver, CodexAuth, FallbackCause, JailProfile, Provider,
 };
+use eawf_git::worktree;
 use eawf_jail::activity::Activity;
-use eawf_jail::policy::Profile;
+use eawf_jail::policy::{JailPolicy, Profile};
 use eawf_jail::proxy::host::Host;
+use eawf_jail::{Backend, Confinement};
 use eawf_layout::Repo;
 use eawf_model::error::{DomainError, ErrorCode};
-use eawf_model::keys::{RunKey, TaskKey};
+use eawf_model::keys::{BatchKey, ProjectCode, QuestionKey, RunKey, TaskKey};
 use eawf_model::kind::DeclaredKind;
 use eawf_model::plan::EffortBucket;
+use eawf_model::question::QuestionStatus;
+use eawf_model::rows::{RepoPath, TaskRow};
 use eawf_model::run::{RunBinding, RunRecord};
 use eawf_model::runtime_ops::{
     Dispatch, DriverFallback, FallbackDriver, RunControl, RunControlAnswer, RunControlKind,
     RunControlParams, SessionFallbackCause, TaskDispatchAnswer, TaskDispatchParams,
 };
-use eawf_model::status::{EntityRef, EntityStatus, Lifecycle as _, RunStatus};
+use eawf_model::status::{
+    BatchStatus, EntityRef, EntityStatus, Lifecycle as _, MilestoneStatus, RunStatus, TaskStatus,
+};
+use eawf_model::urn::{EntityKey, Urn, UrnTarget};
 use eawf_store::error::StoreError;
 use eawf_store::log::NewRecord;
 use eawf_store::record::{Body, Driver, EntityCreated, EntityRow, LoginAuth, RequestStamp};
@@ -49,10 +57,12 @@ use crate::registry::Refusal;
 use crate::repo_state::RepoState;
 use crate::resolve::repo_for;
 use crate::route::{self, Cause, Outcome, Role, RouteQuery, RouteSettings};
-use crate::scheduler::queue;
+use crate::scheduler::{fix, queue};
 use crate::server::Hub;
 use crate::worker::login;
+use crate::worker::packet::{self, Jail, Left, Packet};
 use crate::worker::supervise::{self, NotLaunchable, NotSent, Review, Sent, Start};
+use crate::worker::task_status::{self, RunMove, task_status};
 
 /// The methods this module serves.
 pub const METHODS: &[Method] = &[
@@ -111,18 +121,23 @@ pub(crate) struct Logins {
 /// Dispatches the Task `request` names: replays an earlier dispatch under
 /// the same key, answers a fall-back to the operator's session, or creates
 /// the QUEUED Run and hands it to the admission queue, which starts its
-/// supervisor once admission lets it.
+/// supervisor once admission lets it. The guards of a Task with a Batch are
+/// checked and the Task is claimed under one hold of the repository's
+/// mutation guard, so of two requests that exclude each other one passes.
 ///
 /// # Errors
 ///
 /// Refuses a Task that does not exist with `identity_not_found`; one with a
+/// Batch whose guards do not hold with `transition_guard_failed`, as
+/// [`not_recovering`] and [`guarded`] say; one with a
 /// Run that has not ended with `child_scope_active`, as both would work in the
 /// Task's one worktree; a setting that cannot be read with its load code; a
 /// route no provider can take now with `run_admission_refused`, or
 /// `driver_not_certified` when a driver of the route refused; a provider with
 /// no login with `login_unset` or `login_missing`; a main checkout that holds
 /// the operator's home, or a jail that cannot start, with `jail_unavailable`;
-/// and a store failure with its code.
+/// a Task whose packet is too large with `run_admission_refused`; and a store
+/// failure with its code.
 /// A Run the free memory cannot take now is refused with
 /// `run_admission_refused` naming the queued Run, which stays queued.
 async fn dispatched(
@@ -144,6 +159,10 @@ async fn dispatched(
         if let Some(answer) = replayed(&state, &task, &stamp, runs)? {
             return Ok(answer);
         }
+        not_recovering(hub, state.project(), &task)?;
+        state
+            .read(|index| guarded(index, runs, state.project(), &task))
+            .map_err(Refusal::Domain)?;
         let earlier = state.read(|index| runs_of(index, runs, &task));
         no_run_left(&task, &earlier)?;
         drop(alone);
@@ -159,6 +178,10 @@ async fn dispatched(
         if let Some(answer) = replayed(&state, &task, &stamp, runs)? {
             return Ok(answer);
         }
+        not_recovering(hub, state.project(), &task)?;
+        state
+            .read(|index| guarded(index, runs, state.project(), &task))
+            .map_err(Refusal::Domain)?;
         let earlier = state.read(|index| runs_of(index, runs, &task));
         no_run_left(&task, &earlier)?;
         // The supervisor of a Run that ended may be about to write its
@@ -176,7 +199,8 @@ async fn dispatched(
             .map_err(|error| Refusal::Internal(format!("the live Runs: {error}")))?;
     };
     let run = state.read(|index| next_run(index, runs))?;
-    let start = match start_for(hub, &state, &task, run.clone()).await {
+    // The records alone say that no Run is left; no process is looked for.
+    let start = match start_for(hub, &state, &task, run.clone(), true).await {
         Ok(start) => start,
         Err(NoStart::Refused(refusal)) => return Err(refusal),
         Err(NoStart::Session(cause)) => {
@@ -220,6 +244,11 @@ async fn dispatched(
         .map_err(|error| store_refusal(&state, &error))?
         .await
         .map_err(|error| store_refusal(&state, &error))?;
+    task_status::follow(&state, &alone, &run, RunMove::Created)
+        .await
+        .map_err(|error| store_refusal(&state, &error))?;
+    queue::clear_missing_retry(&state, &task, &run).await;
+    crate::recovery::clear_doubts(&state, &task, &run).await;
     let channels = hub.workers.register(&run, state.project());
     drop(alone);
     if start.route.fallback == Some(Cause::LoginUnset) {
@@ -241,7 +270,7 @@ async fn dispatched(
 }
 
 /// The Runs that do the work of `task` with their status, in key order. A
-/// reviewer Run only reads beside one of them, so it is not among them.
+/// reviewer or auditor Run does none of it, so it is not among them.
 pub(crate) fn runs_of(index: &Index, runs: RunsLoaded, task: &TaskKey) -> Vec<(RunKey, RunStatus)> {
     index
         .created_rows()
@@ -259,6 +288,252 @@ pub(crate) fn runs_of(index: &Index, runs: RunsLoaded, task: &TaskKey) -> Vec<(R
             | EntityRow::Batch(_) => None,
         })
         .collect()
+}
+
+/// Checks the guards of a dispatch of `task`, of the repository `project`:
+/// its Milestone and its Batch are ACTIVE, the Task is PLANNED, each Task it
+/// depends on is COMPLETED, no Task being delivered claims a path that
+/// overlaps its own, and it does not run beside a Task when one of the two is
+/// exclusive. A Task without a Batch has none.
+///
+/// # Errors
+///
+/// Refuses with `transition_guard_failed`, the name of the first guard that
+/// does not hold and the keys it met.
+pub(crate) fn guarded(
+    index: &Index,
+    runs: RunsLoaded,
+    project: &ProjectCode,
+    task: &TaskKey,
+) -> Result<(), DomainError> {
+    let Some((row, batch)) = planned_row(index, task) else {
+        return Ok(());
+    };
+    let refuse = |guard: &str, met: String, remediation: &str| {
+        Err(DomainError {
+            code: ErrorCode::TransitionGuardFailed,
+            message: format!("{task} is not dispatched: {met}"),
+            entity_ref: Some(task.to_string()),
+            guard: Some(guard.to_owned()),
+            remediation: remediation.to_owned(),
+        })
+    };
+    let milestone = index.batch_milestone(batch.as_str());
+    let shown = |kind, key: &str| index.moved_status(kind, key).unwrap_or("unknown");
+    let delivers = milestone.map(|key| (key, shown(EntityKind::Milestone, key.as_str())));
+    match delivers {
+        Some((_, status)) if status == MilestoneStatus::Active.as_str() => {}
+        Some((key, status)) => {
+            return refuse(
+                "milestone_active",
+                format!("its Milestone {key} is {status}, not ACTIVE"),
+                "activate the Milestone, then dispatch again",
+            );
+        }
+        None => {
+            return refuse(
+                "milestone_active",
+                format!("its Batch {batch} has no Milestone"),
+                "apply a plan that holds the Batch",
+            );
+        }
+    }
+    let status = shown(EntityKind::Batch, batch.as_str());
+    if status != BatchStatus::Active.as_str() {
+        return refuse(
+            "batch_active",
+            format!("its Batch {batch} is {status}, not ACTIVE"),
+            "dispatch it once its Batch is ACTIVE",
+        );
+    }
+    let status = task_status(index, task, runs);
+    if status != Some(TaskStatus::Planned) {
+        let mut met = format!(
+            "it is {}, not PLANNED",
+            shown(EntityKind::Task, task.as_str())
+        );
+        if status == Some(TaskStatus::Failed)
+            && let Some(question) = open_question(index, project, task)
+        {
+            met.push_str(&format!("; {question} asks what to do about it"));
+        }
+        return refuse(
+            "task_planned",
+            met,
+            "eawf task show names what the Task waits for",
+        );
+    }
+    let open: Vec<String> = row
+        .depends_on
+        .iter()
+        .filter_map(|on| {
+            let status = task_status(index, on, runs);
+            let named = status.map_or("unknown", TaskStatus::as_str);
+            (status != Some(TaskStatus::Completed)).then(|| format!("{on} is {named}"))
+        })
+        .collect();
+    if !open.is_empty() {
+        return refuse(
+            "dependencies_completed",
+            format!(
+                "it depends on Tasks that are not COMPLETED: {}",
+                open.join(", ")
+            ),
+            "dispatch it once they are COMPLETED",
+        );
+    }
+    let others: Vec<(&TaskRow, TaskStatus)> = index
+        .created_rows()
+        .filter_map(|other| match other {
+            EntityRow::Task(other) if other.key != *task => {
+                Some((&**other, task_status(index, &other.key, runs)?))
+            }
+            EntityRow::Task(_)
+            | EntityRow::Track(_)
+            | EntityRow::Milestone(_)
+            | EntityRow::Batch(_)
+            | EntityRow::Run(_) => None,
+        })
+        .collect();
+    // Counted too: a Task whose status was not written with its Run's.
+    let live = |other: &TaskKey| {
+        runs_of(index, runs, other)
+            .into_iter()
+            .find(|(run, status)| !is_terminal(*status) && index.run_batch(run.as_str()).is_some())
+            .map(|(run, _)| run)
+    };
+    let named = |status: &TaskStatus, run: Option<RunKey>| match run {
+        Some(run) => format!("{} with the Run {run}", status.as_str()),
+        None => status.as_str().to_owned(),
+    };
+    for (other, status) in &others {
+        let Some((own, claim)) = overlap(&row.write_claims, &other.write_claims) else {
+            continue;
+        };
+        let run = live(&other.key);
+        let delivered = matches!(
+            status,
+            TaskStatus::Claimed | TaskStatus::Running | TaskStatus::ReadyToIntegrate
+        );
+        if delivered || run.is_some() {
+            return refuse(
+                "claims_free",
+                format!(
+                    "it claims {}, and {}, which is {}, claims {}",
+                    own.as_str(),
+                    other.key,
+                    named(status, run),
+                    claim.as_str()
+                ),
+                "dispatch it once that Task has landed",
+            );
+        }
+    }
+    let beside = others.iter().find_map(|(other, status)| {
+        let in_milestone = other
+            .batch
+            .as_ref()
+            .is_some_and(|batch| index.batch_milestone(batch.as_str()) == milestone);
+        if !in_milestone || !(row.exclusive || other.exclusive) {
+            return None;
+        }
+        let run = live(&other.key);
+        let works = matches!(status, TaskStatus::Claimed | TaskStatus::Running) || run.is_some();
+        works.then_some((other, status, run))
+    });
+    if let Some((other, status, run)) = beside {
+        let exclusive = if row.exclusive { task } else { &other.key };
+        return refuse(
+            "exclusive",
+            format!(
+                "{exclusive} runs alone in its Milestone, and {} is {}",
+                other.key,
+                named(status, run)
+            ),
+            "dispatch it once that Task has stopped running",
+        );
+    }
+    Ok(())
+}
+
+/// The row of `task` with its Batch; `None` for a Task without one.
+fn planned_row<'i>(index: &'i Index, task: &TaskKey) -> Option<(&'i TaskRow, &'i BatchKey)> {
+    let row = task_row(index, task)?;
+    Some((row, row.batch.as_ref()?))
+}
+
+/// The Batch a plan took `task` into since its Run `run` ended, as it takes
+/// no Task with a Run that has not; `None` when the Task has none, or had one
+/// when the Run was created.
+pub(crate) fn batch_since<'i>(
+    index: &'i Index,
+    task: &TaskKey,
+    run: &RunKey,
+) -> Option<&'i BatchKey> {
+    let (_, batch) = planned_row(index, task)?;
+    index.run_batch(run.as_str()).is_none().then_some(batch)
+}
+
+/// The question about `task`, of the repository `project`, that waits for its
+/// answer; `None` when none does.
+fn open_question<'i>(
+    index: &'i Index,
+    project: &ProjectCode,
+    task: &TaskKey,
+) -> Option<&'i QuestionKey> {
+    let subject = Urn::new(UrnTarget::Entity {
+        workspace: project.clone(),
+        project: project.clone(),
+        repository: project.clone(),
+        key: EntityKey::Task(task.clone()),
+    })
+    .ok()?;
+    index
+        .question_sets()
+        .values()
+        .flat_map(|opened| &opened.questions)
+        .find(|asked| asked.status == QuestionStatus::Waiting && asked.subject_ref == subject)
+        .map(|asked| &asked.key)
+}
+
+/// The first claim of `own` and claim of `other` that are one path or of
+/// which one is a folder above the other; `None` when none are. Paths are
+/// compared by whole segments, a trailing `/` aside, and without regard to
+/// letter case, as two spellings are one file on macOS and Windows.
+fn overlap<'p>(own: &'p [RepoPath], other: &'p [RepoPath]) -> Option<(&'p RepoPath, &'p RepoPath)> {
+    let segments = |path: &'p RepoPath| {
+        path.as_str()
+            .split('/')
+            .filter(|segment| !matches!(*segment, "" | "."))
+            .map(str::to_lowercase)
+    };
+    own.iter().find_map(|a| {
+        let met = other
+            .iter()
+            .find(|b| segments(a).zip(segments(b)).all(|(a, b)| a == b))?;
+        Some((a, met))
+    })
+}
+
+/// Checks that recovery of the repository `project` is not at work on `task`.
+///
+/// # Errors
+///
+/// Refuses with `transition_guard_failed` and the guard `recovering` while it
+/// is.
+fn not_recovering(hub: &Hub, project: &ProjectCode, task: &TaskKey) -> Result<(), Refusal> {
+    if !hub.workers.recovering.holds(project, task) {
+        return Ok(());
+    }
+    Err(Refusal::Domain(DomainError {
+        code: ErrorCode::TransitionGuardFailed,
+        message: format!(
+            "{task} is not dispatched: the hub restarted and still finishes its work from before"
+        ),
+        entity_ref: Some(task.to_string()),
+        guard: Some("recovering".to_owned()),
+        remediation: format!("wait until {task} is no longer RUNNING"),
+    }))
 }
 
 /// Checks that each of `earlier`, the Runs of `task`, has ended.
@@ -344,7 +619,10 @@ impl From<Refusal> for NoStart {
 /// Resolves what the Run `run` of `task`, in the repository `state`,
 /// launches on the repository's effective settings and `hub`'s workers,
 /// falling back past a driver that cannot start here and past a fall-back
-/// whose login is missing. Nothing is written.
+/// whose login is missing. No record is written; a worktree the Task has is
+/// checked, and one that an earlier hub left unfinished is made anew. `gone`
+/// says whether every process of the Task's earlier Runs is known to be gone,
+/// as [`packet::left_files`] asks.
 ///
 /// Returns the Run's [`Start`], a first launch with no resume or retry.
 ///
@@ -358,16 +636,22 @@ pub(crate) async fn start_for(
     state: &RepoState,
     task: &TaskKey,
     run: RunKey,
+    gone: bool,
 ) -> Result<Start, NoStart> {
-    let ((kind, size), (title, prompt)) =
-        state.read(|index| (task_kind_and_bucket(index, task), task_prompt(index, task)));
+    let row = state.read(|index| task_row(index, task).cloned());
     let work = Work {
-        activity: Activity::for_task(kind),
+        activity: Activity::for_task(row.as_ref().map_or(DeclaredKind::Legacy, |row| row.kind)),
         role: Role::Executor,
-        size,
-        title,
-        prompt,
+        batch: row.as_ref().and_then(|row| row.batch.clone()),
+        size: row.as_ref().and_then(|row| row.effort_bucket),
+        title: row
+            .as_ref()
+            .map_or_else(|| task.as_str().to_owned(), |row| row.title.clone()),
+        prompt: None,
+        gone,
         max_turns: None,
+        other_than: None,
+        shut: Vec::new(),
         review: None,
     };
     start_on(hub, state, task, run, work).await
@@ -393,25 +677,179 @@ pub(crate) async fn start_review(
     let work = Work {
         activity: Activity::Review,
         role: Role::Reviewer,
+        batch: None,
         size: None,
         title: format!("Review a call of {}", asked.requesting),
-        prompt: asked.prompt,
+        prompt: Some(asked.prompt),
+        // The Run it reviews for is at work.
+        gone: false,
         max_turns: Some(max_turns),
+        other_than: None,
+        shut: Vec::new(),
         review: Some(review),
     };
     start_on(hub, state, &asked.task, run, work).await
+}
+
+/// A provider whose login cannot take an audit or just lost one.
+#[derive(Debug, Clone)]
+pub(crate) struct Shut {
+    /// The provider.
+    pub provider: Provider,
+    /// Why it cannot, with what the operator can do about it; `None` when it
+    /// lost an auditor Run to a rate limit, so that it takes the audit again
+    /// only when the other provider cannot.
+    pub why: Option<String>,
+}
+
+/// How long an audit waits for a rate-limited login before the other provider
+/// takes it.
+const AUDIT_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// What keeps an audit from a login that is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// It is rate limited until then, longer than an audit waits.
+    Limited(SystemTime),
+    /// It expired, and only the operator renews it.
+    Expired,
+}
+
+/// Returns what keeps an audit from the login of `provider` with `auth` now.
+pub(crate) fn audit_hold(hub: &Hub, provider: Provider, auth: LoginAuth) -> Option<Hold> {
+    let logins = &hub.scheduler.logins;
+    match logins.rate_limited_until(provider, auth) {
+        Some(until) => (until > SystemTime::now() + AUDIT_WAIT).then_some(Hold::Limited(until)),
+        None => logins.paused(provider, auth).then_some(Hold::Expired),
+    }
+}
+
+/// What the operator does to sign `provider` in again.
+const fn sign_in(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => {
+            "make a token with claude setup-token and save it with eawf setup --claude-token"
+        }
+        Provider::Codex => "sign in with codex login",
+    }
+}
+
+/// Returns `said`, which tells how `provider` has no login, with what the
+/// operator does about it. What a missing credential says names that already.
+pub(crate) fn remedied(provider: Provider, said: &str) -> String {
+    match said.strip_prefix("login_missing: ") {
+        Some(said) => said.to_owned(),
+        None => format!("{said} ({})", sign_in(provider)),
+    }
+}
+
+/// Resolves what the auditor Run `run` of `batch`, in the repository `state`,
+/// launches, bound to `task` and awaited by `review`, as [`start_for`] does
+/// for a Run of a Task: on the route of activity `review` and role `auditor`,
+/// and not on the provider `other_than` when the other one can take it. Its
+/// prompt is empty and the caller's to set. Nothing is written.
+///
+/// A provider of `shut`, one that is not signed in and one that
+/// [`audit_hold`] holds leave the audit to the other one. When only rate
+/// limits are in the way, the login that is free first takes it and waits; of
+/// two that are free, the one that did not lose the last Run.
+///
+/// # Errors
+///
+/// As [`start_for`], and `login_missing` naming each login and its remedy when
+/// a login keeps every provider that could start from it.
+pub(crate) async fn start_audit(
+    hub: &Hub,
+    state: &RepoState,
+    run: RunKey,
+    (batch, task): (&BatchKey, &TaskKey),
+    other_than: Option<Provider>,
+    shut: &[Shut],
+    review: Review,
+) -> Result<Start, NoStart> {
+    let work = Work {
+        activity: Activity::Review,
+        role: Role::Auditor,
+        batch: None,
+        size: None,
+        title: format!("Audit {batch}"),
+        prompt: Some(String::new()),
+        gone: false,
+        max_turns: None,
+        other_than,
+        shut: shut.to_vec(),
+        review: Some(review),
+    };
+    start_on(hub, state, task, run, work).await
+}
+
+/// Returns the tool folders that the gates of `task` get after a Run on
+/// `provider` in the repository `state`, as [`start_for`] would start it now.
+///
+/// # Errors
+///
+/// Refuses a setting that is not of its form with `schema_validation_failed`,
+/// a jail that cannot start here with `jail_unavailable`, and a provider whose
+/// worker cannot start here with `driver_not_certified`.
+pub(crate) fn gate_folders(
+    hub: &Hub,
+    state: &RepoState,
+    task: &TaskKey,
+    provider: Provider,
+) -> Result<Vec<PathBuf>, Refusal> {
+    let effective = effective(&hub.workers.user_config, state.repo())?;
+    let logins = logins(&effective).map_err(|message| {
+        refusal(
+            ErrorCode::SchemaValidationFailed,
+            task.as_str(),
+            message,
+            "correct the setting, then audit again",
+        )
+    })?;
+    // A gate gets no login and no model, so neither counts.
+    let launch = route::Launch {
+        provider,
+        model: String::new(),
+        effort_requested: String::new(),
+        effort: String::new(),
+        max_turns: None,
+        fallback: None,
+    };
+    supervise::prepare(&hub.workers, &launch, ClaudeAuth::None, logins.driver)
+        .map_err(Refusal::Domain)?
+        .map(|program| program.folders)
+        .map_err(|missing| {
+            refusal(
+                ErrorCode::DriverNotCertified,
+                task.as_str(),
+                missing.to_string(),
+                "install the worker that ran the Task again, then audit again",
+            )
+        })
 }
 
 /// What one Run of a Task is started to do.
 struct Work {
     activity: Activity,
     role: Role,
+    /// The Batch the Run is created for; `None` when its Task has none then
+    /// and for a review or an audit.
+    batch: Option<BatchKey>,
     /// The Task's effort bucket, where it picks the route.
     size: Option<EffortBucket>,
     title: String,
-    prompt: String,
+    /// The whole prompt of a reviewer Run, empty for an auditor Run, whose
+    /// caller sets it later; `None` for a Run that gets the
+    /// packet of its Task.
+    prompt: Option<String>,
+    /// Whether every process of the Task's earlier Runs is known to be gone.
+    gone: bool,
     /// The turn limit in place of the route's.
     max_turns: Option<AtLeastOne>,
+    /// The provider to leave to others when the other one can take the Run.
+    other_than: Option<Provider>,
+    /// The providers that lost earlier auditor Runs, the last one last.
+    shut: Vec<Shut>,
     review: Option<Review>,
 }
 
@@ -444,13 +882,25 @@ async fn start_on(
             "correct the setting, then dispatch again",
         )
     })?;
-    let query = RouteQuery {
+    let audits = work.review.as_ref().is_some_and(Review::is_audit);
+    let mut shut = work.shut;
+    let mut review = work.review;
+    let mut query = RouteQuery {
         activity: Some(route_activity(work.activity)),
         role: work.role,
         size: work.size,
-        other_than: None,
+        other_than: shut
+            .last()
+            .map_or(work.other_than, |one| Some(one.provider)),
     };
     let mut availability = hub.workers.availability();
+    let held_back = shut.iter().filter(|one| one.why.is_some());
+    availability
+        .held
+        .extend(held_back.map(|one| (one.provider, FallbackCause::Unavailable)));
+    let now = SystemTime::now();
+    // The login of an audit that is free again first.
+    let mut limited = None;
     let mut not_launchable = None;
     let (launch, program, selector, auth) = loop {
         let resolution = route::resolve(&settings, &availability, &query);
@@ -479,7 +929,52 @@ async fn start_on(
                         // Each launch reads the credential anew; here it
                         // only has to be there.
                         match hub.workers.credential(launch.provider, auth) {
-                            Ok(_) => break (launch, program, resolution.selector, auth),
+                            Ok(_) => {
+                                let hold = audits
+                                    .then(|| audit_hold(hub, launch.provider, auth))
+                                    .flatten();
+                                let provider = launch.provider;
+                                // One that lost a Run to a limit comes last,
+                                // however short its pause is.
+                                let hold = hold.or_else(|| {
+                                    let limits = &hub.scheduler.logins;
+                                    let until = limits.rate_limited_until(provider, auth);
+                                    shut.iter()
+                                        .any(|one| one.provider == provider)
+                                        .then(|| Hold::Limited(until.map_or(now, |at| at.max(now))))
+                                });
+                                let taken = (launch.clone(), program, resolution.selector, auth);
+                                match hold {
+                                    None => break taken,
+                                    Some(Hold::Limited(until)) => {
+                                        if limited.as_ref().is_none_or(|(at, _)| until < *at) {
+                                            limited = Some((until, taken));
+                                        }
+                                    }
+                                    Some(Hold::Expired) => shut.push(Shut {
+                                        provider,
+                                        why: Some(remedied(
+                                            provider,
+                                            &format!("the login of {provider:?} expired"),
+                                        )),
+                                    }),
+                                }
+                            }
+                            Err(missing) if audits => shut.push(Shut {
+                                provider: launch.provider,
+                                why: Some(match auth {
+                                    LoginAuth::Subscription => {
+                                        remedied(launch.provider, &missing.message)
+                                    }
+                                    LoginAuth::ApiKey => format!(
+                                        "{} ({})",
+                                        remedied(launch.provider, &missing.message),
+                                        missing
+                                            .remediation
+                                            .trim_end_matches(", then dispatch again")
+                                    ),
+                                }),
+                            }),
                             // The route fell back to a provider that is not
                             // signed in here, so it goes on without it.
                             Err(missing) if launch.fallback.is_some() => {
@@ -510,9 +1005,42 @@ async fn start_on(
                 // A provider that cannot start here is held for this
                 // dispatch, so the route falls back as for an uncertified
                 // runtime.
+                if audits {
+                    query.other_than = Some(launch.provider);
+                }
                 availability
                     .held
                     .push((launch.provider, FallbackCause::Unavailable));
+            }
+            Outcome::Session { .. } | Outcome::Held { .. } if limited.is_some() => {
+                if let Some((_, taken)) = limited {
+                    if let Some(review) = &mut review {
+                        review.waits = true;
+                    }
+                    break taken;
+                }
+            }
+            Outcome::Session { .. } | Outcome::Held { .. }
+                if audits
+                    && (shut.iter().any(|one| one.why.is_some())
+                        || matches!(logins.claude, None | Some(ClaudeAuth::None))) =>
+            {
+                if matches!(logins.claude, None | Some(ClaudeAuth::None)) {
+                    let why =
+                        "no Claude login is set (set accounts.claude.auth with eawf config set)";
+                    shut.push(Shut {
+                        provider: Provider::Claude,
+                        why: Some(why.to_owned()),
+                    });
+                }
+                let why: Vec<&str> = shut.iter().filter_map(|one| one.why.as_deref()).collect();
+                return Err(refusal(
+                    ErrorCode::LoginMissing,
+                    task.as_str(),
+                    why.join("; "),
+                    "sign one of them in, then audit again",
+                )
+                .into());
             }
             Outcome::Session { cause } => return Err(NoStart::Session(cause)),
             Outcome::Held { cause } => {
@@ -547,12 +1075,17 @@ async fn start_on(
             }
         }
     };
-    Ok(Start {
+    let profile = match logins.profile {
+        JailProfile::Strict => Profile::Strict,
+        JailProfile::Standard => Profile::Standard,
+        JailProfile::Trusting => Profile::Trusting,
+    };
+    let egress = egress(&effective, state.repo(), task).await?;
+    let has_packet = work.prompt.is_none();
+    let mut start = Start {
         run,
         task: task.clone(),
-        // A Task row carries no Batch yet, and a plan that would bind its
-        // Tasks to Batches cannot be applied, so no Run knows its Batch.
-        batch: None,
+        batch: work.batch,
         title: work.title,
         driver: (launch.provider == Provider::Claude).then_some(match logins.driver {
             ClaudeDriver::Sdk => Driver::Sdk,
@@ -562,21 +1095,22 @@ async fn start_on(
         selector,
         auth,
         activity: work.activity,
-        profile: match logins.profile {
-            JailProfile::Strict => Profile::Strict,
-            JailProfile::Standard => Profile::Standard,
-            JailProfile::Trusting => Profile::Trusting,
-        },
-        egress: egress(&effective, state.repo(), task).await?,
+        profile,
+        egress,
         program,
-        prompt: work.prompt,
+        prompt: work.prompt.unwrap_or_default(),
         token_cap: logins.max_tokens,
         resume: None,
         limited: false,
         opened: None,
         retry_of: None,
-        review: work.review,
-    })
+        gone: work.gone,
+        review,
+    };
+    if has_packet {
+        start.prompt = task_packet(hub, state, &start).await?;
+    }
+    Ok(start)
 }
 
 /// Sends the control `request` names to its live Run. A cancel ends a Run
@@ -749,6 +1283,7 @@ async fn cancelled(
             .await
             .map_err(refused)?;
         queue::clear(state, run, "was cancelled").await;
+        crate::recovery::clear_doubt(state, run, "it was cancelled").await;
         return Ok(Ok(Sent {
             status,
             replayed: false,
@@ -762,40 +1297,115 @@ async fn cancelled(
     Ok(Ok(sending.settled().await))
 }
 
-/// The declared kind and effort bucket of `task`: its created row's, else
-/// `legacy` and no bucket for an imported Task.
-fn task_kind_and_bucket(index: &Index, task: &TaskKey) -> (DeclaredKind, Option<EffortBucket>) {
-    index
-        .created_rows()
-        .find_map(|row| match row {
-            EntityRow::Task(row) if row.key == *task => Some((row.kind, row.effort_bucket)),
-            EntityRow::Task(_)
-            | EntityRow::Track(_)
-            | EntityRow::Milestone(_)
-            | EntityRow::Batch(_)
-            | EntityRow::Run(_) => None,
-        })
-        .unwrap_or((DeclaredKind::Legacy, None))
+/// The row of `task` as a plan or a request wrote it; `None` when none does,
+/// as for a Task that is only imported.
+fn task_row<'i>(index: &'i Index, task: &TaskKey) -> Option<&'i TaskRow> {
+    match index.row(EntityKind::Task, task.as_str())? {
+        EntityRow::Task(row) => Some(&**row),
+        EntityRow::Track(_) | EntityRow::Milestone(_) | EntityRow::Batch(_) | EntityRow::Run(_) => {
+            None
+        }
+    }
 }
 
-/// The title of `task` and the first message of its Run, its title and
-/// intent, as the Task was created; the key stands for both when no row
-/// names it.
-fn task_prompt(index: &Index, task: &TaskKey) -> (String, String) {
-    index
-        .created_rows()
-        .find_map(|row| match row {
-            EntityRow::Task(row) if row.key == *task => Some((
-                row.title.clone(),
-                format!("{}\n\n{}", row.title, row.intent),
-            )),
-            EntityRow::Task(_)
-            | EntityRow::Track(_)
-            | EntityRow::Milestone(_)
-            | EntityRow::Batch(_)
-            | EntityRow::Run(_) => None,
+/// Builds the packet of the Task that `start` works for, from its row in
+/// `state` and from what its worktree holds now. A Task that no row names,
+/// such as one only imported, gets a packet with its key alone.
+///
+/// # Errors
+///
+/// Refuses a Task whose packet is too large with `run_admission_refused`.
+pub(crate) async fn task_packet(
+    hub: &Hub,
+    state: &RepoState,
+    start: &Start,
+) -> Result<String, Refusal> {
+    let task = &start.task;
+    let row = state.read(|index| task_row(index, task).cloned());
+    let row = row.as_ref();
+    // First, as git refuses a worktree with a link at the name of the copy.
+    let lost = crate::recovery::lost_work(state, start).await;
+    let left = left_in_worktree(state.repo(), task, start.gone).await?;
+    let runs = state
+        .load_runs()
+        .await
+        .map_err(|error| Refusal::Internal(error.to_string()))?;
+    let reason = fix::reason(state, runs, (task, &start.run), &left).await;
+    let binding = RunBinding::Task(task.clone());
+    let policy = JailPolicy::compile(start.profile, start.activity, &binding);
+    let jail = (hub.workers.confinement == Confinement::Jail).then_some(Jail {
+        policy: &policy,
+        backend: Backend::for_host(),
+        provider: match start.route.provider {
+            Provider::Claude => eawf_jail::provider::Provider::Claude,
+            Provider::Codex => eawf_jail::provider::Provider::Codex,
+        },
+        granted: &start.egress.granted,
+        git_remote: &start.egress.git_remote,
+    });
+    packet::render(&Packet {
+        task,
+        title: row.map_or("", |row| &row.title),
+        intent: row.map_or("", |row| &row.intent),
+        criteria: row.map_or(&[], |row| &row.criteria),
+        gates: row.map_or(&[], |row| &row.gates),
+        write_claims: row.map_or(&[], |row| &row.write_claims),
+        in_batch: start.batch.is_some(),
+        left: &left,
+        lost: lost.as_ref(),
+        reason: reason.as_ref(),
+        jail,
+    })
+    .map_err(|error| {
+        Refusal::Domain(DomainError {
+            code: ErrorCode::RunAdmissionRefused,
+            message: format!("{task} is not dispatched: {error}"),
+            entity_ref: Some(task.to_string()),
+            guard: Some(PACKET_SIZE.to_owned()),
+            remediation:
+                "shorten the intent, the criteria or the write claims of the Task, or split it"
+                    .to_owned(),
         })
-        .unwrap_or_else(|| (task.as_str().to_owned(), task.as_str().to_owned()))
+    })
+}
+
+/// The guard that refuses a Task whose packet no worker may be given. Another
+/// try ends the same way until the Task is another one.
+pub(crate) const PACKET_SIZE: &str = "packet_size";
+
+/// Reads what an earlier Run left in the worktree of `task` in `repo`, when
+/// it has one, as [`packet::left_files`] does with `gone`;
+/// [`worktree::ensure`] makes an unfinished one anew first. A
+/// worktree that cannot be read is logged: its Run says why when it starts.
+///
+/// # Errors
+///
+/// Answers [`Refusal::Internal`] when the reading task panicked.
+async fn left_in_worktree(repo: &Repo, task: &TaskKey, gone: bool) -> Result<Left, Refusal> {
+    let path = repo.worktree(&task.as_str().to_lowercase());
+    if !path.exists() {
+        return Ok(Left::Files(Vec::new()));
+    }
+    let (main, key) = (repo.main_root.clone(), task.clone());
+    let read = tokio::task::spawn_blocking(move || {
+        // A Run can write the files of its worktree that lead git to its
+        // configuration, so they are checked first.
+        let tree = worktree::ensure(&main, &path, &key).map_err(|error| error.to_string())?;
+        packet::left_files(&tree, gone).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| Refusal::Internal(format!("the worktree of {task}: {error}")))?;
+    Ok(match read {
+        Ok(files) => Left::Files(files),
+        Err(error) => {
+            tracing::warn!(
+                task = task.as_str(),
+                error,
+                "the files left in the Task's worktree were not listed"
+            );
+            Left::Unread
+        }
+    })
 }
 
 /// The status of `run`, `None` when no record names it.

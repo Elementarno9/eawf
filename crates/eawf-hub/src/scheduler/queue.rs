@@ -39,6 +39,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::admission::{self, MemoryShort, RESERVE_MB, REVIEWER_SLOT_MB};
+use super::audit;
 use super::login::{self, Logins};
 use crate::index::is_terminal;
 use crate::notice::{self, Cause};
@@ -48,7 +49,8 @@ use crate::ops::stalls::Stalls;
 use crate::registry::{self, Refusal};
 use crate::repo_state::RepoState;
 use crate::server::Hub;
-use crate::worker::supervise::{self, Channels, HubRun, LiveEntry, Start, hub_run};
+use crate::worker::supervise::{self, Channels, HubRun, LiveEntry, Review, Start, hub_run};
+use crate::worker::task_status::{self, RunMove};
 
 /// How often a waiting Run is asked about again when no Run ends.
 pub(super) const RETRY_EVERY: Duration = Duration::from_secs(30);
@@ -177,7 +179,7 @@ impl Scheduler {
         let estimate_mb = admission::estimate_mb(activity);
         let repo = Arc::clone(&state);
         // What the queue shows until the first pass decides the Run.
-        let wait = if start.review.is_some() {
+        let wait = if takes_the_slot(&start) {
             AdmissionWait::ReviewerSlot
         } else {
             AdmissionWait::MaxRuns
@@ -445,7 +447,7 @@ impl Scheduler {
             let paused = self
                 .logins
                 .paused(waiting.start.route.provider, waiting.start.auth);
-            let reviewer = waiting.start.review.is_some();
+            let reviewer = takes_the_slot(&waiting.start);
             let admitted = if paused {
                 Err(AdmissionWait::LoginPaused)
             } else if reviewer {
@@ -570,10 +572,19 @@ impl Drop for Admitted {
     }
 }
 
+/// Whether the Run `start` takes the reviewer slot and nothing of the pool, as
+/// the review of one call does. An auditor works as long as any other Run.
+fn takes_the_slot(start: &Start) -> bool {
+    start
+        .review
+        .as_ref()
+        .is_some_and(|review| !review.is_audit())
+}
+
 /// Starts the supervisor of the admitted Run `waiting` on its own task,
 /// after clearing its notice, ends its live entry once it returns and
-/// queues the retry Run it returns. A Run whose Task no longer waits for it
-/// is ended in place of that. A supervisor that panics lets go of the
+/// queues the retry Run it returns. A Run whose Task no longer waits for it,
+/// or an auditor whose Batch does not, is ended in place of that. A supervisor that panics lets go of the
 /// Run's worker, proxy and repository, and its Run ends FAILED.
 fn launch(hub: &Arc<Hub>, waiting: Waiting) {
     let hub = Arc::clone(hub);
@@ -597,12 +608,23 @@ fn launch(hub: &Arc<Hub>, waiting: Waiting) {
             run: run.clone(),
             _live: entry,
         };
-        match crate::recovery::in_work(&state, &start.task).await {
+        // The Task an auditor is bound to has landed, so its Batch counts.
+        let audits = start.review.as_ref().is_some_and(Review::is_audit);
+        let awaited = if audits {
+            audit::in_work(&state, &start.task).await
+        } else {
+            crate::recovery::in_work(&state, &start.task).await
+        };
+        match awaited {
             Ok(true) => {}
             Ok(false) => {
                 hub.scheduler.end(state.project(), &run);
                 let stamp = controls.take_cancel();
-                let (code, message) = moved_on(&start.task);
+                let (code, message) = if audits {
+                    audit::moved_on()
+                } else {
+                    moved_on(&start.task)
+                };
                 match end_unstarted(&hub, &state, &run, code, message, stamp.as_ref()).await {
                     Ok(ended) => {
                         status.send_replace(ended);
@@ -721,7 +743,8 @@ const SUPERVISOR_FAILED: &str = "supervisor_failed";
 /// Ends the Run `run` of `state`, whose supervisor panicked: a `run.error`
 /// with code [`SUPERVISOR_FAILED`], then FAILED with no exit class, unless
 /// the Run ended before. A defect of the hub is no infrastructure ending, so
-/// the Run gets no retry that could fail the same way.
+/// the Run gets no retry that could fail the same way, and its Task fails
+/// with it.
 ///
 /// Returns the status the Run has then.
 ///
@@ -752,6 +775,7 @@ async fn fail_unsupervised(state: &RepoState, run: &RunKey) -> Result<RunStatus,
             })?
             .await?;
     }
+    task_status::follow(state, &alone, run, RunMove::Failed).await?;
     Ok(RunStatus::Failed)
 }
 
@@ -775,13 +799,13 @@ pub(crate) async fn ended(
 /// Ends the Run `run` of `state`, which has no worker, for the cancel
 /// `stamp` or, without one, for the hub, under the repository's mutation
 /// guard `alone`: CANCELLED with the request it answers, unless the Run
-/// ended before.
+/// ended before. Its Task is PLANNED again.
 ///
 /// Returns the status the Run has then.
 ///
 /// # Errors
 ///
-/// Returns the store's refusal of the `run` stream or the record.
+/// Returns the store's refusal of the `run` stream or a record.
 pub(crate) async fn cancel_unstarted(
     state: &RepoState,
     alone: &tokio::sync::MutexGuard<'_, ()>,
@@ -799,6 +823,7 @@ pub(crate) async fn cancel_unstarted(
             body: Body::RunStatus(set),
         })?
         .await?;
+    task_status::follow(state, alone, run, RunMove::Cancelled).await?;
     Ok(RunStatus::Cancelled)
 }
 
@@ -824,15 +849,36 @@ pub(crate) async fn is_worker_gone(
 /// hub or the last one filed; `what` names the end of the wait, such as
 /// `started`. A notice that cannot be cleared is logged.
 pub(crate) async fn clear(state: &RepoState, run: &RunKey, what: &str) {
-    if let Err(error) = cleared(state, run, what).await {
+    let subject = run_urn(state.project(), run);
+    let text = format!("{run} {what}");
+    if let Err(error) = cleared(state, Cause::AdmissionWaiting, subject, text).await {
         tracing::error!(run = run.as_str(), %error, "the admission_waiting notice was not cleared");
     }
 }
 
-/// [`clear`], with its error.
-async fn cleared(state: &RepoState, run: &RunKey, what: &str) -> Result<(), String> {
-    let subject = run_urn(state.project(), run).map_err(|error| error.to_string())?;
-    let key = notice::key(Cause::AdmissionWaiting, Some(&subject));
+/// Clears the `retry_not_written` notice of `task`, if one stands, as the
+/// new Run `run` works for it. A notice that cannot be cleared is logged.
+pub(crate) async fn clear_missing_retry(state: &RepoState, task: &TaskKey, run: &RunKey) {
+    let subject = task_urn(state.project(), task);
+    let text = format!("{run} was created for {task}");
+    if let Err(error) = cleared(state, Cause::RetryNotWritten, subject, text).await {
+        tracing::error!(task = task.as_str(), %error, "the retry_not_written notice was not cleared");
+    }
+}
+
+/// Clears the notice of `cause` about `subject` with `text`, if one stands.
+///
+/// # Errors
+///
+/// Returns why the URN does not form or the store refused the record.
+pub(crate) async fn cleared(
+    state: &RepoState,
+    cause: Cause,
+    subject: Result<Urn, UrnError>,
+    text: String,
+) -> Result<(), String> {
+    let subject = subject.map_err(|error| error.to_string())?;
+    let key = notice::key(cause, Some(&subject));
     let stands = state.read(|index| {
         index
             .runs_loaded()
@@ -843,8 +889,8 @@ async fn cleared(state: &RepoState, run: &RunKey, what: &str) -> Result<(), Stri
     }
     let cleared = Notice {
         key,
-        code: Cause::AdmissionWaiting.as_str().to_owned(),
-        text: format!("{run} {what}"),
+        code: cause.as_str().to_owned(),
+        text,
         subject: Some(subject),
         cleared: true,
     };
@@ -883,6 +929,16 @@ pub(crate) fn run_urn(project: &ProjectCode, run: &RunKey) -> Result<Urn, UrnErr
         project: project.clone(),
         repository: project.clone(),
         key: EntityKey::Run(run.clone()),
+    })
+}
+
+/// The URN of `task` in the repository `project`, in its collapsed form.
+pub(crate) fn task_urn(project: &ProjectCode, task: &TaskKey) -> Result<Urn, UrnError> {
+    Urn::new(UrnTarget::Entity {
+        workspace: project.clone(),
+        project: project.clone(),
+        repository: project.clone(),
+        key: EntityKey::Task(task.clone()),
     })
 }
 
@@ -1226,6 +1282,242 @@ mod run_tests {
         assert_eq!(errors[0]["code"], "task_moved_on", "{errors:?}");
         assert_eq!(fixture.queue().await?["runs"], serde_json::json!([]));
         Ok(())
+    }
+
+    /// Makes the waiting Run `run` of `fixture` the review of a call, or the
+    /// auditor of a Batch when `audits`.
+    fn reviews(
+        fixture: &Fixture,
+        run: &str,
+        audits: bool,
+    ) -> Result<tokio::sync::oneshot::Receiver<Option<String>>, Box<dyn std::error::Error>> {
+        let (summary, answer) = tokio::sync::oneshot::channel();
+        let tree = audits.then(|| eawf_git::worktree::TaskWorktree {
+            path: fixture.main.join("audit"),
+            branch: "audit".to_owned(),
+            git_dir: fixture.main.join(".git/worktrees/audit"),
+        });
+        let mut inner = fixture.hub.scheduler.lock();
+        let waiting = inner
+            .waiting
+            .iter_mut()
+            .find(|waiting| waiting.start.run.as_str() == run)
+            .ok_or("the Run does not wait")?;
+        waiting.start.review = Some(crate::worker::supervise::Review {
+            of: run.parse()?,
+            tree,
+            greeted: std::sync::Arc::default(),
+            waits: false,
+            lost: std::sync::Arc::default(),
+            summary,
+        });
+        Ok(answer)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_is_reviewed_while_an_auditor_is_live() -> TestResult {
+        let fixture = Fixture::new("report", SUBSCRIPTION, 2, SHORT_MB).await?;
+        fixture.dispatch(&task(1)).await?;
+        fixture.dispatch(&task(2)).await?;
+        let _audit = reviews(&fixture, "RUN-00000001", true)?;
+        let _review = reviews(&fixture, "RUN-00000002", false)?;
+
+        assert_eq!(started(&fixture)?, 2);
+
+        let inner = fixture.hub.scheduler.lock();
+        let slots: Vec<bool> = inner.live.values().map(|live| live.reviewer).collect();
+        assert_eq!(slots, [false, true], "only the review takes the slot");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_auditor_waits_for_memory_as_any_run_of_the_pool() -> TestResult {
+        let fixture = Fixture::new("report", SUBSCRIPTION, 1, SHORT_MB).await?;
+        fixture.dispatch(&task(1)).await?;
+        let _audit = reviews(&fixture, "RUN-00000001", true)?;
+        let scheduler = &fixture.hub.scheduler;
+        let mut reading = scheduler.reading(&fixture.hub.workers.user_config)?;
+
+        let decided = scheduler.decide(&fixture.hub, &mut reading, false);
+
+        assert!(decided.started.is_empty());
+        assert_eq!(
+            scheduler.lock().waiting[0].wait,
+            super::AdmissionWait::Memory
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_review_of_a_task_that_moved_on_does_not_start() -> TestResult {
+        for (audits, code) in [(false, "task_moved_on"), (true, "audit_moved_on")] {
+            let fixture = Fixture::new("report", SUBSCRIPTION, 1, SHORT_MB).await?;
+            fixture.dispatch(&task(1)).await?;
+            let run = first_waiting(&fixture).await?;
+            // The Task is in no Batch, so no audit of it goes on.
+            let answer = reviews(&fixture, &run, audits)?;
+            let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+                .await
+                .map_err(|refusal| format!("{refusal:?}"))?;
+            let moved = eawf_store::record::TaskStatusSet {
+                task: task(1).parse()?,
+                status: eawf_model::status::TaskStatus::Deferred,
+                request: None,
+            };
+            state
+                .submit(eawf_store::log::NewRecord {
+                    actor: "hub".to_owned(),
+                    body: eawf_store::record::Body::TaskStatus(moved),
+                })?
+                .await?;
+
+            fixture.set_memory_mb(PLENTY_MB);
+            fixture.hub.scheduler.admit(&fixture.hub).await;
+
+            reaches(&fixture, &run, "CANCELLED").await?;
+            assert!(answer.await.is_err(), "{code}: it came to decide");
+            assert!(fixture.of("run.open")?.is_empty(), "{code}");
+            assert_eq!(fixture.of("run.error")?[0]["code"], code);
+        }
+        Ok(())
+    }
+
+    /// The provider an audit of work on Claude starts on, with both signed in,
+    /// and whether it waits for that login, after the providers `lost` each lost
+    /// an auditor to a rate limit.
+    async fn audit_route(
+        fixture: &Fixture,
+        lost: &[Provider],
+    ) -> Result<(Provider, bool), Box<dyn std::error::Error>> {
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let (summary, _answer) = tokio::sync::oneshot::channel();
+        let review = crate::worker::supervise::Review {
+            of: "RUN-00000001".parse()?,
+            tree: Some(eawf_git::worktree::TaskWorktree {
+                path: fixture.main.join("audit"),
+                branch: "audit".to_owned(),
+                git_dir: fixture.main.join(".git/worktrees/audit"),
+            }),
+            greeted: std::sync::Arc::default(),
+            waits: false,
+            lost: std::sync::Arc::default(),
+            summary,
+        };
+        let shut: Vec<_> = lost
+            .iter()
+            .map(|provider| crate::ops::dispatch::Shut {
+                provider: *provider,
+                why: None,
+            })
+            .collect();
+        let start = crate::ops::dispatch::start_audit(
+            &fixture.hub,
+            &state,
+            "RUN-00000009".parse()?,
+            (&"BAT-0001".parse()?, &task(1).parse()?),
+            Some(Provider::Claude),
+            &shut,
+            review,
+        )
+        .await
+        .map_err(|no_start| format!("{no_start:?}"))?;
+        let waits = start.review.is_some_and(|review| review.waits);
+        Ok((start.route.provider, waits))
+    }
+
+    /// For how long the Codex and the Claude login are limited, the providers
+    /// that lost an auditor to a limit, and what [`audit_route`] gives then.
+    type Limits<'a> = (
+        Option<Duration>,
+        Option<Duration>,
+        &'a [Provider],
+        (Provider, bool),
+    );
+
+    /// Checks the route of an audit under each of `cases` in one hub, where a
+    /// pause only ever gets longer.
+    async fn audit_routes(cases: &[Limits<'_>]) -> TestResult {
+        let layer = format!("{SUBSCRIPTION}[accounts.codex]\nauth = \"subscription\"\n");
+        let fixture = Fixture::with("report", &layer, 1, PLENTY_MB, |workers| {
+            workers.certified = vec![Provider::Claude, Provider::Codex];
+        })
+        .await?;
+        let login = fixture.hub.workers.operator_home.join(".codex");
+        std::fs::create_dir_all(&login)?;
+        std::fs::write(login.join("auth.json"), "{\"tokens\": {}}")?;
+        let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        let at = |wait: Duration| {
+            let until = std::time::SystemTime::now() + wait;
+            until
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_secs())
+        };
+        let logins = &fixture.hub.scheduler.logins;
+        let auth = LoginAuth::Subscription;
+        for (codex, claude, lost, expected) in cases {
+            if let Some(wait) = codex {
+                let limits = serde_json::json!({
+                    "method": "account/rateLimits/updated",
+                    "params": {"rateLimits": {
+                        "rateLimitReachedType": "rate_limit_reached",
+                        "primary": {"usedPercent": 100, "resetsAt": at(*wait)?},
+                    }},
+                });
+                crate::scheduler::login::observe(logins, &state, Provider::Codex, auth, &limits)
+                    .await;
+            }
+            if let Some(wait) = claude {
+                let event = serde_json::json!({
+                    "type": "rate_limit_event",
+                    "rate_limit_info": {"status": "rejected", "resetsAt": at(*wait)?},
+                });
+                crate::scheduler::login::observe(logins, &state, Provider::Claude, auth, &event)
+                    .await;
+            }
+            assert_eq!(logins.paused(Provider::Codex, auth), codex.is_some());
+            assert_eq!(logins.paused(Provider::Claude, auth), claude.is_some());
+            let route = audit_route(&fixture, lost).await?;
+            let case = format!("codex {codex:?}, claude {claude:?}, lost {lost:?}");
+            assert_eq!(route, *expected, "{case}");
+        }
+        Ok(())
+    }
+
+    const MINUTE: Option<Duration> = Some(Duration::from_secs(60));
+    const HOUR: Option<Duration> = Some(Duration::from_secs(3600));
+    const TWO_HOURS: Option<Duration> = Some(Duration::from_secs(7200));
+    const LOST_BY_BOTH: [Provider; 2] = [Provider::Claude, Provider::Codex];
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_audit_leaves_a_login_that_is_limited_beyond_its_wait() -> TestResult {
+        let on_codex = [Provider::Codex];
+        audit_routes(&[
+            (None, None, &[], (Provider::Codex, false)),
+            // A lost Run sends the audit away whatever the pause is.
+            (None, None, &on_codex, (Provider::Claude, false)),
+            // Both lost one: the login that is free first, then the other.
+            (None, None, &LOST_BY_BOTH, (Provider::Claude, true)),
+            (MINUTE, None, &[], (Provider::Codex, false)),
+            (MINUTE, None, &on_codex, (Provider::Claude, false)),
+            (MINUTE, None, &LOST_BY_BOTH, (Provider::Claude, true)),
+            (HOUR, None, &[], (Provider::Claude, false)),
+            (HOUR, TWO_HOURS, &[], (Provider::Codex, true)),
+        ])
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_audit_waits_for_the_login_that_is_free_first() -> TestResult {
+        audit_routes(&[
+            (None, MINUTE, &[Provider::Claude], (Provider::Codex, false)),
+            (None, MINUTE, &LOST_BY_BOTH, (Provider::Codex, true)),
+            (TWO_HOURS, HOUR, &[], (Provider::Claude, true)),
+        ])
+        .await
     }
 
     /// One admission decision over plenty of memory, with nothing between it

@@ -535,6 +535,8 @@ async fn serve_until_idle<L: crate::transport::Listener>(
         scheduler: crate::scheduler::queue::Scheduler::new(eawf_platform::memory::available_bytes),
     }));
     crate::recovery::at_boot(&hub).await;
+    // The Batches go on from what recovery left.
+    crate::scheduler::batch::at_boot(&hub).await;
     let repos = Arc::clone(&hub.repos);
     tokio::select! {
         () = crate::server::serve_until_idle(listener, hub, IDLE_EXIT) => {

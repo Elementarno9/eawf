@@ -468,7 +468,6 @@ test("judge: classifies tier 0 calls as inside and sends nothing for them", asyn
     ["Read", { file_path: "/etc/hosts" }],
     ["WebFetch", { url: "https://example.org/", prompt: "read" }],
     ["WebSearch", { query: "docs" }],
-    ["mcp__eawf__egress_request", { host: "example.org", port: 443, purpose: "docs" }],
   ];
   for (const [tool, input] of inside) {
     assert.deepEqual(await canUseTool(tool, input, { signal }), { behavior: "allow" }, tool);
@@ -481,6 +480,7 @@ test("judge: classifies tier 0 calls as inside and sends nothing for them", asyn
     ["Bash", "git branch -D old", "git.write"],
     ["Write", "/etc/hosts", "fs.outside_writable"],
     ["CronCreate", "x", "guard.unjudged"],
+    ["mcp__eawf__egress_request", "x", "guard.unjudged"],
   ];
   for (const [tool, value, expected] of crossing) {
     const input = tool === "Bash" ? { command: value } : { file_path: value };
@@ -627,12 +627,12 @@ test("judge: holds guard requests until hello is written", async (t) => {
   link.request({ ...judge, input_digest: "sha256:0" }, (reply) => replies.push(reply));
   assert.deepEqual(written, [], "nothing goes out before hello");
   link.open();
-  link.request({ kind: "tool.call", operation: "path.request", params: {} }, () => undefined);
+  link.request({ ...judge, input_digest: "sha256:1" }, () => undefined);
   assert.deepEqual(
     written.map((message) => [message.kind, message.id]),
     [
       ["guard.judge", 1],
-      ["tool.call", 2],
+      ["guard.judge", 2],
     ],
   );
   link.answer({ answer: 1, reply: { judgement: { decision: "allow", rule_id: "deps.add" } } });
@@ -643,42 +643,17 @@ test("judge: holds guard requests until hello is written", async (t) => {
 });
 
 // The steps of the steer test: the hub steers `next`, interrupts, then
-// steers `now`, and the agent calls an eawf tool. Each step marks where it
-// is with a line the worker relays, at which the stub hub sends the next.
+// steers `now`. Each step marks where it is with a line the worker relays,
+// at which the stub hub sends the next.
 const STEER_STEPS = [
   { wait: "user", then: [marker("after-next")] },
   { wait: "interrupt", then: [interrupted("after-interrupt")] },
   { wait: "interrupt", then: [interrupted("after-now-interrupt")] },
   { wait: "user" },
-  {
-    ask: {
-      subtype: "mcp_message",
-      server_name: "eawf",
-      message: {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "0" } },
-      },
-    },
-  },
-  {
-    ask: {
-      subtype: "mcp_message",
-      server_name: "eawf",
-      message: {
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/call",
-        params: { name: "egress_request", arguments: { host: "docs.rs", port: 443, purpose: "read the docs" } },
-      },
-    },
-  },
 ];
 
-test("steer: queues next, interrupts before now, interrupts, and forwards an eawf tool call", { timeout: E2E_TIMEOUT_MS }, async (t) => {
+test("steer: queues next, interrupts before now, and interrupts", { timeout: E2E_TIMEOUT_MS }, async (t) => {
   const first = transcript().prefix.at(-1).uuid;
-  const toolCalls = [];
   const run = await worker(t, STEER_STEPS, (message, answer) => {
     if (message.kind === "event" && message.payload.uuid === first) {
       answer({ kind: "steer", priority: "next", text: "Also run the linter." });
@@ -686,9 +661,6 @@ test("steer: queues next, interrupts before now, interrupts, and forwards an eaw
       answer({ kind: "interrupt" });
     } else if (message.kind === "event" && message.payload.uuid === "after-interrupt") {
       answer({ kind: "steer", priority: "now", text: "Stop and report." });
-    } else if (message.kind === "tool.call") {
-      toolCalls.push(message);
-      answer({ answer: message.id, reply: { result: { granted: true } } });
     }
   });
   keepLines(run);
@@ -709,55 +681,12 @@ test("steer: queues next, interrupts before now, interrupts, and forwards an eaw
     .filter(([message]) => message.type === "control_request" && message.request.subtype === "interrupt");
   assert.equal(interrupts.length, 2, "one for interrupt, one for steer now");
   assert.ok(interrupts[1][1] < stdin.indexOf(users[2]), "steer now interrupts the turn first");
-  assert.deepEqual(toolCalls, [
-    {
-      kind: "tool.call",
-      id: toolCalls[0]?.id,
-      operation: "egress.request",
-      params: { host: "docs.rs", port: 443, purpose: "read the docs" },
-    },
-  ]);
-  const toolAnswer = log.find((record) => record.step === 5).answer.response.mcp_response;
-  assert.deepEqual(toolAnswer.result.content, [{ type: "text", text: JSON.stringify({ granted: true }) }]);
   assert.equal(
     run.lines.filter((message) => message.kind === "event" && message.payload.type === "result").length,
     3,
     "the two interrupted turns' results are relayed, and the last ends the Run",
   );
   assert.deepEqual(run.lines.at(-1), { kind: "report", report: REPORT });
-});
-
-test("steer: answers an eawf tool call the hub refuses as a tool error", { timeout: E2E_TIMEOUT_MS }, async (t) => {
-  const steps = [
-    STEER_STEPS[4],
-    {
-      ask: {
-        subtype: "mcp_message",
-        server_name: "eawf",
-        message: {
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: { name: "path_request", arguments: { path: "/opt/sdk", purpose: "read headers" } },
-        },
-      },
-    },
-  ];
-  const toolCalls = [];
-  const run = await worker(t, steps, (message, answer) => {
-    if (message.kind === "tool.call") {
-      toolCalls.push(message);
-      answer({ answer: message.id, reply: { refusal: REFUSAL } });
-    }
-  });
-  assert.equal(run.status, 0, run.stderr);
-  assert.deepEqual(
-    toolCalls.map((message) => [message.operation, message.params]),
-    [["path.request", { path: "/opt/sdk", purpose: "read headers" }]],
-  );
-  const result = run.log().find((record) => record.step === 1).answer.response.mcp_response.result;
-  assert.equal(result.isError, true);
-  assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify(REFUSAL) }]);
 });
 
 // The uuids of the results the worker relayed, in order.

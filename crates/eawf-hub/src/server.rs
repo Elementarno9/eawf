@@ -86,18 +86,31 @@ impl HubParts {
     /// The parts of a hub run by `owner` over `repos` and `registry`, with
     /// every other field at its default: every operation of
     /// [`crate::ops::TABLES`] served, started now, the workers of the
-    /// registry's instance for the operator this process runs as, and an
-    /// empty admission queue reading this machine's available memory.
+    /// registry's instance, and an empty admission queue reading this machine's
+    /// available memory.
+    ///
+    /// The workers belong to an operator who is signed in nowhere: their home
+    /// and settings lie in the hub home, and of the environment they have the
+    /// `PATH` alone. A hub for the operator this process runs as states
+    /// [`crate::worker::supervise::Workers::host`] itself.
     #[must_use]
     pub fn new(
         owner: PeerIdentity,
         repos: Arc<crate::repo_state::Repos>,
         registry: crate::registry::RegistryTask,
     ) -> Self {
+        let identity = registry.identity();
+        let nobody = eawf_layout::User {
+            system: eawf_layout::System::host(),
+            env: [("EAWF_HOME", &identity.hub_home)].into_iter().collect(),
+            home: identity.hub_home.join("operator"),
+        };
+        let env = std::env::var_os("PATH").map(|path| ("PATH".into(), path));
+        let env = env.into_iter().collect();
         Self {
             owner,
             dispatch: Dispatch::new(&crate::ops::TABLES),
-            workers: crate::worker::supervise::Workers::host(registry.identity()),
+            workers: crate::worker::supervise::Workers::new(identity, &nobody, env),
             scheduler: crate::scheduler::queue::Scheduler::new(
                 eawf_platform::memory::available_bytes,
             ),
@@ -479,6 +492,16 @@ mod tests {
             repos,
             registry,
         )));
+        // Nothing of the user who runs the tests, so no login of theirs.
+        let workers = &hub.workers;
+        for place in [
+            &workers.operator_home,
+            &workers.user_config,
+            &workers.claude_token,
+        ] {
+            assert!(place.starts_with(home.path()), "{}", place.display());
+        }
+        assert!(workers.env.keys().all(|name| name == "PATH"));
 
         let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "daemon.ping", "params": {}});
         let line = answer(&hub, ping.to_string().as_bytes())

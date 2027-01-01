@@ -5,23 +5,24 @@
 use std::error::Error;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
 use eawf_layout::{
     CacheFile, CacheKind, Class, Env, GITATTRIBUTES_BLOCK, GITIGNORE_BLOCK, LocalKind, PathClass,
-    Repo, RuntimeFile, RuntimeKind, classify,
+    Repo, RuntimeFile, RuntimeKind, classify, evidence_file_name,
 };
 
 /// A test that stops at the first fixture step that fails.
 type TestResult = Result<(), Box<dyn Error>>;
 
-const LOCAL_KINDS: [LocalKind; 5] = [
+const LOCAL_KINDS: [LocalKind; 6] = [
     LocalKind::Research,
     LocalKind::Spikes,
     LocalKind::Release,
     LocalKind::Reports,
     LocalKind::Archive,
+    LocalKind::Evidence,
 ];
 
 const RUNTIME_KINDS: [RuntimeKind; 13] = [
@@ -64,6 +65,7 @@ fn local_dir(kind: LocalKind) -> &'static str {
         LocalKind::Release => "release",
         LocalKind::Reports => "reports",
         LocalKind::Archive => "archive",
+        LocalKind::Evidence => "evidence",
     }
 }
 
@@ -435,7 +437,7 @@ fn paths_cache_path_names_the_cache_folder_and_creates_nothing() -> TestResult {
 }
 
 #[test]
-fn paths_local_kinds_are_exactly_the_five_agent_folders() -> TestResult {
+fn paths_local_kinds_are_exactly_the_six_agent_folders() -> TestResult {
     let scratch = Scratch::new("kinds")?;
     let repo = Repo {
         main_root: scratch.path("main"),
@@ -471,7 +473,7 @@ fn paths_local_kinds_are_exactly_the_five_agent_folders() -> TestResult {
     assert_eq!(
         names,
         [
-            "archive", "cache", "release", "reports", "research", "runtime", "spikes"
+            "archive", "cache", "evidence", "release", "reports", "research", "runtime", "spikes"
         ]
     );
     Ok(())
@@ -601,4 +603,60 @@ fn local_modes_follow_the_tier_under_a_permissive_umask() -> TestResult {
         }
     }
     Ok(())
+}
+
+/// 64 digits that tell texts of different lengths apart, for a digest.
+fn digits(bytes: &[u8]) -> String {
+    format!("{:064x}", bytes.len())
+}
+
+#[test]
+fn evidence_file_names_stay_in_their_folder_and_differ() {
+    let long = "a".repeat(400);
+    let longer = "a".repeat(401);
+    let ids = [
+        "lint",
+        "Lint",
+        "../lint",
+        "..",
+        ".",
+        "",
+        "/etc/passwd",
+        "a/b",
+        "a%2fb",
+        "a\\b",
+        "a\0b",
+        "a\nb",
+        "\u{e9}",
+        "c:x",
+        &long,
+        &longer,
+    ];
+    let mut names: Vec<String> = ids
+        .iter()
+        .map(|id| evidence_file_name(id, digits))
+        .collect();
+    for name in &names {
+        let steps: Vec<_> = Path::new(name).components().collect();
+        assert!(
+            matches!(steps[..], [Component::Normal(only)] if only == name.as_str()),
+            "{name}"
+        );
+        assert!(name.is_ascii() && name.len() <= 200, "{name}");
+    }
+    assert_eq!(names[0], "lint.txt");
+    assert_eq!(names[2], "..%2flint.txt");
+    assert_eq!(names[12], "%c3%a9.txt");
+    assert_eq!(names[14], format!("{}%.{:064x}.txt", "a".repeat(114), 400));
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), ids.len());
+}
+
+#[test]
+fn evidence_file_name_is_cut_only_past_its_longest_length() {
+    let whole = "a".repeat(180);
+    assert_eq!(evidence_file_name(&whole, digits), format!("{whole}.txt"));
+    let cut = evidence_file_name(&"a".repeat(181), digits);
+    assert_eq!(cut, format!("{}%.{:064x}.txt", "a".repeat(114), 181));
 }

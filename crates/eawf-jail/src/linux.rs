@@ -176,13 +176,30 @@ pub fn scope_pattern(instance: &Instance, project: &ProjectCode, run: &RunKey) -
     format!("eawf-{}-{project}.{run}-*.scope", instance.as_str())
 }
 
+/// Keeps `systemd-run` from expanding variables. One before version 254 does
+/// not know the option and refuses it.
+const KEEP_DOLLAR: &str = "--expand-environment=no";
+
+/// Whether `systemd-run` may change `arg`, as systemd.service(5) says: it takes
+/// a word that begins with `$` for a variable, and `${NAME}` and `$$` anywhere.
+/// Another `$`, as in the `"$ref"` of the report schema a worker is given,
+/// stays, and its launch needs no option an older systemd refuses.
+#[must_use]
+pub fn is_expanded(arg: &OsStr) -> bool {
+    let bytes = arg.as_encoded_bytes();
+    bytes.starts_with(b"$") || bytes.windows(2).any(|two| two == b"${" || two == b"$$")
+}
+
 impl RunJail {
     /// Returns the whole command line that starts `program` with `args`
     /// in the jail: `systemd-run --user --scope` named [`RunJail::scope`]
     /// with the limits, then
     /// `/usr/bin/bwrap` with the mounts, namespaces and working directory
     /// in their fixed order, then the program. The command line holds no
-    /// variable value, so no secret shows in a process listing.
+    /// variable value, so no secret shows in a process listing. `systemd-run`
+    /// puts variables of the hub into the command line it gets, so where it
+    /// would, [`KEEP_DOLLAR`] tells it not to: a value would show in that
+    /// listing, and the program would get another argument.
     #[must_use]
     pub fn argv(&self, program: &OsStr, args: &[OsString]) -> Vec<OsString> {
         let mut argv = Vec::new();
@@ -289,6 +306,9 @@ impl RunJail {
         }
         argv.push(program.to_owned());
         argv.extend(args.iter().cloned());
+        if argv.iter().any(|arg| is_expanded(arg)) {
+            argv.insert(4, KEEP_DOLLAR.into());
+        }
         argv
     }
 
@@ -1391,6 +1411,30 @@ mod tests {
         let argv = self::argv(&small);
         assert_eq!(argv.get(6).map(String::as_str), Some("MemoryMax=67108864"));
         assert_eq!(argv.get(10).map(String::as_str), Some("TasksMax=64"));
+        Ok(())
+    }
+
+    #[test]
+    fn linux_argv_keeps_systemd_run_from_expanding_a_dollar_sign() -> TestResult {
+        use super::KEEP_DOLLAR;
+
+        let mut jail = jail(api_key())?;
+        let argv = |jail: &RunJail, arg: &str| jail.argv(OsStr::new("sh"), &[arg.into()]);
+        let plain = argv(&jail, "plain");
+        assert_eq!(plain[4], "--unit=eawf-test-RUN-00000042-7");
+        assert!(!plain.contains(&KEEP_DOLLAR.into()));
+        for arg in [r##"{"$ref":"#/$defs/A"}"##, "a $NAME", "a$"] {
+            let kept = argv(&jail, arg);
+            assert_eq!(kept[..kept.len() - 1], plain[..plain.len() - 1], "{arg}");
+        }
+        for arg in ["$NAME", "$(id)", "echo ${NAME}", "echo $$"] {
+            let mut kept = argv(&jail, arg);
+            assert_eq!(kept.pop(), Some(arg.into()));
+            assert_eq!(kept.remove(4), KEEP_DOLLAR, "{arg}");
+            assert_eq!(kept, plain[..plain.len() - 1], "{arg}");
+        }
+        jail.main_checkout = root().join("${NAME}");
+        assert_eq!(argv(&jail, "plain")[4], KEEP_DOLLAR);
         Ok(())
     }
 

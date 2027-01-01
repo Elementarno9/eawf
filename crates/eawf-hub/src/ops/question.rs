@@ -4,35 +4,35 @@
 //! selects without one. A list holds the sets the hub opened, and the
 //! imported pending actions and open questions as their legacy rows.
 //!
-//! `question.answer` answers the login question, the only one with a seal
-//! effect built. It writes the setting first and seals second: a hub that
-//! stops between the two leaves the question waiting, and the same request
-//! sent again writes the same value and seals it. The seal is a second
-//! `question.set` record, which replaces the set in the index. The pause
-//! that waits on the question sees it sealed and ends for every
-//! repository of the hub.
+//! `question.answer` answers any question the hub opened. [`seal`] files
+//! the answers as a second `question.set` record, which replaces the set in
+//! the index, and has [`effect`] run what an answer starts: what cannot
+//! take place is found before the record is written, so its question stays
+//! waiting. The pause that waits on a login question sees it sealed and
+//! ends for every repository of the hub.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use eawf_model::error::{DomainError, ErrorCode};
 use eawf_model::keys::{Digest, ProjectCode, QuestionKey, QuestionSetKey};
 use eawf_model::question::{
-    Channel, Gate, OnSeal, Question, QuestionSet, QuestionStatus, Resolution, ResolvedBy, Shown,
-    ShownDisplay, ShownExplanation, Via,
+    Channel, Dependency, OnSeal, OptionEffect, Question, QuestionKind, QuestionSet, QuestionStatus,
+    Resolution, ResolvedBy, Select, Shown, ShownDisplay, ShownExplanation, Via,
 };
 use eawf_model::question_read::{
     LegacyQuestion, ListedQuestions, OpenOutcome, OpenedSet, QuestionAnswer, QuestionAnswerParams,
     QuestionFilter, QuestionOpenAnswer, QuestionOpenParams, QuestionReadParams, QuestionView,
 };
 use eawf_store::error::StoreError;
-use eawf_store::log::NewRecord;
+use eawf_store::log::{NewRecord, STATE_BODY_CAP};
 use eawf_store::record::{Body, QuestionSetOpened, RequestStamp};
 use serde_json::json;
+use tokio::sync::MutexGuard;
 
-use super::config;
 use super::domain::{Stop, refused, stamped};
-use super::{Call, Method, Reply, result, validated};
+use super::effect::{self, Prepared};
+use super::{Call, Method, Reply, config, result, validated};
 use crate::idempotency::prior;
 use crate::index::Index;
 use crate::ops::read::question_records;
@@ -59,13 +59,10 @@ pub const METHODS: &[Method] = &[
 ];
 
 /// The operation that opens a question set.
-const OPEN: &str = "question.open";
+pub(crate) const OPEN: &str = "question.open";
 
 /// The operation that answers a question.
 const ANSWER: &str = "question.answer";
-
-/// The provider whose login the login question sets.
-const LOGIN_PROVIDER: &str = "claude";
 
 /// The actor of the record that opens a set: the hub writes it for the
 /// asker the set names.
@@ -75,24 +72,39 @@ const HUB_ACTOR: &str = "hub";
 const SET_PREFIX: &str = "QSET-";
 const QUESTION_PREFIX: &str = "ACT-";
 
-/// Opens the set of the request under its idempotency key.
+/// The bytes an answer without a note adds to the record of its set, with
+/// room to spare.
+const ANSWER_ROOM: usize = 1024;
+
+/// Opens the set of the request under its idempotency key. A client asks
+/// only for choices: the hub alone opens an approval and a question whose
+/// answer makes the hub act.
 fn open(call: Call) -> Reply {
     Box::pin(async move {
         let (request, stamp) =
             stamped::<QuestionOpenParams>(OPEN, call.params, |request| &request.idempotency_key)?;
+        if let Some(question) = request.questions.iter().find(|question| {
+            question.kind == QuestionKind::Approval
+                || !matches!(
+                    question.on_seal,
+                    OnSeal::None {} | OnSeal::RecordDecision { .. }
+                )
+        }) {
+            let stop = usage(
+                question.key.as_str(),
+                format!(
+                    "{} is an approval or starts an effect, and only the hub opens those",
+                    question.key
+                ),
+                "ask a fork or a decision with on_seal None or RecordDecision, or run the verb that needs the approval",
+            );
+            return refused(OPEN, stop);
+        }
         match opened(&call.hub, request, stamp).await {
             Ok(answer) => result(&answer),
             Err(stop) => refused(OPEN, stop),
         }
     })
-}
-
-/// What `question.open` found under the repository's mutation guard.
-enum Decided {
-    /// The set an earlier request under the same key opened.
-    Replay(QuestionOpenAnswer),
-    /// The record to write.
-    Write(Box<QuestionSetOpened>),
 }
 
 /// Opens the set of `request`, stamped `stamp`, in the repository its `cwd`
@@ -118,9 +130,8 @@ pub(crate) async fn opened(
 ///
 /// # Errors
 ///
-/// Stops with the refusal of a set that fails [`QuestionSet::validate`] or
-/// holds a question that is not waiting, of an idempotency key used for
-/// another request, and of the store when the record is not written.
+/// Stops with the refusal of an idempotency key used for another request,
+/// and as [`filed`] does.
 pub(crate) async fn opened_in(
     state: &RepoState,
     request: QuestionOpenParams,
@@ -133,40 +144,97 @@ pub(crate) async fn opened_in(
         .load_runs_locked(&alone)
         .await
         .map_err(|error| store_refusal(state, &error))?;
-    let decided = state.read(|index| -> Result<Decided, Stop> {
-        if let Some(receipt) = prior(index, &stamp, runs)? {
-            let opened = index
-                .question_sets()
-                .get(&receipt.entity_ref)
-                .ok_or_else(|| {
-                    Stop::Internal(format!(
-                        "the receipt of {} names no question set",
-                        stamp.idempotency_key
-                    ))
-                })?;
-            return Ok(Decided::Replay(answer(opened, true)));
-        }
-        let (set, questions) = keyed(index, state.project(), request.set, request.questions)?;
-        Ok(Decided::Write(Box::new(QuestionSetOpened {
-            request: stamp,
-            set,
-            questions,
-        })))
+    let replay = state.read(|index| -> Result<Option<QuestionOpenAnswer>, Stop> {
+        let Some(receipt) = prior(index, &stamp, runs)? else {
+            return Ok(None);
+        };
+        let opened = index
+            .question_sets()
+            .get(&receipt.entity_ref)
+            .ok_or_else(|| {
+                Stop::Internal(format!(
+                    "the receipt of {} names no question set",
+                    stamp.idempotency_key
+                ))
+            })?;
+        Ok(Some(answer(opened, true)))
     })?;
-    let opened = match decided {
-        Decided::Replay(answer) => return Ok(answer),
-        Decided::Write(opened) => opened,
+    if let Some(answer) = replay {
+        return Ok(answer);
+    }
+    let opened = filed(state, &alone, stamp, request.set, request.questions).await?;
+    Ok(answer(&opened, false))
+}
+
+/// Writes the set `set` of `questions` under fresh keys, stamped `stamp`,
+/// in the repository `state`, whose mutation guard is `_alone`, and returns
+/// it as written.
+///
+/// # Errors
+///
+/// Stops with the refusal of a set that fails [`QuestionSet::validate`],
+/// holds a question that is not waiting or one whose effect the hub cannot
+/// run, or is too large to be read back and answered, and with that of the
+/// store when the record is not written.
+pub(crate) async fn filed(
+    state: &RepoState,
+    _alone: &MutexGuard<'_, ()>,
+    stamp: RequestStamp,
+    set: QuestionSet,
+    questions: Vec<Question>,
+) -> Result<QuestionSetOpened, Stop> {
+    let (set, questions) = state.read(|index| keyed(index, state.project(), set, questions))?;
+    let opened = QuestionSetOpened {
+        request: stamp,
+        set,
+        questions,
     };
-    let answer = answer(&opened, false);
+    fits_open(&opened)?;
     state
         .submit(NewRecord {
             actor: HUB_ACTOR.to_owned(),
-            body: Body::QuestionSet(opened),
+            body: Body::QuestionSet(Box::new(opened.clone())),
         })
         .map_err(|error| store_refusal(state, &error))?
         .await
         .map_err(|error| store_refusal(state, &error))?;
-    Ok(answer)
+    Ok(opened)
+}
+
+/// Accepts the set `opened` when its record is one the index reads back,
+/// also once each of its questions holds an answer.
+///
+/// # Errors
+///
+/// Refuses with `schema_validation_failed` a set over that size.
+pub(crate) fn fits_open(opened: &QuestionSetOpened) -> Result<(), Stop> {
+    fits(
+        opened,
+        opened.questions.len() * ANSWER_ROOM,
+        "ask fewer questions at once, or shorten their texts",
+    )
+}
+
+/// Accepts the set `opened` when its record leaves `room` bytes under the
+/// cap of a body the log keeps inline: the index does not read a larger one.
+fn fits(opened: &QuestionSetOpened, room: usize, remediation: &str) -> Result<(), Stop> {
+    let body = Body::QuestionSet(Box::new(opened.clone()));
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|error| Stop::Internal(error.to_string()))?
+        .len();
+    if bytes + room <= STATE_BODY_CAP {
+        return Ok(());
+    }
+    Err(refusal(DomainError {
+        code: ErrorCode::SchemaValidationFailed,
+        message: format!(
+            "the question set {} takes {bytes} bytes, and one record holds {STATE_BODY_CAP} with its answers",
+            opened.set.key
+        ),
+        entity_ref: Some(opened.set.key.to_string()),
+        guard: None,
+        remediation: remediation.to_owned(),
+    }))
 }
 
 /// Returns the answer of `question.open` for the set `opened`.
@@ -188,8 +256,8 @@ fn answer(opened: &QuestionSetOpened, replayed: bool) -> QuestionOpenAnswer {
 ///
 /// Refuses with the refusals of [`QuestionSet::validate`], with
 /// `schema_validation_failed` for a question that is not `waiting` or
-/// carries a resolution, and stops with an internal error when the four
-/// digits of a key run out.
+/// carries a resolution and for one whose effect is not built, and stops
+/// with an internal error when the four digits of a key run out.
 fn keyed(
     index: &Index,
     project: &ProjectCode,
@@ -209,6 +277,21 @@ fn keyed(
             entity_ref: Some(question.key.to_string()),
             guard: None,
             remediation: "send each question with status WAITING and resolution null".to_owned(),
+        }));
+    }
+    if let Some(question) = questions
+        .iter()
+        .find(|question| !effect::is_built(&question.on_seal))
+    {
+        return Err(refusal(DomainError {
+            code: ErrorCode::SchemaValidationFailed,
+            message: format!(
+                "question {} starts an effect that is not built in this release",
+                question.key
+            ),
+            entity_ref: Some(question.key.to_string()),
+            guard: None,
+            remediation: "ask it once a later release runs the effect".to_owned(),
         }));
     }
     let sets = index.question_sets();
@@ -295,26 +378,34 @@ fn answer_question(call: Call) -> Reply {
 
 /// What `question.answer` found under the repository's mutation guard.
 enum Found {
-    /// The answers an earlier request under the same key sealed.
-    Replay(QuestionAnswer),
+    /// The answers an earlier request under the same key sealed, with their
+    /// set.
+    Replay(QuestionAnswer, Box<QuestionSetOpened>),
     /// A bulk answer that covers no question of the set, all of which wait
     /// on.
     LeftOpen(QuestionSetKey),
-    /// The question to seal, by its place in the set, with the option
-    /// picked.
-    Seal(Box<QuestionSetOpened>, usize, String),
+    /// The set, and the options picked for each question to seal, by the
+    /// question's place in it.
+    Seal(Box<QuestionSetOpened>, Picks),
 }
 
-/// Answers `request`, stamped `stamp`: sets the picked login in the user
-/// file, then seals the login question under the operator that file names.
+/// The options picked for the questions of a set, by their place in it.
+type Picks = BTreeMap<usize, Pick>;
+
+/// The options picked for one question.
+struct Pick {
+    option_ids: Vec<String>,
+    via: Via,
+}
+
+/// Answers `request`, stamped `stamp`, under the operator the user file
+/// names, and runs what the answers start. A request sent again also
+/// finishes an effect that did not happen after its seal.
 ///
 /// # Errors
 ///
-/// Stops with the refusal of the repository lookup, of [`find`], of the
-/// user file and of a note over its limit, each before anything is written;
-/// with an internal error when the user file cannot be written, which leaves
-/// the question waiting; and with the store's refusal when the seal is not
-/// written, which leaves the setting written and the question waiting.
+/// Stops with the refusal of the repository lookup, of [`find`] and of the
+/// user file, and as [`seal`] does.
 async fn answered(
     hub: &Arc<Hub>,
     request: &QuestionAnswerParams,
@@ -329,7 +420,7 @@ async fn answered(
         return Err(usage(
             &request.key,
             format!("{ANSWER} with {what} is not built"),
-            "answer the login question with a command that eawf question list prints for it",
+            "pick options the question offers with eawf question reply",
         ));
     }
     let state = repo_for(hub, &request.cwd).await?;
@@ -340,12 +431,15 @@ async fn answered(
         .map_err(|error| store_refusal(&state, &error))?;
     let found = state.read(|index| -> Result<Found, Stop> {
         match prior(index, &stamp, runs)? {
-            Some(receipt) => replayed(index, &receipt.entity_ref, request).map(Found::Replay),
+            Some(receipt) => replayed(index, &receipt.entity_ref, request),
             None => find(index, request),
         }
     })?;
-    let (mut opened, at, option) = match found {
-        Found::Replay(answer) => return Ok(answer),
+    let (mut opened, picks) = match found {
+        Found::Replay(answer, opened) => {
+            effect::finish(hub, &state, &alone, &opened).await?;
+            return Ok(answer);
+        }
         Found::LeftOpen(set_key) => {
             return Ok(QuestionAnswer {
                 set_key,
@@ -354,80 +448,129 @@ async fn answered(
                 replayed: false,
             });
         }
-        Found::Seal(opened, at, option) => (opened, at, option),
+        Found::Seal(opened, picks) => (opened, picks),
     };
     let file = hub.workers.user_config.clone();
-    let operator = blocking(move || config::operator(&file)).await?;
-    let question = &mut opened.questions[at];
-    let resolution = Resolution {
-        by: ResolvedBy::Operator(operator.clone()),
-        option_ids: vec![option.clone()],
-        added_options: Vec::new(),
-        note: request.note.get(&question.key).cloned(),
-        via: Via::Direct,
-        channel: request.channel,
-        // The hub cannot tell what the operator read before the reply.
-        shown: Shown {
-            explanation: ShownExplanation::None,
-            display: ShownDisplay::None,
-        },
-        decision_digest: decision_digest(question)?,
-        attestation: None,
-        at: now()?,
-    };
-    question.status = QuestionStatus::Sealed;
-    question.resolution = Some(resolution.clone());
-    question.on_seal = OnSeal::SetLogin {
-        provider: LOGIN_PROVIDER.to_owned(),
-        value: option.clone(),
-    };
-    question.validate().map_err(refusal)?;
-    let setting = format!("accounts.{LOGIN_PROVIDER}.auth");
-    let (file, key, value) = (
-        hub.workers.user_config.clone(),
-        setting.clone(),
-        option.clone(),
-    );
-    blocking(move || config::set_user(&file, &key, &value)).await?;
+    let operator = effect::blocking(move || config::operator(&file)).await?;
+    let mut answers = Vec::new();
+    for (at, pick) in picks {
+        let question = &opened.questions[at];
+        let resolution = Resolution {
+            by: ResolvedBy::Operator(operator.clone()),
+            option_ids: pick.option_ids,
+            added_options: Vec::new(),
+            note: request.note.get(&question.key).cloned(),
+            via: pick.via,
+            channel: request.channel,
+            // The hub cannot tell what the operator read before the reply.
+            shown: Shown {
+                explanation: ShownExplanation::None,
+                display: ShownDisplay::None,
+            },
+            decision_digest: decision_digest(question)?,
+            attestation: None,
+            at: now()?,
+        };
+        answers.push((at, resolution));
+    }
     opened.request = stamp;
     let set_key = opened.set.key.clone();
-    let unsealed = |error: StoreError| {
-        refusal(DomainError {
-            code: error.code(),
-            message: format!("{setting} is set to {option}, but the question still waits: {error}"),
-            entity_ref: Some(set_key.to_string()),
-            guard: None,
-            remediation: "run the same command again to seal the question, and run eawf doctor if it fails again"
-                .to_owned(),
-        })
-    };
-    state
-        .submit(NewRecord {
-            actor: format!("operator:{operator}"),
-            body: Body::QuestionSet(opened),
-        })
-        .map_err(&unsealed)?
-        .await
-        .map_err(&unsealed)?;
+    let resolutions = answers.iter().map(|(_, answer)| answer.clone()).collect();
+    let actor = format!("operator:{operator}");
+    seal(hub, &state, &alone, opened, answers, actor).await?;
     Ok(QuestionAnswer {
         set_key,
-        resolutions: vec![resolution],
+        resolutions,
         jobs: Vec::new(),
         replayed: false,
     })
 }
 
-/// Runs `work`, which reads or writes files, off the async threads.
+/// Seals each of `answers`, a resolution beside the place of its question,
+/// in the set `opened` with one record of `actor`, stamped with the request
+/// the set carries, then runs what they start. An answer that asks for a
+/// revision withdraws its question and stays with it. `alone` is the
+/// mutation guard of the repository `state`; the caller checked under it
+/// that every question waits and offers the options picked.
 ///
 /// # Errors
 ///
-/// Stops as `work` does, and with an internal error when it panicked.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, Stop> + Send + 'static,
-) -> Result<T, Stop> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| Stop::Internal(error.to_string()))?
+/// Stops with the refusals of [`Question::validate`], of a set grown too
+/// large and of an effect that cannot take place, each with nothing sealed;
+/// with the store's refusal when the record is not written, which leaves
+/// the questions waiting and a login it answers set; and as [`effect::run`]
+/// does once the questions are sealed.
+pub(crate) async fn seal(
+    hub: &Hub,
+    state: &Arc<RepoState>,
+    alone: &MutexGuard<'_, ()>,
+    mut opened: Box<QuestionSetOpened>,
+    answers: Vec<(usize, Resolution)>,
+    actor: String,
+) -> Result<(), Stop> {
+    let mut places = Vec::new();
+    for (at, resolution) in answers {
+        let question = &mut opened.questions[at];
+        if let (OnSeal::SetLogin { value, .. }, Some(option)) =
+            (&mut question.on_seal, resolution.option_ids.first())
+        {
+            value.clone_from(option);
+        }
+        question.resolution = Some(resolution);
+        question.status = if question.outcome() == Some(OptionEffect::Revise) {
+            QuestionStatus::Withdrawn
+        } else {
+            QuestionStatus::Sealed
+        };
+        question.validate().map_err(refusal)?;
+        places.push(at);
+    }
+    fits(&opened, 0, "shorten the note")?;
+    let mut prepared = Vec::new();
+    for at in places {
+        prepared.push(effect::prepare(hub, state, alone, &opened.questions[at]).await?);
+    }
+    let set_key = opened.set.key.clone();
+    let written = match state.submit(NewRecord {
+        actor,
+        body: Body::QuestionSet(opened),
+    }) {
+        Ok(acknowledgement) => acknowledgement.await.map(drop),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = written {
+        return Err(unsealed(state, &set_key, &prepared, &error));
+    }
+    for effect in prepared {
+        effect::run(state, alone, effect).await?;
+    }
+    Ok(())
+}
+
+/// The refusal of the store failure `error` that left the set `set_key` of
+/// `state` waiting. It names a login of `prepared`, which is set already.
+fn unsealed(
+    state: &RepoState,
+    set_key: &QuestionSetKey,
+    prepared: &[Prepared],
+    error: &StoreError,
+) -> Stop {
+    let login = prepared.iter().find_map(|effect| match effect {
+        Prepared::LoginSet(setting, value) => Some((setting, value)),
+        Prepared::Done | Prepared::Apply(_) => None,
+    });
+    let Some((setting, value)) = login else {
+        return store_refusal(state, error);
+    };
+    refusal(DomainError {
+        code: error.code(),
+        message: format!("{setting} is set to {value}, but the question still waits: {error}"),
+        entity_ref: Some(set_key.to_string()),
+        guard: None,
+        remediation:
+            "run the same command again to seal the question, and run eawf doctor if it fails again"
+                .to_owned(),
+    })
 }
 
 /// Returns the set of `index` with the key `key`, or that holds the
@@ -451,26 +594,36 @@ fn holding<'i>(index: &'i Index, key: &str) -> Option<&'i QuestionSetOpened> {
 /// # Errors
 ///
 /// Stops with an internal error when `index` holds no such set.
-fn replayed(
-    index: &Index,
-    key: &str,
-    request: &QuestionAnswerParams,
-) -> Result<QuestionAnswer, Stop> {
+fn replayed(index: &Index, key: &str, request: &QuestionAnswerParams) -> Result<Found, Stop> {
     let opened = index
         .question_sets()
         .get(key)
         .ok_or_else(|| Stop::Internal(format!("the receipt of {ANSWER} names no set {key}")))?;
-    Ok(QuestionAnswer {
+    let covered = |question: &Question, resolution: &Resolution| {
+        request.option_ids.contains_key(&question.key)
+            || (request.all_recommended
+                && resolution.via == Via::Bulk
+                && is_named(opened, &request.key, question))
+    };
+    let answer = QuestionAnswer {
         set_key: opened.set.key.clone(),
         resolutions: opened
             .questions
             .iter()
-            .filter(|question| request.option_ids.contains_key(&question.key))
-            .filter_map(|question| question.resolution.clone())
+            .filter_map(|question| Some((question, question.resolution.as_ref()?)))
+            .filter(|(question, resolution)| covered(question, resolution))
+            .map(|(_, resolution)| resolution.clone())
             .collect(),
         jobs: Vec::new(),
         replayed: true,
-    })
+    };
+    Ok(Found::Replay(answer, Box::new(opened.clone())))
+}
+
+/// Whether `key`, that of the set `opened` or of one question, names
+/// `question` of the set.
+fn is_named(opened: &QuestionSetOpened, key: &str, question: &Question) -> bool {
+    opened.set.key.as_str() == key || question.key.as_str() == key
 }
 
 /// Finds what `request` answers in `index`.
@@ -480,9 +633,10 @@ fn replayed(
 /// Refuses with `identity_not_found` a key of no set the hub opened, with
 /// `revision_conflict` a revision other than the set's, with
 /// `illegal_transition` a question that no longer waits, and with
-/// `usage_error` a question other than the login question, a question the
-/// key does not name, more than one question at once, a note on a question
-/// not answered, no pick, or a pick that is not one option of the question.
+/// `usage_error` a question the key does not name, no pick, a pick that is
+/// no option of its question, more or fewer picks than it takes, a question
+/// whose dependency is not met, a note on a question that is not answered
+/// or takes none, and a request for changes without a note.
 fn find(index: &Index, request: &QuestionAnswerParams) -> Result<Found, Stop> {
     let key = request.key.as_str();
     let Some(opened) = holding(index, key) else {
@@ -507,64 +661,64 @@ fn find(index: &Index, request: &QuestionAnswerParams) -> Result<Found, Stop> {
             remediation: format!("read it again with eawf question show {key}, then reply"),
         }));
     }
-    let named =
-        |question: &Question| opened.set.key.as_str() == key || question.key.as_str() == key;
-    let is_login = |question: &Question| {
-        question.gate == Gate::Login
-            && matches!(&question.on_seal, OnSeal::SetLogin { provider, .. } if provider == LOGIN_PROVIDER)
-    };
-    if let Some(other) = opened
-        .questions
-        .iter()
-        .find(|question| named(question) && !is_login(question))
-    {
-        return Err(usage(
-            other.key.as_str(),
-            format!(
-                "{} is not the login question; no other answer is built",
-                other.key
-            ),
-            "run eawf question list to see the login question",
-        ));
-    }
-    let mut picks = request.option_ids.iter();
-    let Some((picked, ids)) = picks.next() else {
-        if !request.all_recommended || !request.note.is_empty() {
+    let mut picks = Picks::new();
+    for (picked, option_ids) in &request.option_ids {
+        let mut questions = opened.questions.iter().enumerate();
+        let Some((at, question)) = questions
+            .find(|(_, question)| question.key == *picked && is_named(opened, key, question))
+        else {
             return Err(usage(
                 key,
-                format!("no option is picked for {key}"),
-                "add --pick and the option you choose",
+                format!("{picked} is not a question of {key}"),
+                "run eawf question list to see the questions",
             ));
+        };
+        check_pick(question, option_ids)?;
+        let pick = Pick {
+            option_ids: option_ids.clone(),
+            via: Via::Direct,
+        };
+        picks.insert(at, pick);
+    }
+    if request.all_recommended {
+        if opened.set.bulk.all_recommended {
+            add_recommended(opened, key, &mut picks);
         }
-        // The login question never takes a bulk answer.
-        return Ok(Found::LeftOpen(opened.set.key.clone()));
-    };
-    if picks.next().is_some() {
+    } else if picks.is_empty() {
         return Err(usage(
             key,
-            "more than one question is answered at once".to_owned(),
-            "answer one question at a time",
+            format!("no option is picked for {key}"),
+            "add --pick and the option you choose",
         ));
     }
-    let Some((at, question)) = opened
-        .questions
-        .iter()
-        .enumerate()
-        .find(|(_, question)| question.key == *picked && named(question))
-    else {
-        return Err(usage(
-            key,
-            format!("{picked} is not a question of {key}"),
-            "run eawf question list to see the questions",
-        ));
-    };
-    if let Some(other) = request.note.keys().find(|noted| *noted != picked) {
+    let answered = |noted: &QuestionKey| picks.keys().any(|at| opened.questions[*at].key == *noted);
+    if let Some(other) = request.note.keys().find(|noted| !answered(noted)) {
         return Err(usage(
             key,
             format!("the note is on {other}, which is not answered"),
             "send the note on the question answered",
         ));
     }
+    for (at, pick) in &picks {
+        let question = &opened.questions[*at];
+        check_dependencies(opened, &picks, question)?;
+        check_note(question, pick, request.note.get(&question.key))?;
+    }
+    if picks.is_empty() {
+        return Ok(Found::LeftOpen(opened.set.key.clone()));
+    }
+    Ok(Found::Seal(Box::new(opened.clone()), picks))
+}
+
+/// Checks that `question` waits and takes `option_ids` as its answer.
+///
+/// # Errors
+///
+/// Refuses with `illegal_transition` a question that no longer waits, and
+/// with `usage_error` a wrong number of options, an unknown one and one
+/// named twice.
+fn check_pick(question: &Question, option_ids: &[String]) -> Result<(), Stop> {
+    let picked = &question.key;
     let offered: Vec<&str> = question
         .options
         .iter()
@@ -572,42 +726,187 @@ fn find(index: &Index, request: &QuestionAnswerParams) -> Result<Found, Stop> {
         .collect();
     let valid = format!("valid values: {}", offered.join(", "));
     if question.status != QuestionStatus::Waiting {
-        let how = question
-            .resolution
-            .as_ref()
-            .map_or_else(String::new, |sealed| match &sealed.by {
-                ResolvedBy::Operator(operator) => {
-                    format!(": {} by {operator}", sealed.option_ids.join(", "))
-                }
-                ResolvedBy::Policy { .. } | ResolvedBy::WindowDefault { .. } => {
-                    format!(": {}", sealed.option_ids.join(", "))
-                }
-            });
         return Err(refusal(DomainError {
             code: ErrorCode::IllegalTransition,
-            message: format!("{picked} no longer waits for an answer{how}"),
+            message: format!(
+                "{picked} no longer waits for an answer{}",
+                settled_by(question)
+            ),
             entity_ref: Some(picked.to_string()),
             guard: None,
-            remediation: format!(
-                "change the login with eawf config set --user accounts.{LOGIN_PROVIDER}.auth and the value you choose; {valid}"
-            ),
+            remediation: if let OnSeal::SetLogin { provider, .. } = &question.on_seal {
+                format!(
+                    "change the login with eawf config set --user accounts.{provider}.auth and the value you choose; {valid}"
+                )
+            } else {
+                "run eawf question list to see the questions that wait".to_owned()
+            },
         }));
     }
-    match ids.as_slice() {
-        [id] if offered.contains(&id.as_str()) => {
-            Ok(Found::Seal(Box::new(opened.clone()), at, id.clone()))
-        }
-        [id] => Err(usage(
+    let (fewest, most) = bounds(question);
+    if !(fewest..=most).contains(&option_ids.len()) {
+        let takes = if (fewest, most) == (1, 1) {
+            "exactly one option".to_owned()
+        } else {
+            format!("{fewest} to {most} options")
+        };
+        return Err(usage(
             picked.as_str(),
-            format!("{picked} has no option {id}"),
+            format!("{picked} takes {takes}, not {}", option_ids.len()),
             &valid,
-        )),
-        _ => Err(usage(
-            picked.as_str(),
-            format!("{picked} takes exactly one option, not {}", ids.len()),
-            &valid,
-        )),
+        ));
     }
+    for (at, id) in option_ids.iter().enumerate() {
+        if !offered.contains(&id.as_str()) {
+            return Err(usage(
+                picked.as_str(),
+                format!("{picked} has no option {id}"),
+                &valid,
+            ));
+        }
+        if option_ids[..at].contains(id) {
+            return Err(usage(
+                picked.as_str(),
+                format!("option {id} of {picked} is picked twice"),
+                &valid,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// How `question`, which no longer waits, was settled, as the end of a
+/// sentence.
+fn settled_by(question: &Question) -> String {
+    let Some(sealed) = &question.resolution else {
+        return ": it was withdrawn".to_owned();
+    };
+    let options = sealed.option_ids.join(", ");
+    match &sealed.by {
+        ResolvedBy::Operator(operator) => format!(": {options} by {operator}"),
+        ResolvedBy::Policy { .. } | ResolvedBy::WindowDefault { .. } => format!(": {options}"),
+    }
+}
+
+/// The fewest and the most options an answer to `question` picks.
+fn bounds(question: &Question) -> (usize, usize) {
+    // A count that does not fit is over any number of options.
+    let count = |bound: u32| usize::try_from(bound).unwrap_or(usize::MAX);
+    match question.select {
+        Select::Single => (1, 1),
+        Select::Multi => (
+            question.min_select.map_or(0, count),
+            question.max_select.map_or(question.options.len(), count),
+        ),
+    }
+}
+
+/// Adds to `picks` the recommended options of every question of `opened`
+/// that `key` names, a bulk answer may cover and that applies, given the
+/// answers so far. A question is left out when it recommends nothing, a
+/// request for changes or a number of options it does not take; an approval
+/// always is.
+fn add_recommended(opened: &QuestionSetOpened, key: &str, picks: &mut Picks) {
+    loop {
+        let more: Picks = opened
+            .questions
+            .iter()
+            .enumerate()
+            .filter(|(at, question)| {
+                !picks.contains_key(at)
+                    && is_named(opened, key, question)
+                    && question.status == QuestionStatus::Waiting
+                    && question.bulk_eligible
+                    && question.kind != QuestionKind::Approval
+                    && check_dependencies(opened, picks, question).is_ok()
+            })
+            .filter_map(|(at, question)| {
+                let recommended = || question.options.iter().filter(|option| option.recommended);
+                let (fewest, most) = bounds(question);
+                let taken = recommended().count();
+                let covers = taken > 0
+                    && (fewest..=most).contains(&taken)
+                    && recommended().all(|option| option.effect != OptionEffect::Revise);
+                let pick = || Pick {
+                    option_ids: recommended().map(|option| option.id.clone()).collect(),
+                    via: Via::Bulk,
+                };
+                covers.then(|| (at, pick()))
+            })
+            .collect();
+        if more.is_empty() {
+            return;
+        }
+        picks.extend(more);
+    }
+}
+
+/// Checks that each question `question` depends on is answered, in the set
+/// `opened` or by `picks`, with an option that makes it apply.
+///
+/// # Errors
+///
+/// Refuses with `usage_error`, naming the first question that is not.
+fn check_dependencies(
+    opened: &QuestionSetOpened,
+    picks: &Picks,
+    question: &Question,
+) -> Result<(), Stop> {
+    let is_met = |dependency: &Dependency| {
+        let mut questions = opened.questions.iter().enumerate();
+        questions.any(|(at, other)| {
+            let sealed = || {
+                other
+                    .resolution
+                    .as_ref()
+                    .filter(|_| other.status == QuestionStatus::Sealed)
+                    .map(|resolution| &resolution.option_ids)
+            };
+            let answer = picks.get(&at).map(|pick| &pick.option_ids);
+            other.key == dependency.question
+                && answer
+                    .or_else(sealed)
+                    .is_some_and(|ids| ids.iter().any(|id| dependency.any_of.contains(id)))
+        })
+    };
+    let Some(unmet) = question.depends_on.iter().find(|needed| !is_met(needed)) else {
+        return Ok(());
+    };
+    Err(usage(
+        question.key.as_str(),
+        format!(
+            "{} applies only once {} is answered with {}",
+            question.key,
+            unmet.question,
+            unmet.any_of.join(" or ")
+        ),
+        "answer that question first, or together with this one",
+    ))
+}
+
+/// Checks the `note` on the answer `pick` of `question`.
+///
+/// # Errors
+///
+/// Refuses with `usage_error` a note the question does not take, and a
+/// request for changes that says nothing.
+fn check_note(question: &Question, pick: &Pick, note: Option<&String>) -> Result<(), Stop> {
+    let key = question.key.as_str();
+    if note.is_some() && !question.allow_note {
+        let message = format!("{key} takes no note");
+        return Err(usage(key, message, "reply without --note"));
+    }
+    let revises = question.options.iter().any(|option| {
+        option.effect == OptionEffect::Revise && pick.option_ids.contains(&option.id)
+    });
+    if revises && note.is_none_or(|note| note.trim().is_empty()) {
+        return Err(usage(
+            key,
+            format!("{} of {key} needs a note", pick.option_ids.join(", ")),
+            "add --note and what is to change",
+        ));
+    }
+    Ok(())
 }
 
 /// Returns the digest over what the operator decided on: the question, its
@@ -630,9 +929,7 @@ fn decision_digest(question: &Question) -> Result<Digest, Stop> {
         "options": options,
         "bound_digest": question.bound_digest,
     });
-    RequestStamp::new(ANSWER, "", &decided)
-        .map(|stamp| stamp.digest)
-        .map_err(|error| Stop::Internal(error.to_string()))
+    effect::digest_of(&decided)
 }
 
 /// A `usage_error` refusal about `entity_ref`.
@@ -729,4 +1026,36 @@ fn list(
         })
         .map(|record| record.row)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use eawf_model::error::ErrorCode;
+    use eawf_model::question::{OnSeal, login_question};
+
+    use super::keyed;
+    use crate::index::Index;
+    use crate::ops::domain::Stop;
+
+    #[test]
+    fn a_question_whose_effect_is_not_built_does_not_open() {
+        let (set, mut question) = login_question("claude.ai").unwrap();
+        let project = "ABC".parse().unwrap();
+        let index = Index::default();
+        assert!(keyed(&index, &project, set.clone(), vec![question.clone()]).is_ok());
+
+        question.on_seal = OnSeal::ShipOpen {
+            milestone: "MLS-0001".parse().unwrap(),
+        };
+        let opened = keyed(&index, &project, set, vec![question]);
+        assert!(
+            matches!(
+                &opened,
+                Err(Stop::Refused(errors))
+                    if errors[0].code == ErrorCode::SchemaValidationFailed
+                        && errors[0].message.contains("not built")
+            ),
+            "{opened:?}"
+        );
+    }
 }

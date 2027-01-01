@@ -1,0 +1,66 @@
+PRV-0002  VALIDATED
+author: service ABC-PLANNER
+repairs: PRV-0001
+
+Milestone MLS-0001  Ship the parser
+  Track: TRK-CORE
+  with Tracks: TRK-DOCS
+  description:
+    | It reads:
+    | - the new form
+    | - the old form
+  outcome:
+    | Both forms parse.
+    |
+    | No file is lost.
+  appetite: S
+  target date: 2027-01-31
+  leaves out: The writer
+  acceptance step AS-01 (optional): operator: Open an old file
+    expected: It is shown
+    evidence: audit, artifact
+  needs Batches: BAT-0003
+
+Batch BAT-0003  Repair the parser
+  repository: eawf://ABC/repository/ABC
+
+  Task ABC-0004  Repair it
+    priority P1; effort M; role executor; runs to repair; kind code; runs alone
+      | in its Milestone
+    intent:
+      | Read it:
+      | 1. open
+      | 2. parse
+      | hint: forged
+    description:
+      | First line
+      | Second line
+    needs: ABC-0002
+    claims: src/parser/
+    criterion c1 (optional): it parses
+      proved by: gates G-01; attested; graded; behavioral; reliability;
+        | accepted-risk
+      signal: the gate exits zero
+      gate waived: the gate needs a device
+      response: {"expected":"0","gate_ref":"G-01","jury_reason":null,"locus":"c\
+        | li_exit","object":"the gate","observe":"exits","quantifier":"single"}
+      oracle tier: 4
+      contracts: CON-01
+      risk accepted in: DEC-0001
+    gate G-01: just test
+
+Dropped Tasks
+  ABC-0003: not needed
+
+Citations
+  - {"finding_ref":"eawf://ABC/finding/F-1","note":"the cause"}
+
+Source atoms
+  - {"atom_id":"A-1","mapped_criterion_ids":["c1"],"text":"read both"}
+
+Dropped atoms
+  - {"atom_ref":"A-2","reason":"later"}
+
+New surfaces
+  - {"kind":"model","producer_ref":"eawf://ABC/task/ABC-0004","surface_id":"S-1\
+    | "}

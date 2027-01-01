@@ -36,6 +36,7 @@ const TASK_EDGES: Edges = &[
     ("READY_TO_INTEGRATE", "COMPLETED"),
     ("READY_TO_INTEGRATE", "PLANNED"),
     ("READY_TO_INTEGRATE", "FAILED"),
+    ("READY_TO_INTEGRATE", "CANCELLED"),
     ("FAILED", "PLANNED"),
     ("FAILED", "DROPPED"),
 ];
@@ -60,6 +61,7 @@ const BATCH_EDGES: Edges = &[
     ("PLANNED", "ACTIVE"),
     ("PLANNED", "CANCELLED"),
     ("ACTIVE", "READY_TO_MERGE"),
+    ("ACTIVE", "COMPLETED"),
     ("ACTIVE", "CANCELLED"),
     ("ACTIVE", "FAILED"),
     ("READY_TO_MERGE", "MERGING"),
@@ -451,9 +453,33 @@ fn transition_actor_guards_let_a_session_type_only_its_edges() {
 
     let batch = session_cases(EntityStatus::Batch, BATCH_EDGES, BATCH_SESSION_EDGES);
     assert_eq!(batch.len(), BATCH_EDGES.len() - BATCH_SESSION_EDGES.len());
+    assert!(batch.contains(&(("ACTIVE", "COMPLETED"), HubStep::BatchLoop)));
 
     let track = session_cases(EntityStatus::Track, TRACK_EDGES, TRACK_SESSION_EDGES);
     assert!(track.is_empty());
+}
+
+#[test]
+fn transitions_refuse_a_session_that_completes_an_active_batch() {
+    let asked = |actor| {
+        check_transition(
+            EntityStatus::Batch(BatchStatus::Active),
+            Status::Completed,
+            actor,
+            &passing(),
+        )
+    };
+    let moved = TransitionOutcome::Move(EntityStatus::Batch(BatchStatus::Completed));
+    assert_eq!(asked(Actor::Hub), Ok(moved));
+    let refused = asked(Actor::Session).err();
+    assert_eq!(
+        refused.as_ref().and_then(TransitionRefusal::guard),
+        Some("batch_loop")
+    );
+    assert_eq!(
+        refused.map(|refusal| refusal.code()),
+        Some(ErrorCode::TransitionGuardFailed)
+    );
 }
 
 #[test]

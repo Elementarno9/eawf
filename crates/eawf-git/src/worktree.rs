@@ -1,7 +1,8 @@
 //! The linked worktree of one Task: its branch, named after the branch the
 //! main checkout had checked out when the worktree was made, and its folder.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,11 +10,14 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eawf_layout::Repo;
-use eawf_model::keys::TaskKey;
+use eawf_model::keys::{RunKey, TaskKey};
 use eawf_platform::read;
+use eawf_platform::replace::{sync_names, write_private};
 
 use crate::closed;
+use crate::commit;
 use crate::hold;
+use crate::land::{self, Unsynced};
 use crate::repo;
 use crate::run::{self, GitError};
 
@@ -241,6 +245,30 @@ pub enum WorktreeError {
         /// Why it was, and how to hand it back.
         why: String,
     },
+    /// What stands where the worktree of an audit, or its branch, would be
+    /// made is not one eawf made for it.
+    #[error(
+        "{what} is in the way of an audit and was not made by eawf for it; move or rename it, then try again"
+    )]
+    InTheWay {
+        /// The folder or the branch.
+        what: String,
+    },
+    /// The worktree of an audit, in which nothing may be changed, was.
+    #[error("the worktree {} of an audit was changed: {found}; save what is needed of it, run git worktree remove --force on it and delete its branch, then try again", .path.display())]
+    Changed {
+        /// The worktree's folder.
+        path: PathBuf,
+        /// The first change found.
+        found: String,
+    },
+    /// A file of the worktree or its branch changed while the worktree was to
+    /// start over.
+    #[error("the files or the branch of the worktree {} changed meanwhile, so nothing of it was replaced", .path.display())]
+    Edited {
+        /// The worktree's folder.
+        path: PathBuf,
+    },
     /// The empty per-worktree configuration could not be created.
     #[error("cannot create {}: {detail}", .file.display())]
     Write {
@@ -275,12 +303,15 @@ pub fn take_up_hint(path: &Path) -> String {
 
 /// Leaves the worktree `path` for the operator, or until [`take_up`]:
 /// [`ensure`] refuses it from now on and says `why`, and how to hand it back.
+/// The mark is on the disk when this returns, so it outlasts a loss of power.
 ///
 /// # Errors
 ///
 /// Returns the file system's error.
 pub fn leave(path: &Path, why: &str) -> io::Result<()> {
-    fs::write(left_file(path), format!("{why}; {}", take_up_hint(path)))
+    let text = format!("{why}; {}", take_up_hint(path));
+    write_private(&left_file(path), text.as_bytes())?;
+    path.parent().map_or(Ok(()), sync_names)
 }
 
 /// Lets [`ensure`] return the worktree `path` again after [`leave`].
@@ -551,16 +582,36 @@ fn add(
     ];
     let made = closed::making(path, main, &add, limit);
     drop(adding);
-    // Closed too, as a filter or a hook may be a script of the branch, which
-    // earlier Runs wrote.
-    made.and_then(|_| closed::checked(path, &["read-tree", "--reset", "-u", commit], limit))
-        .map_err(WorktreeError::from)
+    made.map_err(WorktreeError::from)
+        .and_then(|_| no_config(main, path))
+        // Closed too, as a filter or a hook may be a script of the branch,
+        // which earlier Runs wrote.
+        .and_then(|()| {
+            closed::checked(path, &["read-tree", "--reset", "-u", commit], limit)
+                .map_err(WorktreeError::from)
+        })
         .and_then(|_| at_start(path, commit, limit))
         // Recovery goes back to the base, so one deleted since its commit was
         // read is refused like one that was never there.
         .and_then(|()| base_commit(main, task, branch, limit))
         .map(drop)
         .map_err(|failed| clear_failed(main, path, task, commit, failed))
+}
+
+/// Empties the per-worktree configuration of the new worktree `path` of
+/// `main`, before any git runs in it. git copies that of the main checkout,
+/// where `git sparse-checkout set` keeps its settings.
+///
+/// # Errors
+///
+/// As [`listed_git_dir`], and [`WorktreeError::Write`] when the file cannot be
+/// written.
+fn no_config(main: &Path, path: &Path) -> Result<(), WorktreeError> {
+    let file = listed_git_dir(main, path)?.join(CONFIG_WORKTREE);
+    fs::write(&file, "").map_err(|error| WorktreeError::Write {
+        file,
+        detail: error.to_string(),
+    })
 }
 
 /// Checks that the new worktree `path` has `commit` checked out and that git
@@ -800,6 +851,351 @@ fn remove_unfinished(
     Ok(())
 }
 
+/// Makes the worktree `path` of an audit at `commit`, on the new branch
+/// `<milestone>-<name of the folder>`, where `milestone` is the branch whose
+/// commits are audited: `feature/eawf-v0.1-audit-bat-0001` for the folder
+/// `audit-bat-0001`. No hook and no filter runs, as [`ensure`] says.
+///
+/// What an audit that did not end left there is removed first. It is taken
+/// for that only when git lists the worktree at `path`, with that branch
+/// checked out, no file changed and no commit of its own.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::InTheWay`] when anything else has the folder or
+/// the branch, and [`WorktreeError::Changed`] when the worktree of an earlier
+/// audit holds changes; neither is touched. Otherwise as [`ensure`]; what a
+/// failed call made is removed.
+pub fn make_audit(
+    main: &Path,
+    path: &Path,
+    milestone: &str,
+    commit: &str,
+) -> Result<TaskWorktree, WorktreeError> {
+    let name = audit_name(path);
+    let branch = format!("{milestone}-{name}");
+    let _alone = Alone::with(main, &name);
+    is_unused(path)?;
+    clear_audit(main, path, &branch, milestone, commit)?;
+    let adding = Alone::with(main, ADDING);
+    set_aside_blockers(main, path)?;
+    let reason = audit_reason(&name);
+    let add: [&std::ffi::OsStr; 10] = [
+        "worktree".as_ref(),
+        "add".as_ref(),
+        "--no-checkout".as_ref(),
+        "--lock".as_ref(),
+        "--reason".as_ref(),
+        reason.as_ref(),
+        "-b".as_ref(),
+        branch.as_ref(),
+        path.as_os_str(),
+        commit.as_ref(),
+    ];
+    let added = closed::making(path, main, &add, ADD_LIMIT);
+    drop(adding);
+    let made = added.map_err(WorktreeError::from).and_then(|_| {
+        no_config(main, path)?;
+        closed::checked(path, &["read-tree", "--reset", "-u", commit], ADD_LIMIT)?;
+        at_start(path, commit, ADD_LIMIT)?;
+        let tree = TaskWorktree {
+            path: path.to_path_buf(),
+            branch: branch.clone(),
+            git_dir: listed_git_dir(main, path)?,
+        };
+        verify_pointers(&tree, main)?;
+        let lock = tree.git_dir.join(LOCKED);
+        fs::remove_file(&lock).map_err(|error| WorktreeError::Unfinished {
+            path: lock,
+            detail: error.to_string(),
+        })?;
+        Ok(tree)
+    });
+    let failed = match made {
+        Ok(tree) => return Ok(tree),
+        // A process of the call may still write there; the next call waits.
+        Err(failed @ WorktreeError::Git(GitError::TimedOut { gone: false, .. })) => {
+            return Err(failed);
+        }
+        Err(failed) => failed,
+    };
+    // The branch was not there before, so it is of this call.
+    let cleared = match audit_entry(main, path) {
+        Some(entry) => discard_audit(main, path, &entry, &branch, Some(commit)),
+        None => drop_branch(main, &branch, commit),
+    };
+    Err(match cleared {
+        Ok(()) => failed,
+        Err(left) => WorktreeError::NotCleared {
+            path: path.to_path_buf(),
+            failed: Box::new(failed),
+            left: Box::new(left),
+        },
+    })
+}
+
+/// Removes the worktree `tree` of an audit, which [`make_audit`] made at
+/// `commit` in the repository of `main`, and its branch. Files the
+/// repository ignores go with it.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::Changed`], with nothing removed, when a file or
+/// the branch was changed, and otherwise as [`verify_pointers`] and
+/// [`WorktreeError::Unfinished`] when a folder cannot be removed, which the
+/// next [`make_audit`] tries again.
+pub fn remove_audit(main: &Path, tree: &TaskWorktree, commit: &str) -> Result<(), WorktreeError> {
+    let _alone = Alone::with(main, &audit_name(&tree.path));
+    is_unused(&tree.path)?;
+    unchanged(main, tree, commit)?;
+    discard_audit(main, &tree.path, &tree.git_dir, &tree.branch, Some(commit))
+}
+
+/// Removes the worktree at `path` of an audit whose hub is gone, and its
+/// branch, whatever the gates of that audit changed in its files. It is taken
+/// for one only when git lists it at `path` with the branch [`make_audit`]
+/// gives it for `milestone` checked out. Anything else there is left as it is,
+/// and so is one removed or made in part, which the next [`make_audit`] clears.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::InTheWay`], with nothing removed, when the branch
+/// has a commit that is not on `milestone`, [`WorktreeError::Redirected`] when
+/// a pointer file was changed and otherwise as [`remove_audit`].
+pub fn remove_left_audit(main: &Path, path: &Path, milestone: &str) -> Result<(), WorktreeError> {
+    let name = audit_name(path);
+    let branch = format!("{milestone}-{name}");
+    let _alone = Alone::with(main, &name);
+    is_unused(path)?;
+    let Some(entry) = audit_entry(main, path).filter(|entry| !is_audit_locked(entry, path)) else {
+        return Ok(());
+    };
+    if head_on(&entry, &branch).is_err() || fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let tree = TaskWorktree {
+        path: path.to_path_buf(),
+        branch,
+        git_dir: entry,
+    };
+    verify_pointers(&tree, main)?;
+    let reference = format!("{HEADS}{}", tree.branch);
+    let at = repo::branch_commit(main, &reference, run::CALL_LIMIT)?;
+    if let Some(at) = &at
+        && !is_ancestor(main, at, &format!("{HEADS}{milestone}"))?
+    {
+        return Err(WorktreeError::InTheWay {
+            what: format!("the branch '{}'", tree.branch),
+        });
+    }
+    discard_audit(main, path, &tree.git_dir, &tree.branch, at.as_deref())
+}
+
+/// Returns the name of the folder `path` of an audit's worktree.
+fn audit_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// The reason the worktree `name` of an audit is locked for while it is made
+/// or removed, as [`lock_reason`] is for a Task's.
+fn audit_reason(name: &str) -> String {
+    format!("eawf is making the worktree of {name}")
+}
+
+/// Waits until no git of this or an earlier hub works on the worktree `path`.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::Held`] when one still does and
+/// [`WorktreeError::Git`] when the lock cannot be looked at.
+fn is_unused(path: &Path) -> Result<(), WorktreeError> {
+    if hold::is_free(path, HELD_WAIT)? {
+        return Ok(());
+    }
+    Err(WorktreeError::Held {
+        path: path.to_path_buf(),
+    })
+}
+
+/// Returns the git directory of the worktree git has listed at `path`, or
+/// that an audit left there before git wrote whose it is.
+fn audit_entry(main: &Path, path: &Path) -> Option<PathBuf> {
+    linked_entries(main).find(|entry| {
+        is_named_for(entry, path)
+            && (lists(entry, path) || (is_audit_locked(entry, path) && is_of(entry, path)))
+    })
+}
+
+/// Whether `entry` is locked for the [`audit_reason`] of the worktree `path`.
+fn is_audit_locked(entry: &Path, path: &Path) -> bool {
+    let reason = audit_reason(&audit_name(path));
+    matches!(pointer(&entry.join(LOCKED), &reason), Ok(found) if found == reason)
+}
+
+/// Removes the worktree `path` and the branch `branch` of an earlier audit
+/// of `milestone`, so that the next one can be made at `commit`.
+///
+/// # Errors
+///
+/// As [`make_audit`] for what is not such a worktree.
+fn clear_audit(
+    main: &Path,
+    path: &Path,
+    branch: &str,
+    milestone: &str,
+    commit: &str,
+) -> Result<(), WorktreeError> {
+    let folder = || WorktreeError::InTheWay {
+        what: format!("the folder {}", path.display()),
+    };
+    let named = || WorktreeError::InTheWay {
+        what: format!("the branch '{branch}'"),
+    };
+    let reference = format!("{HEADS}{branch}");
+    let at = repo::branch_commit(main, &reference, run::CALL_LIMIT)?;
+    let Some(entry) = audit_entry(main, path) else {
+        // git takes an empty folder for the worktree.
+        if fs::symlink_metadata(path).is_ok() && fs::remove_dir(path).is_err() {
+            return Err(folder());
+        }
+        return at.map_or(Ok(()), |_| Err(named()));
+    };
+    // No commit of anybody is lost with the branch.
+    if let Some(at) = &at
+        && at != commit
+        && !is_ancestor(main, at, &format!("{HEADS}{milestone}"))?
+    {
+        return Err(named());
+    }
+    if !is_audit_locked(&entry, path) {
+        if head_on(&entry, branch).is_err() {
+            return Err(folder());
+        }
+        if fs::symlink_metadata(path).is_ok() {
+            let tree = TaskWorktree {
+                path: path.to_path_buf(),
+                branch: branch.to_owned(),
+                git_dir: listed_git_dir(main, path)?,
+            };
+            unchanged(main, &tree, at.as_deref().unwrap_or(commit))?;
+        }
+    } else if at.is_some() && is_checked_out_beside(main, &entry, branch) {
+        return Err(named());
+    }
+    discard_audit(main, path, &entry, branch, at.as_deref())?;
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(folder());
+    }
+    Ok(())
+}
+
+/// Whether the main checkout or a linked worktree other than that of `entry`
+/// has `branch` checked out.
+fn is_checked_out_beside(main: &Path, entry: &Path, branch: &str) -> bool {
+    std::iter::once(main.join(".git"))
+        .chain(linked_entries(main))
+        .any(|git_dir| git_dir != entry && head_on(&git_dir, branch).is_ok())
+}
+
+/// Whether `commit` is in the history of `of`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot tell.
+fn is_ancestor(main: &Path, commit: &str, of: &str) -> Result<bool, GitError> {
+    let args = ["merge-base", "--is-ancestor", commit, of];
+    let output = run::decoded(&closed::closed(main, &args, run::CALL_LIMIT)?);
+    match output.status {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(run::failed(&args, &output)),
+    }
+}
+
+/// Checks that the worktree `tree` of an audit, its branch and its pointer
+/// files are as [`make_audit`] left them at `commit`. A file the repository
+/// ignores is no change.
+///
+/// # Errors
+///
+/// As [`remove_audit`].
+fn unchanged(main: &Path, tree: &TaskWorktree, commit: &str) -> Result<(), WorktreeError> {
+    let changed = |found: String| WorktreeError::Changed {
+        path: tree.path.clone(),
+        found,
+    };
+    // Before any git runs in the worktree.
+    verify_pointers(tree, main)?;
+    let reference = format!("{HEADS}{}", tree.branch);
+    let at = repo::branch_commit(main, &reference, run::CALL_LIMIT)?;
+    if at.as_deref() != Some(commit) {
+        let at = at.unwrap_or_else(|| "no commit".to_owned());
+        return Err(changed(format!("its branch is at {at}")));
+    }
+    for args in [
+        &["diff", "--name-only", "-z", commit][..],
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    ] {
+        let files = closed::checked(&tree.path, args, ADD_LIMIT)?;
+        if let Some(file) = files.split('\0').find(|file| !file.is_empty()) {
+            let file = file.escape_debug().take(FOUND_CHARS).collect::<String>();
+            return Err(changed(format!("the file {file}")));
+        }
+    }
+    Ok(())
+}
+
+/// Removes the worktree of an audit at `path`, whose git directory is
+/// `entry`, and its branch `branch` when it is at the commit `at`. It is
+/// locked first, so that one removed in part is known as one.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::Unfinished`] when a folder cannot be removed and
+/// [`WorktreeError::Git`] when the branch cannot.
+fn discard_audit(
+    main: &Path,
+    path: &Path,
+    entry: &Path,
+    branch: &str,
+    at: Option<&str>,
+) -> Result<(), WorktreeError> {
+    // A call that adds another worktree reads every entry.
+    let _adding = Alone::with(main, ADDING);
+    let lock = entry.join(LOCKED);
+    fs::write(&lock, audit_reason(&audit_name(path))).map_err(|error| WorktreeError::Write {
+        file: lock,
+        detail: error.to_string(),
+    })?;
+    if let Some(at) = at {
+        drop_branch(main, branch, at)?;
+    }
+    let named = own_git_dir(main, path)?;
+    if named.is_some() && named == fs::canonicalize(entry).ok() {
+        remove_but_last(path, ".git")?;
+    }
+    remove_but_last(entry, LOCKED)?;
+    // git makes the folder before it writes anything in it.
+    let _ = fs::remove_dir(path);
+    Ok(())
+}
+
+/// Deletes the branch `branch` of an audit when it is there, and only at the
+/// commit `at`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot, as for a branch that moved.
+fn drop_branch(main: &Path, branch: &str, at: &str) -> Result<(), WorktreeError> {
+    let reference = format!("{HEADS}{branch}");
+    if repo::branch_commit(main, &reference, run::CALL_LIMIT)?.is_some() {
+        let args = ["update-ref", "-d", &reference, at];
+        closed::checked(main, &args, run::CALL_LIMIT)?;
+    }
+    Ok(())
+}
+
 /// Whether `entry`, the git directory of a worktree, is that of the worktree
 /// at `path`, or git was stopped before it wrote whose it is, which it does
 /// right after the lock.
@@ -1033,6 +1429,721 @@ pub fn clear_own_locks(tree: &TaskWorktree) {
             let _ = fs::remove_file(&lock);
         }
     }
+}
+
+/// The folder of the references that keep the work of a Task which did not
+/// apply on the branch of its Milestone, by Task and by Run.
+const KEPT_REFS: &str = "refs/eawf/kept/";
+
+/// The folder of the references that name the commit such work was merged into,
+/// named as those of [`KEPT_REFS`].
+const ONTO_REFS: &str = "refs/eawf/onto/";
+
+/// Returns the reference that keeps what `task` had after its Run `run`, which
+/// [`merge_again`] took from its branch.
+#[must_use]
+pub fn kept_ref(task: &TaskKey, run: &RunKey) -> String {
+    format!("{KEPT_REFS}{task}/{run}")
+}
+
+/// The options of `git diff` that make a patch, before the commit it is taken
+/// against. They pin it to the form `git apply` reads, whatever the operator's
+/// `diff.*` and `color.*` settings ask for; [`closed::closed`] pins the two
+/// settings that have no option.
+pub const PATCH: [&str; 12] = [
+    "diff",
+    "--binary",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--unified=3",
+    "--inter-hunk-context=0",
+    "--no-renames",
+    "--no-relative",
+    "--ws-error-highlight=none",
+    "--output-indicator-context= ",
+    // It turns `diff.orderFile` off.
+    "-O/dev/null",
+];
+
+/// How many paths one git call is given, well below every system's limit on
+/// the length of a command line.
+const PATHS_PER_CALL: usize = 200;
+
+/// The work in a Task's worktree that [`merge_again`] would take out of it and
+/// that no Run did: what the operator committed or changed there since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strays {
+    /// The commit the Task branch is at.
+    pub head: String,
+    /// The reference that keeps that commit, unless it is one of the hub's.
+    pub kept: Option<String>,
+    /// The tracked files that are neither as in `head` nor as a stopped merge
+    /// left them, as a patch on `head`; empty when there is none.
+    pub changed: Vec<u8>,
+    /// Those whose staged version is another one than the file, as a patch on
+    /// `head` too.
+    pub staged: Vec<u8>,
+}
+
+/// Looks for the work in the worktree `path` of `task` that [`merge_again`]
+/// with the same arguments would take out of it. A commit on the Task branch
+/// that is neither `tip` nor in what a stopped merge was made on gets the
+/// reference `refs/eawf/kept/<TASK>-<commit>`. The patches are for the caller
+/// to keep. No file and no branch is changed.
+///
+/// # Errors
+///
+/// As [`merge_again`].
+pub fn strays(
+    main: &Path,
+    path: &Path,
+    (task, run): (&TaskKey, &RunKey),
+    tip: &str,
+    gone: bool,
+) -> Result<Strays, WorktreeError> {
+    let (tree, _held) = unused(main, path, task, gone)?;
+    let stopped = Stopped::read(main, (task, run), tip)?;
+    let (head, changed, staged) = look(&tree, stopped.as_ref())?;
+    // A merge that was stopped twice may have moved it to an earlier commit of
+    // the branch than the last one.
+    let is_own = head == tip
+        || match &stopped {
+            Some(stopped) => is_ancestor(main, &head, &stopped.onto)?,
+            None => false,
+        };
+    let kept = (!is_own)
+        .then(|| keep_stray(main, task, &head, tip))
+        .transpose()?;
+    Ok(Strays {
+        head,
+        kept,
+        changed,
+        staged,
+    })
+}
+
+/// Keeps `commit`, which was on the branch of `task` and which no Run made, for
+/// the time after its branch leaves it, a loss of power included. `base` is the
+/// commit of the hub that the branch was at, which is on the disk already.
+///
+/// Returns the reference that names it, `refs/eawf/kept/<TASK>-<commit>`.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::Git`] when git cannot write the reference and
+/// [`WorktreeError::Write`] when what it keeps or a folder above it cannot be
+/// synced.
+pub fn keep_stray(
+    main: &Path,
+    task: &TaskKey,
+    commit: &str,
+    base: &str,
+) -> Result<String, WorktreeError> {
+    let name = format!("{KEPT_REFS}{task}-{commit}");
+    keep(main, &name, commit, base)?;
+    Ok(name)
+}
+
+/// Has the reference `name` of the repository of `main` name `commit`. Both are
+/// on the disk when this returns, with what the commit has and `base` has not,
+/// as a worktree loses what it keeps next.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::Git`] when git cannot write it and
+/// [`WorktreeError::Write`] when an object or a folder cannot be synced.
+fn keep(main: &Path, name: &str, commit: &str, base: &str) -> Result<(), WorktreeError> {
+    land::sync_objects(main, commit, base).map_err(|error| match error {
+        Unsynced::Git(error) => WorktreeError::Git(error),
+        Unsynced::File(file, error) => WorktreeError::Write {
+            file,
+            detail: error.to_string(),
+        },
+    })?;
+    closed::checked(main, &["update-ref", name, commit], run::CALL_LIMIT)?;
+    // git syncs the file and none of the folders, some of which it may have
+    // made. With references in a table there are none.
+    let git_dir = main.join(".git");
+    for folder in Path::new(name).ancestors().skip(1) {
+        let folder = git_dir.join(folder);
+        match sync_names(&folder) {
+            Err(error)
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(WorktreeError::Write {
+                    file: folder,
+                    detail: error.to_string(),
+                });
+            }
+            Ok(()) | Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Returns the references that [`keep_stray`] made for commits on the branch of
+/// `task`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot list them.
+pub fn stray_refs(main: &Path, task: &TaskKey) -> Result<Vec<String>, GitError> {
+    let all = format!("{KEPT_REFS}{task}-*");
+    let args = ["for-each-ref", "--format=%(refname)", &all];
+    let listed = run::checked(main, &args)?;
+    Ok(listed.lines().map(str::to_owned).collect())
+}
+
+/// What a call of [`merge_again`] that was stopped may have left.
+struct Stopped {
+    /// The commit it merged into.
+    onto: String,
+    /// The tree of the merge.
+    files: String,
+}
+
+impl Stopped {
+    /// Reads what there is of the merge of `tip`, the work of the Run `run` of
+    /// `task`; `None` when none began.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError`] when git cannot tell.
+    fn read(
+        main: &Path,
+        (task, run): (&TaskKey, &RunKey),
+        tip: &str,
+    ) -> Result<Option<Self>, GitError> {
+        let name = format!("{ONTO_REFS}{task}/{run}");
+        let Some(onto) = repo::branch_commit(main, &name, run::CALL_LIMIT)? else {
+            return Ok(None);
+        };
+        let (files, _) = merged(main, &onto, tip)?;
+        Ok(Some(Self { onto, files }))
+    }
+}
+
+/// Returns the worktree `path` of `task` once no git is at work in it, and
+/// keeps every Run out of it. `gone` is as for [`merge_again`].
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::Held`] and the refusals of [`ensure`].
+fn unused(
+    main: &Path,
+    path: &Path,
+    task: &TaskKey,
+    gone: bool,
+) -> Result<(TaskWorktree, hold::Hold), WorktreeError> {
+    let tree = ensure(main, path, task)?;
+    let held = hold::hold(path)?;
+    if gone {
+        // No git of eawf is at work on it either, as `ensure` found.
+        clear_own_locks(&tree);
+    }
+    if own_lock(&tree).is_some() {
+        return Err(WorktreeError::Held {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok((tree, held))
+}
+
+/// Returns the commit the branch of `tree` is at, and the patches
+/// [`Strays::changed`] and [`Strays::staged`] of what its files and its index
+/// hold that neither this commit nor what was `stopped` has.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot tell.
+fn look(
+    tree: &TaskWorktree,
+    stopped: Option<&Stopped>,
+) -> Result<(String, Vec<u8>, Vec<u8>), GitError> {
+    let root = tree.path.as_path();
+    unmark(root)?;
+    let branch = format!("{HEADS}{}^{{commit}}", tree.branch);
+    let head = closed::checked(root, &["rev-parse", "--verify", &branch], run::CALL_LIMIT)?;
+    let head = head.trim();
+    let names = |more: &[&str]| {
+        let args = ["diff", "--name-only", "--no-renames", "-z"];
+        commit::printed(root, &[&args[..], more, &["--"]].concat())
+    };
+    // A path that is as in one of them holds nothing new.
+    let new = |more: &[&str]| -> Result<BTreeSet<Vec<u8>>, GitError> {
+        let mut new = names(&[more, &[head]].concat())?;
+        if let Some(stopped) = stopped {
+            let other = names(&[more, &[&*stopped.files]].concat())?;
+            new.retain(|name| other.contains(name));
+        }
+        Ok(new)
+    };
+    let patch = |more: &[&str], names: &BTreeSet<Vec<u8>>| -> Result<Vec<u8>, GitError> {
+        let names: Vec<OsString> = names.iter().map(|name| closed::os_name(name)).collect();
+        let before = [&["--literal-pathspecs"], &PATCH[..], more, &[head, "--"]].concat();
+        let mut patch = Vec::new();
+        for some in names.chunks(PATHS_PER_CALL) {
+            let args = before.iter().map(OsStr::new);
+            let args: Vec<&OsStr> = args.chain(some.iter().map(OsString::as_os_str)).collect();
+            let output = closed::closed(root, &args, run::CALL_LIMIT)?;
+            if !output.status.success() {
+                return Err(run::failed(&before, &run::decoded(&output)));
+            }
+            patch.extend(output.stdout);
+        }
+        Ok(patch)
+    };
+    // The index holds no version of its own of a path in conflict.
+    let of_index = ["--cached", "--diff-filter=u"];
+    let mut staged = new(&of_index)?;
+    if !staged.is_empty() {
+        let other = names(&[])?;
+        staged.retain(|name| other.contains(name));
+    }
+    let staged = patch(&of_index, &staged)?;
+    let changed = patch(&[], &new(&[])?)?;
+    Ok((head.to_owned(), changed, staged))
+}
+
+/// Takes the marks out of the index of the worktree `root` that have git pass
+/// over a changed file.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot list or change them.
+fn unmark(root: &Path) -> Result<(), GitError> {
+    let listed = commit::printed(root, &["ls-files", "-v", "-z"])?;
+    // A small letter says that a file is taken for unchanged, and an `S` that
+    // it is left out.
+    let marked: Vec<OsString> = listed
+        .iter()
+        .filter(|line| {
+            line.first()
+                .is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase())
+        })
+        .filter_map(|line| Some(closed::os_name(line.get(2..)?)))
+        .collect();
+    for some in marked.chunks(PATHS_PER_CALL) {
+        for mark in ["--no-assume-unchanged", "--no-skip-worktree"] {
+            let args = ["update-index", mark, "--"].map(OsStr::new);
+            let args: Vec<&OsStr> = args
+                .into_iter()
+                .chain(some.iter().map(OsString::as_os_str))
+                .collect();
+            closed::checked(root, &args, run::CALL_LIMIT)?;
+        }
+    }
+    Ok(())
+}
+
+/// What the worktree got of a path that git could not merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stands {
+    /// Both versions, with conflict markers.
+    Marked,
+    /// The version of the branch.
+    Branch,
+    /// The version of the branch, and the Task had deleted the file.
+    BranchOverDeletion,
+    /// The version of the Task, and the branch had deleted the file.
+    TaskOverDeletion,
+    /// The version of the Task.
+    Task,
+    /// No file.
+    Nothing,
+}
+
+/// A path that git could not merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflicted {
+    /// The path from the root of the repository, as the bytes git names it
+    /// with.
+    pub path: Vec<u8>,
+    /// What the worktree got of it.
+    pub stands: Stands,
+}
+
+/// Merges the commit `tip` into the commit `onto` in the repository of `main`
+/// and returns the tree, which holds the conflict markers, with each conflicted
+/// path and the objects of the branch and of the Task there.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot merge them.
+fn merged(main: &Path, onto: &str, tip: &str) -> Result<(String, Sides), GitError> {
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "-z",
+        onto,
+        tip,
+    ];
+    let output = closed::closed(main, &args, run::CALL_LIMIT)?;
+    let failed = || run::failed(&args, &run::decoded(&output));
+    // It exits 1 for a conflict.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(failed());
+    }
+    let mut parts = output.stdout.split(|byte| *byte == 0);
+    let tree = parts.next().unwrap_or_default();
+    let tree = String::from_utf8_lossy(tree).trim().to_owned();
+    if tree.is_empty() {
+        return Err(failed());
+    }
+    let mut sides = Sides::new();
+    for (stage, path) in parts.filter_map(entry) {
+        let [_, object, number] = stage.as_slice() else {
+            continue;
+        };
+        let (ours, theirs) = sides.entry(path).or_default();
+        match number.as_str() {
+            "2" => *ours = Some(object.clone()),
+            "3" => *theirs = Some(object.clone()),
+            _ => {}
+        }
+    }
+    Ok((tree, sides))
+}
+
+/// The objects of the branch and of the Task at each conflicted path.
+type Sides = BTreeMap<Vec<u8>, (Option<String>, Option<String>)>;
+
+/// The words before the tab of `line`, as git lists an object, and the path
+/// after it; `None` for a line of another form.
+fn entry(line: &[u8]) -> Option<(Vec<String>, Vec<u8>)> {
+    let tab = line.iter().position(|byte| *byte == b'\t')?;
+    let words = String::from_utf8_lossy(&line[..tab]);
+    let words = words.split(' ').map(str::to_owned).collect();
+    Some((words, line[tab + 1..].to_vec()))
+}
+
+/// The object at each path of the tree `tree` in the repository of `main`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot list them.
+fn objects(main: &Path, tree: &str) -> Result<BTreeMap<Vec<u8>, String>, GitError> {
+    let args = ["ls-tree", "-r", "-z", "--full-tree", tree];
+    let output = closed::closed(main, &args, run::CALL_LIMIT)?;
+    if !output.status.success() {
+        return Err(run::failed(&args, &run::decoded(&output)));
+    }
+    let lines = output.stdout.split(|byte| *byte == 0).filter_map(entry);
+    Ok(lines
+        .filter_map(|(words, path)| Some((path, words.into_iter().nth(2)?)))
+        .collect())
+}
+
+/// Returns each path that git could not merge when [`merge_again`] started
+/// `task` over after its Run `run`; none when it did not.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot tell.
+pub fn conflicted(main: &Path, task: &TaskKey, run: &RunKey) -> Result<Vec<Conflicted>, GitError> {
+    let at = |folder: &str| {
+        let name = format!("{folder}{task}/{run}");
+        repo::branch_commit(main, &name, run::CALL_LIMIT)
+    };
+    let (Some(onto), Some(tip)) = (at(ONTO_REFS)?, at(KEPT_REFS)?) else {
+        return Ok(Vec::new());
+    };
+    let (tree, sides) = merged(main, &onto, &tip)?;
+    let objects = objects(main, &tree)?;
+    let of = |(path, (ours, theirs)): (Vec<u8>, (Option<String>, Option<String>))| {
+        let found = objects.get(&path);
+        let stands = match (found, &ours, &theirs) {
+            (None, _, _) => Stands::Nothing,
+            (Some(object), Some(ours), None) if object == ours => Stands::BranchOverDeletion,
+            (Some(object), Some(ours), Some(_)) if object == ours => Stands::Branch,
+            (Some(object), None, Some(theirs)) if object == theirs => Stands::TaskOverDeletion,
+            (Some(object), Some(_), Some(theirs)) if object == theirs => Stands::Task,
+            (Some(_), _, _) => Stands::Marked,
+        };
+        Conflicted { path, stands }
+    };
+    Ok(sides.into_iter().map(of).collect())
+}
+
+/// Returns the references that [`merge_again`] kept for `task` after those of
+/// its `runs` that still have one, and the paths their commits changed that
+/// the commits `onto..landed`, with which the Task landed, do not.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot list them.
+pub fn left_out(
+    main: &Path,
+    task: &TaskKey,
+    runs: &[RunKey],
+    (onto, landed): (&str, &str),
+) -> Result<(Vec<String>, BTreeSet<Vec<u8>>), GitError> {
+    let changed = |range: &str| -> Result<BTreeSet<Vec<u8>>, GitError> {
+        let args = ["diff", "--name-only", "--no-renames", "-z", range, "--"];
+        let output = closed::closed(main, &args, run::CALL_LIMIT)?;
+        if !output.status.success() {
+            return Err(run::failed(&args, &run::decoded(&output)));
+        }
+        let names = output.stdout.split(|byte| *byte == 0);
+        Ok(names
+            .filter(|name| !name.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect())
+    };
+    let (mut kept, mut paths) = (Vec::new(), BTreeSet::new());
+    for run in runs {
+        let (own, base) = (kept_ref(task, run), format!("{ONTO_REFS}{task}/{run}"));
+        let stands = |name: &str| repo::branch_commit(main, name, run::CALL_LIMIT);
+        if stands(&own)?.is_some() && stands(&base)?.is_some() {
+            paths.extend(changed(&format!("{base}...{own}"))?);
+            kept.push(own);
+        }
+    }
+    if !paths.is_empty() {
+        let landed = changed(&format!("{onto}..{landed}"))?;
+        paths.retain(|path| !landed.contains(path));
+    }
+    Ok((kept, paths))
+}
+
+/// Starts the work of `task`, whose commits up to `tip`, the work of its Run
+/// `run`, conflict with `branch`, over from the head of that branch:
+/// [`kept_ref`] keeps `tip`, the Task branch goes to that head, and the
+/// worktree `path` holds the merge of both as changes that are not committed,
+/// with conflict markers where git could write them.
+///
+/// A file git does not track stays, or goes to the folder that
+/// [`kept_folder`] names when the merge has another one at its place. `gone`
+/// says that no process of an earlier Run is left, so a git lock in the
+/// worktree guards nothing and is removed.
+///
+/// `seen` is what [`strays`] found, which the caller has kept. When the
+/// worktree holds anything else by now, none of its files is replaced and its
+/// branch does not move, so the caller can look again.
+///
+/// A repeat of a stopped call, [`strays`] first, ends the same way. No Run may
+/// be at work in the worktree.
+///
+/// Returns the files that went to that folder, by their paths there.
+///
+/// # Errors
+///
+/// Returns [`WorktreeError::NoCommit`] when `branch` is gone,
+/// [`WorktreeError::Held`] when a git lock of a Run stands in the worktree and
+/// may be in use, [`WorktreeError::Edited`] when the worktree is not as in
+/// `seen`, [`WorktreeError::Write`] when a file cannot be kept,
+/// [`WorktreeError::Git`] when a git call fails, and the refusals of
+/// [`ensure`]. The reference stands then or `tip` is still on the Task branch.
+pub fn merge_again(
+    main: &Path,
+    path: &Path,
+    (task, run): (&TaskKey, &RunKey),
+    tip: &str,
+    branch: &str,
+    seen: &Strays,
+    gone: bool,
+) -> Result<Vec<PathBuf>, WorktreeError> {
+    let call = |dir: &Path, args: &[&str]| {
+        let output = run::decoded(&closed::closed(dir, args, run::CALL_LIMIT)?);
+        run::success(args, output)
+    };
+    let onto = repo::branch_commit(main, &format!("{HEADS}{branch}"), run::CALL_LIMIT)?
+        .ok_or_else(|| WorktreeError::NoCommit {
+            base: branch.to_owned(),
+        })?;
+    let (tree, _held) = unused(main, path, task, gone)?;
+    let is_as = |stopped: Option<&Stopped>, changed: &[u8], staged: &[u8]| {
+        let found = look(&tree, stopped)?;
+        if (&*found.0, &*found.1, &*found.2) == (&*seen.head, changed, staged) {
+            return Ok(());
+        }
+        Err(WorktreeError::Edited {
+            path: path.to_path_buf(),
+        })
+    };
+    let mut stopped = Stopped::read(main, (task, run), tip)?;
+    let (mut changed, mut staged) = (&*seen.changed, &*seen.staged);
+    keep(main, &kept_ref(task, run), tip, &onto)?;
+    let (files, _) = merged(main, &onto, tip)?;
+    // The reference below is all that tells the files of a stopped merge from
+    // those of the operator, so they go before it names another commit.
+    let mut kept = Vec::new();
+    if stopped.as_ref().is_some_and(|stopped| stopped.onto != onto) {
+        // A refusal is to move no file, and while files are moved another one
+        // can be saved.
+        is_as(stopped.as_ref(), changed, staged)?;
+        kept = keep_untracked(main, path, run, &seen.head)?;
+        is_as(stopped.as_ref(), changed, staged)?;
+        call(path, &["read-tree", "--reset", "-u", &seen.head])?;
+        (stopped, changed, staged) = (None, &[], &[]);
+    }
+    // It stays on the branch, which needs nothing of the worktree.
+    keep(main, &format!("{ONTO_REFS}{task}/{run}"), &onto, &onto)?;
+    kept.extend(keep_untracked(main, path, run, &files)?);
+    is_as(stopped.as_ref(), changed, staged)?;
+    call(path, &["read-tree", "--reset", "-u", &files])?;
+    let own = format!("{HEADS}{}", tree.branch);
+    let moves = ["update-ref", "--no-deref", &own, &onto, &seen.head];
+    call(path, &moves)?;
+    call(path, &["read-tree", &onto])?;
+    Ok(kept)
+}
+
+/// The folder beside the worktree `path` that gets the files git does not
+/// track and for which the merge after the Run `run` has no place.
+#[must_use]
+pub fn kept_folder(path: &Path, run: &RunKey) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".kept");
+    path.with_file_name(name).join(run.as_str())
+}
+
+/// Moves each file of the worktree `path` that git does not track, an ignored
+/// one included, and that the tree or commit `files` would overwrite, to
+/// [`kept_folder`]. One with the content of the tree stays.
+///
+/// Returns where they are now.
+///
+/// # Errors
+///
+/// As [`merge_again`].
+fn keep_untracked(
+    main: &Path,
+    path: &Path,
+    run: &RunKey,
+    files: &str,
+) -> Result<Vec<PathBuf>, WorktreeError> {
+    let args = ["ls-files", "--others", "-z"];
+    let listed = closed::closed(path, &args, run::CALL_LIMIT)?;
+    if !listed.status.success() {
+        return Err(run::failed(&args, &run::decoded(&listed)).into());
+    }
+    let objects = objects(main, files)?;
+    let mut kept = Vec::new();
+    for name in listed.stdout.split(|byte| *byte == 0) {
+        // A repository inside the worktree is listed as its folder.
+        let name = name.strip_suffix(b"/").unwrap_or(name);
+        if name.is_empty() {
+            continue;
+        }
+        let below = [name, b"/"].concat();
+        let is_folder = objects
+            .range(below.clone()..)
+            .next()
+            .is_some_and(|(path, _)| path.starts_with(&below));
+        let mut above = name.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+        let is_in_file = above.any(|(end, _)| objects.contains_key(&name[..end]));
+        let file = path.join(closed::os_name(name));
+        let is_other = match objects.get(name) {
+            Some(object) => !is_object(path, &file, object)?,
+            None => false,
+        };
+        if !(is_folder || is_in_file || is_other) {
+            continue;
+        }
+        let mut place = kept_folder(path, run).join(closed::os_name(name));
+        // A call that was stopped may have kept one of this name.
+        while fs::symlink_metadata(&place).is_ok() {
+            place.as_mut_os_string().push("~");
+        }
+        let moved = place
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::rename(&file, &place));
+        moved.map_err(|error| WorktreeError::Write {
+            file: place.clone(),
+            detail: error.to_string(),
+        })?;
+        kept.push(place);
+    }
+    Ok(kept)
+}
+
+/// Whether the regular file `file` of the worktree `root` has the content of
+/// the blob `object`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot read it.
+fn is_object(root: &Path, file: &Path, object: &str) -> Result<bool, GitError> {
+    if !fs::symlink_metadata(file).is_ok_and(|found| found.is_file()) {
+        return Ok(false);
+    }
+    let args: [&OsStr; 4] = [
+        "hash-object".as_ref(),
+        "--no-filters".as_ref(),
+        "--".as_ref(),
+        file.as_os_str(),
+    ];
+    let output = closed::closed(root, &args, run::CALL_LIMIT)?;
+    let found = String::from_utf8_lossy(&output.stdout);
+    Ok(output.status.success() && found.trim() == object)
+}
+
+/// Returns whether a commit that is in `head` and not in `base` was made for
+/// `task`, as a trailer of it says. A worker may write the same words above the
+/// trailers. Both are commits of the repository of `main`.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot list them.
+pub fn has_own_commit(
+    main: &Path,
+    task: &TaskKey,
+    (base, head): (&str, &str),
+) -> Result<bool, GitError> {
+    let range = format!("{base}..{head}");
+    let format = "--format=%(trailers:key=Task,valueonly,only)";
+    let args = ["rev-list", "--no-commit-header", format, &range];
+    let output = closed::closed(main, &args, run::CALL_LIMIT)?;
+    if !output.status.success() {
+        return Err(run::failed(&args, &run::decoded(&output)));
+    }
+    let mut tasks = output.stdout.split(|byte| *byte == b'\n');
+    Ok(tasks.any(|one| one == task.as_str().as_bytes()))
+}
+
+/// Returns those of the `changed` files of the worktree `root`, each from its
+/// root, that still hold a conflict marker which [`merge_again`] wrote when it
+/// merged `tip` into `onto`. Git names the whole id of the commit in each, so
+/// the marker of another merge, which a file may hold for good, is none.
+///
+/// # Errors
+///
+/// Returns why a file cannot be read.
+pub fn marked(
+    root: &Path,
+    changed: &[Vec<u8>],
+    (onto, tip): (&str, &str),
+) -> io::Result<Vec<Vec<u8>>> {
+    let (ours, theirs) = (format!(" {onto}"), format!(" {tip}"));
+    let is_marker = |line: &[u8]| {
+        [(b'<', &ours), (b'>', &theirs)].iter().any(|(sign, name)| {
+            let signs = line.iter().take_while(|byte| *byte == sign).count();
+            signs > 0 && line[signs..].starts_with(name.as_bytes())
+        })
+    };
+    let mut found = Vec::new();
+    for name in changed {
+        let path = root.join(closed::os_name(name));
+        // A worker may leave a link to any file, or a pipe.
+        match fs::symlink_metadata(&path) {
+            Ok(file) if file.is_file() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => continue,
+            Err(error) => return Err(error),
+        }
+        if fs::read(&path)?.split(|byte| *byte == b'\n').any(is_marker) {
+            found.push(name.clone());
+        }
+    }
+    Ok(found)
 }
 
 /// The git directories of the linked worktrees of `main`.
@@ -1441,14 +2552,31 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
-    use eawf_model::keys::TaskKey;
+    use eawf_model::keys::{RunKey, TaskKey};
 
     use super::Repo;
-    use super::{TaskWorktree, WorktreeError, ensure, task_branch, verify_pointers};
+    use super::{
+        LOCKED, Stands, Strays, TaskWorktree, WorktreeError, conflicted, ensure, has_own_commit,
+        kept_ref, left_out, make_audit, merge_again, remove_audit, remove_left_audit, stray_refs,
+        strays, task_branch, verify_pointers,
+    };
     #[cfg(unix)]
     use super::{ensure_within, linked};
 
     type TestResult = Result<(), Box<dyn Error>>;
+
+    /// [`merge_again`] after the look that goes before it.
+    fn merge(
+        main: &Path,
+        path: &Path,
+        of: (&TaskKey, &RunKey),
+        tip: &str,
+        branch: &str,
+        gone: bool,
+    ) -> Result<Vec<PathBuf>, WorktreeError> {
+        let seen = strays(main, path, of, tip, gone)?;
+        merge_again(main, path, of, tip, branch, &seen, gone)
+    }
 
     /// The canonical path of the temporary folder `root`, without the
     /// Windows `\\?\` prefix, under which git cannot add a linked worktree.
@@ -3388,5 +4516,956 @@ mod tests {
         let sha = fs::read_to_string(main.join(".git").join("refs/heads/main"))?;
         fs::write(&head, sha)?;
         refused(&tree, &main, &head)
+    }
+
+    /// The branch of the worktree [`audited`] makes.
+    const AUDIT_BRANCH: &str = "feature/abc-audit-bat-0001";
+
+    /// A repository whose branch `feature/abc` has two commits.
+    struct Audited {
+        _root: tempfile::TempDir,
+        main: PathBuf,
+        path: PathBuf,
+        /// The first commit and the head.
+        commits: [String; 2],
+    }
+
+    impl Audited {
+        fn make(&self) -> Result<TaskWorktree, WorktreeError> {
+            make_audit(&self.main, &self.path, "feature/abc", &self.commits[1])
+        }
+
+        /// Returns the commit the branch of the audit is at, if there is one.
+        fn branch(&self) -> Result<Option<String>, super::GitError> {
+            let name = format!("refs/heads/{AUDIT_BRANCH}");
+            super::repo::branch_commit(&self.main, &name, super::run::CALL_LIMIT)
+        }
+
+        /// Asserts that neither the folder, the branch nor the entry of the
+        /// worktree is there.
+        fn assert_gone(&self) -> TestResult {
+            assert!(!self.path.exists());
+            assert_eq!(self.branch()?, None);
+            assert_eq!(super::linked_entries(&self.main).count(), 0);
+            Ok(())
+        }
+    }
+
+    fn head(dir: &Path) -> Result<String, Box<dyn Error>> {
+        Ok(super::answer(dir, &["rev-parse", "HEAD"])?.ok_or("no head")?)
+    }
+
+    fn audited() -> Result<Audited, Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let main = plain_root(&root)?.join("main");
+        repository(&main, "feature/abc")?;
+        fs::write(main.join(".gitignore"), "target/\n")?;
+        git(&main, &["add", ".gitignore"])?;
+        let first = head(&main)?;
+        git(&main, &["commit", "--quiet", "-m", "two"])?;
+        Ok(Audited {
+            path: main.join("trees").join("audit-bat-0001"),
+            commits: [first, head(&main)?],
+            _root: root,
+            main,
+        })
+    }
+
+    #[test]
+    fn audit_worktree_is_made_at_its_commit_and_removed_with_its_branch() -> TestResult {
+        let on = audited()?;
+        let commit = &on.commits[0];
+        let tree = make_audit(&on.main, &on.path, "feature/abc", commit)?;
+
+        assert_eq!(tree.branch, AUDIT_BRANCH);
+        assert_eq!(head(&on.path)?, *commit);
+        assert_eq!(on.branch()?.as_deref(), Some(commit.as_str()));
+        assert!(!on.path.join(".gitignore").exists());
+        assert!(!tree.git_dir.join(LOCKED).exists());
+        verify_pointers(&tree, &on.main)?;
+
+        remove_audit(&on.main, &tree, commit)?;
+        on.assert_gone()
+    }
+
+    /// A Task of the repository finds no trace of an audit's worktree.
+    #[test]
+    fn audit_worktree_stands_in_no_tasks_way() -> TestResult {
+        let on = audited()?;
+        let tree = on.make()?;
+        let task = ensure(
+            &on.main,
+            &on.main.join("trees").join("abc-0001"),
+            &"ABC-0001".parse()?,
+        )?;
+        assert_eq!(task.branch, "feature/abc-abc-0001");
+        remove_audit(&on.main, &tree, &on.commits[1])?;
+        verify_pointers(&task, &on.main)?;
+        assert_eq!(super::recorded_tasks(&on.main)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn audit_worktree_runs_no_filter_and_no_hook_of_the_repository() -> TestResult {
+        let on = audited()?;
+        fs::write(on.main.join(".gitattributes"), "file filter=mark\n")?;
+        git(&on.main, &["add", ".gitattributes"])?;
+        git(&on.main, &["commit", "--quiet", "-m", "attributes"])?;
+        git(&on.main, &["config", "filter.mark.smudge", "echo ran"])?;
+        let ran = on.main.join("hook-ran");
+        for name in ["post-checkout", "reference-transaction"] {
+            let hook = on.main.join(".git").join("hooks").join(name);
+            fs::create_dir_all(hook.parent().ok_or("no parent")?)?;
+            fs::write(
+                &hook,
+                format!("#!/bin/sh\necho ran > '{}'\n", ran.display()),
+            )?;
+            #[cfg(unix)]
+            fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        }
+        let commit = head(&on.main)?;
+
+        let tree = make_audit(&on.main, &on.path, "feature/abc", &commit)?;
+        assert_eq!(fs::read_to_string(tree.path.join("file"))?, "one\n");
+        remove_audit(&on.main, &tree, &commit)?;
+
+        assert!(!ran.exists());
+        on.assert_gone()
+    }
+
+    /// The Milestone moved on since, so the next audit has another commit.
+    #[test]
+    fn audit_worktree_of_an_audit_that_did_not_end_is_made_anew() -> TestResult {
+        let on = audited()?;
+        let old = make_audit(&on.main, &on.path, "feature/abc", &on.commits[0])?;
+        fs::create_dir(old.path.join("target"))?;
+        let tree = on.make()?;
+        assert_eq!(head(&on.path)?, on.commits[1]);
+        assert!(tree.path.join(".gitignore").is_file());
+        // The operator removed the folder by hand.
+        fs::remove_dir_all(&on.path)?;
+        let tree = on.make()?;
+        remove_audit(&on.main, &tree, &on.commits[1])?;
+        on.assert_gone()
+    }
+
+    /// git or a removal was stopped before its end, which the lock tells.
+    #[test]
+    fn audit_worktree_that_was_half_made_or_half_removed_is_made_anew() -> TestResult {
+        let on = audited()?;
+        let lock = |tree: &TaskWorktree| {
+            let reason = "eawf is making the worktree of audit-bat-0001";
+            fs::write(tree.git_dir.join(LOCKED), reason)
+        };
+        // Before any file is checked out.
+        let tree = on.make()?;
+        lock(&tree)?;
+        fs::remove_file(tree.path.join("file"))?;
+        // With its branch gone and some of its files.
+        let tree = on.make()?;
+        assert!(tree.path.join("file").is_file());
+        lock(&tree)?;
+        let name = format!("refs/heads/{AUDIT_BRANCH}");
+        git(&on.main, &["update-ref", "-d", &name])?;
+        fs::remove_file(tree.path.join("file"))?;
+        // With nothing but the lock.
+        let tree = on.make()?;
+        lock(&tree)?;
+        fs::remove_dir_all(&tree.path)?;
+        for file in fs::read_dir(&tree.git_dir)? {
+            let file = file?.path();
+            if file.is_dir() {
+                fs::remove_dir_all(file)?;
+            } else if !file.ends_with(LOCKED) {
+                fs::remove_file(file)?;
+            }
+        }
+        let tree = on.make()?;
+        assert_eq!(head(&on.path)?, on.commits[1]);
+        remove_audit(&on.main, &tree, &on.commits[1])?;
+        on.assert_gone()
+    }
+
+    fn in_the_way(on: &Audited, names: &str) {
+        let refused = on.make();
+        assert!(
+            matches!(&refused, Err(WorktreeError::InTheWay { what }) if what.contains(names)),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn audit_worktree_never_takes_a_branch_of_the_owner() -> TestResult {
+        let on = audited()?;
+        git(&on.main, &["branch", AUDIT_BRANCH])?;
+        in_the_way(&on, AUDIT_BRANCH);
+        assert_eq!(on.branch()?.as_deref(), Some(on.commits[1].as_str()));
+        assert!(!on.path.exists());
+        // Checked out in a worktree of the owner elsewhere.
+        let elsewhere = on.main.join("elsewhere");
+        let named = elsewhere.to_str().ok_or("no text")?;
+        git(
+            &on.main,
+            &["worktree", "add", "--quiet", named, AUDIT_BRANCH],
+        )?;
+        in_the_way(&on, AUDIT_BRANCH);
+        assert!(elsewhere.join("file").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_worktree_half_made_keeps_a_branch_that_is_checked_out_elsewhere() -> TestResult {
+        let on = audited()?;
+        let tree = on.make()?;
+        let reason = "eawf is making the worktree of audit-bat-0001";
+        fs::write(tree.git_dir.join(LOCKED), reason)?;
+        let elsewhere = on.main.join("elsewhere");
+        let named = elsewhere.to_str().ok_or("no text")?;
+        let add = ["worktree", "add", "--quiet", "--force", named, AUDIT_BRANCH];
+        git(&on.main, &add)?;
+
+        in_the_way(&on, AUDIT_BRANCH);
+
+        assert_eq!(on.branch()?.as_deref(), Some(on.commits[1].as_str()));
+        assert!(elsewhere.join("file").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_worktree_never_takes_a_folder_of_the_owner() -> TestResult {
+        let on = audited()?;
+        let named = on.path.to_str().ok_or("no text")?;
+        fs::create_dir_all(&on.path)?;
+        fs::write(on.path.join("note"), "kept\n")?;
+        in_the_way(&on, "audit-bat-0001");
+        assert!(on.path.join("note").is_file());
+        fs::remove_dir_all(&on.path)?;
+        // A worktree on another branch, and on none.
+        git(
+            &on.main,
+            &["worktree", "add", "--quiet", "-b", "own", named],
+        )?;
+        in_the_way(&on, "audit-bat-0001");
+        git(&on.path, &["checkout", "--quiet", "--detach"])?;
+        in_the_way(&on, "audit-bat-0001");
+        assert!(on.path.join("file").is_file());
+        assert_eq!(on.branch()?, None);
+        Ok(())
+    }
+
+    /// A commit no audit makes is in no history of the Milestone branch.
+    #[test]
+    fn audit_worktree_with_a_commit_of_its_own_stays() -> TestResult {
+        let on = audited()?;
+        let tree = on.make()?;
+        git(
+            &on.path,
+            &["commit", "--quiet", "--allow-empty", "-m", "own"],
+        )?;
+        let own = head(&on.path)?;
+        in_the_way(&on, AUDIT_BRANCH);
+        let refused = remove_audit(&on.main, &tree, &on.commits[1]);
+        assert!(
+            matches!(&refused, Err(WorktreeError::Changed { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(on.branch()?, Some(own));
+        assert!(on.path.join("file").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_worktree_with_a_change_is_neither_removed_nor_made_anew() -> TestResult {
+        /// A file, what changes it in the worktree and what undoes that.
+        type Change = (
+            &'static str,
+            fn(&Path) -> std::io::Result<()>,
+            fn(&Path) -> TestResult,
+        );
+
+        let on = audited()?;
+        let tree = on.make()?;
+        let changes: [Change; 3] = [
+            (
+                "file",
+                |path| fs::write(path.join("file"), "changed\n"),
+                |path| git(path, &["checkout", "--quiet", "--", "file"]),
+            ),
+            (
+                "file",
+                |path| fs::remove_file(path.join("file")),
+                |path| git(path, &["checkout", "--quiet", "--", "file"]),
+            ),
+            (
+                "new",
+                |path| fs::write(path.join("new"), ""),
+                |path| Ok(fs::remove_file(path.join("new"))?),
+            ),
+        ];
+        for (name, change, undo) in changes {
+            change(&on.path)?;
+            let refused = [
+                remove_audit(&on.main, &tree, &on.commits[1]).err(),
+                on.make().err(),
+            ];
+            for refused in refused {
+                assert!(
+                    matches!(&refused, Some(WorktreeError::Changed { found, .. }) if found.contains(name)),
+                    "{refused:?}"
+                );
+            }
+            assert!(on.branch()?.is_some() && on.path.join(".gitignore").is_file());
+            undo(&on.path)?;
+        }
+        remove_audit(&on.main, &tree, &on.commits[1])?;
+        on.assert_gone()
+    }
+
+    #[test]
+    fn a_left_audit_worktree_goes_with_what_its_gates_changed() -> TestResult {
+        let on = audited()?;
+        remove_left_audit(&on.main, &on.path, "feature/abc")?;
+        on.make()?;
+        fs::write(on.path.join("file"), "changed\n")?;
+        fs::write(on.path.join("new"), "")?;
+        assert!(matches!(on.make(), Err(WorktreeError::Changed { .. })));
+        remove_left_audit(&on.main, &on.path, "feature/abc")?;
+        on.assert_gone()?;
+        on.make()?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_hubs_own_audit_worktree_is_removed_as_left() -> TestResult {
+        let on = audited()?;
+        let named = on.path.to_str().ok_or("no text")?;
+        fs::create_dir_all(&on.path)?;
+        fs::write(on.path.join("note"), "kept\n")?;
+        remove_left_audit(&on.main, &on.path, "feature/abc")?;
+        assert!(on.path.join("note").is_file());
+        fs::remove_dir_all(&on.path)?;
+        git(
+            &on.main,
+            &["worktree", "add", "--quiet", "-b", "own", named],
+        )?;
+        fs::write(on.path.join("note"), "kept\n")?;
+        remove_left_audit(&on.main, &on.path, "feature/abc")?;
+        assert!(on.path.join("note").is_file());
+        // The branch of an audit that is there does not make it one.
+        git(&on.main, &["branch", AUDIT_BRANCH])?;
+        remove_left_audit(&on.main, &on.path, "feature/abc")?;
+        assert!(on.path.join("note").is_file());
+        assert!(on.branch()?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_left_audit_worktree_made_in_part_is_for_the_next_audit() -> TestResult {
+        let on = audited()?;
+        let tree = on.make()?;
+        fs::write(
+            tree.git_dir.join(LOCKED),
+            super::audit_reason("audit-bat-0001"),
+        )?;
+        remove_left_audit(&on.main, &on.path, "feature/abc")?;
+        assert!(on.path.join("file").is_file());
+        on.make()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_left_audit_worktree_with_a_commit_of_its_own_stays() -> TestResult {
+        let on = audited()?;
+        on.make()?;
+        git(
+            &on.path,
+            &["commit", "--quiet", "--allow-empty", "-m", "own"],
+        )?;
+        let refused = remove_left_audit(&on.main, &on.path, "feature/abc");
+        assert!(
+            matches!(refused, Err(WorktreeError::InTheWay { .. })),
+            "{refused:?}"
+        );
+        assert!(on.path.join("file").is_file());
+        Ok(())
+    }
+
+    fn said(dir: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        Ok(crate::run::checked(dir, args)?.trim().to_owned())
+    }
+
+    #[test]
+    fn work_in_conflict_starts_over_from_the_branch_and_is_kept() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let main = plain_root(&root)?.join("main");
+        repository(&main, "feature/abc")?;
+        let (task, run): (TaskKey, RunKey) = ("ABC-0001".parse()?, "RUN-00000001".parse()?);
+        let path = main.join("trees").join("abc-0001");
+        let tree = ensure(&main, &path, &task)?;
+        fs::write(path.join("file"), "theirs\n")?;
+        fs::write(path.join("new"), "new\n")?;
+        git(&path, &["add", "--all"])?;
+        git(&path, &["commit", "--quiet", "-m", "work"])?;
+        let tip = said(&path, &["rev-parse", "HEAD"])?;
+        fs::write(path.join("note"), "left\n")?;
+        fs::write(main.join("file"), "ours\n")?;
+        git(&main, &["commit", "--quiet", "--all", "-m", "other"])?;
+        let onto = said(&main, &["rev-parse", "HEAD"])?;
+
+        // The second call finds what a stopped one left.
+        for _ in 0..2 {
+            let moved = merge(&main, &path, (&task, &run), &tip, "feature/abc", false)?;
+            assert!(moved.is_empty(), "{moved:?}");
+            let kept = said(
+                &main,
+                &["rev-parse", "refs/eawf/kept/ABC-0001/RUN-00000001"],
+            )?;
+            assert_eq!(kept, tip);
+            let own = format!("refs/heads/{}", tree.branch);
+            assert_eq!(said(&path, &["rev-parse", &own])?, onto);
+            assert_eq!(said(&path, &["rev-parse", "HEAD"])?, onto);
+            let merged = fs::read_to_string(path.join("file"))?;
+            for part in ["<<<<<<<", "ours\n", "=======", "theirs\n", ">>>>>>>"] {
+                assert!(merged.contains(part), "{part}: {merged}");
+            }
+            assert_eq!(fs::read_to_string(path.join("new"))?, "new\n");
+            assert_eq!(fs::read_to_string(path.join("note"))?, "left\n");
+            let changed = said(&path, &["diff", "--name-only", "HEAD"])?;
+            assert_eq!(changed, "file");
+            let untracked = said(&path, &["ls-files", "--others"])?;
+            assert_eq!(untracked, "new\nnote");
+        }
+
+        // A marker counts while one is left, and only one of this merge.
+        let files: Vec<Vec<u8>> = ["file", "new", "gone", "link", "other"]
+            .map(|name| name.as_bytes().to_vec())
+            .into();
+        fs::write(main.join("outside"), format!(">>>>>>> {tip}\n"))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(main.join("outside"), path.join("link"))?;
+        fs::write(
+            path.join("other"),
+            format!("<<<<<<< HEAD\n=======\n>>>>>>> {onto}\n {tip}\n"),
+        )?;
+        let marked = || super::marked(&path, &files, (&onto, &tip));
+        assert_eq!(marked()?, [b"file"]);
+        for (text, is_marked) in [
+            (format!("a\n<<<<<<< {onto}\n"), true),
+            (format!("a\r\n>>>>>>> {tip}\r\n"), true),
+            (format!(">>>>>>> {tip}:before\n"), true),
+            (format!("see >>>>>>> {tip}\n"), false),
+            ("ours and theirs\n".to_owned(), false),
+        ] {
+            fs::write(path.join("file"), &text)?;
+            assert_eq!(marked()?.is_empty(), !is_marked, "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_merge_has_no_marker_for_says_which_version_stands() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let main = plain_root(&root)?.join("main");
+        repository(&main, "feature/abc")?;
+        let (task, run): (TaskKey, RunKey) = ("ABC-0001".parse()?, "RUN-00000001".parse()?);
+        let names = ["both", "binary", "dropped", "lost"];
+        for name in names {
+            fs::write(main.join(name), format!("{name}\n"))?;
+        }
+        git(&main, &["add", "--all"])?;
+        git(&main, &["commit", "--quiet", "-m", "base"])?;
+        let path = main.join("trees").join("abc-0001");
+        ensure(&main, &path, &task)?;
+        let change = |root: &Path, side: &str, deleted: &str, changed: &str| -> TestResult {
+            fs::write(root.join("both"), format!("{side}\n"))?;
+            fs::write(root.join("binary"), format!("{side}\0"))?;
+            fs::write(root.join(changed), format!("{side}\n"))?;
+            fs::remove_file(root.join(deleted))?;
+            git(
+                root,
+                &["add", "--all", "--", "both", "binary", "dropped", "lost"],
+            )?;
+            git(root, &["commit", "--quiet", "-m", side])
+        };
+        change(&path, "task", "dropped", "lost")?;
+        change(&main, "branch", "lost", "dropped")?;
+        // The Task never touched this one.
+        fs::write(main.join("of-branch"), "")?;
+        git(&main, &["add", "of-branch"])?;
+        git(&main, &["commit", "--quiet", "-m", "more"])?;
+        let tip = said(&path, &["rev-parse", "HEAD"])?;
+        assert_eq!(conflicted(&main, &task, &run)?, []);
+
+        merge(&main, &path, (&task, &run), &tip, "feature/abc", true)?;
+
+        let found: Vec<(Vec<u8>, Stands)> = conflicted(&main, &task, &run)?
+            .into_iter()
+            .map(|one| (one.path, one.stands))
+            .collect();
+        let expected = [
+            ("binary", Stands::Branch),
+            ("both", Stands::Marked),
+            ("dropped", Stands::BranchOverDeletion),
+            ("lost", Stands::TaskOverDeletion),
+        ];
+        assert_eq!(found, expected.map(|(name, stands)| (name.into(), stands)));
+        assert_eq!(fs::read(path.join("binary"))?, b"branch\0");
+        assert_eq!(fs::read(path.join("dropped"))?, b"branch\n");
+        assert_eq!(fs::read(path.join("lost"))?, b"task\n");
+
+        // The Task lands with one of them alone.
+        let onto = said(&path, &["rev-parse", "HEAD"])?;
+        fs::write(path.join("both"), "both sides\n")?;
+        fs::remove_file(path.join("lost"))?;
+        git(&path, &["commit", "--quiet", "--all", "-m", "again"])?;
+        let sha = said(&path, &["rev-parse", "HEAD"])?;
+        let runs = [run.clone(), "RUN-00000002".parse()?];
+        let (kept, paths) = left_out(&main, &task, &runs, (&onto, &sha))?;
+        assert_eq!(kept, [kept_ref(&task, &run)]);
+        assert_eq!(
+            paths.into_iter().collect::<Vec<_>>(),
+            [&b"binary"[..], b"dropped", b"lost"]
+        );
+        Ok(())
+    }
+
+    /// The branch tracks what the Task had git ignore, or a file where the
+    /// Task has a folder.
+    #[test]
+    fn a_merge_overwrites_no_file_git_does_not_track() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let main = plain_root(&root)?.join("main");
+        repository(&main, "feature/abc")?;
+        fs::write(main.join(".gitignore"), "*.out\n")?;
+        git(&main, &["add", ".gitignore"])?;
+        git(&main, &["commit", "--quiet", "-m", "base"])?;
+        let (task, run): (TaskKey, RunKey) = ("ABC-0001".parse()?, "RUN-00000001".parse()?);
+        let path = main.join("trees").join("abc-0001");
+        ensure(&main, &path, &task)?;
+        fs::write(path.join("file"), "task\n")?;
+        git(&path, &["commit", "--quiet", "--all", "-m", "work"])?;
+        let tip = said(&path, &["rev-parse", "HEAD"])?;
+        fs::create_dir(main.join("as-file.out"))?;
+        fs::create_dir(path.join("as-folder"))?;
+        fs::write(path.join("a.out"), "mine\n")?;
+        fs::write(path.join("same.out"), "same\n")?;
+        fs::write(path.join("free.out"), "free\n")?;
+        fs::write(path.join("as-file.out"), "a file\n")?;
+        fs::write(path.join("as-folder/b.out"), "in a folder\n")?;
+        fs::write(main.join("file"), "branch\n")?;
+        fs::write(main.join("a.out"), "theirs\n")?;
+        fs::write(main.join("same.out"), "same\n")?;
+        fs::write(main.join("as-file.out/c"), "theirs\n")?;
+        fs::write(main.join("as-folder"), "theirs\n")?;
+        let names = ["a.out", "same.out", "as-file.out/c", "as-folder"];
+        git(&main, &[&["add", "--force", "--"][..], &names].concat())?;
+        git(&main, &["commit", "--quiet", "--all", "-m", "branch"])?;
+        // A call that was stopped had kept one of the same name.
+        let kept = path.with_file_name("abc-0001.kept").join("RUN-00000001");
+        fs::create_dir_all(&kept)?;
+        fs::write(kept.join("a.out"), "earlier\n")?;
+
+        let moved = merge(&main, &path, (&task, &run), &tip, "feature/abc", true)?;
+        let again = merge(&main, &path, (&task, &run), &tip, "feature/abc", true)?;
+
+        let places = ["a.out~", "as-file.out", "as-folder/b.out"];
+        assert_eq!(moved, places.map(|name| kept.join(name)));
+        assert!(again.is_empty(), "{again:?}");
+        assert_eq!(fs::read_to_string(kept.join("a.out"))?, "earlier\n");
+        assert_eq!(fs::read_to_string(kept.join("a.out~"))?, "mine\n");
+        assert_eq!(fs::read_to_string(kept.join("as-file.out"))?, "a file\n");
+        let inner = fs::read_to_string(kept.join("as-folder/b.out"))?;
+        assert_eq!(inner, "in a folder\n");
+        assert_eq!(fs::read_to_string(path.join("free.out"))?, "free\n");
+        for name in names {
+            let (ours, theirs) = (fs::read(path.join(name))?, fs::read(main.join(name))?);
+            assert_eq!(ours, theirs, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_commit_of_the_task_itself_is_its_own() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let main = plain_root(&root)?.join("main");
+        repository(&main, "feature/abc")?;
+        let task: TaskKey = "ABC-0001".parse()?;
+        let base = said(&main, &["rev-parse", "HEAD"])?;
+        let commit = |text: &str| -> TestResult {
+            git(&main, &["commit", "--quiet", "--allow-empty", "-m", text])
+        };
+        let has = |base: &str| has_own_commit(&main, &task, (base, "HEAD"));
+        commit("other\n\nBatch: BAT-0001\nTask: ABC-00010\nSee: ABC-0001")?;
+        commit("about\n\nsee Task: ABC-0001")?;
+        commit(
+            "Task: ABC-0001\n\nin the title\n\nTask: ABC-0001\n\nBatch: BAT-0001\nTask: ABC-0002",
+        )?;
+        assert!(!has(&base)?);
+        commit("own\n\nBatch: BAT-0001\nTask: ABC-0001")?;
+        commit("of the operator, on top")?;
+        assert!(has(&base)?);
+        assert!(!has("HEAD~1")?);
+        Ok(())
+    }
+
+    #[test]
+    fn work_in_conflict_stays_as_it_is_without_a_branch_or_beside_a_lock() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let main = plain_root(&root)?.join("main");
+        repository(&main, "feature/abc")?;
+        let (task, run): (TaskKey, RunKey) = ("ABC-0001".parse()?, "RUN-00000001".parse()?);
+        let path = main.join("trees").join("abc-0001");
+        let tree = ensure(&main, &path, &task)?;
+        let tip = said(&path, &["rev-parse", "HEAD"])?;
+        fs::write(path.join("file"), "changed\n")?;
+        let gone = merge(&main, &path, (&task, &run), &tip, "gone", true);
+        assert!(
+            matches!(&gone, Err(WorktreeError::NoCommit { base }) if base == "gone"),
+            "{gone:?}"
+        );
+        fs::write(tree.git_dir.join("index.lock"), "")?;
+        let again = |gone| merge(&main, &path, (&task, &run), &tip, "feature/abc", gone);
+        let held = again(false);
+        assert!(matches!(&held, Err(WorktreeError::Held { .. })), "{held:?}");
+        assert_eq!(fs::read_to_string(path.join("file"))?, "changed\n");
+        // The machine that held it went down.
+        again(true)?;
+        assert!(!tree.git_dir.join("index.lock").exists());
+        Ok(())
+    }
+
+    /// A Task in `root` whose committed work conflicts with the branch in
+    /// `file`, and the commit of it.
+    fn in_conflict(root: &tempfile::TempDir) -> Result<(PathBuf, PathBuf, String), Box<dyn Error>> {
+        let main = plain_root(root)?.join("main");
+        repository(&main, "feature/abc")?;
+        fs::write(main.join("more"), "base\n")?;
+        fs::write(main.join("other"), "base\n")?;
+        git(&main, &["add", "--all"])?;
+        git(&main, &["commit", "--quiet", "-m", "base"])?;
+        let path = main.join("trees").join("abc-0001");
+        ensure(&main, &path, &"ABC-0001".parse()?)?;
+        fs::write(path.join("file"), "task\n")?;
+        fs::write(path.join("new"), "new\n")?;
+        git(&path, &["add", "--all"])?;
+        git(&path, &["commit", "--quiet", "-m", "work"])?;
+        let tip = said(&path, &["rev-parse", "HEAD"])?;
+        fs::write(main.join("file"), "branch\n")?;
+        git(&main, &["commit", "--quiet", "--all", "-m", "branch"])?;
+        Ok((main, path, tip))
+    }
+
+    #[test]
+    fn a_look_finds_what_the_operator_did_in_any_form() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (main, path, tip) = in_conflict(&root)?;
+        let (task, run): (TaskKey, RunKey) = ("ABC-0001".parse()?, "RUN-00000001".parse()?);
+        let look = || strays(&main, &path, (&task, &run), &tip, true);
+        let none = Strays {
+            head: tip.clone(),
+            kept: None,
+            changed: Vec::new(),
+            staged: Vec::new(),
+        };
+        assert_eq!(look()?, none);
+        assert!(stray_refs(&main, &task)?.is_empty());
+
+        // Git passes over the one that is marked; another one is staged and
+        // then written again, one is new and one is gone.
+        git(&path, &["update-index", "--assume-unchanged", "more"])?;
+        fs::write(path.join("more"), "marked\n")?;
+        fs::write(path.join("file"), "staged\n")?;
+        fs::write(path.join("added"), "added\n")?;
+        git(&path, &["add", "file", "added"])?;
+        fs::write(path.join("file"), "written\n")?;
+        fs::remove_file(path.join("other"))?;
+        let found = look()?;
+        assert_eq!((&found.head, &found.kept), (&tip, &None));
+        let (changed, staged) = (
+            String::from_utf8(found.changed.clone())?,
+            String::from_utf8(found.staged.clone())?,
+        );
+        for part in ["+marked\n", "+written\n", "+added\n", "-base\n"] {
+            assert!(changed.contains(part), "{part}: {changed}");
+        }
+        assert!(!changed.contains("staged"), "{changed}");
+        assert!(staged.contains("+staged\n"), "{staged}");
+        assert!(!staged.contains("added"), "{staged}");
+
+        // Changed once more, it is not what was looked at.
+        fs::write(path.join("file"), "later\n")?;
+        let again = |seen: &Strays| {
+            merge_again(&main, &path, (&task, &run), &tip, "feature/abc", seen, true)
+        };
+        let refused = again(&found);
+        assert!(
+            matches!(&refused, Err(WorktreeError::Edited { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(fs::read_to_string(path.join("file"))?, "later\n");
+        assert_eq!(said(&path, &["rev-parse", "HEAD"])?, tip);
+
+        git(&path, &["commit", "--quiet", "--all", "-m", "resolved"])?;
+        let own = said(&path, &["rev-parse", "HEAD"])?;
+        let refused = again(&none);
+        assert!(
+            matches!(&refused, Err(WorktreeError::Edited { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(said(&path, &["rev-parse", "HEAD"])?, own);
+        let found = look()?;
+        let kept = format!("refs/eawf/kept/ABC-0001-{own}");
+        let expected = Strays {
+            head: own.clone(),
+            kept: Some(kept.clone()),
+            ..none
+        };
+        assert_eq!(found, expected);
+        again(&found)?;
+        assert_eq!(said(&main, &["rev-parse", &kept])?, own);
+        assert_eq!(stray_refs(&main, &task)?, [kept]);
+        assert_eq!(stray_refs(&main, &"ABC-0002".parse()?)?, [""; 0]);
+        Ok(())
+    }
+
+    /// Git leaves the three versions of a path in the index until someone
+    /// says which one it is.
+    #[test]
+    fn a_look_finds_a_resolution_in_the_middle_of_a_merge() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (main, path, tip) = in_conflict(&root)?;
+        let (task, run): (TaskKey, RunKey) = ("ABC-0001".parse()?, "RUN-00000001".parse()?);
+        assert!(git(&path, &["merge", "--quiet", "feature/abc"]).is_err());
+        fs::write(path.join("file"), "both\n")?;
+        let seen = strays(&main, &path, (&task, &run), &tip, true)?;
+        assert!(String::from_utf8(seen.changed.clone())?.contains("+both\n"));
+        assert!(seen.staged.is_empty());
+        merge_again(
+            &main,
+            &path,
+            (&task, &run),
+            &tip,
+            "feature/abc",
+            &seen,
+            true,
+        )?;
+        assert!(fs::read_to_string(path.join("file"))?.contains("<<<<<<<"));
+        Ok(())
+    }
+
+    /// Wherever the first call stopped, and also when the branch moved on
+    /// since, what the hub wrote is not taken for work, and what the operator
+    /// wrote over it is.
+    #[test]
+    fn a_stopped_merge_leaves_nothing_that_looks_like_work() -> TestResult {
+        // The references, the files, the branch and the index.
+        for stop in 0..=4 {
+            for moves in [false, true] {
+                for edits in [false, true] {
+                    let case = format!("{stop} {moves} {edits}");
+                    let root = tempfile::tempdir()?;
+                    let (main, path, tip) = in_conflict(&root)?;
+                    let (task, run): (TaskKey, RunKey) =
+                        ("ABC-0001".parse()?, "RUN-00000001".parse()?);
+                    let of = (&task, &run);
+                    merge(&main, &path, of, &tip, "feature/abc", true)?;
+                    let onto = said(&main, &["rev-parse", "HEAD"])?;
+                    let files = super::merged(&main, &onto, &tip)?.0;
+                    let branch = said(&path, &["symbolic-ref", "HEAD"])?;
+                    if stop < 4 {
+                        git(&path, &["read-tree", "--reset", "-u", &files])?;
+                    }
+                    if stop < 3 {
+                        git(&path, &["update-ref", "--no-deref", &branch, &tip])?;
+                    }
+                    if stop < 2 {
+                        git(&path, &["read-tree", "--reset", "-u", &tip])?;
+                    }
+                    if stop < 1 {
+                        git(
+                            &main,
+                            &["update-ref", "-d", "refs/eawf/onto/ABC-0001/RUN-00000001"],
+                        )?;
+                    }
+                    if moves {
+                        fs::write(main.join("file"), "branch again\n")?;
+                        git(&main, &["commit", "--quiet", "--all", "-m", "moved"])?;
+                    }
+                    if edits {
+                        fs::write(path.join("file"), "both\n")?;
+                    }
+
+                    let seen = strays(&main, &path, of, &tip, true)?;
+                    let changed = String::from_utf8(seen.changed.clone())?;
+                    assert_eq!(seen.kept, None, "{case}");
+                    assert!(seen.staged.is_empty(), "{case}");
+                    assert_eq!(changed.contains("+both\n"), edits, "{case}: {changed}");
+                    assert_eq!(changed.is_empty(), !edits, "{case}: {changed}");
+                    merge_again(&main, &path, of, &tip, "feature/abc", &seen, true)?;
+                    let text = fs::read_to_string(path.join("file"))?;
+                    let (ours, head) = if moves {
+                        ("\nbranch again\n", said(&main, &["rev-parse", "HEAD"])?)
+                    } else {
+                        ("\nbranch\n", onto)
+                    };
+                    for part in ["<<<<<<<", ours, "task\n"] {
+                        assert!(text.contains(part), "{case}: {text}");
+                    }
+                    assert_eq!(said(&path, &["rev-parse", "HEAD"])?, head, "{case}");
+                    assert!(stray_refs(&main, &task)?.is_empty(), "{case}");
+                    assert!(!path.with_file_name("abc-0001.kept").exists(), "{case}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The second call stops once it has named the commit the branch moved to, as
+    /// a file it is to keep has no place to go.
+    #[test]
+    fn a_merge_that_stopped_twice_leaves_nothing_that_looks_like_work() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (main, path, tip) = in_conflict(&root)?;
+        let (task, run): (TaskKey, RunKey) = ("ABC-0001".parse()?, "RUN-00000001".parse()?);
+        merge(&main, &path, (&task, &run), &tip, "feature/abc", true)?;
+        fs::write(main.join("file"), "branch again\n")?;
+        fs::write(main.join("added"), "of the branch\n")?;
+        git(&main, &["add", "file", "added"])?;
+        git(&main, &["commit", "--quiet", "-m", "moved"])?;
+        fs::write(path.join("added"), "of the worktree\n")?;
+        let kept = path.with_file_name("abc-0001.kept");
+        fs::write(&kept, "")?;
+        let stopped = merge(&main, &path, (&task, &run), &tip, "feature/abc", true);
+        assert!(
+            matches!(&stopped, Err(WorktreeError::Write { .. })),
+            "{stopped:?}"
+        );
+        let onto = "refs/eawf/onto/ABC-0001/RUN-00000001";
+        let head = said(&main, &["rev-parse", "HEAD"])?;
+        assert_eq!(said(&main, &["rev-parse", onto])?, head);
+        fs::remove_file(&kept)?;
+        let seen = strays(&main, &path, (&task, &run), &tip, true)?;
+        assert!(seen.kept.is_none() && seen.changed.is_empty(), "{seen:?}");
+        merge(&main, &path, (&task, &run), &tip, "feature/abc", true)?;
+        let text = fs::read_to_string(path.join("file"))?;
+        assert!(text.contains("\nbranch again\n"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_merge_after_the_branch_moved_replaces_no_edit_made_since_the_look() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (main, path, tip) = in_conflict(&root)?;
+        let (task, run): (TaskKey, RunKey) = ("ABC-0001".parse()?, "RUN-00000001".parse()?);
+        let of = (&task, &run);
+        merge(&main, &path, of, &tip, "feature/abc", true)?;
+        let onto = said(&path, &["rev-parse", "HEAD"])?;
+        fs::write(main.join("file"), "branch again\n")?;
+        git(&main, &["commit", "--quiet", "--all", "-m", "moved"])?;
+        git(&path, &["rm", "--quiet", "--cached", "more"])?;
+        fs::write(path.join("more"), "mine\n")?;
+        let seen = strays(&main, &path, of, &tip, true)?;
+        fs::write(path.join("other"), "later\n")?;
+
+        let refused = merge_again(&main, &path, of, &tip, "feature/abc", &seen, true);
+
+        assert!(
+            matches!(&refused, Err(WorktreeError::Edited { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(fs::read_to_string(path.join("other"))?, "later\n");
+        assert_eq!(said(&path, &["rev-parse", "HEAD"])?, onto);
+        // A refused merge moves no file aside.
+        assert_eq!(fs::read_to_string(path.join("more"))?, "mine\n");
+        Ok(())
+    }
+
+    /// One git call is given a part of them only.
+    #[test]
+    fn a_look_has_every_one_of_many_changed_files_in_its_patch() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (main, path, tip) = in_conflict(&root)?;
+        let (task, run): (TaskKey, RunKey) = ("ABC-0001".parse()?, "RUN-00000001".parse()?);
+        let count = 2 * super::PATHS_PER_CALL + 1;
+        for number in 0..count {
+            fs::write(path.join(format!("many-{number}")), format!("{number}\n"))?;
+        }
+        git(&path, &["add", "--all"])?;
+
+        let seen = strays(&main, &path, (&task, &run), &tip, true)?;
+
+        let changed = String::from_utf8(seen.changed)?;
+        for number in 0..count {
+            let file = format!("+++ b/many-{number}\n");
+            assert!(changed.contains(&file), "{number}");
+        }
+        Ok(())
+    }
+
+    /// No test sees a sync, but one that cannot be made is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_is_kept_only_with_what_it_is_made_of_on_the_disk() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir()?;
+        let (main, path, tip) = in_conflict(&root)?;
+        let (task, run): (TaskKey, RunKey) = ("ABC-0001".parse()?, "RUN-00000001".parse()?);
+        fs::write(path.join("other"), "of the operator\n")?;
+        git(&path, &["commit", "--quiet", "--all", "-m", "mine"])?;
+        let object = said(&path, &["rev-parse", "HEAD:other"])?;
+        let (folder, name) = object.split_at(2);
+        let object = main.join(".git/objects").join(folder).join(name);
+        let allow = |mode| fs::set_permissions(&object, fs::Permissions::from_mode(mode));
+        let look = || strays(&main, &path, (&task, &run), &tip, true);
+
+        allow(0o000)?;
+        let refused = look();
+        assert!(
+            matches!(&refused, Err(WorktreeError::Write { file, .. }) if *file == object),
+            "{refused:?}"
+        );
+        assert!(stray_refs(&main, &task)?.is_empty());
+
+        allow(0o444)?;
+        look()?;
+        assert_eq!(stray_refs(&main, &task)?.len(), 1);
+        Ok(())
+    }
+
+    /// The files of an earlier merge go before the next one is made, and with
+    /// them what has no place in the commit of the worktree.
+    #[test]
+    fn a_merge_after_the_branch_moved_overwrites_no_file_git_does_not_track() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let (main, path, tip) = in_conflict(&root)?;
+        let (task, run): (TaskKey, RunKey) = ("ABC-0001".parse()?, "RUN-00000001".parse()?);
+        merge(&main, &path, (&task, &run), &tip, "feature/abc", true)?;
+        fs::write(main.join("file"), "branch again\n")?;
+        git(&main, &["commit", "--quiet", "--all", "-m", "moved"])?;
+        fs::remove_file(path.join("other"))?;
+        fs::create_dir(path.join("other"))?;
+        fs::write(path.join("other/under"), "in a folder\n")?;
+        git(&path, &["rm", "--quiet", "--cached", "more"])?;
+        fs::write(path.join("more"), "mine\n")?;
+
+        let moved = merge(&main, &path, (&task, &run), &tip, "feature/abc", true)?;
+
+        let kept = path.with_file_name("abc-0001.kept").join("RUN-00000001");
+        assert_eq!(moved, ["more", "other/under"].map(|name| kept.join(name)));
+        assert_eq!(fs::read_to_string(kept.join("more"))?, "mine\n");
+        let under = fs::read_to_string(kept.join("other/under"))?;
+        assert_eq!(under, "in a folder\n");
+        assert_eq!(fs::read_to_string(path.join("more"))?, "base\n");
+        assert_eq!(fs::read_to_string(path.join("other"))?, "base\n");
+        Ok(())
+    }
+
+    #[test]
+    fn audit_worktree_at_no_commit_leaves_nothing() -> TestResult {
+        let on = audited()?;
+        let failed = make_audit(&on.main, &on.path, "feature/abc", &"1".repeat(40));
+        assert!(matches!(&failed, Err(WorktreeError::Git(_))), "{failed:?}");
+        on.assert_gone()
     }
 }

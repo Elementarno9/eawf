@@ -267,53 +267,6 @@ mod linux {
         }
     }
 
-    /// Returns a snapshot checked after this call began. A read re-checks
-    /// only a snapshot older than [`MAX_AGE`], so a change seen within
-    /// that age of the returned snapshot came from the watch; starting
-    /// from a snapshot taken when the repository opened would leave less.
-    async fn checked_now(observer: &GitObserver) -> Result<Arc<RefSnapshot>, Box<dyn Error>> {
-        let asked = Instant::now();
-        let checked = timeout(WAIT, async {
-            loop {
-                let read = observer.fresh().await?;
-                if read.checked_at >= asked {
-                    return Ok::<_, CheckError>(read);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await??;
-        Ok(checked)
-    }
-
-    /// Reads `observer` until `seen` holds, for at most [`WAIT`], and
-    /// returns that snapshot, refusing one a read's re-check took: a read
-    /// re-checks only a snapshot older than [`MAX_AGE`], so a snapshot
-    /// taken within it of the last one read before came from the watch.
-    async fn watched(
-        observer: &GitObserver,
-        before: &RefSnapshot,
-        seen: impl Fn(&RefSnapshot) -> bool,
-    ) -> Result<Arc<RefSnapshot>, Box<dyn Error>> {
-        let mut last = before.checked_at;
-        let found = timeout(WAIT, async {
-            loop {
-                let read = observer.fresh().await?;
-                if seen(&read) {
-                    return Ok::<_, CheckError>((read, last));
-                }
-                last = read.checked_at;
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
-        let (found, last) = found;
-        if found.checked_at >= last + MAX_AGE {
-            return Err("a read's re-check saw the change, not the watch".into());
-        }
-        Ok(found)
-    }
-
     /// The branch whose tip is `commit`.
     fn tree_branch<'a>(snapshot: &'a RefSnapshot, commit: &str) -> Option<&'a str> {
         snapshot
@@ -338,28 +291,35 @@ mod linux {
 
         // Per repository: the common directory, refs/, refs/heads,
         // refs/tags and worktrees/, plus one per linked worktree.
+        let mut watches = 5 + 1 + 5 + 2;
         let instances = inotify_instances()?;
-        assert_eq!(instances, [5 + 1 + 5 + 2], "one instance holds every watch");
+        assert_eq!(instances, [watches], "one instance holds every watch");
 
         for (fixture, state, tree) in [
             (&first, &first_state, first_tree),
             (&second, &second_state, second_tree),
         ] {
             let observer = state.git().ok_or("an opened repository has no observer")?;
-            let before = observer.fresh().await?;
             let committer = Arc::clone(fixture);
             let commit = blocking(move || {
+                // The branch makes a ref folder. Only an observer the
+                // instance woke adds the watch of that folder, as a read's
+                // re-check adds none.
                 committer
                     .commit(&tree, "watched")
+                    .and_then(|commit| {
+                        committer.git(&tree, &["branch", "new/folder"])?;
+                        Ok(commit)
+                    })
                     .map_err(|error| error.to_string())
             })
             .await?;
-            let seen = watched(observer, &before, |snapshot| {
-                snapshot.digest != before.digest
-            })
-            .await?;
-            let name = tree_branch(&seen, &commit);
-            assert!(name.is_some(), "the new commit is a branch tip: {seen:?}");
+            watches += 1;
+            watches_become(watches).await?;
+            // The watch is added just before the check that sees the commit.
+            while tree_branch(&*observer.fresh().await?, &commit).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
         assert_eq!(inotify_instances()?.len(), 1);
 
@@ -378,76 +338,6 @@ mod linux {
         drop(state);
         watches_become(0).await?;
         assert!(repos.loaded().is_empty(), "the idle repository was dropped");
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn watcher_follows_a_branch_in_a_new_ref_folder() -> TestResult {
-        let repos = hub_repos(IDLE_DROP)?;
-        let fixture = Arc::new(Fixture::new()?);
-        let state = repos.open(&"ABC".parse()?, &managed(&fixture)?).await?;
-        let observer = state.git().ok_or("the opened repository has no observer")?;
-        let before = checked_now(observer).await?;
-
-        // `feature/x` creates refs/heads/feature/, which the watch adds
-        // once it appears; a later move of the branch is seen through it.
-        let maker = Arc::clone(&fixture);
-        blocking(move || {
-            maker
-                .git(&maker.main(), &["branch", "feature/x"])
-                .map_err(|error| error.to_string())
-        })
-        .await?;
-        watched(observer, &before, |snapshot| {
-            branch(snapshot, "feature/x").is_some()
-        })
-        .await?;
-        let watches = inotify_instances()?;
-        assert_eq!(watches, [5], "refs/heads/feature is watched");
-
-        // The commit is made without moving a ref, and the move rewrites
-        // refs/heads/feature/x only, so the folder's own watch is what
-        // can see it and the window below spans one git call.
-        let maker = Arc::clone(&fixture);
-        let commit = blocking(move || {
-            let main = maker.main();
-            maker
-                .git(
-                    &main,
-                    &[
-                        "-c",
-                        "user.name=eawf fixture",
-                        "-c",
-                        "user.email=",
-                        "commit-tree",
-                        "HEAD^{tree}",
-                        "-p",
-                        "HEAD",
-                        "-m",
-                        "on feature",
-                    ],
-                )
-                .map(|id| id.trim().to_owned())
-                .map_err(|error| error.to_string())
-        })
-        .await?;
-        let created = checked_now(observer).await?;
-        assert!(branch(&created, "feature/x").is_some());
-        let mover = Arc::clone(&fixture);
-        let target = commit.clone();
-        blocking(move || {
-            mover
-                .git(
-                    &mover.main(),
-                    &["update-ref", "refs/heads/feature/x", &target],
-                )
-                .map_err(|error| error.to_string())
-        })
-        .await?;
-        watched(observer, &created, |snapshot| {
-            branch(snapshot, "feature/x") == Some(commit.as_str())
-        })
-        .await?;
         Ok(())
     }
 }

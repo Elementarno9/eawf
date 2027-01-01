@@ -337,7 +337,7 @@ test("reviewer tools: the session of a list has only the tools of its list", (t)
   assert.equal(flagValue(argv, "--tools"), "Glob,Grep,Read", argv.join(" "));
   // A list of tools that run unasked would leave the others in the session.
   assert.equal(flagValue(argv, "--allowedTools"), undefined, argv.join(" "));
-  assert.deepEqual(initialize.sdkMcpServers ?? [], [], "no eawf tool asks for the network");
+  assert.deepEqual(initialize.sdkMcpServers ?? [], [], "no MCP server");
   assert.equal(flagValue(argv, "--mcp-config"), undefined, argv.join(" "));
   assert.deepEqual(run.lines.at(-1), { kind: "report", report: REPORT }, "the report still comes back");
 });
@@ -348,12 +348,13 @@ test("reviewer tools: an empty list leaves the session no tool", (t) => {
   assert.equal(flagValue(claudeLog(run.dir).argv, "--tools"), "");
 });
 
-test("reviewer tools: a worker keeps every tool and the eawf server", (t) => {
+test("reviewer tools: a worker keeps every built-in tool and gets no MCP server", (t) => {
   const run = runContract(t);
   assert.equal(run.status, 0, run.stderr);
   const { argv, initialize } = claudeLog(run.dir);
   assert.equal(flagValue(argv, "--tools"), undefined, argv.join(" "));
-  assert.deepEqual(initialize.sdkMcpServers, ["eawf"]);
+  assert.deepEqual(initialize.sdkMcpServers ?? [], [], "the hub serves no tool");
+  assert.equal(flagValue(argv, "--mcp-config"), undefined, argv.join(" "));
 });
 
 test("turn limit: the session gets the limit of the contract, or none", (t) => {

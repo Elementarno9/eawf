@@ -54,7 +54,7 @@ const FIXTURES: &str = concat!(
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Every record kind, so a count check misses none.
-const KINDS: [Kind; 16] = [
+const KINDS: [Kind; 17] = [
     Kind::SegmentOpen,
     Kind::MilestoneSealed,
     Kind::CriterionEvidence,
@@ -69,6 +69,7 @@ const KINDS: [Kind; 16] = [
     Kind::EntityEdited,
     Kind::EntityStatus,
     Kind::PlanSubmitted,
+    Kind::PlanApplied,
     Kind::RecordAppended,
     Kind::EvidenceRecorded,
 ];
@@ -477,8 +478,10 @@ async fn writer_recovery_replays_imported_state_with_index_counts_equal_to_the_r
                 | Body::EntityEdited(_)
                 | Body::EntityStatus(_)
                 | Body::PlanSubmitted(_)
+                | Body::PlanApplied(_)
                 | Body::RecordAppended(_)
                 | Body::EvidenceRecorded(_)
+                | Body::FindingRecorded(_)
                 | Body::RunOpen(_)
                 | Body::RunLaunch(_)
                 | Body::RunPhase(_)

@@ -1,8 +1,11 @@
 //! `eawf batch`: create, show, list, edit, squash, rebind and integrate Batches.
 
 use clap::{Args, Subcommand};
+use eawf_model::domain::BatchCreateDoc;
 use eawf_model::entity_read::EntityGroup;
+use eawf_model::keys::BatchKey;
 use eawf_model::status::EntityRef;
+use eawf_model::urn::EntityKey;
 
 use super::{DEV7, Invocation, not_built};
 use crate::hub_call::{self, Retry};
@@ -11,8 +14,8 @@ use crate::usage::Failure;
 /// The verbs of `eawf batch`.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Create a Batch.
-    Create,
+    /// Create a Batch in a PLANNED or ACTIVE Milestone.
+    Create(Create),
     /// Print one Batch.
     Show(Show),
     /// List the Batches.
@@ -29,6 +32,30 @@ pub enum Command {
     Integrate,
     /// Close the Batches whose commits have landed.
     CloseLanded,
+}
+
+/// Arguments of `eawf batch create`.
+#[derive(Debug, Args)]
+pub struct Create {
+    /// The new Batch's key.
+    #[arg(value_name = "BAT")]
+    pub batch: String,
+
+    /// The Milestone the Batch belongs to.
+    #[arg(long, value_name = "MLS")]
+    pub milestone: String,
+
+    /// What the Batch delivers, at most 72 characters.
+    #[arg(long, value_name = "TEXT")]
+    pub title: Option<String>,
+
+    /// Who asks, as a principal key; the record's actor.
+    #[arg(long, value_name = "PRINCIPAL")]
+    pub actor: String,
+
+    /// The idempotency key.
+    #[command(flatten)]
+    pub retry: Retry,
 }
 
 /// Arguments of `eawf batch show`.
@@ -59,7 +86,8 @@ pub struct Edit {
 const ROUTE: &str = "batch.detail";
 
 /// Runs `eawf batch` and its verbs: `show` and `list` read the
-/// `batch.detail` route, `edit` sends a transition.
+/// `batch.detail` route, `create` sends `domain.batch.create`, `edit` sends a
+/// transition.
 ///
 /// # Errors
 ///
@@ -69,6 +97,22 @@ const ROUTE: &str = "batch.detail";
 pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> {
     let group = EntityGroup::Batch;
     match command {
+        Command::Create(args) => {
+            let key: BatchKey = hub_call::key(&args.batch, group)?;
+            let doc = BatchCreateDoc {
+                key: key.clone(),
+                milestone: hub_call::key(&args.milestone, EntityGroup::Milestone)?,
+                title: args.title,
+            };
+            hub_call::create(
+                invocation,
+                "domain.batch.create",
+                EntityKey::Batch(key),
+                args.actor,
+                &doc,
+                args.retry,
+            )
+        }
         Command::Show(args) => hub_call::route(invocation, ROUTE, Some(args.batch), "batch"),
         Command::List => hub_call::route(invocation, ROUTE, None, "batch"),
         Command::Edit(args) => hub_call::transition(
@@ -78,8 +122,7 @@ pub fn handle(command: Command, invocation: &Invocation) -> Result<(), Failure> 
             &args.to,
             args.retry,
         ),
-        Command::Create
-        | Command::Squash
+        Command::Squash
         | Command::Rebind
         | Command::RebindRewritten
         | Command::Integrate

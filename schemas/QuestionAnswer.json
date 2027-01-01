@@ -417,7 +417,7 @@
   "description": "The answer of `question.answer`.",
   "properties": {
     "jobs": {
-      "description": "The jobs the answers started; none for a login answer, whose setting\nis written before the seal.",
+      "description": "The jobs the answers started; none for a login answer, whose setting\nis written before the seal, nor for a plan answer, whose plan is\napplied before this answer is sent.",
       "items": {
         "$ref": "#/$defs/JobRef"
       },
@@ -428,7 +428,7 @@
       "type": "boolean"
     },
     "resolutions": {
-      "description": "The answers sealed, in the set's order; empty when a bulk answer\ncovered no question and left each open.",
+      "description": "The answers taken, in the set's order, that of a question withdrawn\nfor a revision included; empty when a bulk answer covered no question\nand left each open.",
       "items": {
         "$ref": "#/$defs/Resolution"
       },

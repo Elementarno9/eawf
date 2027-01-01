@@ -13,13 +13,14 @@ use std::time::Duration;
 use eawf_layout::private_file_options;
 use eawf_model::keys::ProjectCode;
 use eawf_model::status::{Lifecycle as _, MilestoneStatus, TaskStatus};
+use eawf_store::record::EntityRow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::{FormatTime as _, SystemTime};
 
-use crate::index::{Index, is_terminal};
+use crate::index::{EntityKind, Index, is_terminal};
 
 /// The snapshot format written into `schema`.
 pub const SCHEMA: u32 = 1;
@@ -256,18 +257,39 @@ fn write(path: &Path, status: &Status) -> io::Result<()> {
     written
 }
 
-/// Returns the open Milestone: the highest-keyed ACTIVE legacy Milestone
-/// without a seal.
+/// Returns the open Milestone: the highest-keyed ACTIVE one without a
+/// seal.
 fn open_milestone(index: &Index) -> Option<MilestoneRef> {
-    let active = MilestoneStatus::Active.as_str();
-    index
+    let active = MilestoneStatus::Active;
+    last_milestone(index, active).map(|key| MilestoneRef {
+        key,
+        status: active.as_str().to_owned(),
+    })
+}
+
+/// Returns the highest key among the Milestones, imported or admitted by
+/// the hub, whose current status is `status` and that have no seal.
+pub(crate) fn last_milestone(index: &Index, status: MilestoneStatus) -> Option<String> {
+    let imported = index
         .entities("milestone")
-        .filter(|(key, row)| text(row, "status") == active && index.seal(key).is_none())
-        .last()
-        .map(|(key, _)| MilestoneRef {
-            key: key.to_owned(),
-            status: active.to_owned(),
+        .map(|(key, row)| (key, text(row, "status")));
+    let admitted = index.created_rows().filter_map(|row| match row {
+        EntityRow::Milestone(row) => {
+            Some((row.key.as_str(), MilestoneStatus::from(row.status).as_str()))
+        }
+        EntityRow::Track(_) | EntityRow::Batch(_) | EntityRow::Task(_) | EntityRow::Run(_) => None,
+    });
+    imported
+        .chain(admitted)
+        .filter(|(key, stored)| {
+            let current = index
+                .moved_status(EntityKind::Milestone, key)
+                .unwrap_or(stored);
+            current == status.as_str() && index.seal(key).is_none()
         })
+        .map(|(key, _)| key)
+        .max()
+        .map(str::to_owned)
 }
 
 /// Returns whether a Task of `status` is open: the status is one of the

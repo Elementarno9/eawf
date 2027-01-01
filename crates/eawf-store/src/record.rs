@@ -12,11 +12,14 @@ use std::marker::PhantomData;
 
 use eawf_layout::Instance;
 use eawf_model::domain::AppendKind;
+use eawf_model::finding::Finding;
 use eawf_model::keys::{
-    BatchKey, CriterionKey, Digest, JobKey, MilestoneKey, ProjectCode, RunKey, TaskKey, TrackKey,
+    BatchKey, CriterionKey, Digest, JobKey, MilestoneKey, PlanRevisionKey, ProjectCode, RunKey,
+    TaskKey, TrackKey,
 };
 use eawf_model::plan::{EvidenceKind, PlanRevisionProposal};
 use eawf_model::question::{Question, QuestionSet};
+pub use eawf_model::rows::ObjectId;
 use eawf_model::rows::{BatchRow, BlobRef, MilestoneRow, StoredMilestoneStatus, TaskRow, TrackRow};
 use eawf_model::run::{RunExitClass, RunRecord, WorktreeDisposition};
 use eawf_model::seal::{FormError, Version};
@@ -270,49 +273,6 @@ pub enum RunStatusCause {
 pub enum EndedBy {
     /// The session expiry sweep ended a silent host session.
     Expiry,
-}
-
-/// A git object id: 40 lowercase hex digits, or 64 in a SHA-256
-/// repository.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(try_from = "String", into = "String")]
-pub struct ObjectId(String);
-
-impl ObjectId {
-    /// Returns the id as written.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for ObjectId {
-    type Error = FormError;
-
-    /// Accepts `value` when it is 40 or 64 lowercase hex digits.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`FormError`] naming the expected form otherwise.
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let hex = value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-        if hex && matches!(value.len(), 40 | 64) {
-            Ok(Self(value))
-        } else {
-            Err(FormError {
-                what: "a git object id of 40 or 64 lowercase hex digits",
-                value,
-            })
-        }
-    }
-}
-
-impl From<ObjectId> for String {
-    fn from(id: ObjectId) -> Self {
-        id.0
-    }
 }
 
 /// Whether a Run is a host session or a worker the hub started.
@@ -647,6 +607,15 @@ pub enum BatchStepName {
 pub struct DispatchedRef {
     /// The Run's provider session.
     pub provider_session: String,
+    /// The commit the Task's worktree was at before the worker started;
+    /// absent on a line written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<ObjectId>,
+    /// Whether an earlier Run had left work then that no commit has: changes
+    /// in the worktree on a path the Task may write, or a saved patch with
+    /// one; also when nobody could tell. Absent when there was none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_changes: bool,
 }
 
 /// `ref` of a `reported` step.
@@ -671,26 +640,55 @@ pub struct CommittedRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GatedRef {
+    /// The commit the gates ran on; absent on a line written before this
+    /// field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<ObjectId>,
     /// Whether every gate passed.
     pub passed: bool,
+    /// The ids of the gates that failed, in declared order; absent when none
+    /// did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
 }
 
 /// `ref` of an `audited` step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AuditedRef {
-    /// The audit's Run.
+    /// The auditor Run whose report was judged.
     pub audit_run: RunKey,
-    /// Its verdict.
+    /// The hub's verdict: `pass` or `fail`.
     pub verdict: Verdict,
+    /// The round of the audit, from 1.
+    pub round: u32,
+    /// The commit that was audited.
+    pub commit: ObjectId,
+    /// The gates that failed on that commit, in the order of the Batch's
+    /// Tasks; the last ones are left out when the line would get too long.
+    pub failed: Vec<FailedGate>,
+}
+
+/// A gate that failed in an audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FailedGate {
+    /// The Task that declares the gate.
+    pub task: TaskKey,
+    /// The gate's id in that Task.
+    pub gate: String,
 }
 
 /// `ref` of a `landed` step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LandedRef {
-    /// The landed commit.
+    /// The commit of the Milestone branch the Task's work is in.
     pub sha: ObjectId,
+    /// The commit of the Task branch that landed.
+    pub source: ObjectId,
+    /// Where the Milestone branch was before the landing.
+    pub onto: ObjectId,
 }
 
 /// A completed Batch step with the reference its name calls for.
@@ -1396,7 +1394,7 @@ pub enum EntityRow {
     /// A Batch.
     Batch(BatchRow),
     /// A Task.
-    Task(TaskRow),
+    Task(Box<TaskRow>),
     /// A Run.
     Run(RunRecord),
 }
@@ -1517,6 +1515,31 @@ pub struct PlanSubmitted {
     pub proposal: Box<PlanRevisionProposal>,
 }
 
+/// `plan.applied`: an approved PlanRevision took effect. The one record is
+/// the whole change, so no log holds a plan applied in part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanApplied {
+    /// The applied revision.
+    pub plan: PlanRevisionKey,
+    /// The applied parent it takes the place of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<PlanRevisionKey>,
+    /// The Milestone's whole row, with its new status.
+    pub milestone: MilestoneRow,
+    /// The Batches the plan adds, in plan order.
+    pub batches: Vec<BatchRow>,
+    /// The Tasks the plan adds and the DRAFT Tasks it promotes, by
+    /// priority, then by plan position.
+    pub tasks: Vec<TaskRow>,
+    /// The Tasks of the parent the plan drops.
+    pub cancelled: Vec<TaskKey>,
+    /// The request that applied the plan. The hub stamps every record it
+    /// writes, so a repeated apply finds its receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestStamp>,
+}
+
 /// `record.appended`: an audit, Decision or artifact record filed by a
 /// client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1545,6 +1568,20 @@ pub struct EvidenceRecorded {
     pub kind: EvidenceKind,
     /// What it shows.
     pub summary: String,
+}
+
+/// `finding.recorded`: a finding of an audit or a review as it stands now. A
+/// later record of the same scope, lens and finding id replaces it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FindingRecorded {
+    /// What was audited or reviewed, such as a Batch.
+    pub scope_ref: Urn,
+    /// The Task the finding is about; absent for one about the whole scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskKey>,
+    /// The finding.
+    pub finding: Finding,
 }
 
 /// Declares [`Kind`] and [`Body`] from one row per kind, so a kind's wire
@@ -1644,10 +1681,14 @@ kinds! {
     EntityStatus(EntityStatusSet) = "entity.status", Some(StreamName::State);
     /// `plan.submitted`.
     PlanSubmitted(PlanSubmitted) = "plan.submitted", Some(StreamName::State);
+    /// `plan.applied`.
+    PlanApplied(Box<PlanApplied>) = "plan.applied", Some(StreamName::State);
     /// `record.appended`.
     RecordAppended(RecordAppended) = "record.appended", Some(StreamName::State);
     /// `evidence.recorded`.
     EvidenceRecorded(EvidenceRecorded) = "evidence.recorded", Some(StreamName::State);
+    /// `finding.recorded`.
+    FindingRecorded(Box<FindingRecorded>) = "finding.recorded", Some(StreamName::State);
     // The two largest payloads are boxed so every other record stays small.
     /// `run.open`.
     RunOpen(Box<RunOpen>) = "run.open", Some(StreamName::Run);
@@ -2092,6 +2133,7 @@ mod tests {
             ("EntityStatusSet", root::<EntityStatusSet>()),
             ("Envelope", root::<Envelope<Value>>()),
             ("EvidenceRecorded", root::<EvidenceRecorded>()),
+            ("FindingRecorded", root::<FindingRecorded>()),
             ("ImportAlias", root::<ImportAlias>()),
             ("JailPcCheck", root::<JailPcCheck>()),
             ("LegacyDecisionRecord", root::<LegacyDecisionRecord>()),
@@ -2101,6 +2143,7 @@ mod tests {
             ("MemoryNoteRecord", root::<MemoryNoteRecord>()),
             ("MilestoneSealed", root::<MilestoneSealed>()),
             ("Notice", root::<Notice>()),
+            ("PlanApplied", root::<PlanApplied>()),
             ("PlanSubmitted", root::<PlanSubmitted>()),
             ("QuestionSetOpened", root::<QuestionSetOpened>()),
             ("RateLimit", root::<RateLimit>()),
@@ -2177,6 +2220,42 @@ mod tests {
         assert!(!properties.contains_key("note"));
         properties.insert("note".to_owned(), json!({"type": ["string", "null"]}));
         changed
+    }
+
+    #[test]
+    fn dispatched_step_reads_with_and_without_its_head() {
+        let old = json!({"provider_session": "session"});
+        let read: DispatchedRef = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(read.head, None);
+        assert_eq!(serde_json::to_value(&read).unwrap(), old);
+
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let new = json!({"provider_session": "session", "head": head});
+        let read: DispatchedRef = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), new);
+    }
+
+    #[test]
+    fn gated_step_reads_with_and_without_its_commit_and_failed_gates() {
+        let old = json!({"passed": true});
+        let read: GatedRef = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((read.commit.as_ref(), read.failed.len()), (None, 0));
+        assert_eq!(serde_json::to_value(&read).unwrap(), old);
+
+        let mut line = json!({
+            "batch": "BAT-0001", "task": "ABC-0001", "run": "RUN-00000001", "step": "gated",
+            "ref": {
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "passed": false,
+                "failed": ["lint"],
+            },
+            "at": "2027-01-14T09:12:40.118Z",
+        });
+        let read: BatchStep = serde_json::from_value(line.clone()).unwrap();
+        assert!(matches!(&read.step, BatchStepDone::Gated(gated) if gated.failed == ["lint"]));
+        assert_eq!(serde_json::to_value(&read).unwrap(), line);
+        line["step"] = json!("landed");
+        assert!(serde_json::from_value::<BatchStep>(line).is_err());
     }
 
     #[test]

@@ -268,6 +268,9 @@ const BATCH_EDGES: &[(BatchStatus, BatchStatus, Taker)] = {
         (Planned, Active, Session),
         (Planned, Cancelled, Hub(MilestoneCancel)),
         (Active, ReadyToMerge, Hub(BatchLoop)),
+        // Its Tasks landed in the repository itself; the merge statuses are
+        // for a Batch that a host lands.
+        (Active, Completed, Hub(BatchLoop)),
         (Active, Cancelled, Hub(MilestoneCancel)),
         (Active, Failed, Hub(BatchLoop)),
         (ReadyToMerge, Merging, Hub(BatchLoop)),
@@ -306,6 +309,7 @@ const TASK_EDGES: &[(TaskStatus, TaskStatus, Taker)] = {
         (ReadyToIntegrate, Completed, Hub(BatchLoop)),
         (ReadyToIntegrate, Planned, Hub(BatchLoop)),
         (ReadyToIntegrate, Failed, Hub(BatchLoop)),
+        (ReadyToIntegrate, Cancelled, Hub(OperatorAnswer)),
         (Failed, Planned, Hub(FixLoop)),
         (Failed, Dropped, Hub(OperatorAnswer)),
     ]

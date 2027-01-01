@@ -1387,7 +1387,7 @@
         },
         {
           "const": "WITHDRAWN",
-          "description": "Withdrawn after a `revise` answer.",
+          "description": "Withdrawn after a `revise` answer, or without an answer when what it\nasks about was replaced.",
           "type": "string"
         }
       ]
