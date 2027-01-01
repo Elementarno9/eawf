@@ -15,15 +15,16 @@ use eawf_model::keys::{BatchKey, Digest, MilestoneKey, TaskKey};
 use eawf_model::plan::PlanRevisionProposal;
 use eawf_model::question::{OnSeal, OptionEffect, Question, QuestionStatus};
 use eawf_model::rows::BatchRow;
+use eawf_model::run::{RunBinding, RunRecord};
 use eawf_model::seal::Seal;
 use eawf_model::status::{
     BatchStatus, EntityRef, EntityStatus, Lifecycle, MilestoneStatus, PlanRevisionStatus,
     RunStatus, TaskStatus,
 };
 use eawf_store::record::{
-    AliasKind, Body, CriterionEvidence, EntityEdit, EntityRow, Kind, LegacyDecisionRecord,
-    LegacyRef, MilestoneSealed, Notice, Payload, PlanApplied, QuestionSetOpened, Record,
-    RequestStamp, StatusMove, StreamName,
+    AliasKind, BatchStep, Body, CriterionEvidence, EntityEdit, EntityRow, Kind,
+    LegacyDecisionRecord, LegacyRef, MilestoneSealed, Notice, Payload, PlanApplied,
+    QuestionSetOpened, Record, RequestStamp, StatusMove, StreamName,
 };
 
 use serde_json::Value;
@@ -170,6 +171,11 @@ pub struct Index {
     /// The Tasks of each Batch in the order the log admitted them, which
     /// for the Tasks of a plan is the order it was applied in.
     tasks_of: BTreeMap<String, Vec<TaskKey>>,
+    /// The Batch of each Run that was created for a Task of one, under the
+    /// Run's key.
+    run_batches: BTreeMap<String, BatchKey>,
+    /// The last journalled step of each Task under its Batch, then its key.
+    steps: BTreeMap<String, BTreeMap<String, BatchStep>>,
     /// The proposal of each submitted PlanRevision.
     plans: BTreeMap<String, PlanRevisionProposal>,
     /// The status a submit or an apply gave each PlanRevision, first over
@@ -306,6 +312,15 @@ impl Index {
                     self.notices.insert(notice.key.clone(), notice);
                 }
             }
+            // An audit is a step of its Batch and moves no Task's place.
+            Body::BatchStep(step) => {
+                if let Some(task) = &step.task {
+                    self.steps
+                        .entry(step.batch.to_string())
+                        .or_default()
+                        .insert(task.to_string(), step);
+                }
+            }
             // Runtime and jail records project into no entity this index
             // serves; they are counted above.
             Body::RunOpen(_)
@@ -314,7 +329,6 @@ impl Index {
             | Body::RunSession(_)
             | Body::RunCheckpoint(_)
             | Body::RunReport(_)
-            | Body::BatchStep(_)
             | Body::LoginPaused(_)
             | Body::Usage(_)
             | Body::RateLimit(_)
@@ -381,8 +395,28 @@ impl Index {
     }
 
     fn created(&mut self, seq: u64, at: &str, request: &RequestStamp, row: EntityRow) {
+        if let EntityRow::Run(run) = &row
+            && let Some(batch) = self.batch_at_creation(run)
+        {
+            self.run_batches.insert(run.key.to_string(), batch);
+        }
         let (key, before, after) = self.admit(row);
         self.answer(seq, at, request, key, before, Some(after));
+    }
+
+    /// The Batch the Run `run`, whose record is being applied, is created
+    /// for: the one its Task has at this place in the log.
+    fn batch_at_creation(&self, run: &RunRecord) -> Option<BatchKey> {
+        let RunBinding::Task(task) = &run.binding else {
+            return None;
+        };
+        match self.row(EntityKind::Task, task.as_str())? {
+            EntityRow::Task(row) => row.batch.clone(),
+            EntityRow::Track(_)
+            | EntityRow::Milestone(_)
+            | EntityRow::Batch(_)
+            | EntityRow::Run(_) => None,
+        }
     }
 
     /// Folds one applied plan. The new rows go in before the cancelled
@@ -862,6 +896,26 @@ impl Index {
     #[must_use]
     pub fn batch_tasks(&self, batch: &str) -> &[TaskKey] {
         self.tasks_of.get(batch).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the Batch the Run `run` was created for; `None` for a Run whose
+    /// Task had none then, also when a plan has put the Task in a Batch since,
+    /// which it does only once the Run has ended.
+    #[must_use]
+    pub fn run_batch(&self, run: &str) -> Option<&BatchKey> {
+        self.run_batches.get(run)
+    }
+
+    /// Returns the last journalled step of each Task of the Batch `batch`
+    /// that has one, under the Task's key. `_runs` proves the `run` stream
+    /// that holds the steps is applied.
+    #[must_use]
+    pub fn last_steps(
+        &self,
+        batch: &str,
+        _runs: RunsLoaded,
+    ) -> Option<&BTreeMap<String, BatchStep>> {
+        self.steps.get(batch)
     }
 
     /// Returns the Milestone of the Batch `batch`; `None` for an imported

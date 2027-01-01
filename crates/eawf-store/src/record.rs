@@ -606,6 +606,10 @@ pub enum BatchStepName {
 pub struct DispatchedRef {
     /// The Run's provider session.
     pub provider_session: String,
+    /// The commit the Task's worktree was at before the worker started;
+    /// absent on a line written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<ObjectId>,
 }
 
 /// `ref` of a `reported` step.
@@ -630,8 +634,16 @@ pub struct CommittedRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GatedRef {
+    /// The commit the gates ran on; absent on a line written before this
+    /// field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<ObjectId>,
     /// Whether every gate passed.
     pub passed: bool,
+    /// The ids of the gates that failed, in declared order; absent when none
+    /// did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
 }
 
 /// `ref` of an `audited` step.
@@ -2164,6 +2176,42 @@ mod tests {
         assert!(!properties.contains_key("note"));
         properties.insert("note".to_owned(), json!({"type": ["string", "null"]}));
         changed
+    }
+
+    #[test]
+    fn dispatched_step_reads_with_and_without_its_head() {
+        let old = json!({"provider_session": "session"});
+        let read: DispatchedRef = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(read.head, None);
+        assert_eq!(serde_json::to_value(&read).unwrap(), old);
+
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let new = json!({"provider_session": "session", "head": head});
+        let read: DispatchedRef = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), new);
+    }
+
+    #[test]
+    fn gated_step_reads_with_and_without_its_commit_and_failed_gates() {
+        let old = json!({"passed": true});
+        let read: GatedRef = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((read.commit.as_ref(), read.failed.len()), (None, 0));
+        assert_eq!(serde_json::to_value(&read).unwrap(), old);
+
+        let mut line = json!({
+            "batch": "BAT-0001", "task": "ABC-0001", "run": "RUN-00000001", "step": "gated",
+            "ref": {
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "passed": false,
+                "failed": ["lint"],
+            },
+            "at": "2027-01-14T09:12:40.118Z",
+        });
+        let read: BatchStep = serde_json::from_value(line.clone()).unwrap();
+        assert!(matches!(&read.step, BatchStepDone::Gated(gated) if gated.failed == ["lint"]));
+        assert_eq!(serde_json::to_value(&read).unwrap(), line);
+        line["step"] = json!("landed");
+        assert!(serde_json::from_value::<BatchStep>(line).is_err());
     }
 
     #[test]

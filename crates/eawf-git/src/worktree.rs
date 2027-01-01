@@ -551,16 +551,36 @@ fn add(
     ];
     let made = closed::making(path, main, &add, limit);
     drop(adding);
-    // Closed too, as a filter or a hook may be a script of the branch, which
-    // earlier Runs wrote.
-    made.and_then(|_| closed::checked(path, &["read-tree", "--reset", "-u", commit], limit))
-        .map_err(WorktreeError::from)
+    made.map_err(WorktreeError::from)
+        .and_then(|_| no_config(main, path))
+        // Closed too, as a filter or a hook may be a script of the branch,
+        // which earlier Runs wrote.
+        .and_then(|()| {
+            closed::checked(path, &["read-tree", "--reset", "-u", commit], limit)
+                .map_err(WorktreeError::from)
+        })
         .and_then(|_| at_start(path, commit, limit))
         // Recovery goes back to the base, so one deleted since its commit was
         // read is refused like one that was never there.
         .and_then(|()| base_commit(main, task, branch, limit))
         .map(drop)
         .map_err(|failed| clear_failed(main, path, task, commit, failed))
+}
+
+/// Empties the per-worktree configuration of the new worktree `path` of
+/// `main`, before any git runs in it. git copies that of the main checkout,
+/// where `git sparse-checkout set` keeps its settings.
+///
+/// # Errors
+///
+/// As [`listed_git_dir`], and [`WorktreeError::Write`] when the file cannot be
+/// written.
+fn no_config(main: &Path, path: &Path) -> Result<(), WorktreeError> {
+    let file = listed_git_dir(main, path)?.join(CONFIG_WORKTREE);
+    fs::write(&file, "").map_err(|error| WorktreeError::Write {
+        file,
+        detail: error.to_string(),
+    })
 }
 
 /// Checks that the new worktree `path` has `commit` checked out and that git

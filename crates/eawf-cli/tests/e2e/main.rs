@@ -12,6 +12,7 @@ mod refusal_relay;
 mod reply_operator_only;
 mod repo_verbs;
 mod routing;
+mod run_show_activity;
 mod run_verbs;
 mod runtime_certify;
 mod setup;

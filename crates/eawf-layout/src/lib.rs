@@ -20,7 +20,7 @@ pub use env::Env;
 pub use instance::{Instance, InstanceError};
 pub use paths::{
     CacheFile, CacheKind, GITATTRIBUTES_BLOCK, GITIGNORE_BLOCK, LocalKind, RuntimeFile,
-    RuntimeKind, private_file_options,
+    RuntimeKind, evidence_file_name, private_file_options,
 };
 pub use repo::{Class, DiscoverError, Repo};
 pub use route::{

@@ -18,7 +18,7 @@ use eawf_config::model::{ClaudeAuth, CodexAuth, Provider};
 use eawf_layout::{Repo, RuntimeKind};
 use eawf_model::keys::{RunKey, TaskKey};
 use eawf_model::run::{ExitPolicy, RunBinding, RunExitClass, RunRecord};
-use eawf_model::status::RunStatus;
+use eawf_model::status::{RunStatus, TaskStatus};
 use eawf_model::urn::{EntityKey, Urn, UrnTarget};
 use eawf_model::worker::{AuthSource, Denied, Refusal, RefusalTier};
 use eawf_store::error::StoreError;
@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use crate::notice::{self, Cause};
 use crate::ops::dispatch::{self, next_run};
 use crate::repo_state::RepoState;
+use crate::worker::task_status::task_status;
 
 /// The one message of a salvage turn.
 pub(crate) const SALVAGE_MESSAGE: &str = "Report now. End with the AgentReport for the work done so far; mark every criterion you did not finish as not_attempted. Make no tool call.";
@@ -410,8 +411,9 @@ pub(crate) fn tools_off(tool: &str) -> Refusal {
 ///
 /// # Errors
 ///
-/// Returns why the key or the record could not be had: the store's
-/// refusal, such as a full writer queue, or no Run key left.
+/// Returns why there is no retry: the store's refusal, such as a full writer
+/// queue, no Run key left, or a plan that took the Task into a Batch since
+/// `failed` ended, as no guard was checked for that Run.
 pub(crate) async fn open_retry(
     state: &RepoState,
     alone: &tokio::sync::MutexGuard<'_, ()>,
@@ -428,6 +430,9 @@ pub(crate) async fn open_retry(
         .load_runs_locked(alone)
         .await
         .map_err(|error| error.to_string())?;
+    if let Some(batch) = state.read(|index| dispatch::batch_since(index, task, failed).cloned()) {
+        return Err(format!("a plan now holds {task} in {batch}"));
+    }
     let retry = state
         .read(|index| next_run(index, runs))
         .map_err(|refusal| format!("{refusal:?}"))?;
@@ -457,7 +462,8 @@ pub(crate) async fn open_retry(
 /// Files the one notice of `task`'s dispatch failing: its Run `first_run`
 /// ended with `first` and the retry `second_run` with `second`. Two
 /// out-of-memory kills name the memory cap of `memory_max_bytes`; a retry
-/// whose Claude token was refused names the commands that renew it.
+/// whose Claude token was refused names the commands that renew it, and a
+/// dispatch only when the guards take one.
 ///
 /// # Errors
 ///
@@ -490,9 +496,21 @@ pub(crate) async fn give_up(
         let renew = if second == RunExitClass::LoginExpired
             && on_claude_token(state, second_run).await
         {
-            "; make a new token with claude setup-token, save it with eawf setup --claude-token, then dispatch the Task again"
+            let next = state.read(|index| {
+                let runs = index.runs_loaded()?;
+                match dispatch::guarded(index, runs, project, task) {
+                    Ok(()) => Some(", then dispatch the Task again".to_owned()),
+                    Err(_) => (task_status(index, task, runs) == Some(TaskStatus::Failed)).then(|| {
+                        format!("; {task} is FAILED, and no command of this version moves a FAILED Task")
+                    }),
+                }
+            });
+            format!(
+                "; make a new token with claude setup-token and save it with eawf setup --claude-token{}",
+                next.unwrap_or_default()
+            )
         } else {
-            ""
+            String::new()
         };
         (
             Cause::InfrastructureTwice,
@@ -1493,7 +1511,7 @@ mod tests {
 
         use super::super::{OomWatch, give_up};
         use crate::worker::supervise::tests::{
-            Fixture, SUBSCRIPTION, TASK, TestResult, fake_worker, scenario,
+            self as supervised, Fixture, SUBSCRIPTION, TASK, TestResult, fake_worker, scenario,
         };
         use crate::worker::supervise::{Launcher, WorkerProgram};
 
@@ -1600,11 +1618,12 @@ mod tests {
         }
 
         /// Files the notice of a dispatch whose Run and retry ended with
-        /// `classes`, the retry launched on the login of `layer`, and returns
-        /// its text.
+        /// `classes`, the retry launched on the login of `layer`, its Task in
+        /// a Batch with `status` or in none, and returns its text.
         async fn gave_up_text(
             layer: &str,
             classes: (RunExitClass, RunExitClass),
+            status: Option<&str>,
         ) -> Result<String, Box<dyn Error>> {
             let fixture = Fixture::with(scenario("report")?, layer, |workers| {
                 if layer != SUBSCRIPTION {
@@ -1616,6 +1635,11 @@ mod tests {
             .await?;
             let run = fixture.run().await?;
             fixture.ended(&run).await?;
+            if let Some(status) = status {
+                let mut task = supervised::planned(TASK, &["src"]);
+                task["status"] = json!(status);
+                supervised::plan(&fixture, &[task]).await?;
+            }
             let state = crate::resolve::repo_for(&fixture.hub, &fixture.main)
                 .await
                 .map_err(|refusal| format!("{refusal:?}"))?;
@@ -1645,10 +1669,30 @@ mod tests {
                 (SUBSCRIPTION, (expired, crash), false),
                 (API_KEY, (expired, expired), false),
             ] {
-                let text = gave_up_text(layer, classes).await?;
+                let text = gave_up_text(layer, classes, None).await?;
                 for command in ["claude setup-token", "eawf setup --claude-token"] {
                     assert_eq!(text.contains(command), named, "{classes:?}: {text}");
                 }
+            }
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_expired_token_advises_only_a_dispatch_that_is_taken() -> TestResult {
+            const DISPATCH: &str = ", then dispatch the Task again";
+            const FAILED: &str =
+                "; ABC-0001 is FAILED, and no command of this version moves a FAILED Task";
+            let expired = (RunExitClass::LoginExpired, RunExitClass::LoginExpired);
+            for (status, next) in [
+                (None, DISPATCH),
+                (Some("FAILED"), FAILED),
+                (Some("RUNNING"), ""),
+            ] {
+                let text = gave_up_text(SUBSCRIPTION, expired, status).await?;
+                assert!(
+                    text.ends_with(&["eawf setup --claude-token", next].concat()),
+                    "{status:?}: {text}"
+                );
             }
             Ok(())
         }

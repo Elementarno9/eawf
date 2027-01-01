@@ -26,6 +26,8 @@ pub enum Cause {
     LoginExpired,
     /// The hub restarted and resumed or dispatched Runs again.
     HubRestarted,
+    /// The retry of a Task's failed Run could not be written.
+    RetryNotWritten,
     /// A Task's retry ended on a second infrastructure failure.
     InfrastructureTwice,
     /// A Task's Run was killed out of memory a second time.
@@ -34,6 +36,9 @@ pub enum Cause {
     EffectNotRun,
     /// A submitted plan has no plan question, as it cannot be applied.
     PlanNotAsked,
+    /// No result of the gates of a Task is recorded on its commit; a gate can
+    /// have failed before that.
+    GatesNotRun,
 }
 
 impl Cause {
@@ -45,10 +50,12 @@ impl Cause {
             Self::RateLimited => "rate_limited",
             Self::LoginExpired => "login_expired",
             Self::HubRestarted => "hub_restarted",
+            Self::RetryNotWritten => "retry_not_written",
             Self::InfrastructureTwice => "infrastructure_twice",
             Self::OomTwice => "oom_twice",
             Self::EffectNotRun => "effect_not_run",
             Self::PlanNotAsked => "plan_not_asked",
+            Self::GatesNotRun => "gates_not_run",
         }
     }
 }

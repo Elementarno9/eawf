@@ -305,11 +305,22 @@ pub(crate) fn messages(text: &str) -> Vec<String> {
 
 /// Returns the last [`RECORDED_BYTES`] of `kept` as text without control
 /// characters and `secrets`; `None` when nothing is left. The secrets go
-/// after the control characters, whose removal could join one again, and
 /// before the text is cut, which could leave half of one.
 fn cleared(kept: &Kept, secrets: &Secrets) -> Option<String> {
-    let printed = printed(&String::from_utf8_lossy(&kept.bytes));
-    let removed = removed(&printed, kept.cut, secrets);
+    let text = scrubbed(&kept.bytes, kept.cut, secrets);
+    let text = text.trim_end();
+    let start = text.ceil_char_boundary(text.len().saturating_sub(RECORDED_BYTES));
+    let end = &text[start..];
+    (!end.trim().is_empty()).then(|| end.to_owned())
+}
+
+/// Returns `bytes`, which a program printed, as text without control
+/// characters and `secrets`. The secrets go after the control characters,
+/// whose removal could join one again. With `cut` the bytes before them were
+/// dropped, so the end of a secret at their start goes too.
+pub(crate) fn scrubbed(bytes: &[u8], cut: bool, secrets: &Secrets) -> String {
+    let printed = printed(&String::from_utf8_lossy(bytes));
+    let removed = removed(&printed, cut, secrets);
     let mut text = String::new();
     let mut before = false;
     for (printed, removed) in printed.iter().zip(removed) {
@@ -320,10 +331,7 @@ fn cleared(kept: &Kept, secrets: &Secrets) -> Option<String> {
         }
         before = removed;
     }
-    let text = text.trim_end();
-    let start = text.ceil_char_boundary(text.len().saturating_sub(RECORDED_BYTES));
-    let end = &text[start..];
-    (!end.trim().is_empty()).then(|| end.to_owned())
+    text
 }
 
 /// One character of an error output.

@@ -2171,7 +2171,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_turn_capped_cli_run_salvages_by_resuming_its_session_without_tools() -> TestResult {
         use crate::worker::supervise::Launcher;
-        use crate::worker::supervise::tests::{Fixture, PACKET, SUBSCRIPTION};
+        use crate::worker::supervise::tests::{Fixture, SUBSCRIPTION, packet};
 
         let root = tempfile::tempdir()?;
         let resume = with_output("plan-login-init.jsonl", &report());
@@ -2199,7 +2199,7 @@ mod tests {
         assert_eq!(total["output_tokens"].as_u64(), turn.map(|spent| 2 * spent));
         let (first, input) = launched(bin, 0)?;
         assert!(after(&first, "--session-id").is_some(), "{first:?}");
-        assert_eq!(texts(&input), [PACKET]);
+        assert_eq!(texts(&input), [packet(&[])?]);
         let (salvage, input) = launched(bin, 1)?;
         let recorded = transcript("plan-login-init.jsonl")[0]["session_id"].clone();
         assert_eq!(
@@ -2355,7 +2355,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cli_run_whose_session_is_missing_is_retried_with_its_packet() -> TestResult {
-        use crate::worker::supervise::tests::{PACKET, restarted};
+        use crate::worker::supervise::tests::{packet, restarted};
 
         let root = tempfile::tempdir()?;
         // What Claude Code 2.1.358 prints, and all it prints.
@@ -2378,7 +2378,7 @@ mod tests {
         assert_eq!(after(&resumed, "--resume"), Some(RECORDED), "{resumed:?}");
         let (fresh, input) = launched(bin, 1)?;
         assert!(after(&fresh, "--session-id").is_some(), "{fresh:?}");
-        assert_eq!(texts(&input), [PACKET]);
+        assert_eq!(texts(&input), [packet(&[])?]);
         Ok(())
     }
 

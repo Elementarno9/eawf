@@ -213,7 +213,7 @@ fn nextest_profiles_pin_retries_timeouts_junit_and_the_serial_group() -> Result<
              | test(=worker_claude_hello_relays_a_recorded_session_as_hello_events_and_report) \
              | test(=worker_claude_isolation_passes_no_settings_source_memory_or_sandbox) \
              | test(=worker_claude_judge_sends_guard_judge_and_obeys_the_hub_or_its_timeout) \
-             | test(=worker_claude_steer_queues_steering_interrupts_and_forwards_eawf_tools)"
+             | test(=worker_claude_steer_queues_steering_interrupts_and_calls_no_hub_tool)"
         )
     );
     assert_eq!(

@@ -91,9 +91,9 @@ impl Contract {
     ///
     /// Its `tools` field names every tool the session has: the reading tools
     /// when the Run is a `reviewer`, none for a salvage turn, and `null`,
-    /// which leaves Claude Code's own list and the Run's eawf tools, for a
-    /// worker. Its `max_turns` field is the route's turn limit by the count
-    /// [`turn_limit`] describes, `null` without one.
+    /// which leaves Claude Code's own list, for a worker. Its `max_turns`
+    /// field is the route's turn limit by the count [`turn_limit`]
+    /// describes, `null` without one.
     ///
     /// # Errors
     ///
@@ -655,7 +655,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
         use super::FakeInstall;
         use crate::worker::supervise::Launcher;
-        use crate::worker::supervise::tests::{Fixture, SUBSCRIPTION, repo_at};
+        use crate::worker::supervise::tests::{Fixture, SUBSCRIPTION, packet, repo_at};
 
         type TestResult = Result<(), Box<dyn Error>>;
 
@@ -731,7 +731,7 @@ for await (const line of createInterface({ input: process.stdin })) {
                 serde_json::to_value(claude_settings(Backend::for_host()).options)?
             );
             assert_eq!(contract["cwd"], json!(tree));
-            assert_eq!(contract["prompt"], "Do the work\n\nThe work.");
+            assert_eq!(contract["prompt"], packet(&[])?);
             let opened = fixture.of("run.open", &run)?;
             assert_eq!(
                 contract["session_id"], opened[0]["session_ref"],

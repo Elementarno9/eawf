@@ -56,10 +56,6 @@ const INSIDE_TOOLS: [&str; 12] = [
 /// for a session with an output schema.
 const REPORT_TOOL: &str = "StructuredOutput";
 
-/// The prefix of the tools of the Run's own MCP server, which the hub
-/// serves and judges itself.
-const HUB_TOOLS: &str = "mcp__eawf__";
-
 /// Tools that write the path their input names.
 const WRITE_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
 
@@ -234,7 +230,7 @@ impl Permissions {
         if self.reviewer && tool != REPORT_TOOL && !READING_TOOLS.contains(&tool) {
             return Some(UNJUDGED);
         }
-        if INSIDE_TOOLS.contains(&tool) || tool.starts_with(HUB_TOOLS) {
+        if INSIDE_TOOLS.contains(&tool) {
             return None;
         }
         if WRITE_TOOLS.contains(&tool) {
@@ -579,7 +575,6 @@ mod tests {
                 json!({"file_path": "/jail/tmp/scratch.txt", "content": "x"}),
             ),
             ("in-5", "Read", json!({"file_path": "/etc/hosts"})),
-            ("in-6", "mcp__eawf__task_show", json!({})),
         ];
         for (id, tool, input) in &inside {
             harness.emit(&[asking(id, tool, input.clone())]).await;
@@ -723,7 +718,6 @@ mod tests {
             ("Read", json!({"file_path": "/etc/shadow"})),
             ("Glob", json!({"pattern": "**"})),
             ("WebSearch", json!({"query": "rust"})),
-            ("mcp__eawf__task_show", json!({})),
             ("Write", json!({"file_path": "src/main.rs"})),
             ("Write", json!({"file_path": "/jail/worktree"})),
             ("Write", json!({"file_path": "./a/../b.txt"})),
@@ -805,6 +799,7 @@ mod tests {
             ),
             ("Monitor", json!({"command": "ls"}), UNJUDGED),
             ("mcp__other__tool", json!({}), UNJUDGED),
+            ("mcp__eawf__task_show", json!({}), UNJUDGED),
             ("", json!({}), UNJUDGED),
         ] {
             assert_eq!(

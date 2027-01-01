@@ -7,6 +7,7 @@
 //! the hooks run in a jail before it, and is killed when it outlasts
 //! [`CALL_LIMIT`], with [`GitError::TimedOut`].
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,17 @@ pub struct Trailers<'a> {
     pub batch: &'a BatchKey,
     /// The Task, written `Task: <key>`.
     pub task: &'a TaskKey,
+}
+
+impl Trailers<'_> {
+    /// Returns the text of the commit whose message before its trailers is
+    /// `message`: that, then one paragraph holding exactly these trailers.
+    #[must_use]
+    pub fn on(&self, message: &str) -> String {
+        let end = if message.ends_with('\n') { "" } else { "\n" };
+        let Self { batch, task } = self;
+        format!("{message}{end}\nBatch: {batch}\nTask: {task}\n")
+    }
 }
 
 /// A commit made with [`commit_snapshot`].
@@ -96,30 +108,103 @@ pub enum StageError {
 /// or the reset or `git add` fails, as for a path that neither exists nor is
 /// tracked, or one the ignore rules cover.
 pub fn stage_exactly(root: &Path, paths: &[RepoPath]) -> Result<bool, StageError> {
-    git(root, &["read-tree", "--empty"])?;
-    git(root, &["reset", "--quiet"])?;
+    renew_index(root)?;
     refuse_operation(root)?;
-    let paths: Vec<&str> = paths.iter().map(RepoPath::as_str).collect();
+    // `git add` refuses a deleted file whose folder is a link now.
+    let gone = printed(
+        root,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-filter=D",
+        ],
+    )?;
+    let (gone, paths): (Vec<&str>, Vec<&str>) = paths
+        .iter()
+        .map(RepoPath::as_str)
+        .partition(|path| gone.contains(path.as_bytes()));
     if let Some((path, filter)) = closed::filtered(root, &paths, CALL_LIMIT)? {
         return Err(StageError::Filtered { path, filter });
     }
+    closed::remove(root, &gone, CALL_LIMIT)?;
     closed::add(root, &[], &paths, CALL_LIMIT)?;
     Ok(differs(root, &["diff", "--cached", "--quiet"])?)
 }
 
-/// Returns whether one of `paths`, relative to the worktree `root`, is not
-/// in the working tree as the index has it. No filter runs.
+/// Returns each path of the worktree `root` that differs from its HEAD, in
+/// byte order, as the bytes git names it with: a tracked file that is changed
+/// or gone, and a file git does not track. A renamed file is one that is gone
+/// and a new one, an untracked repository inside the worktree is named as its
+/// folder with a `/` at the end, and
+/// a file the ignore rules cover does not count.
+///
+/// The index is made anew first, as [`renew_index`] does.
 ///
 /// # Errors
 ///
 /// Returns [`GitError`] when git cannot be started, fails or does not end.
-pub fn differs_from_index(root: &Path, paths: &[PathBuf]) -> Result<bool, GitError> {
-    let diff: Vec<&OsStr> = ["--literal-pathspecs", "diff", "--quiet", "--"]
-        .map(OsStr::new)
-        .into_iter()
-        .chain(paths.iter().map(|path| path.as_os_str()))
-        .collect();
-    differs(root, &diff)
+pub fn changed_paths(root: &Path) -> Result<Vec<Vec<u8>>, GitError> {
+    renew_index(root)?;
+    differing(root)
+}
+
+/// Makes the index of the worktree `root` anew from its HEAD, and changes no
+/// file. The Run can write the old one, where a mark tells git to take a
+/// changed file for unchanged.
+///
+/// # Errors
+///
+/// As [`changed_paths`].
+pub fn renew_index(root: &Path) -> Result<(), GitError> {
+    git(root, &["read-tree", "--empty"])?;
+    git(root, &["reset", "--quiet"])?;
+    Ok(())
+}
+
+/// [`changed_paths`] against the tree `tree` in place of HEAD's: the index
+/// holds `tree` afterwards.
+///
+/// # Errors
+///
+/// As [`changed_paths`].
+pub fn changed_since(root: &Path, tree: &str) -> Result<Vec<Vec<u8>>, GitError> {
+    git(root, &["read-tree", "--empty"])?;
+    git(root, &["reset", "--quiet", tree, "--", "."])?;
+    differing(root)
+}
+
+/// Lists the paths of the worktree `root` that differ from its index.
+///
+/// # Errors
+///
+/// As [`changed_paths`].
+fn differing(root: &Path) -> Result<Vec<Vec<u8>>, GitError> {
+    let mut found = printed(root, &["diff", "--name-only", "-z", "--no-renames"])?;
+    found.extend(printed(
+        root,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?);
+    Ok(found.into_iter().collect())
+}
+
+/// Runs the git call `args`, which ends each name it prints with a NUL, in the
+/// worktree `root` and returns the names.
+///
+/// # Errors
+///
+/// As [`changed_paths`].
+fn printed(root: &Path, args: &[&str]) -> Result<BTreeSet<Vec<u8>>, GitError> {
+    let output = closed::closed(root, args, CALL_LIMIT)?;
+    if !output.status.success() {
+        return Err(run::failed(args, &run::decoded(&output)));
+    }
+    let names = output.stdout.split(|byte| *byte == 0);
+    Ok(names
+        .filter(|name| !name.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
 /// Runs the `git diff --quiet` call `args` in `root` and returns whether it
@@ -208,10 +293,9 @@ pub fn snapshot(root: &Path, branch: &str) -> Result<Snapshot, GitError> {
 
 /// Commits the tree of `snapshot` on its parent and moves the branch
 /// `refs/heads/<branch>` itself, never through HEAD, to the commit, only if
-/// the branch still points at the parent. No git hook runs. The message is
-/// `message`, then one paragraph holding exactly the `Batch:` and `Task:`
-/// trailers of `trailers`. The author and committer are the repository's
-/// configured identity.
+/// the branch still points at the parent. No git hook runs. The text of the
+/// commit is `text`, which ends with a line end, as [`Trailers::on`] returns
+/// it. The author and committer are the repository's configured identity.
 ///
 /// Returns the commit and its tree.
 ///
@@ -224,10 +308,8 @@ pub fn commit_snapshot(
     root: &Path,
     branch: &str,
     snapshot: &Snapshot,
-    message: &str,
-    trailers: Trailers<'_>,
+    text: &str,
 ) -> Result<Committed, GitError> {
-    let trailers = format!("Batch: {}\nTask: {}", trailers.batch, trailers.task);
     let sha = git(
         root,
         &[
@@ -236,9 +318,7 @@ pub fn commit_snapshot(
             "-p",
             &snapshot.parent,
             "-m",
-            message,
-            "-m",
-            &trailers,
+            text,
         ],
     )?
     .trim()
@@ -251,6 +331,49 @@ pub fn commit_snapshot(
     Ok(Committed {
         sha,
         tree: snapshot.tree.clone(),
+    })
+}
+
+/// What a commit holds, as [`read_commit`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contents {
+    /// The full hash of its tree.
+    pub tree: String,
+    /// The full hash of each parent, in order.
+    pub parents: Vec<String>,
+    /// Its text, as written.
+    pub text: Vec<u8>,
+}
+
+/// Reads the commit `sha` in the repository of `main`, a checkout no Run
+/// writes. The call starts no program but git: it prints the object as the
+/// store holds it.
+///
+/// # Errors
+///
+/// Returns [`GitError`] when git cannot be started, does not end or has no
+/// commit `sha`.
+pub fn read_commit(main: &Path, sha: &str) -> Result<Contents, GitError> {
+    let args = ["cat-file", "commit", sha];
+    let output = run::within(main, &args, CALL_LIMIT, None)?;
+    if !output.status.success() {
+        return Err(run::failed(&args, &run::decoded(&output)));
+    }
+    // An empty line ends the headers.
+    let end = output
+        .stdout
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .unwrap_or(output.stdout.len());
+    let headers = String::from_utf8_lossy(&output.stdout[..end]);
+    let named = |name: &str| -> Vec<String> {
+        let values = headers.lines().filter_map(|line| line.strip_prefix(name));
+        values.map(str::to_owned).collect()
+    };
+    Ok(Contents {
+        tree: named("tree ").concat(),
+        parents: named("parent "),
+        text: output.stdout.get(end + 2..).unwrap_or_default().to_vec(),
     })
 }
 
@@ -320,8 +443,8 @@ mod tests {
     use eawf_model::rows::RepoPath;
 
     use super::{
-        StageError, Trailers, commit_snapshot, differs_from_index, object_dir, snapshot,
-        stage_exactly,
+        Contents, StageError, Trailers, changed_paths, changed_since, commit_snapshot, differing,
+        object_dir, read_commit, snapshot, stage_exactly,
     };
     use crate::GitError;
 
@@ -406,6 +529,90 @@ mod tests {
         Ok(())
     }
 
+    /// The names of `found` as text.
+    fn named(found: Vec<Vec<u8>>) -> Result<Vec<String>, Box<dyn Error>> {
+        Ok(found
+            .into_iter()
+            .map(String::from_utf8)
+            .collect::<Result<_, _>>()?)
+    }
+
+    #[test]
+    fn changed_paths_name_each_side_of_a_rename_and_no_ignored_file() -> TestResult {
+        let (_root, dir) = repository()?;
+        assert!(changed_paths(&dir)?.is_empty());
+        fs::write(dir.join(".git").join("info").join("exclude"), "*.log\n")?;
+        fs::write(dir.join("a.log"), "ignored\n")?;
+        fs::create_dir(dir.join("new"))?;
+        fs::rename(dir.join("gone"), dir.join("new").join("a \u{e9}"))?;
+        git(&dir, &["add", "--all"])?;
+        fs::write(dir.join("kept"), "two\n")?;
+
+        let found = named(changed_paths(&dir)?)?;
+
+        assert_eq!(found, ["gone", "kept", "new/a \u{e9}"]);
+        assert_eq!(git(&dir, &["diff", "--cached", "--name-only"])?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn changed_paths_name_a_repository_inside_as_its_folder() -> TestResult {
+        let (_root, dir) = repository()?;
+        let inside = dir.join("inside");
+        fs::create_dir(&inside)?;
+        git(&inside, &["init", "--quiet"])?;
+        fs::write(inside.join("file"), "one\n")?;
+
+        assert_eq!(named(changed_paths(&dir)?)?, ["inside/"]);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_since_a_tree_names_only_what_changed_after_it() -> TestResult {
+        let (_root, dir) = repository()?;
+        fs::write(dir.join("kept"), "two\n")?;
+        fs::write(dir.join("new"), "new\n")?;
+        assert!(stage_exactly(&dir, &paths(&["kept", "new"])?)?);
+        let tree = snapshot(&dir, "main")?.tree;
+        assert!(changed_since(&dir, &tree)?.is_empty());
+        fs::write(dir.join("new"), "NEW\n")?;
+        git(&dir, &["update-index", "--assume-unchanged", "new"])?;
+        fs::write(dir.join("newer"), "newer\n")?;
+
+        assert_eq!(named(changed_since(&dir, &tree)?)?, ["new", "newer"]);
+        assert_eq!(git(&dir, &["write-tree"])?.trim(), tree);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_paths_and_commits_of_no_repository_are_refused() -> TestResult {
+        let root = tempfile::tempdir()?;
+        for refused in [
+            changed_paths(root.path()).err(),
+            changed_since(root.path(), "HEAD").err(),
+            read_commit(root.path(), "HEAD").err(),
+        ] {
+            assert!(
+                matches!(refused, Some(GitError::Failed { .. })),
+                "{refused:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trailers_follow_a_message_with_or_without_a_line_end() -> TestResult {
+        let trailers = Trailers {
+            batch: &"BAT-0001".parse()?,
+            task: &"ABC-0001".parse()?,
+        };
+        for message in ["a", "a\n"] {
+            let text = trailers.on(message);
+            assert_eq!(text, "a\n\nBatch: BAT-0001\nTask: ABC-0001\n");
+        }
+        Ok(())
+    }
+
     #[test]
     fn commit_snapshot_commits_the_index_with_exactly_one_batch_and_one_task_trailer() -> TestResult
     {
@@ -414,18 +621,13 @@ mod tests {
         fs::write(dir.join("new"), "new\n")?;
         fs::write(dir.join("kept"), "two\n")?;
         assert!(stage_exactly(&dir, &paths(&["new"])?)?);
-        let (batch, task) = ("BAT-0001".parse()?, "ABC-0001".parse()?);
+        let text = Trailers {
+            batch: &"BAT-0001".parse()?,
+            task: &"ABC-0001".parse()?,
+        }
+        .on("feat: add new\n\nTask: ABC-0009 in the body is no trailer.");
 
-        let committed = commit_snapshot(
-            &dir,
-            "main",
-            &snapshot(&dir, "main")?,
-            "feat: add new\n\nTask: ABC-0009 in the body is no trailer.",
-            Trailers {
-                batch: &batch,
-                task: &task,
-            },
-        )?;
+        let committed = commit_snapshot(&dir, "main", &snapshot(&dir, "main")?, &text)?;
 
         assert_eq!(git(&dir, &["rev-parse", "HEAD"])?.trim(), committed.sha);
         assert_eq!(git(&dir, &["rev-parse", "HEAD^"])?, base);
@@ -442,6 +644,14 @@ mod tests {
             "new\n"
         );
         assert_eq!(git(&dir, &["status", "--porcelain=v1"])?, " M kept\n");
+        assert_eq!(
+            read_commit(&dir, &committed.sha)?,
+            Contents {
+                tree: committed.tree,
+                parents: vec![base.trim().to_owned()],
+                text: text.into_bytes(),
+            }
+        );
         Ok(())
     }
 
@@ -456,13 +666,8 @@ mod tests {
         git(&dir, &["add", "kept"])?;
         git(&dir, &["symbolic-ref", "HEAD", "refs/heads/other"])?;
         let other = git(&dir, &["rev-parse", "refs/heads/other"])?;
-        let (batch, task) = ("BAT-0001".parse()?, "ABC-0001".parse()?);
-        let trailers = Trailers {
-            batch: &batch,
-            task: &task,
-        };
 
-        let committed = commit_snapshot(&dir, "main", &taken, "feat: add new", trailers)?;
+        let committed = commit_snapshot(&dir, "main", &taken, "feat: add new\n")?;
 
         assert_eq!(
             git(&dir, &["rev-parse", "refs/heads/main"])?.trim(),
@@ -487,13 +692,8 @@ mod tests {
         let taken = snapshot(&dir, "main")?;
         git(&dir, &["commit", "--quiet", "--allow-empty", "-m", "moved"])?;
         let moved = git(&dir, &["rev-parse", "refs/heads/main"])?;
-        let (batch, task) = ("BAT-0001".parse()?, "ABC-0001".parse()?);
-        let trailers = Trailers {
-            batch: &batch,
-            task: &task,
-        };
 
-        let refused = commit_snapshot(&dir, "main", &taken, "feat: add new", trailers);
+        let refused = commit_snapshot(&dir, "main", &taken, "feat: add new\n");
 
         assert!(
             matches!(refused, Err(GitError::Failed { .. })),
@@ -584,8 +784,7 @@ mod tests {
         fs::write(dir.join("kept"), "two\n")?;
 
         assert!(stage_exactly(&dir, &paths(&["kept"])?)?);
-        assert!(differs_from_index(&dir, &["tracked.held".into()])?);
-        assert!(!differs_from_index(&dir, &["kept".into()])?);
+        assert_eq!(differing(&dir)?, [b"tracked.held"]);
 
         assert!(!marker.exists(), "the filter ran");
         assert_eq!(git(&dir, &["diff", "--cached", "--name-only"])?, "kept\n");
@@ -601,6 +800,38 @@ mod tests {
 
         assert!(stage_exactly(&dir, &paths(&["tracked.held"])?)?);
         assert!(!marker.exists(), "the filter ran");
+        Ok(())
+    }
+
+    /// The link leads to a file with the name of a deleted one.
+    #[cfg(unix)]
+    #[test]
+    fn stage_exactly_stages_a_folder_that_became_a_link() -> TestResult {
+        let (root, dir) = repository()?;
+        fs::create_dir(dir.join("folder"))?;
+        for file in ["one", "two"] {
+            fs::write(dir.join("folder").join(file), "text\n")?;
+        }
+        git(&dir, &["add", "folder"])?;
+        git(&dir, &["commit", "--quiet", "-m", "folder"])?;
+        fs::remove_dir_all(dir.join("folder"))?;
+        let target = root.path().join("target");
+        fs::create_dir(&target)?;
+        fs::write(target.join("one"), "text\n")?;
+        std::os::unix::fs::symlink(&target, dir.join("folder"))?;
+
+        // The deletions alone leave the link out.
+        assert!(stage_exactly(&dir, &paths(&["folder/one", "folder/two"])?)?);
+        let staged = ["diff", "--cached", "--no-renames", "--name-status"];
+        assert_eq!(git(&dir, &staged)?, "D\tfolder/one\nD\tfolder/two\n");
+        assert!(stage_exactly(
+            &dir,
+            &paths(&["folder", "folder/one", "folder/two"])?
+        )?);
+        assert_eq!(
+            git(&dir, &staged)?,
+            "A\tfolder\nD\tfolder/one\nD\tfolder/two\n"
+        );
         Ok(())
     }
 
@@ -680,17 +911,6 @@ mod tests {
         fs::write(dir.join(".git").join("MERGE_HEAD"), head)?;
         assert!(stage_exactly(&dir, &paths(&["kept"])?)?);
         assert!(!dir.join(".git").join("MERGE_HEAD").exists());
-        Ok(())
-    }
-
-    #[test]
-    fn differs_from_index_refuses_a_folder_outside_any_repository() -> TestResult {
-        let root = tempfile::tempdir()?;
-        let refused = differs_from_index(root.path(), &["kept".into()]);
-        assert!(
-            matches!(refused, Err(GitError::Failed { .. })),
-            "{refused:?}"
-        );
         Ok(())
     }
 }

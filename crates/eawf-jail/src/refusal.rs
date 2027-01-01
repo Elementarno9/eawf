@@ -224,7 +224,7 @@ mod rule_table_closed {
             "rule_id": "egress.default_deny",
             "tier": 1,
             "reason": "the host is in no class open for this Run",
-            "remedy": "call egress_request with host and purpose",
+            "remedy": "use a host in an open class, or name the host and its purpose in your report",
         });
         assert!(serde_json::from_value::<Refusal>(value.clone()).is_ok());
         for id in [

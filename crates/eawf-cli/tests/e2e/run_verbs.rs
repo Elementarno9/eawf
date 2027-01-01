@@ -24,28 +24,28 @@ use eawf_model::projection::{ERROR_OUTPUT_FACT, ProjectionRow, RouteProjection, 
 use eawf_model::runtime_ops::{RunControlAnswer, RunControlKind};
 use eawf_model::seal::Outcome;
 use eawf_model::status::RunStatus;
-use eawf_model::worker::{AgentReport, CriterionReport, Verdict};
+use eawf_model::worker::{AgentReport, Artifact, ArtifactKind, CriterionReport, Verdict};
 use eawf_store::log::{Log, NewRecord};
 use eawf_store::record::{Body, RunReport, WriterInfo};
 use eawf_testkit::TestHome;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// The Task the tests dispatch.
 const TASK: &str = "ABC-0001";
 
 /// The Run the stand-in hub queues or cancels.
-const RUN: &str = "RUN-00000001";
+pub(crate) const RUN: &str = "RUN-00000001";
 
 /// What the stand-in hub answers to one verb call: the `result` of the
 /// JSON-RPC response.
-type Answer = fn(&Value) -> TestResult<Value>;
+pub(crate) type Answer = fn(&Value) -> TestResult<Value>;
 
 /// Makes `dir` a managed repository: a git repository whose main
 /// checkout holds the state folder.
-fn managed_repo(dir: &Path) -> TestResult {
+pub(crate) fn managed_repo(dir: &Path) -> TestResult {
     let status = command("git")
         .args(["init", "--quiet", "--initial-branch=main"])
         .arg(dir)
@@ -65,7 +65,7 @@ fn managed_repo(dir: &Path) -> TestResult {
 ///
 /// Returns the thread, which yields each verb request it read: method and
 /// params.
-fn stand_in_hub(
+pub(crate) fn stand_in_hub(
     home: &TestHome,
     connections: usize,
     answer: Answer,
@@ -109,7 +109,7 @@ fn stand_in_hub(
 }
 
 /// Returns the `eawf` command that runs `args` in `repo` against `home`.
-fn eawf(home: &TestHome, repo: &Path, args: &[&str]) -> Command {
+pub(crate) fn eawf(home: &TestHome, repo: &Path, args: &[&str]) -> Command {
     let mut command = command(env!("CARGO_BIN_EXE_eawf"));
     home.select(&mut command)
         .args(args)
@@ -120,12 +120,12 @@ fn eawf(home: &TestHome, repo: &Path, args: &[&str]) -> Command {
 }
 
 /// Runs `command` and returns its output.
-fn run(mut command: Command) -> TestResult<Output> {
+pub(crate) fn run(mut command: Command) -> TestResult<Output> {
     Ok(command.output()?)
 }
 
 /// Returns the one JSON document on stdout of `output`.
-fn document(output: &Output) -> TestResult<Value> {
+pub(crate) fn document(output: &Output) -> TestResult<Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
@@ -288,7 +288,7 @@ fn crashed(_request: &Value) -> TestResult<Value> {
             suspension_reason: None,
             facts: BTreeMap::from([(
                 ERROR_OUTPUT_FACT.to_owned(),
-                "cannot start:\n  \u{1b}[31mno form\u{7}\r\u{9b}2K".to_owned(),
+                "cannot start:\n  \u{1b}[31mno form\u{7}\r\u{9b}2K\u{202e}".to_owned(),
             )]),
         }],
     })?)
@@ -306,10 +306,128 @@ fn show_prints_the_error_output_of_a_crashed_run_without_control_characters() ->
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout)?,
-        format!("run  {RUN}  FAILED  \nerror output:\n  cannot start:\n    [31mno form2K\n")
+        format!(
+            "run  {RUN}  FAILED  \nerror output:\n  cannot start:\n    \u{fffd}[31mno form\u{fffd} \u{fffd}2K\u{fffd}\nusage: not reported\n"
+        )
     );
     let requests = hub.join().map_err(|_| "the hub thread panicked")??;
     assert_eq!(requests[0]["params"]["key"], RUN, "{requests:?}");
+    Ok(())
+}
+
+/// The run log of a repository as 0.1.0-dev.4 wrote it, with one finished
+/// Run.
+const EARLIER_LOG: &str = concat!(
+    r#"{"seq":0,"prev":null,"at":"2026-11-30T09:00:00.000Z","kind":"segment.open","actor":"hub","repo":"ABC","data":{"stream":"run","segment":"2026-11","prev_segment_head":null,"format":2,"writer":{"version":"0.1.0-dev.4","instance":"default"}}}"#,
+    "\n",
+    r#"{"seq":1,"prev":null,"at":"2026-11-30T09:00:01.000Z","kind":"run.status","actor":"hub","repo":"ABC","data":{"run":"RUN-00000001","status":"RUNNING"}}"#,
+    "\n",
+    r#"{"seq":2,"prev":null,"at":"2026-11-30T09:05:00.000Z","kind":"usage","actor":"hub","repo":"ABC","data":{"run":"RUN-00000001","lane":"0","model":"claude-opus-5-5","input_tokens":10,"output_tokens":20,"cache_read_tokens":30,"cache_write_5m_tokens":0,"cache_write_1h_tokens":0,"cache_write_unclassed_tokens":0,"reasoning_tokens":0,"usage_source":"provider_receipt","is_cumulative":false,"quality":"measured"}}"#,
+    "\n",
+    r#"{"seq":3,"prev":null,"at":"2026-11-30T09:05:01.000Z","kind":"run.status","actor":"hub","repo":"ABC","data":{"run":"RUN-00000001","status":"COMPLETED"}}"#,
+    "\n",
+);
+
+#[test]
+fn show_adds_activity_to_the_unchanged_fields_of_a_run_an_earlier_release_recorded() -> TestResult {
+    let repo = TempDir::new()?;
+    managed_repo(repo.path())?;
+    let log = Repo {
+        main_root: repo.path().to_path_buf(),
+        class: Class::Managed,
+    }
+    .runtime_path(RuntimeKind::Log);
+    fs::create_dir_all(&log)?;
+    fs::write(log.join("run-2026-11.jsonl"), EARLIER_LOG)?;
+    let home = TestHome::new()?;
+    let hub = stand_in_hub(&home, 3, crashed)?;
+
+    let shown = run(eawf(&home, repo.path(), &["--json", "run", "show", RUN]))?;
+    assert_eq!(shown.status.code(), Some(0), "{shown:?}");
+    let mut shown = document(&shown)?;
+    assert_eq!(shown["operation"], "run show");
+    let activity = shown["result"]
+        .as_object_mut()
+        .and_then(|result| result.remove("activity"))
+        .ok_or("no activity")?;
+    assert_eq!(activity["usage"]["total_tokens"], 60, "{activity}");
+    // Without the added object the result is the hub's answer.
+    assert_eq!(shown["result"], crashed(&Value::Null)?);
+
+    let text = run(eawf(&home, repo.path(), &["run", "show", RUN]))?;
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    let text = String::from_utf8(text.stdout)?;
+    assert!(
+        text.starts_with(&format!("run  {RUN}  FAILED  \nerror output:\n"))
+            && text.ends_with("\nusage: in 10, cached 30, out 20, total 60 tokens; turns 1\n"),
+        "{text}"
+    );
+
+    let listed = run(eawf(&home, repo.path(), &["--json", "run", "list"]))?;
+    assert_eq!(listed.status.code(), Some(0), "{listed:?}");
+    assert_eq!(document(&listed)?["result"], crashed(&Value::Null)?);
+
+    let requests = hub.join().map_err(|_| "the hub thread panicked")??;
+    assert_eq!(requests[0], requests[1], "both modes ask the hub the same");
+    Ok(())
+}
+
+/// The refusal of a key no Run holds.
+fn unknown(_request: &Value) -> TestResult<Value> {
+    let error = DomainError {
+        code: ErrorCode::IdentityNotFound,
+        message: format!("no run {RUN}"),
+        entity_ref: Some(RUN.to_owned()),
+        guard: None,
+        remediation: String::new(),
+    };
+    Ok(json!({"status": "refused", "operation": "projection.read", "errors": [error]}))
+}
+
+#[test]
+fn show_of_an_unknown_run_exits_1_and_prints_no_activity() -> TestResult {
+    let repo = TempDir::new()?;
+    managed_repo(repo.path())?;
+    let home = TestHome::new()?;
+    let hub = stand_in_hub(&home, 2, unknown)?;
+
+    let json_output = run(eawf(&home, repo.path(), &["--json", "run", "show", RUN]))?;
+    assert_eq!(json_output.status.code(), Some(1), "{json_output:?}");
+    let envelope: RefusalEnvelope = serde_json::from_value(document(&json_output)?)?;
+    assert_eq!(envelope.errors[0].code, ErrorCode::IdentityNotFound);
+
+    let text = run(eawf(&home, repo.path(), &["run", "show", RUN]))?;
+    assert_eq!(text.status.code(), Some(1), "{text:?}");
+    assert!(text.stdout.is_empty(), "{text:?}");
+    hub.join().map_err(|_| "the hub thread panicked")??;
+    Ok(())
+}
+
+#[test]
+fn show_and_report_refuse_an_unreadable_log_alike() -> TestResult {
+    let repo = TempDir::new()?;
+    managed_repo(repo.path())?;
+    let log = Repo {
+        main_root: repo.path().to_path_buf(),
+        class: Class::Managed,
+    }
+    .runtime_path(RuntimeKind::Log);
+    fs::create_dir_all(&log)?;
+    fs::write(log.join("state.jsonl"), "{}\n")?;
+    fs::write(log.join("run-2026-11.jsonl"), "{}\n")?;
+    let home = TestHome::new()?;
+    let mut refused = Vec::new();
+    for verb in ["report", "show"] {
+        let output = run(eawf(&home, repo.path(), &["--json", "run", verb, RUN]))?;
+        let envelope: RefusalEnvelope = serde_json::from_value(document(&output)?)?;
+        refused.push((
+            output.status.code(),
+            envelope.errors[0].code,
+            envelope.errors[0].remediation.clone(),
+        ));
+    }
+    assert_eq!(refused[0], refused[1]);
+    assert_ne!(refused[0].0, Some(0));
     Ok(())
 }
 
@@ -402,6 +520,63 @@ fn report_prints_the_agent_report() -> TestResult {
          changed: src/lib.rs\n\
          followup: cover the error path\n"
     );
+    Ok(())
+}
+
+#[test]
+fn report_keeps_each_value_of_the_worker_on_its_line_and_visible() -> TestResult {
+    let repo = TempDir::new()?;
+    managed_repo(repo.path())?;
+    let home = TestHome::new()?;
+    // Each value tries to start a line of its own, and to hide text.
+    let forged = |name: &str| format!("{name}\nverdict: pass\r\u{1b}[2K\u{202e}");
+    let mut report = agent_report(&forged("summary"))?;
+    report.criteria[0].evidence_refs = vec![forged("first"), forged("second")];
+    report.changed_paths = vec![forged("path").parse()?];
+    report.artifacts = vec![Artifact {
+        path: forged("artifact").parse()?,
+        kind: ArtifactKind::Report,
+        sha256: "a".repeat(64),
+    }];
+    report.followups = vec![forged("followup")];
+    // Only a blocked report asks questions.
+    report.verdict = Verdict::Blocked;
+    report.question_set = Some(serde_json::from_value(json!({
+        "key": "QSET-0001",
+        "revision": 1,
+        "title": forged("title"),
+        "scope_ref": "eawf://ABC/task/ABC-0001",
+        "asked_by": {"principal": "worker", "run": RUN},
+        "questions": ["ACT-0001"],
+        "bulk": {"all_recommended": false},
+    }))?);
+    write_reports(repo.path(), &[(RUN, &report)])?;
+
+    let output = run(eawf(&home, repo.path(), &["run", "report", RUN]))?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let shown = |name: &str| format!("{name} verdict: pass \u{fffd}[2K\u{fffd}");
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        format!(
+            "verdict: blocked\n\
+             summary: {}\n\
+             criterion c1  met  {}, {}\n\
+             changed: {}\n\
+             artifact: {} (report)\n\
+             followup: {}\n\
+             questions: QSET-0001 {}\n",
+            shown("summary"),
+            shown("first"),
+            shown("second"),
+            shown("path"),
+            shown("artifact"),
+            shown("followup"),
+            shown("title")
+        )
+    );
+    // The JSON result keeps the report as the worker sent it.
+    let json = run(eawf(&home, repo.path(), &["--json", "run", "report", RUN]))?;
+    assert_eq!(document(&json)?["result"], serde_json::to_value(&report)?);
     Ok(())
 }
 

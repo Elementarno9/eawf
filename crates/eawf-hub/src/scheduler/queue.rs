@@ -49,6 +49,7 @@ use crate::registry::{self, Refusal};
 use crate::repo_state::RepoState;
 use crate::server::Hub;
 use crate::worker::supervise::{self, Channels, HubRun, LiveEntry, Start, hub_run};
+use crate::worker::task_status::{self, RunMove};
 
 /// How often a waiting Run is asked about again when no Run ends.
 pub(super) const RETRY_EVERY: Duration = Duration::from_secs(30);
@@ -721,7 +722,8 @@ const SUPERVISOR_FAILED: &str = "supervisor_failed";
 /// Ends the Run `run` of `state`, whose supervisor panicked: a `run.error`
 /// with code [`SUPERVISOR_FAILED`], then FAILED with no exit class, unless
 /// the Run ended before. A defect of the hub is no infrastructure ending, so
-/// the Run gets no retry that could fail the same way.
+/// the Run gets no retry that could fail the same way, and its Task fails
+/// with it.
 ///
 /// Returns the status the Run has then.
 ///
@@ -752,6 +754,7 @@ async fn fail_unsupervised(state: &RepoState, run: &RunKey) -> Result<RunStatus,
             })?
             .await?;
     }
+    task_status::follow(state, &alone, run, RunMove::Failed).await?;
     Ok(RunStatus::Failed)
 }
 
@@ -775,13 +778,13 @@ pub(crate) async fn ended(
 /// Ends the Run `run` of `state`, which has no worker, for the cancel
 /// `stamp` or, without one, for the hub, under the repository's mutation
 /// guard `alone`: CANCELLED with the request it answers, unless the Run
-/// ended before.
+/// ended before. Its Task is PLANNED again.
 ///
 /// Returns the status the Run has then.
 ///
 /// # Errors
 ///
-/// Returns the store's refusal of the `run` stream or the record.
+/// Returns the store's refusal of the `run` stream or a record.
 pub(crate) async fn cancel_unstarted(
     state: &RepoState,
     alone: &tokio::sync::MutexGuard<'_, ()>,
@@ -799,6 +802,7 @@ pub(crate) async fn cancel_unstarted(
             body: Body::RunStatus(set),
         })?
         .await?;
+    task_status::follow(state, alone, run, RunMove::Cancelled).await?;
     Ok(RunStatus::Cancelled)
 }
 
@@ -824,15 +828,36 @@ pub(crate) async fn is_worker_gone(
 /// hub or the last one filed; `what` names the end of the wait, such as
 /// `started`. A notice that cannot be cleared is logged.
 pub(crate) async fn clear(state: &RepoState, run: &RunKey, what: &str) {
-    if let Err(error) = cleared(state, run, what).await {
+    let subject = run_urn(state.project(), run);
+    let text = format!("{run} {what}");
+    if let Err(error) = cleared(state, Cause::AdmissionWaiting, subject, text).await {
         tracing::error!(run = run.as_str(), %error, "the admission_waiting notice was not cleared");
     }
 }
 
-/// [`clear`], with its error.
-async fn cleared(state: &RepoState, run: &RunKey, what: &str) -> Result<(), String> {
-    let subject = run_urn(state.project(), run).map_err(|error| error.to_string())?;
-    let key = notice::key(Cause::AdmissionWaiting, Some(&subject));
+/// Clears the `retry_not_written` notice of `task`, if one stands, as the
+/// new Run `run` works for it. A notice that cannot be cleared is logged.
+pub(crate) async fn clear_missing_retry(state: &RepoState, task: &TaskKey, run: &RunKey) {
+    let subject = task_urn(state.project(), task);
+    let text = format!("{run} was created for {task}");
+    if let Err(error) = cleared(state, Cause::RetryNotWritten, subject, text).await {
+        tracing::error!(task = task.as_str(), %error, "the retry_not_written notice was not cleared");
+    }
+}
+
+/// Clears the notice of `cause` about `subject` with `text`, if one stands.
+///
+/// # Errors
+///
+/// Returns why the URN does not form or the store refused the record.
+async fn cleared(
+    state: &RepoState,
+    cause: Cause,
+    subject: Result<Urn, UrnError>,
+    text: String,
+) -> Result<(), String> {
+    let subject = subject.map_err(|error| error.to_string())?;
+    let key = notice::key(cause, Some(&subject));
     let stands = state.read(|index| {
         index
             .runs_loaded()
@@ -843,8 +868,8 @@ async fn cleared(state: &RepoState, run: &RunKey, what: &str) -> Result<(), Stri
     }
     let cleared = Notice {
         key,
-        code: Cause::AdmissionWaiting.as_str().to_owned(),
-        text: format!("{run} {what}"),
+        code: cause.as_str().to_owned(),
+        text,
         subject: Some(subject),
         cleared: true,
     };
@@ -883,6 +908,16 @@ pub(crate) fn run_urn(project: &ProjectCode, run: &RunKey) -> Result<Urn, UrnErr
         project: project.clone(),
         repository: project.clone(),
         key: EntityKey::Run(run.clone()),
+    })
+}
+
+/// The URN of `task` in the repository `project`, in its collapsed form.
+pub(crate) fn task_urn(project: &ProjectCode, task: &TaskKey) -> Result<Urn, UrnError> {
+    Urn::new(UrnTarget::Entity {
+        workspace: project.clone(),
+        project: project.clone(),
+        repository: project.clone(),
+        key: EntityKey::Task(task.clone()),
     })
 }
 

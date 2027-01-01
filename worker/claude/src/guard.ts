@@ -240,7 +240,7 @@ export function classify(
   if (offered !== null && tool !== REPORT_TOOL && !offered.includes(tool)) {
     return UNJUDGED;
   }
-  if (INSIDE_TOOLS.has(tool) || tool.startsWith("mcp__eawf__")) {
+  if (INSIDE_TOOLS.has(tool)) {
     return undefined;
   }
   if (WRITE_TOOLS.has(tool)) {

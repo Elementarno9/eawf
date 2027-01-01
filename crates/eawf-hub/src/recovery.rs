@@ -29,10 +29,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use eawf_git::worktree::{TaskWorktree, WorktreeError};
 use eawf_git::{GitError, Hold};
 use eawf_layout::RuntimeKind;
+use eawf_model::error::DomainError;
 use eawf_model::keys::{ProjectCode, RunKey, TaskKey};
 use eawf_model::run::{ExitPolicy, RunBinding, RunExitClass, RunRecord, WorktreeDisposition};
 use eawf_model::status::{EntityRef, EntityStatus, RunStatus, TaskStatus};
-use eawf_model::urn::{EntityKey, Urn, UrnTarget};
 use eawf_store::error::StoreError;
 use eawf_store::log::NewRecord;
 use tokio::task::{JoinHandle, JoinSet};
@@ -55,6 +55,7 @@ use crate::scheduler::queue;
 use crate::server::Hub;
 use crate::worker::exit;
 use crate::worker::supervise::{Left, MEMORY_MAX_BYTES, Retry, Start};
+use crate::worker::task_status::{self, RunMove};
 
 /// The actor of every record recovery writes.
 const HUB_ACTOR: &str = "hub";
@@ -514,7 +515,7 @@ async fn recover_from(
         }
     }
     for (run, task) in owed {
-        starts.extend(dispatch_again(hub, state, &facts, &task, &run, &mut recovered).await);
+        starts.extend(dispatch_again(hub, state, &facts, &task, &run, false, &mut recovered).await);
     }
     admit(hub, state, starts).await;
     for late in late {
@@ -668,7 +669,7 @@ async fn take_queued(
     task: &TaskKey,
 ) -> Option<Start> {
     let (code, message) = match not_to_start(state, &row.key, task).await {
-        Ok(None) => return requeue(hub, state, facts, &row.key, row.retry_of, task).await,
+        Ok(None) => return requeue(hub, state, facts, &row.key, row.retry_of, task, false).await,
         Ok(Some(why)) => why,
         Err(error) => {
             tracing::error!(run = row.key.as_str(), %error, "the Runs of the Run's Task were not read");
@@ -1092,7 +1093,7 @@ async fn decide(
         }
     }
     let ended = match &saved {
-        Ok(disposition) => fail(hub, state, run, *disposition).await,
+        Ok(disposition) => fail(hub, state, interrupted, *disposition).await,
         Err(unsaved) => end_unsaved(hub, state, interrupted, unsaved).await,
     };
     match ended {
@@ -1107,11 +1108,13 @@ async fn decide(
     match &interrupted.binding {
         RunBinding::Task(task) if interrupted.retry_of.is_none() => {
             match in_work(state, task).await {
-                Ok(true) => dispatch_again(hub, state, facts, task, run, recovered).await,
+                Ok(true) => {
+                    dispatch_again(hub, state, facts, task, run, interrupted.gone, recovered).await
+                }
                 Ok(false) => None,
                 Err(error) => {
-                    // The next start finds the Run owed its retry.
                     tracing::error!(run = run.as_str(), %error, "the status of the Run's Task was not read");
+                    not_retried(state, task, run, &error.to_string()).await;
                     None
                 }
             }
@@ -1133,16 +1136,22 @@ async fn resume(
     state: &RepoState,
     facts: &Facts,
     task: &TaskKey,
-    Interrupted { run, retry_of, .. }: &Interrupted,
+    Interrupted {
+        run,
+        retry_of,
+        gone,
+        ..
+    }: &Interrupted,
     session: &str,
 ) -> Option<Start> {
-    let mut start = match crate::ops::dispatch::start_for(hub, state, task, run.clone()).await {
-        Ok(start) => start,
-        Err(no_start) => {
-            tracing::info!(run = run.as_str(), ?no_start, "no route resumes the Run");
-            return None;
-        }
-    };
+    let mut start =
+        match crate::ops::dispatch::start_for(hub, state, task, run.clone(), *gone).await {
+            Ok(start) => start,
+            Err(no_start) => {
+                tracing::info!(run = run.as_str(), ?no_start, "no route resumes the Run");
+                return None;
+            }
+        };
     let opened = facts.providers.get(run.as_str()).copied();
     if opened.is_some_and(|provider| provider != store_provider(start.route.provider)) {
         tracing::info!(run = run.as_str(), "the Run's provider takes no Run now");
@@ -1158,15 +1167,57 @@ async fn resume(
     Some(start)
 }
 
+/// The `run.error` code of a QUEUED Run whose Task a guard of the dispatch
+/// holds.
+const GUARD_FAILED: &str = "transition_guard_failed";
+
+/// Claims the PLANNED `task` for its QUEUED Run `run`, once the guards of a
+/// dispatch hold: the Run was made by hand, or the last hub stopped between
+/// the Run and its claim. No guard is checked for a Task that is CLAIMED or
+/// RUNNING, as one was for its claim. A Run of a Task without a Batch claims
+/// nothing.
+///
+/// Returns the refusal of the guard that does not hold, with nothing written.
+///
+/// # Errors
+///
+/// Returns the store's refusal of the `run` stream or of the claim.
+async fn claim(
+    state: &RepoState,
+    run: &RunKey,
+    task: &TaskKey,
+) -> Result<Option<DomainError>, StoreError> {
+    let alone = state.mutating().await;
+    let runs = state.load_runs_locked(&alone).await?;
+    let refused = state.read(|index| {
+        let claimed = matches!(
+            task_status::task_status(index, task, runs),
+            Some(TaskStatus::Claimed | TaskStatus::Running)
+        );
+        if claimed {
+            None
+        } else {
+            crate::ops::dispatch::guarded(index, runs, state.project(), task).err()
+        }
+    });
+    if refused.is_none() {
+        task_status::follow(state, &alone, run, RunMove::Created).await?;
+        queue::clear_missing_retry(state, task, run).await;
+    }
+    Ok(refused)
+}
+
 /// Builds the start that hands the QUEUED Run `run` of `task` back to
 /// admission under its own key. A Run that wrote its opening keeps the
 /// session it named there. A retry of `retry_of` stays its Task's one retry
 /// and starts a new session; when an expired login ended the Run it retries
 /// and the last hub stopped before it asked for a new one, admission on the
 /// login pauses and the question is raised first, unless the login was
-/// renewed since that Run was launched.
+/// renewed since that Run was launched. `gone` says whether every process of
+/// the Task's earlier Runs is known to be gone.
 ///
-/// Returns the start; `None` when no route can take the Run now, or only
+/// Returns the start; `None` when a guard of the dispatch holds its Task,
+/// which ends the Run, and when no route can take the Run now, or only
 /// another provider than its opening names, which leaves it QUEUED with a
 /// notice, for a cancel or the next start.
 async fn requeue(
@@ -1176,12 +1227,34 @@ async fn requeue(
     run: &RunKey,
     retry_of: Option<RunKey>,
     task: &TaskKey,
+    gone: bool,
 ) -> Option<Start> {
     if let Some(failed) = &retry_of {
         // The last hub kept it for the retry and stopped before it moved it.
         hub.workers.remove_run_home(state.project(), failed).await;
     }
-    let mut start = match crate::ops::dispatch::start_for(hub, state, task, run.clone()).await {
+    match claim(state, run, task).await {
+        Ok(None) => {}
+        Ok(Some(refused)) => {
+            let message = format!(
+                "{} ({}: {})",
+                refused.message,
+                refused.guard.unwrap_or_default(),
+                refused.remediation
+            );
+            let ended = queue::end_unstarted(hub, state, run, GUARD_FAILED, message, None).await;
+            if let Err(error) = ended {
+                tracing::error!(run = run.as_str(), %error, "the queued Run was not ended");
+            }
+            return None;
+        }
+        Err(error) => {
+            stays_queued(state, run, &format!("its Task was not claimed: {error}")).await;
+            return None;
+        }
+    }
+    let mut start = match crate::ops::dispatch::start_for(hub, state, task, run.clone(), gone).await
+    {
         Ok(start) => start,
         Err(no_start) => {
             stays_queued(state, run, &reason(no_start)).await;
@@ -1253,8 +1326,8 @@ async fn stays_queued(state: &RepoState, run: &RunKey, reason: &str) {
 
 /// Opens a new Run that dispatches `task` once more, retrying `failed`,
 /// which failed on infrastructure; this is the Task's one infrastructure
-/// retry. A retry that cannot be written leaves a notice about the Task, and
-/// the next start tries again.
+/// retry. A retry that cannot be written ends as [`not_retried`] says.
+/// `gone` is as for [`requeue`].
 ///
 /// Returns the new Run's start, for the scheduler; `None` when it was not
 /// written, as when the Task has another Run that goes on, or no route takes
@@ -1265,51 +1338,87 @@ async fn dispatch_again(
     facts: &Facts,
     task: &TaskKey,
     failed: &RunKey,
+    gone: bool,
     recovered: &mut Recovered,
 ) -> Option<Start> {
     let opened = {
         // Under one guard, as after a late reset the hub serves dispatches.
         let alone = state.mutating().await;
         match others_left(state, &alone, failed, task).await {
-            Ok(others) if others.is_empty() => {}
+            Ok(others) if others.is_empty() => exit::open_retry(state, &alone, task, failed).await,
             Ok(_) => return None,
-            Err(error) => {
-                tracing::error!(run = failed.as_str(), %error, "the Runs of the Task were not read");
-                return None;
-            }
+            Err(error) => Err(error.to_string()),
         }
-        exit::open_retry(state, &alone, task, failed).await
     };
     match opened {
         Ok(run) => {
             recovered.dispatched.push(run.clone());
-            requeue(hub, state, facts, &run, Some(failed.clone()), task).await
+            requeue(hub, state, facts, &run, Some(failed.clone()), task, gone).await
         }
         Err(error) => {
             tracing::error!(run = failed.as_str(), %error, "the retry Run was not written");
+            // The last hub may have kept it for the retry.
+            hub.workers.remove_run_home(state.project(), failed).await;
             not_retried(state, task, failed, &error).await;
             None
         }
     }
 }
 
-/// Files the notice that `task` has no retry of its Run `failed` yet, for
-/// `reason`. A notice that cannot be filed is logged.
-async fn not_retried(state: &RepoState, task: &TaskKey, failed: &RunKey, reason: &str) {
-    let project = state.project();
-    let text = format!(
-        "{task} was not dispatched again after {failed} failed: {reason}; restart the hub to try again, or run eawf run dispatch {task}"
-    );
-    let filed = match Urn::new(UrnTarget::Entity {
-        workspace: project.clone(),
-        project: project.clone(),
-        repository: project.clone(),
-        key: EntityKey::Task(task.clone()),
-    }) {
-        Ok(subject) => notice::file(state, Cause::HubRestarted, Some(subject), text)
-            .await
-            .map(drop)
-            .map_err(|error| error.to_string()),
+/// Ends the wait of `task` for a retry of its Run `failed`, which was not
+/// written for `reason`: the Task the Run worked for in a Batch is FAILED, and
+/// a notice says so and what the operator can do. A write that fails is
+/// logged; a Task that is not FAILED then gets its retry at the next start of
+/// the hub, unless a plan holds it by then. A notice that stands already is
+/// not filed again, as every start of the hub may come here for one Run.
+pub(crate) async fn not_retried(state: &RepoState, task: &TaskKey, failed: &RunKey, reason: &str) {
+    let status = {
+        let alone = state.mutating().await;
+        if let Err(error) = task_status::follow(state, &alone, failed, RunMove::Failed).await {
+            tracing::error!(run = failed.as_str(), %error, "the status of the Run's Task was not written");
+        }
+        state.read(|index| {
+            let status = task_status::task_status(index, task, index.runs_loaded()?)?;
+            // Such a Run's Task is dispatched again only once it is PLANNED.
+            let in_batch = index.run_batch(failed.as_str()).is_some();
+            let held = crate::ops::dispatch::batch_since(index, task, failed).is_some();
+            Some((status, in_batch, held))
+        })
+    };
+    let next = match status {
+        Some((_, _, true)) => {
+            format!(
+                "the Task is dispatched through the plan, with eawf run dispatch {task} once its guards hold"
+            )
+        }
+        Some((TaskStatus::Failed, _, _)) => {
+            format!("{task} is FAILED, and no command of this version moves a FAILED Task")
+        }
+        Some((TaskStatus::Claimed | TaskStatus::Running, true, _)) => {
+            "restart the hub to try again".to_owned()
+        }
+        Some(_) | None => {
+            format!("restart the hub to try again, or run eawf run dispatch {task}")
+        }
+    };
+    let text = format!("{task} was not dispatched again after {failed} failed: {reason}; {next}");
+    let filed = match queue::task_urn(state.project(), task) {
+        Ok(subject) => {
+            let key = notice::key(Cause::RetryNotWritten, Some(&subject));
+            let stands = state.read(|index| {
+                let filed = index
+                    .runs_loaded()
+                    .and_then(|runs| index.notices(runs).get(&key));
+                filed.is_some_and(|notice| notice.text == text)
+            });
+            if stands {
+                return;
+            }
+            notice::file(state, Cause::RetryNotWritten, Some(subject), text)
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string())
+        }
         Err(error) => Err(error.to_string()),
     };
     if let Err(error) = filed {
@@ -1317,9 +1426,10 @@ async fn not_retried(state: &RepoState, task: &TaskKey, failed: &RunKey, reason:
     }
 }
 
-/// Writes the end of the interrupted Run `run`: FAILED with exit class
+/// Writes the end of the Run of `interrupted`: FAILED with exit class
 /// `hub_restart` and the worktree disposition `disposition`, after removing
-/// its Run home, which no other Run takes up.
+/// its Run home, which no other Run takes up. Its Task fails with a Run that
+/// was the retry.
 ///
 /// Returns whether it did; a Run that ended meanwhile stays as it is.
 ///
@@ -1329,9 +1439,10 @@ async fn not_retried(state: &RepoState, task: &TaskKey, failed: &RunKey, reason:
 async fn fail(
     hub: &Hub,
     state: &RepoState,
-    run: &RunKey,
+    interrupted: &Interrupted,
     disposition: WorktreeDisposition,
 ) -> Result<bool, StoreError> {
+    let run = &interrupted.run;
     let mut set = RunStatusSet::moved(run.clone(), RunStatus::Failed, None);
     set.exit_class = Some(RunExitClass::HubRestart);
     set.worktree_disposition = Some(disposition);
@@ -1341,6 +1452,9 @@ async fn fail(
         return Ok(false);
     }
     write(state, Body::RunStatus(set)).await?;
+    if interrupted.retry_of.is_some() {
+        task_status::follow(state, &alone, run, RunMove::Failed).await?;
+    }
     Ok(true)
 }
 
@@ -1348,7 +1462,8 @@ async fn fail(
 /// for the reason `unsaved`: a `run.error` that names it, then FAILED with
 /// exit class `hub_restart`, its Run home removed. One that
 /// [`Unsaved::keeps_the_worktree`] gets the disposition `keep`, which owes
-/// the Task no retry; any other gets none, so the Task keeps its retry.
+/// the Task no retry; any other gets none, so the Task keeps its retry. The
+/// Task fails with a Run that no retry follows.
 ///
 /// Returns whether it did; a Run that ended meanwhile stays as it is.
 ///
@@ -1374,6 +1489,9 @@ async fn end_unsaved(
     }
     write_unsaved(state, interrupted, unsaved).await?;
     write(state, Body::RunStatus(set)).await?;
+    if interrupted.retry_of.is_some() || unsaved.keeps_the_worktree() {
+        task_status::follow(state, &alone, run, RunMove::Failed).await?;
+    }
     Ok(true)
 }
 
@@ -1775,8 +1893,10 @@ struct Save<'a> {
 /// `read-tree`, which moves no ref, and moves the Task branch by its full
 /// name, so no other branch can move whatever the worktree's HEAD says.
 /// The branch moves last. The patch applies to `target`, so it holds the
-/// commits of the branch after that one as well, which no journal record
-/// names, as when a hub stopped between a commit and its record.
+/// commits of the branch after that one as well, which no `committed` step
+/// names, as when a hub stopped between a commit and that step: the journal
+/// then holds the `commit.intent` of the last one, and its `commit.done` when
+/// the hub came that far.
 ///
 /// A lock file a git of the Run left in the worktree's own git directory
 /// goes first, once no process of the Run is left to hold it. A git call of
@@ -2219,11 +2339,13 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    use super::{at_boot, recover};
+    use super::{RunMove, at_boot, recover, task_status};
     use crate::journal::{self, Continuation};
     use crate::ops::Call;
     use crate::repo_state::RepoState;
-    use crate::worker::supervise::tests::{Fixture, SUBSCRIPTION, TASK, TestResult, scenario};
+    use crate::worker::supervise::tests::{
+        self as supervised, Fixture, SUBSCRIPTION, TASK, TestResult, scenario,
+    };
 
     /// The Task of the fixture's second Task.
     const OTHER_TASK: &str = "ABC-0002";
@@ -3028,6 +3150,34 @@ mod tests {
             .join(format!("{run}.patch"))
     }
 
+    /// Journals the steps of `run` for the Task of BAT-0001 up to the commit
+    /// `sha` of `tree`.
+    async fn journal_commit(state: &RepoState, run: &RunKey, sha: &str, tree: &str) -> TestResult {
+        for step in [
+            BatchStepDone::Dispatched(DispatchedRef {
+                provider_session: SESSION.to_owned(),
+                head: None,
+            }),
+            BatchStepDone::Reported(ReportedRef {
+                verdict: Verdict::Pass,
+            }),
+            BatchStepDone::Committed(CommittedRef {
+                sha: ObjectId::try_from(sha.to_owned())?,
+                tree: ObjectId::try_from(tree.to_owned())?,
+            }),
+        ] {
+            journal::append(
+                state,
+                "BAT-0001".parse()?,
+                Some(TASK.parse()?),
+                Some(run.clone()),
+                step,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn committed_before_gated_reruns_gates_only() -> TestResult {
         let fixture = fixture("report").await?;
@@ -3039,27 +3189,7 @@ mod tests {
         let task: TaskKey = TASK.parse()?;
         let sha = git(&fixture.main, &["rev-parse", "HEAD"])?;
         let tree = git(&fixture.main, &["rev-parse", "HEAD^{tree}"])?;
-        for step in [
-            BatchStepDone::Dispatched(DispatchedRef {
-                provider_session: SESSION.to_owned(),
-            }),
-            BatchStepDone::Reported(ReportedRef {
-                verdict: Verdict::Pass,
-            }),
-            BatchStepDone::Committed(CommittedRef {
-                sha: ObjectId::try_from(sha)?,
-                tree: ObjectId::try_from(tree)?,
-            }),
-        ] {
-            journal::append(
-                &state,
-                batch.clone(),
-                Some(task.clone()),
-                Some(run.clone()),
-                step,
-            )
-            .await?;
-        }
+        journal_commit(&state, &run, &sha, &tree).await?;
         kill(&fixture, state).await?;
         let steps_before = of_kind(&fixture, "batch.step")?.len();
 
@@ -3088,6 +3218,391 @@ mod tests {
             "no step before the gates is repeated"
         );
         assert!(of_kind(&fixture, "notice")?.is_empty());
+        Ok(())
+    }
+
+    /// Files a plan that holds the fixture's Task in BAT-0001 with `status`.
+    async fn plan_task(fixture: &Fixture, status: &str) -> TestResult {
+        let mut task = supervised::planned(TASK, &["src"]);
+        task["status"] = json!(status);
+        supervised::plan(fixture, &[task]).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_status_moves_claim_the_task_of_a_queued_run_the_last_hub_did_not() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "PLANNED").await?;
+        let state = state(&fixture).await?;
+        queued(&state, "RUN-00000001", TASK, None).await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        let moves = ["CLAIMED", "RUNNING", "READY_TO_INTEGRATE"];
+        supervised::moved_through(&fixture, TASK, &moves).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_status_moves_claim_the_task_of_a_queued_run_that_cannot_start_yet() -> TestResult
+    {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "PLANNED").await?;
+        let state = state(&fixture).await?;
+        let run = queued(&state, "RUN-00000001", TASK, None).await?;
+        kill(&fixture, state).await?;
+        // Without a login the Run stays QUEUED, so no start claims the Task.
+        fs::remove_file(&fixture.hub.workers.claude_token)?;
+
+        boots(&fixture).await?;
+
+        assert!(statuses(&fixture, run.as_str())?.is_empty(), "it waits");
+        assert_eq!(supervised::statuses(&fixture, TASK)?, ["CLAIMED"]);
+        Ok(())
+    }
+
+    /// A Run made by hand had no guard checked, so recovery checks them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_guards_hold_a_run_made_by_hand_after_a_restart() -> TestResult {
+        for (dependency, starts) in [("PLANNED", false), ("COMPLETED", true)] {
+            let fixture = fixture("report").await?;
+            let mut task = supervised::planned(TASK, &["src"]);
+            task["depends_on"] = json!(["ABC-0002"]);
+            let mut other = supervised::planned("ABC-0002", &["docs"]);
+            other["status"] = json!(dependency);
+            supervised::plan(&fixture, &[task, other]).await?;
+            let run = "RUN-00000001";
+            let urn = ["eawf", "://ABC/run/", run].concat();
+            let made = fixture
+                .call(
+                    "domain.run.create",
+                    json!({
+                        "urn": urn,
+                        "expected_revision": 0,
+                        "idempotency_key": "by-hand",
+                        "actor": "operator:OP-0001",
+                        "spec": {"key": run, "task_key": TASK},
+                    }),
+                )
+                .await?;
+            assert_eq!(made["status"], "ok", "{made}");
+            kill(&fixture, state(&fixture).await?).await?;
+
+            boots(&fixture).await?;
+
+            let ended = fixture.ended(run).await?;
+            if starts {
+                assert_eq!(ended["status"], "COMPLETED", "{ended}");
+                let moves = ["CLAIMED", "RUNNING", "READY_TO_INTEGRATE"];
+                supervised::moved_through(&fixture, TASK, &moves).await?;
+            } else {
+                let moved = supervised::statuses(&fixture, TASK)?;
+                assert_eq!(ended["status"], "CANCELLED", "{ended}");
+                assert!(moved.is_empty(), "{moved:?}");
+                assert!(fixture.of("run.launch", run)?.is_empty(), "it started");
+                let errors = fixture.of("run.error", run)?;
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert_eq!(errors[0]["code"], "transition_guard_failed");
+                let message = errors[0]["message"].as_str().unwrap_or_default();
+                for named in ["dependencies_completed", "ABC-0002 is PLANNED"] {
+                    assert!(message.contains(named), "{message}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_status_moves_wait_for_the_last_live_run_of_the_task() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        let first = queued(&state, "RUN-00000001", TASK, None).await?;
+        let second = queued(&state, "RUN-00000002", TASK, None).await?;
+        let alone = state.mutating().await;
+
+        status(&state, &first, RunStatus::Cancelled, None).await?;
+        task_status::follow(&state, &alone, &first, RunMove::Cancelled).await?;
+        assert!(supervised::statuses(&fixture, TASK)?.is_empty());
+
+        status(&state, &second, RunStatus::Cancelled, None).await?;
+        task_status::follow(&state, &alone, &second, RunMove::Cancelled).await?;
+        assert_eq!(supervised::statuses(&fixture, TASK)?, ["PLANNED"]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_status_moves_fail_a_task_whose_worktree_was_not_saved() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        Stepped::new(&fixture, &state)?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        let base = leave_the_base(&fixture.main)?;
+        fs::write(fixture.main.join(".git").join(base), "junk\n")?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        let ended = fixture.ended(run.as_str()).await?;
+        assert_eq!(ended["worktree_disposition"], "keep", "{ended}");
+        assert_eq!(supervised::statuses(&fixture, TASK)?, ["FAILED"]);
+        Ok(())
+    }
+
+    /// The last hub stopped between the Run's move to RUNNING and its Task's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_status_moves_start_the_task_of_a_resumed_run() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "CLAIMED").await?;
+        let state = state(&fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        session(&state, &run).await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        assert_eq!(fixture.ended(run.as_str()).await?["status"], "COMPLETED");
+        supervised::moved_through(&fixture, TASK, &["RUNNING", "READY_TO_INTEGRATE"]).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_status_moves_ignore_the_end_of_a_reviewer_run() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        let author = launched(&state, "RUN-00000001", TASK).await?;
+        status(&state, &author, RunStatus::Completed, None).await?;
+        let reviewer = reviewing(&state, "RUN-00000002", "RUN-00000001").await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        not_taken_up(&fixture, &reviewer, "CANCELLED")?;
+        assert!(supervised::statuses(&fixture, TASK)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_status_moves_fail_a_task_whose_retry_cannot_be_written_at_boot() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "RUNNING").await?;
+        let state = state(&fixture).await?;
+        // No Run key follows this one.
+        let run = launched(&state, "RUN-99999999", TASK).await?;
+        failed(&state, &run, super::RunExitClass::Crash).await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        assert_eq!(supervised::statuses(&fixture, TASK)?, ["FAILED"]);
+        let text = one_notice(&fixture, "retry_not_written").await?;
+        assert!(
+            text.ends_with(
+                "; ABC-0001 is FAILED, and no command of this version moves a FAILED Task"
+            ),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    /// The hub stopped after the Run failed, then a plan took up its Task. The
+    /// notice is filed once, however often the hub starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_guards_leave_no_retry_beside_a_plan_that_holds_the_task() -> TestResult {
+        let fixture = fixture("report").await?;
+        let state = state(&fixture).await?;
+        let run = launched(&state, "RUN-00000001", TASK).await?;
+        let home = fixture.run_home(run.as_str());
+        fs::create_dir_all(&home)?;
+        failed(&state, &run, super::RunExitClass::Crash).await?;
+        supervised::promote(&fixture).await?;
+        kill(&fixture, state).await?;
+
+        for _ in 0..2 {
+            boots(&fixture).await?;
+
+            let text = one_notice(&fixture, "retry_not_written").await?;
+            assert_eq!(text, supervised::HELD_BY_THE_PLAN);
+            assert!(retries(&fixture, &run)?.is_empty());
+            assert!(supervised::statuses(&fixture, TASK)?.is_empty());
+            assert!(!home.exists(), "its home goes");
+            kill(&fixture, self::state(&fixture).await?).await?;
+        }
+        Ok(())
+    }
+
+    /// The next Run of the Task clears the notice, dispatched or made by hand.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_next_run_of_a_task_clears_the_notice_of_its_missing_retry() -> TestResult {
+        for by_hand in [false, true] {
+            let fixture = fixture("report").await?;
+            let state = state(&fixture).await?;
+            let first = launched(&state, "RUN-00000001", TASK).await?;
+            failed(&state, &first, super::RunExitClass::Crash).await?;
+            plan_task(&fixture, "PLANNED").await?;
+            kill(&fixture, state).await?;
+            boots(&fixture).await?;
+            one_notice(&fixture, "retry_not_written").await?;
+
+            if by_hand {
+                let state = self::state(&fixture).await?;
+                queued(&state, "RUN-00000002", TASK, None).await?;
+                kill(&fixture, state).await?;
+                boots(&fixture).await?;
+            } else {
+                assert_eq!(fixture.run().await?, "RUN-00000002");
+            }
+
+            assert_eq!(fixture.ended("RUN-00000002").await?["status"], "COMPLETED");
+            let mut notices = of_kind(&fixture, "notice")?;
+            notices.retain(|notice| notice["data"]["code"] == "retry_not_written");
+            assert_eq!(notices.len(), 2, "{by_hand}: {notices:?}");
+            assert_eq!(notices[1]["data"]["cleared"], true, "{by_hand}");
+            assert_eq!(notices[1]["data"]["key"], notices[0]["data"]["key"]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_status_moves_start_a_queued_run_whose_task_is_claimed() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "CLAIMED").await?;
+        let state = state(&fixture).await?;
+        let run = queued(&state, "RUN-00000001", TASK, None).await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        assert_eq!(fixture.ended(run.as_str()).await?["status"], "COMPLETED");
+        supervised::moved_through(&fixture, TASK, &["RUNNING", "READY_TO_INTEGRATE"]).await
+    }
+
+    /// A retry made by hand works for the Batch its Task has by then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_status_moves_follow_a_retry_made_by_hand_after_the_plan() -> TestResult {
+        let fixture = fixture("report").await?;
+        let state = state(&fixture).await?;
+        let first = launched(&state, "RUN-00000001", TASK).await?;
+        failed(&state, &first, super::RunExitClass::Crash).await?;
+        plan_task(&fixture, "PLANNED").await?;
+        queued(&state, "RUN-00000002", TASK, Some(&first)).await?;
+        kill(&fixture, state).await?;
+
+        boots(&fixture).await?;
+
+        let moves = ["CLAIMED", "RUNNING", "READY_TO_INTEGRATE"];
+        supervised::moved_through(&fixture, TASK, &moves).await
+    }
+
+    /// No guard was checked for a queued Run of a Task that is not at work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_guards_hold_a_queued_run_as_they_would_its_dispatch() -> TestResult {
+        for (found, guard) in [("demoted", Some("task_planned")), ("in no Batch", None)] {
+            let fixture = fixture("report").await?;
+            if found == "demoted" {
+                plan_task(&fixture, "DRAFT").await?;
+            }
+            let state = state(&fixture).await?;
+            let run = queued(&state, "RUN-00000001", TASK, None).await?;
+            kill(&fixture, state).await?;
+
+            boots(&fixture).await?;
+
+            let ended = fixture.ended(run.as_str()).await?;
+            let errors = fixture.of("run.error", run.as_str())?;
+            if let Some(guard) = guard {
+                assert_eq!(ended["status"], "CANCELLED", "{found}: {ended}");
+                assert_eq!(errors.len(), 1, "{found}: {errors:?}");
+                assert_eq!(errors[0]["code"], "transition_guard_failed");
+                let message = errors[0]["message"].as_str().unwrap_or_default();
+                assert!(message.contains(guard), "{found}: {message}");
+            } else {
+                assert_eq!(ended["status"], "COMPLETED", "{found}: {ended}");
+                assert!(errors.is_empty(), "{found}: {errors:?}");
+            }
+            assert!(supervised::statuses(&fixture, TASK)?.is_empty(), "{found}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_status_moves_try_a_claim_that_was_not_written_at_the_next_start() -> TestResult {
+        let fixture = fixture("report").await?;
+        plan_task(&fixture, "PLANNED").await?;
+        let state = state(&fixture).await?;
+        let run = queued(&state, "RUN-00000001", TASK, None).await?;
+        let log = state
+            .repo()
+            .runtime_path(eawf_layout::RuntimeKind::Log)
+            .join("state.jsonl");
+        kill(&fixture, state).await?;
+        let writable = fs::metadata(&log)?.permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&log, read_only)?;
+
+        boots(&fixture).await?;
+
+        let text = one_notice(&fixture, "admission_waiting").await?;
+        assert!(
+            text.starts_with("RUN-00000001 stays queued: its Task was not claimed: "),
+            "{text}"
+        );
+        let mut live = fixture.hub.workers.live_runs();
+        live.wait_for(|live| *live == 0).await?;
+        assert!(fixture.of("run.launch", run.as_str())?.is_empty());
+        assert!(statuses(&fixture, run.as_str())?.is_empty(), "it is QUEUED");
+        assert!(supervised::statuses(&fixture, TASK)?.is_empty());
+
+        fs::set_permissions(&log, writable)?;
+        let state = self::state(&fixture).await?;
+        kill(&fixture, state).await?;
+        boots(&fixture).await?;
+
+        assert_eq!(fixture.ended(run.as_str()).await?["status"], "COMPLETED");
+        let moves = ["CLAIMED", "RUNNING", "READY_TO_INTEGRATE"];
+        supervised::moved_through(&fixture, TASK, &moves).await?;
+        assert_eq!(fixture.of("run.open", run.as_str())?.len(), 1);
+        assert!(retries(&fixture, &run)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_status_moves_fail_a_task_only_with_its_interrupted_retry() -> TestResult {
+        for is_retry in [false, true] {
+            let fixture = fixture("sleep").await?;
+            plan_task(&fixture, "RUNNING").await?;
+            let state = state(&fixture).await?;
+            let first = launched(&state, "RUN-00000001", TASK).await?;
+            if is_retry {
+                let mut set = RunStatusSet::moved(first.clone(), RunStatus::Failed, None);
+                set.exit_class = Some(super::RunExitClass::Crash);
+                write(&state, Body::RunStatus(set)).await?;
+                let retry = queued(&state, "RUN-00000002", TASK, Some(&first)).await?;
+                open(&state, &retry, TASK).await?;
+                status(&state, &retry, RunStatus::Running, None).await?;
+            }
+            kill(&fixture, state).await?;
+
+            boots(&fixture).await?;
+
+            let last = if is_retry {
+                "RUN-00000002"
+            } else {
+                "RUN-00000001"
+            };
+            assert_eq!(fixture.ended(last).await?["status"], "FAILED");
+            if is_retry {
+                supervised::moved_through(&fixture, TASK, &["FAILED"]).await?;
+            } else {
+                fixture
+                    .wait_for("run.status", "RUN-00000002", |data| {
+                        data["status"] == "RUNNING"
+                    })
+                    .await?;
+                assert!(supervised::statuses(&fixture, TASK)?.is_empty());
+            }
+        }
         Ok(())
     }
 
@@ -3121,17 +3636,7 @@ mod tests {
         )?;
         let sha = git(&tree.path, &["rev-parse", "HEAD"])?;
         let committed_tree = git(&tree.path, &["rev-parse", "HEAD^{tree}"])?;
-        journal::append(
-            &state,
-            "BAT-0001".parse()?,
-            Some(TASK.parse()?),
-            Some(run.clone()),
-            BatchStepDone::Committed(CommittedRef {
-                sha: ObjectId::try_from(sha)?,
-                tree: ObjectId::try_from(committed_tree)?,
-            }),
-        )
-        .await?;
+        journal_commit(&state, &run, &sha, &committed_tree).await?;
         let main_branch = git(&fixture.main, &["symbolic-ref", "HEAD"])?;
         let before = git(&fixture.main, &["rev-parse", &main_branch])?;
         let head = tree.git_dir.join("HEAD");
@@ -4012,17 +4517,7 @@ mod tests {
                 &fixture.main,
                 &["rev-parse", &format!("{}^{{tree}}", self.base)],
             )?;
-            journal::append(
-                &state,
-                "BAT-0001".parse()?,
-                Some(TASK.parse()?),
-                Some(run.clone()),
-                BatchStepDone::Committed(CommittedRef {
-                    sha: ObjectId::try_from(self.base.clone())?,
-                    tree: ObjectId::try_from(tree)?,
-                }),
-            )
-            .await?;
+            journal_commit(&state, run, &self.base, &tree).await?;
             kill(fixture, state).await?;
             Ok(())
         }
@@ -4294,17 +4789,7 @@ mod tests {
             let stepped = Stepped::new(&fixture, &state)?;
             let run = launched(&state, "RUN-00000001", TASK).await?;
             let named = if is_step {
-                journal::append(
-                    &state,
-                    "BAT-0001".parse()?,
-                    Some(TASK.parse()?),
-                    Some(run.clone()),
-                    BatchStepDone::Committed(CommittedRef {
-                        sha: ObjectId::try_from(held.to_owned())?,
-                        tree: ObjectId::try_from(held.to_owned())?,
-                    }),
-                )
-                .await?;
+                journal_commit(&state, &run, held, held).await?;
                 held.to_owned()
             } else {
                 let base = leave_the_base(&fixture.main)?;
@@ -4499,6 +4984,154 @@ mod tests {
             kill(&fixture, state).await?;
         }
         assert!(stepped.tree.path.join("added.txt").exists());
+        Ok(())
+    }
+
+    /// A resume that no route takes comes before the save, which must still
+    /// find the lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resume_takes_no_lock_a_process_of_the_run_may_still_hold() -> TestResult {
+        for (gone, name) in [
+            (false, "index.lock"),
+            (false, "HEAD.lock"),
+            (true, "index.lock"),
+        ] {
+            let fixture = fixture("report").await?;
+            let state = state(&fixture).await?;
+            let stepped = Stepped::new(&fixture, &state)?;
+            let run = launched(&state, "RUN-00000001", TASK).await?;
+            let lock = stepped.tree.git_dir.join(name);
+            fs::write(&lock, "")?;
+            let index = fs::read(stepped.tree.git_dir.join("index"))?;
+            let facts = super::read_facts(&state).await?;
+            let task = TASK.parse()?;
+            let interrupted = super::Interrupted {
+                run,
+                binding: RunBinding::Task(TASK.parse()?),
+                retry_of: None,
+                gone,
+            };
+
+            let start = super::resume(&fixture.hub, &state, &facts, &task, &interrupted, "session")
+                .await
+                .ok_or("no route")?;
+
+            let case = format!("{name}, gone {gone}");
+            assert_eq!(lock.exists(), !gone, "{case}");
+            let unlisted = start.prompt.contains("could not list these files");
+            assert_eq!(unlisted, !gone, "{case}: {}", start.prompt);
+            if !gone {
+                assert_eq!(
+                    fs::read(stepped.tree.git_dir.join("index"))?,
+                    index,
+                    "{case}"
+                );
+                let patch = fixture.main.with_file_name("saved.patch");
+                let saved = stepped.save_with(&fixture.main, &patch, gone);
+                assert!(
+                    matches!(&saved, Err(super::Unsaved::Failed { .. })),
+                    "{case}: {saved:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Recovery knows of no process that an earlier hub left, so a lock one
+    /// may hold stays. The pause keeps the Runs of a boot from starting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_at_boot_takes_no_lock_an_earlier_process_may_still_hold() -> TestResult {
+        use eawf_model::run::RunExitClass;
+
+        for site in ["interrupted", "queued", "owed a retry"] {
+            let fixture = fixture("report").await?;
+            let state = state(&fixture).await?;
+            let stepped = Stepped::new(&fixture, &state)?;
+            let lock = stepped.tree.git_dir.join("HEAD.lock");
+            fs::write(&lock, "")?;
+            let hour = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+            let limited = eawf_store::record::PauseCause::RateLimited;
+            paused(&state, Some(hour), limited).await?;
+
+            let waits = if site == "queued" {
+                queued(&state, "RUN-00000001", TASK, None).await?
+            } else {
+                let run = launched(&state, "RUN-00000001", TASK).await?;
+                if site == "interrupted" {
+                    let interrupted = super::Interrupted {
+                        run: run.clone(),
+                        binding: RunBinding::Task(TASK.parse()?),
+                        retry_of: None,
+                        gone: false,
+                    };
+                    let facts = super::read_facts(&state).await?;
+                    let ready = super::Ready::Ends(Ok(super::WorktreeDisposition::ResetSaved));
+                    let mut recovered = super::Recovered::default();
+                    let hub = &fixture.hub;
+                    super::decide(hub, &state, &facts, &interrupted, ready, &mut recovered)
+                        .await
+                        .ok_or("no retry")?;
+                } else {
+                    failed(&state, &run, RunExitClass::Crash).await?;
+                }
+                "RUN-00000002".parse()?
+            };
+            kill(&fixture, state).await?;
+            if site != "interrupted" {
+                boots(&fixture).await?;
+                assert!(holds(&fixture), "{site}");
+            }
+
+            assert!(lock.exists(), "{site}");
+            let created = of_kind(&fixture, "entity.created")?;
+            let made = |record: &Value| record["data"].to_string().contains(waits.as_str());
+            assert!(created.iter().any(made), "{site}: {created:?}");
+            assert!(
+                of_kind(&fixture, "notice")?
+                    .iter()
+                    .all(|notice| { notice["data"]["code"] != "admission_waiting" })
+            );
+        }
+        Ok(())
+    }
+
+    /// A process that an earlier hub left outlives the worker of a Run that
+    /// this hub resumed or took from the queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_knows_no_more_of_earlier_processes_than_its_run() -> TestResult {
+        use crate::worker::supervise::{Channels, supervise};
+
+        for gone in [false, true] {
+            let fixture = fixture("crash").await?;
+            let state = state(&fixture).await?;
+            let stepped = Stepped::new(&fixture, &state)?;
+            let run = queued(&state, "RUN-00000001", TASK, None).await?;
+            let hub = &fixture.hub;
+            let task = TASK.parse()?;
+            let start = crate::ops::dispatch::start_for(hub, &state, &task, run.clone(), gone)
+                .await
+                .map_err(|no_start| format!("{no_start:?}"))?;
+            let Channels {
+                controls,
+                status,
+                entry: _live,
+            } = hub.workers.register(&run, state.project());
+
+            let (mut retry, channels) = supervise(hub, &state, start, controls, &status)
+                .await
+                .ok_or("no retry")?;
+
+            assert_eq!(retry.gone, gone);
+            // With no session to resume, the retry gets a new packet.
+            retry.retry_of.as_mut().ok_or("no retry")?.left = super::Left::default();
+            let lock = stepped.tree.git_dir.join("HEAD.lock");
+            fs::write(&lock, "")?;
+            let Channels {
+                controls, status, ..
+            } = channels;
+            supervise(hub, &state, retry, controls, &status).await;
+            assert_eq!(lock.exists(), !gone, "gone {gone}");
+        }
         Ok(())
     }
 
@@ -5189,7 +5822,7 @@ mod tests {
         let held = state.mutating().await;
 
         let hub = &fixture.hub;
-        let retry = super::dispatch_again(hub, &state, &facts, &task, &first, &mut recovered);
+        let retry = super::dispatch_again(hub, &state, &facts, &task, &first, true, &mut recovered);
         let dispatch = async {
             let alone = state.mutating().await;
             super::others_left(&state, &alone, &first, &task).await
@@ -5384,7 +6017,7 @@ mod tests {
         boots(&fixture).await?;
 
         assert!(retries(&fixture, &run)?.is_empty());
-        let text = one_notice(&fixture, "hub_restarted").await?;
+        let text = one_notice(&fixture, "retry_not_written").await?;
         assert!(
             text.starts_with("ABC-0001 was not dispatched again after RUN-99999999 failed: "),
             "{text}"

@@ -27,7 +27,7 @@ const READS: [&str; 2] = ["config", "rev-parse"];
 /// The subcommands that start no program once [`Drivers::off`] is applied.
 /// `add` is not among them, as it starts git in a repository inside the
 /// worktree: see [`add`].
-const CLOSABLE: [&str; 11] = [
+const CLOSABLE: [&str; 12] = [
     "check-attr",
     "commit-tree",
     "diff",
@@ -36,6 +36,7 @@ const CLOSABLE: [&str; 11] = [
     "merge-base",
     "read-tree",
     "reset",
+    "update-index",
     "update-ref",
     "worktree",
     "write-tree",
@@ -44,6 +45,15 @@ const CLOSABLE: [&str; 11] = [
 /// The settings every closed call starts with: no file system monitor, no
 /// hook folder and no git started in a submodule.
 const OFF: [&str; 3] = ["core.fsmonitor=false", HOOKS_OFF, "submodule.recurse=false"];
+
+/// The setting that makes a Task's worktree a full one. Its worker can write
+/// the patterns that leave files out, and git passes over a file that is left
+/// out. In the main checkout they are the operator's choice.
+const SPARSE_OFF: [&str; 2] = ["-c", "core.sparseCheckout=false"];
+
+/// The setting that takes away the operator's own ignore file, also the one
+/// git looks for in the home folder when none is configured.
+const IGNORE_FILE_OFF: &str = "core.excludesFile=";
 
 /// A hook folder that holds no hook: the null device.
 #[cfg(not(windows))]
@@ -80,7 +90,7 @@ const PATHS_PER_CALL: usize = 200;
 const GITLINK: &[u8] = b"160000 ";
 
 /// The filters and hooks the configuration of a repository names, from
-/// every configuration file.
+/// every configuration file, and whose ignore file it names.
 struct Drivers {
     /// The filters, each with whether it runs a program on the way into the
     /// store.
@@ -88,6 +98,10 @@ struct Drivers {
     /// The hooks the configuration defines, which git runs since 2.54 and
     /// `core.hooksPath` does not turn off.
     hooks: BTreeSet<String>,
+    /// Whether the ignore file is one a worker's git reads too, named by the
+    /// repository or the system. The one of the operator is not: it would
+    /// hide files from the hub that the worker sees and reports.
+    shared_ignore_file: bool,
 }
 
 impl Drivers {
@@ -99,7 +113,13 @@ impl Drivers {
     /// another one, [`GitError::Failed`] when git cannot read the
     /// configuration, and as [`run::within`].
     fn read(dir: &Path, limit: Duration) -> Result<Self, GitError> {
-        let args = ["config", "--null", "--get-regexp", r"^(filter|hook)\."];
+        let args = [
+            "config",
+            "--null",
+            "--show-scope",
+            "--get-regexp",
+            r"^((filter|hook)\.|core\.excludesfile$)",
+        ];
         let found = run::decoded(&run::within(dir, &args, limit, None)?);
         // git exits 1 when no setting matches.
         if !matches!(found.status, Some(0 | 1)) {
@@ -109,8 +129,14 @@ impl Drivers {
         // of a setting counts.
         let mut programs: BTreeMap<String, [bool; 2]> = BTreeMap::new();
         let mut hooks = BTreeSet::new();
-        for entry in found.stdout.split_terminator('\0') {
+        let mut shared_ignore_file = false;
+        let fields: Vec<&str> = found.stdout.split_terminator('\0').collect();
+        for &[scope, entry] in fields.as_chunks::<2>().0 {
             let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            if key == "core.excludesfile" {
+                shared_ignore_file = matches!(scope, "system" | "local" | "worktree");
+                continue;
+            }
             // A key such as `hook.jobs` names no driver.
             let Some((kind, name, setting)) = key.split_once('.').and_then(|(kind, rest)| {
                 let (name, setting) = rest.rsplit_once('.')?;
@@ -140,10 +166,15 @@ impl Drivers {
             .into_iter()
             .map(|(name, [clean, process])| (name, clean || process))
             .collect();
-        Ok(Self { filters, hooks })
+        Ok(Self {
+            filters,
+            hooks,
+            shared_ignore_file,
+        })
     }
 
-    /// Returns the options that turn every one of them off, and [`OFF`].
+    /// Returns the options that turn every one of them off, [`OFF`], and
+    /// [`IGNORE_FILE_OFF`] unless the ignore file is a shared one.
     fn off(&self) -> Vec<OsString> {
         let filters = self.filters.keys().flat_map(|name| {
             ["clean=", "smudge=", "process=", "required=false"]
@@ -153,8 +184,10 @@ impl Drivers {
             .hooks
             .iter()
             .map(|name| format!("hook.{name}.enabled=false"));
-        OFF.map(str::to_owned)
-            .into_iter()
+        let ignore_file = (!self.shared_ignore_file).then_some(IGNORE_FILE_OFF);
+        OFF.into_iter()
+            .chain(ignore_file)
+            .map(str::to_owned)
             .chain(filters)
             .chain(hooks)
             .flat_map(|setting| ["-c".into(), setting.into()])
@@ -167,6 +200,12 @@ impl Drivers {
 /// folder and of the configuration, filters, diff and text conversion
 /// drivers, and git in a submodule. An option of `args` before the
 /// subcommand must hold its own value.
+///
+/// The operator's own ignore file does not count, as a worker's git does not
+/// read it. The ignore files of the repository do, and one that the
+/// configuration of the repository or of the system names.
+///
+/// A linked worktree is taken for a full one, whatever sparse checkout says.
 ///
 /// A call that writes files writes them as the store holds them, with no
 /// filter applied. One killed at `limit` leaves no lock file behind, unless
@@ -247,6 +286,10 @@ fn closed_call<S: AsRef<OsStr>>(
     input: Option<File>,
 ) -> Result<Output, GitError> {
     let mut all = Drivers::read(dir, limit)?.off();
+    // `git worktree` runs in the main checkout and makes one of a Task.
+    if linked(dir).is_some() || subcommand == "worktree" {
+        all.extend(SPARSE_OFF.map(OsString::from));
+    }
     if subcommand == "diff" {
         all.extend(DIFF_PINNED.map(OsString::from));
     }
@@ -317,7 +360,7 @@ fn lock_files<S: AsRef<OsStr>>(dir: &Path, subcommand: &str, args: &[S]) -> Vec<
     let index = git_dir.join("index.lock");
     let head = git_dir.join("HEAD.lock");
     match subcommand {
-        "add" | "diff" | "read-tree" => vec![index],
+        "add" | "diff" | "read-tree" | "update-index" => vec![index],
         // It writes where HEAD was to `ORIG_HEAD`, and HEAD once more.
         "reset" => {
             let mut locks = vec![index, head, git_dir.join("ORIG_HEAD.lock")];
@@ -399,6 +442,29 @@ pub fn add<S: AsRef<OsStr>>(
             .collect();
         let output = closed_call(dir, "add", (&before, &after), limit, input(linked(dir))?)?;
         run::success(&[&before[..], &after].concat(), run::decoded(&output))?;
+    }
+    Ok(())
+}
+
+/// Takes the files `paths` out of the index of the worktree `dir`, whatever
+/// is at their place in the working tree, in as many calls as the number of
+/// paths needs, each for at most `limit`. No path does nothing.
+///
+/// # Errors
+///
+/// As [`checked`].
+pub(crate) fn remove<S: AsRef<OsStr>>(
+    dir: &Path,
+    paths: &[S],
+    limit: Duration,
+) -> Result<(), GitError> {
+    for some in paths.chunks(PATHS_PER_CALL) {
+        let args: Vec<&OsStr> = ["update-index", "--force-remove", "--"]
+            .iter()
+            .map(OsStr::new)
+            .chain(some.iter().map(AsRef::as_ref))
+            .collect();
+        checked(dir, &args, limit)?;
     }
     Ok(())
 }
@@ -924,6 +990,10 @@ mod tests {
             names(&dir, "read-tree", &["a"]),
             [true, false, false, false]
         );
+        assert_eq!(
+            names(&dir, "update-index", &["--force-remove", "--", "a"]),
+            [true, false, false, false]
+        );
         // A file may be named like a call that takes the lock.
         assert!(lock_files(&tree, "ls-files", &["add", " add --intent-to-add "]).is_empty());
         assert!(lock_files::<&str>(&dir.join("none"), "add", &[]).is_empty());
@@ -978,6 +1048,62 @@ mod tests {
         Ok(())
     }
 
+    /// What a sparse checkout leaves out is the choice of who works in it, and
+    /// a Task's worktree is full.
+    #[test]
+    fn closed_calls_keep_a_sparse_main_checkout_and_fill_a_worktree() -> TestResult {
+        let (_root, dir, _marker) = fixture()?;
+        fs::create_dir(dir.join("kept"))?;
+        fs::create_dir(dir.join("left"))?;
+        fs::write(dir.join("kept/file"), "one\n")?;
+        fs::write(dir.join("left/file"), "one\n")?;
+        git(&dir, &["add", "kept", "left"])?;
+        git(&dir, &["commit", "--quiet", "-m", "folders"])?;
+        // A later commit changes both files, as one that lands does.
+        fs::write(dir.join("kept/file"), "two\n")?;
+        fs::write(dir.join("left/file"), "two\n")?;
+        git(&dir, &["commit", "--quiet", "-a", "-m", "two"])?;
+        git(&dir, &["branch", "later"])?;
+        git(&dir, &["reset", "--quiet", "--hard", "HEAD~1"])?;
+        git(&dir, &["sparse-checkout", "set", "kept"])?;
+        let left_out = dir.join("left/file");
+        assert!(!left_out.exists(), "the checkout is sparse");
+        let tree = dir.with_file_name("tree");
+        let path = tree.to_string_lossy().into_owned();
+        let run = |dir: &Path, args: &[&str]| -> Result<String, Box<dyn Error>> {
+            let output = closed(dir, args, CALL_LIMIT)?;
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            Ok(String::from_utf8(output.stdout)?)
+        };
+        let add = ["worktree", "add", "--no-checkout", "-b", "task", &path];
+        run(&dir, &add)?;
+        let patterns = dir.join(".git/worktrees/tree/info/sparse-checkout");
+        assert!(!patterns.exists(), "it got the patterns of the main one");
+        run(&tree, &["read-tree", "--reset", "-u", "HEAD"])?;
+        let main_is_clean = |step: &str| -> TestResult {
+            assert!(!left_out.exists(), "{step} wrote it");
+            assert_eq!(run(&dir, &["diff", "--name-only", "HEAD"])?, "", "{step}");
+            assert_eq!(git(&dir, &["status", "--porcelain"])?, "", "{step}");
+            Ok(())
+        };
+        main_is_clean("making a worktree")?;
+        run(&dir, &["read-tree", "--empty"])?;
+        run(&dir, &["reset", "--quiet"])?;
+        main_is_clean("a new index")?;
+        run(&dir, &["read-tree", "-m", "-u", "HEAD", "later"])?;
+        run(&dir, &["update-ref", "HEAD", "later"])?;
+        main_is_clean("another commit")?;
+        assert_eq!(fs::read_to_string(dir.join("kept/file"))?, "two\n");
+
+        assert!(tree.join("left/file").is_file(), "the worktree is full");
+        assert!(tree.join("kept/file").is_file());
+        fs::remove_file(tree.join("left/file"))?;
+        run(&tree, &["read-tree", "--empty"])?;
+        run(&tree, &["reset", "--quiet"])?;
+        assert_eq!(run(&tree, &["diff", "--name-only"])?, "left/file\n");
+        Ok(())
+    }
+
     #[test]
     fn a_closed_read_tree_starts_no_git_in_a_submodule() -> TestResult {
         let (_root, dir, marker) = fixture()?;
@@ -1004,6 +1130,118 @@ mod tests {
         assert!(!marker.exists(), "git ran in the submodule");
         git(&dir, &reset)?;
         assert!(marker.exists(), "git does start there");
+        Ok(())
+    }
+
+    /// The operator's ignore file must be in the environment of the process,
+    /// so the test runs itself again, once for each place that names one.
+    #[test]
+    fn closed_calls_do_not_apply_the_ignore_file_of_the_operator() -> TestResult {
+        const PLACE: &str = "EAWF_TEST_IGNORE_FILE";
+        if let Some(place) = std::env::var_os(PLACE) {
+            return ignore_file_named_by(&place.to_string_lossy());
+        }
+        for place in ["global", "default", "system"] {
+            let home = tempfile::tempdir()?;
+            let rules = home.path().join("rules");
+            let config = home.path().join("config");
+            fs::create_dir_all(config.join("git"))?;
+            fs::write(&rules, "hidden\n")?;
+            let mut system = home.path().join("none");
+            if place == "default" {
+                fs::copy(&rules, config.join("git").join("ignore"))?;
+            } else {
+                let file = home.path().join(if place == "global" {
+                    ".gitconfig"
+                } else {
+                    "system"
+                });
+                let (named, rules) = (file.to_string_lossy(), rules.to_string_lossy());
+                git(
+                    home.path(),
+                    &["config", "--file", &named, "core.excludesFile", &rules],
+                )?;
+                if place == "system" {
+                    system = file;
+                }
+            }
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "closed::tests::closed_calls_do_not_apply_the_ignore_file_of_the_operator",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", &config)
+                .env("GIT_CONFIG_SYSTEM", &system)
+                .env_remove("GIT_CONFIG_GLOBAL")
+                .env_remove("GIT_CONFIG_NOSYSTEM")
+                .env(PLACE, place)
+                .stdin(Stdio::null())
+                .output()?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "{place}: {text}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    /// Checks what closed calls make of files named `hidden`, which the ignore
+    /// file at `place` hides from the git of this process.
+    fn ignore_file_named_by(place: &str) -> TestResult {
+        let (_root, dir, _marker) = fixture()?;
+        let untracked = || -> Result<String, Box<dyn Error>> {
+            let args = ["ls-files", "--others", "--exclude-standard"];
+            Ok(String::from_utf8(closed(&dir, &args, CALL_LIMIT)?.stdout)?)
+        };
+        fs::write(dir.join("hidden"), "one\n")?;
+        let plain = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["ls-files", "--others", "--exclude-standard"])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(plain.status.success() && plain.stdout.is_empty(), "{place}");
+        if place == "system" {
+            assert_eq!(untracked()?, "", "a worker's git reads this one too");
+            return Ok(());
+        }
+
+        assert_eq!(untracked()?, "hidden\n", "{place}");
+        git(&dir, &["config", "filter.lock.clean", "cat"])?;
+        fs::write(dir.join(".git/info/attributes"), "hidden filter=lock\n")?;
+        assert_eq!(
+            filtered(&dir, &["hidden"], CALL_LIMIT)?,
+            Some(("hidden".to_owned(), "lock".to_owned()))
+        );
+        add(&dir, &[], &["hidden"], CALL_LIMIT)?;
+        assert_eq!(git(&dir, &["diff", "--cached", "--name-only"])?, "hidden\n");
+        repository(&dir.join("folder").join("hidden"))?;
+        assert_eq!(
+            add(&dir, &[], &["folder"], CALL_LIMIT),
+            Err(GitError::Nested {
+                path: "folder/hidden".to_owned()
+            })
+        );
+        fs::remove_dir_all(dir.join("folder"))?;
+
+        // What the repository itself ignores stays hidden.
+        for name in ["by-file", "by-exclude", "by-setting"] {
+            fs::write(dir.join(name), "")?;
+        }
+        fs::write(dir.join(".gitignore"), "/by-file\n/.gitignore\n")?;
+        fs::write(dir.join(".git/info/exclude"), "/by-exclude\n")?;
+        assert_eq!(untracked()?, "by-setting\n");
+        let rules = dir.join(".git").join("rules");
+        fs::write(&rules, "/by-setting\n")?;
+        git(
+            &dir,
+            &["config", "core.excludesFile", &rules.to_string_lossy()],
+        )?;
+        assert_eq!(untracked()?, "");
         Ok(())
     }
 

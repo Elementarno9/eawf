@@ -977,8 +977,8 @@ pub fn rows_text(answer: &Answer, out: &mut dyn Write) -> io::Result<()> {
 }
 
 /// Renders a `projection.read` answer: the rows of `only`, or every row
-/// with its collection. The error output of a Run follows its row without
-/// control characters, as a worker chose its text.
+/// with its collection. The error output of a Run follows its row, each line
+/// [`plain`], as a worker chose its text.
 fn projection_text(answer: &Answer, only: Option<&str>, out: &mut dyn Write) -> io::Result<()> {
     let Answer::Projection(projection) = answer else {
         return writeln!(out, "{}", compact(answer));
@@ -996,8 +996,7 @@ fn projection_text(answer: &Answer, only: Option<&str>, out: &mut dyn Write) -> 
         if let Some(text) = row.facts.get(ERROR_OUTPUT_FACT) {
             writeln!(out, "error output:")?;
             for line in text.lines() {
-                let line: String = line.chars().filter(|c| !c.is_control()).collect();
-                writeln!(out, "  {line}")?;
+                writeln!(out, "  {}", plain(line))?;
             }
         }
     }

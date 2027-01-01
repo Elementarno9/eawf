@@ -54,6 +54,8 @@ pub enum LocalKind {
     Reports,
     /// `archive/`: folders moved aside by tidy.
     Archive,
+    /// `evidence/`: what each gate of a Task printed, one folder per Run.
+    Evidence,
 }
 
 impl LocalKind {
@@ -64,8 +66,39 @@ impl LocalKind {
             Self::Release => "release",
             Self::Reports => "reports",
             Self::Archive => "archive",
+            Self::Evidence => "evidence",
         }
     }
+}
+
+/// The longest name that tells a gate id in full, well below what a file
+/// system takes.
+const EVIDENCE_NAME_MAX: usize = 180;
+
+/// Returns the name of the evidence file of the gate `id` in the folder of
+/// its Run: one plain file name for any id, and another one for each. What is
+/// not a letter, a digit, `-`, `_` or `.` is written as `%` and its two
+/// hexadecimal digits, and a long id is cut and ends with its digest.
+///
+/// `sha256_hex` gives the 64 hexadecimal digits of the SHA-256 of some bytes,
+/// which this crate has no function for.
+#[must_use]
+pub fn evidence_file_name(id: &str, sha256_hex: impl FnOnce(&[u8]) -> String) -> String {
+    let mut name = String::new();
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            name.push(char::from(byte));
+        } else {
+            name.push_str(&format!("%{byte:02x}"));
+        }
+    }
+    if name.len() > EVIDENCE_NAME_MAX {
+        // The digest has 64 characters and its mark two.
+        name.truncate(EVIDENCE_NAME_MAX - 66);
+        name.push_str(&format!("%.{}", sha256_hex(id.as_bytes())));
+    }
+    name.push_str(".txt");
+    name
 }
 
 /// A folder under `.ea/local/runtime/`, written by eawf only.

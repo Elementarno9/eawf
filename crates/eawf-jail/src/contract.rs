@@ -1,267 +1,267 @@
-//! The jail contract section of a worker's prompt: the shell of its
-//! platform and provider, and the limits of its platform.
-
-use std::path::Path;
+//! The jail contract: the part of a worker's first message that says what
+//! the jail and the proxy of its Run let it do.
 
 use crate::Backend;
 use crate::activity::EgressClass;
-use crate::policy::JailPolicy;
+use crate::policy::{JailPolicy, Profile};
 use crate::provider::Provider;
+use crate::proxy::host::Host;
+use crate::proxy::rules::RESEARCH_QUOTA;
 
-/// Renders the fixed "Jail contract" section every worker prompt carries,
-/// so the agent can read a refusal's opaque system text as a jail limit
-/// and not as a fault to retry.
+/// Renders the "Jail contract" section of a worker's first message, so that
+/// the agent reads a refusal as a limit and not as a fault to repair.
 ///
-/// `policy` gives the open host classes. `backend` names the operating
-/// system and `provider` the agent; together they pick the shell line and
-/// the limits the jail does not close there. `workspace` is the Run's
-/// workspace and `run_temp` its private temporary directory, as the worker
-/// sees them; on Linux and macOS the section names `/tmp`, where the
-/// worker finds that directory, so `run_temp` shows only on Windows.
+/// `policy` is the one the Run's jail and proxy are built from. `backend`
+/// names the operating system and `provider` the agent. `granted` holds the
+/// host patterns the settings open to the Run, and `git_remote` the hosts of
+/// the repository's `origin`, which no Run reaches.
 ///
-/// Returns the section as markdown lines, each ended by a newline.
+/// Returns the section as markdown that ends with a newline. It names no
+/// absolute path.
 #[must_use]
 pub fn render(
     policy: &JailPolicy,
     backend: Backend,
     provider: Provider,
-    workspace: &Path,
-    run_temp: &Path,
+    granted: &[&str],
+    git_remote: &[Host],
 ) -> String {
     let temp = match backend {
-        Backend::Bwrap | Backend::Seatbelt => Path::new("/tmp"),
-        Backend::Mxc => run_temp,
+        Backend::Bwrap | Backend::Seatbelt => "TMPDIR",
+        Backend::Mxc => "TEMP",
     };
-    let classes: Vec<&str> = policy
-        .net
-        .egress_classes
-        .iter()
-        .map(|class| class_name(*class))
-        .collect();
     let mut lines = vec![
-        "## Jail contract".to_owned(),
-        "You run inside a jail. These limits are enforced by the operating system and the hub."
-            .to_owned(),
         format!(
-            "- Writable: {}, your home directory, {}. Everything else is read-only or absent.",
-            workspace.display(),
-            temp.display()
+            "- You can write in your working folder, in your home folder, in the temporary folder that `{temp}` names and in the caches of your build tools. Everything else is read-only or hidden."
         ),
+        "- The main checkout of the repository and its `.git` folder are read-only. Commands that only read, such as `git status`, `git diff` and `git log`, work. Do not add, commit, stash, tag, branch, merge, rebase, fetch, pull or push. Only the hub commits.".to_owned(),
     ];
-    lines.extend(
-        disclosed_limits(backend)
-            .iter()
-            .map(|&limit| limit.to_owned()),
+    lines.extend(network(policy, granted, git_remote));
+    lines.push(
+        "- A refusal is final. Do not repeat the call and do not look for a way around it. For a refused host, use a host in an open class, or name the host and its purpose in your report. Name in your report everything that you could not do."
+            .to_owned(),
     );
-    lines.push(format!("- Shell: {}", shell_line(backend, provider)));
+    let read_only = match backend {
+        Backend::Bwrap => "Read-only file system",
+        Backend::Seatbelt => "Operation not permitted",
+        Backend::Mxc => "Access is denied",
+    };
     lines.push(format!(
-        "- Network: only through the proxy. Open host classes: {}. Other hosts are refused.",
-        classes.join(", ")
+        "- These messages come from these limits and are no fault to repair: \"{read_only}\" for a path that you cannot write, \"Could not resolve host\" for a program that does not use the proxy, and \"CONNECT tunnel failed, response 403\" for a refused host."
     ));
-    lines.extend(FIXED_LINES.iter().map(|&line| line.to_owned()));
-    let mut section = lines.join("\n");
-    section.push('\n');
-    section
+    lines.extend(shell(backend, provider).iter().map(|&line| line.to_owned()));
+    format!(
+        "## Jail contract\n\nYou work inside a jail. The operating system and the hub enforce these limits.\n\n{}\n",
+        lines.join("\n")
+    )
 }
 
-/// The lines after the network line, the same for every Run: how git
-/// work reaches a commit, what each opaque refusal text means, and how to
-/// ask for more.
-const FIXED_LINES: [&str; 6] = [
-    "- Git: read commands work. Do not add, commit, stash, branch, fetch or push. The hub commits the changed paths you list in your report.",
-    "- \"Read-only file system\" means the path is outside your writable set.",
-    "- \"Could not resolve host\" means a program bypassed the proxy. Use the proxy variables.",
-    "- \"CONNECT tunnel failed, response 403\" means the host is not open for this Run.",
-    "- To ask for a host, call egress_request {host, port, purpose}. To ask for one more read-only path, call path_request {path, purpose}.",
-    "- A refusal carries rule_id, reason and remedy. Follow the remedy. Do not retry the same call.",
-];
-
-/// Returns the shell sentence for `provider`'s agent on `backend`'s
-/// operating system. A Claude Run on Windows has no Bash or Monitor tool,
-/// because Git Bash cannot start inside the container, and its PowerShell
-/// cmdlets cannot list or delete files there.
-const fn shell_line(backend: Backend, provider: Provider) -> &'static str {
+/// The lines about the shell and about what the jail leaves open, for a
+/// system where they are not what the agent expects.
+const fn shell(backend: Backend, provider: Provider) -> &'static [&'static str] {
     match (backend, provider) {
-        (Backend::Bwrap | Backend::Seatbelt, Provider::Claude | Provider::Codex) => {
-            "your shell tool runs bash."
-        }
-        (Backend::Mxc, Provider::Claude) => {
-            "your shell is the PowerShell tool; there is no Bash and no Monitor tool. To delete or list files use git or node, not Remove-Item or dir."
-        }
-        (Backend::Mxc, Provider::Codex) => "commands run through cmd or PowerShell.",
-    }
-}
-
-/// Returns the lines that name what the jail on `backend`'s operating
-/// system leaves readable: on Windows a jailed process can read the
-/// screen and the user-level environment variables, and no container
-/// setting closes either. Linux and macOS leave nothing open.
-const fn disclosed_limits(backend: Backend) -> &'static [&'static str] {
-    match backend {
-        Backend::Bwrap | Backend::Seatbelt => &[],
-        Backend::Mxc => &[
-            "- Not hidden on Windows: the screen is readable. Do not capture it.",
-            "- Not hidden on Windows: the user-level environment variables under HKCU\\Environment are readable. Do not read them.",
+        (Backend::Bwrap | Backend::Seatbelt, _) => &[],
+        (Backend::Mxc, Provider::Claude) => &[
+            "- Your shell is the PowerShell tool. There is no Bash tool and no Monitor tool. To delete or list files, use git or node, not `Remove-Item` or `dir`.",
+            WINDOWS_OPEN,
+        ],
+        (Backend::Mxc, Provider::Codex) => &[
+            "- Your commands run through cmd or PowerShell.",
+            WINDOWS_OPEN,
         ],
     }
 }
 
-/// Returns the name the section gives a host class, its serialised name.
-const fn class_name(class: EgressClass) -> &'static str {
-    match class {
-        EgressClass::Provider => "provider",
-        EgressClass::Registry => "registry",
-        EgressClass::Docs => "docs",
-        EgressClass::Granted => "granted",
-        EgressClass::Web => "web",
+/// What the Windows jail does not hide.
+const WINDOWS_OPEN: &str = "- This jail does not hide the screen or the user's environment variables in the registry (`HKCU\\Environment`). Do not capture the screen and do not read those variables.";
+
+/// The lines about the network: the classes of hosts that are open to the
+/// Run, those a reviewer decides and those that are refused, as the proxy
+/// decides them.
+fn network(policy: &JailPolicy, granted: &[&str], git_remote: &[Host]) -> Vec<String> {
+    const REGISTRIES: &str = "the Python, npm and Rust package registries";
+    let mut open = Vec::new();
+    let mut reviewed = None;
+    let mut rest = "every other host";
+    for class in policy.net.egress_classes {
+        match (class, policy.profile) {
+            (EgressClass::Provider, _) => open.push("the service of your own model".to_owned()),
+            (EgressClass::Registry, Profile::Strict) => reviewed = Some(REGISTRIES),
+            (EgressClass::Registry, Profile::Standard | Profile::Trusting) => {
+                open.push(REGISTRIES.to_owned());
+            }
+            (EgressClass::Docs | EgressClass::Web, Profile::Strict) => {}
+            (EgressClass::Docs, Profile::Standard | Profile::Trusting) => {
+                open.push("well-known documentation sites, such as `docs.rs`".to_owned());
+            }
+            (EgressClass::Granted, _) => {
+                if !granted.is_empty() {
+                    let hosts: Vec<String> =
+                        granted.iter().map(|host| format!("`{host}`")).collect();
+                    open.push(format!(
+                        "the hosts that the settings open: {}",
+                        hosts.join(", ")
+                    ));
+                }
+            }
+            (EgressClass::Web, Profile::Standard) => {
+                open.push(format!(
+                    "the first {RESEARCH_QUOTA} other public domains that you connect to"
+                ));
+                reviewed = Some("each further public domain");
+                rest = "every local or private address";
+            }
+            (EgressClass::Web, Profile::Trusting) => {
+                open.push("every other public host".to_owned());
+                rest = "every local or private address";
+            }
+        }
     }
+    let mut lines = vec![format!(
+        "- You reach the network only through the proxy that `HTTPS_PROXY` names. The open classes of hosts are: {}.",
+        open.join("; ")
+    )];
+    if let Some(reviewed) = reviewed {
+        lines.push(format!(
+            "- A reviewer (another agent) decides on {reviewed}. Such a connection waits until the reviewer allows or refuses it."
+        ));
+    }
+    lines.push(format!("- The proxy refuses {rest}."));
+    if !git_remote.is_empty() {
+        let hosts: Vec<String> = git_remote.iter().map(|host| format!("`{host}`")).collect();
+        lines.push(format!(
+            "- The proxy always refuses {}, because only the hub contacts the remote repository.",
+            hosts.join(" and ")
+        ));
+    }
+    lines
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
+    use eawf_hook::rules::RuleId;
     use eawf_model::run::RunBinding;
 
-    use super::{class_name, render};
+    use super::render;
     use crate::Backend;
     use crate::activity::Activity;
     use crate::policy::{JailPolicy, Profile};
     use crate::provider::Provider;
+    use crate::proxy::host::Host;
 
-    const WINDOWS_CLAUDE_SHELL: &str = "- Shell: your shell is the PowerShell tool; there is no Bash and no Monitor tool. To delete or list files use git or node, not Remove-Item or dir.";
-    const WINDOWS_CODEX_SHELL: &str = "- Shell: commands run through cmd or PowerShell.";
-    const BASH_SHELL: &str = "- Shell: your shell tool runs bash.";
-    const SCREEN_LIMIT: &str =
-        "- Not hidden on Windows: the screen is readable. Do not capture it.";
-    const USER_ENV_LIMIT: &str = "- Not hidden on Windows: the user-level environment variables under HKCU\\Environment are readable. Do not read them.";
+    const BACKENDS: [Backend; 3] = [Backend::Bwrap, Backend::Seatbelt, Backend::Mxc];
+    const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
 
-    fn render_for(backend: Backend, provider: Provider) -> String {
+    /// The contract of an implementing Run under the standard profile.
+    fn on(backend: Backend, provider: Provider) -> String {
         let policy =
             JailPolicy::compile(Profile::Standard, Activity::Implement, &RunBinding::Helper);
-        render(
-            &policy,
-            backend,
-            provider,
-            Path::new("/workspace"),
-            Path::new(r"C:\run\tmp"),
-        )
+        render(&policy, backend, provider, &[], &[])
     }
 
-    fn lines(contract: &str) -> Vec<&str> {
-        contract.lines().collect()
-    }
-
-    #[test]
-    fn jail_contract_shell_line_of_claude_on_windows_is_the_powershell_tool() {
-        let contract = render_for(Backend::Mxc, Provider::Claude);
-        assert!(
-            lines(&contract).contains(&WINDOWS_CLAUDE_SHELL),
-            "{contract}"
-        );
-        assert!(!contract.contains("runs bash"), "{contract}");
+    /// The contract of a Run of `activity` under `profile`, with the hosts
+    /// `granted` and `origin`.
+    fn of(profile: Profile, activity: Activity, granted: &[&str], origin: &[&str]) -> String {
+        let policy = JailPolicy::compile(profile, activity, &RunBinding::Helper);
+        let origin: Vec<Host> = origin.iter().filter_map(|host| Host::parse(host)).collect();
+        render(&policy, Backend::Bwrap, Provider::Claude, granted, &origin)
     }
 
     #[test]
-    fn jail_contract_shell_line_of_codex_on_windows_is_cmd_or_powershell() {
-        let contract = render_for(Backend::Mxc, Provider::Codex);
-        assert!(
-            lines(&contract).contains(&WINDOWS_CODEX_SHELL),
-            "{contract}"
-        );
-        assert!(!contract.contains("Bash"), "{contract}");
-    }
-
-    #[test]
-    fn jail_contract_shell_line_on_linux_and_macos_is_bash() {
-        for backend in [Backend::Bwrap, Backend::Seatbelt] {
-            for provider in [Provider::Claude, Provider::Codex] {
-                let contract = render_for(backend, provider);
-                let shell: Vec<&str> = lines(&contract)
-                    .into_iter()
-                    .filter(|line| line.starts_with("- Shell: "))
-                    .collect();
-                assert_eq!(shell, [BASH_SHELL], "{backend:?} {provider:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn jail_contract_shell_line_comes_with_the_disclosed_limits_of_its_platform() {
-        for provider in [Provider::Claude, Provider::Codex] {
-            let contract = render_for(Backend::Mxc, provider);
-            let all = lines(&contract);
-            assert!(all.contains(&SCREEN_LIMIT), "{provider:?}: {contract}");
-            assert!(all.contains(&USER_ENV_LIMIT), "{provider:?}: {contract}");
-        }
-        for backend in [Backend::Bwrap, Backend::Seatbelt] {
-            for provider in [Provider::Claude, Provider::Codex] {
-                let contract = render_for(backend, provider);
-                assert!(
-                    !contract.contains("Not hidden"),
-                    "{backend:?} {provider:?}: {contract}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn jail_contract_renders_the_fixed_section_for_a_linux_run() {
-        let expected = "\
-## Jail contract
-You run inside a jail. These limits are enforced by the operating system and the hub.
-- Writable: /workspace, your home directory, /tmp. Everything else is read-only or absent.
-- Shell: your shell tool runs bash.
-- Network: only through the proxy. Open host classes: provider, registry, granted. Other hosts are refused.
-- Git: read commands work. Do not add, commit, stash, branch, fetch or push. The hub commits the changed paths you list in your report.
-- \"Read-only file system\" means the path is outside your writable set.
-- \"Could not resolve host\" means a program bypassed the proxy. Use the proxy variables.
-- \"CONNECT tunnel failed, response 403\" means the host is not open for this Run.
-- To ask for a host, call egress_request {host, port, purpose}. To ask for one more read-only path, call path_request {path, purpose}.
-- A refusal carries rule_id, reason and remedy. Follow the remedy. Do not retry the same call.
-";
-        assert_eq!(render_for(Backend::Bwrap, Provider::Claude), expected);
-    }
-
-    #[test]
-    fn jail_contract_names_the_run_temp_directory_on_windows_only() {
-        let windows = render_for(Backend::Mxc, Provider::Codex);
-        assert!(
-            windows.contains(r"- Writable: /workspace, your home directory, C:\run\tmp. "),
-            "{windows}"
-        );
-        let macos = render_for(Backend::Seatbelt, Provider::Codex);
-        assert!(
-            macos.contains("- Writable: /workspace, your home directory, /tmp. "),
-            "{macos}"
-        );
-    }
-
-    #[test]
-    fn jail_contract_names_only_the_open_classes_of_the_policy() {
-        let review = JailPolicy::compile(Profile::Standard, Activity::Review, &RunBinding::Helper);
-        let contract = render(
-            &review,
-            Backend::Bwrap,
-            Provider::Codex,
-            Path::new("/workspace"),
-            Path::new("/unused"),
-        );
-        assert!(
-            contract.contains("Open host classes: provider. Other hosts are refused."),
-            "{contract}"
-        );
-    }
-
-    #[test]
-    fn jail_contract_class_names_are_the_serialised_names() -> Result<(), serde_json::Error> {
-        for class in Activity::Research.egress_classes() {
-            assert_eq!(
-                serde_json::to_value(class)?,
-                serde_json::Value::from(class_name(*class)),
-                "{class:?}"
+    fn jail_contract_describes_the_shell_and_the_open_limits_of_windows_only() {
+        for provider in PROVIDERS {
+            let windows = on(Backend::Mxc, provider);
+            assert!(
+                windows.contains("does not hide the screen"),
+                "{provider:?}: {windows}"
             );
+            assert!(windows.contains("`TEMP`"), "{windows}");
+            for backend in [Backend::Bwrap, Backend::Seatbelt] {
+                let contract = on(backend, provider);
+                for part in ["PowerShell", "does not hide", "`TEMP`"] {
+                    assert!(!contract.contains(part), "{backend:?}: {contract}");
+                }
+                assert!(contract.contains("`TMPDIR`"), "{backend:?}: {contract}");
+            }
+        }
+        assert!(on(Backend::Mxc, Provider::Claude).contains("the PowerShell tool"));
+        assert!(on(Backend::Mxc, Provider::Codex).contains("cmd or PowerShell"));
+    }
+
+    #[test]
+    fn jail_contract_names_no_tool_to_ask_for_more_and_no_absolute_path() {
+        for backend in BACKENDS {
+            for provider in PROVIDERS {
+                let contract = on(backend, provider);
+                assert!(!contract.contains("_request"), "{contract}");
+                let absolute = contract
+                    .split(|c: char| c.is_whitespace() || "\"'`(),;".contains(c))
+                    .find(|word| word.starts_with('/') || word.contains(":\\"));
+                assert_eq!(absolute, None, "{contract}");
+            }
+        }
+    }
+
+    #[test]
+    fn jail_contract_gives_the_remedy_of_a_refused_host() -> Result<(), &'static str> {
+        let remedy = RuleId::EgressDefaultDeny.row().remedy.ok_or("no remedy")?;
+        for backend in BACKENDS {
+            let contract = on(backend, Provider::Claude);
+            assert!(contract.contains(remedy), "{remedy}: {contract}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn jail_contract_names_the_open_hosts_and_the_refused_remote() {
+        let contract = of(
+            Profile::Standard,
+            Activity::Implement,
+            &["example.org", "*.example.net"],
+            &["git.example"],
+        );
+        for part in [
+            "the service of your own model; the Python, npm and Rust package registries; the hosts that the settings open: `example.org`, `*.example.net`.",
+            "The proxy refuses every other host.",
+            "The proxy always refuses `git.example`",
+            "A refusal is final.",
+            "Only the hub commits.",
+        ] {
+            assert!(contract.contains(part), "{part} is not in: {contract}");
+        }
+        assert!(!contract.contains("reviewer"), "{contract}");
+    }
+
+    #[test]
+    fn jail_contract_of_a_strict_run_leaves_the_registries_to_a_reviewer() {
+        let strict = of(Profile::Strict, Activity::Implement, &[], &[]);
+        assert!(
+            strict.contains("The open classes of hosts are: the service of your own model.\n"),
+            "{strict}"
+        );
+        assert!(
+            strict.contains("A reviewer (another agent) decides on the Python, npm and Rust"),
+            "{strict}"
+        );
+        assert!(!strict.contains("remote repository"), "{strict}");
+        let closed = of(Profile::Strict, Activity::Research, &[], &[]);
+        assert!(!closed.contains("documentation"), "{closed}");
+        assert!(closed.contains("refuses every other host."), "{closed}");
+    }
+
+    #[test]
+    fn jail_contract_of_a_research_run_opens_the_web_as_its_profile_does() {
+        let standard = of(Profile::Standard, Activity::Research, &[], &[]);
+        for part in [
+            "documentation sites",
+            "the first 20 other public domains",
+            "decides on each further public domain",
+            "refuses every local or private address.",
+        ] {
+            assert!(standard.contains(part), "{part} is not in: {standard}");
+        }
+        let trusting = of(Profile::Trusting, Activity::Research, &[], &[]);
+        assert!(trusting.contains("every other public host"), "{trusting}");
+        assert!(!trusting.contains("reviewer"), "{trusting}");
     }
 }
